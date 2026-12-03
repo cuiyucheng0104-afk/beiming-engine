@@ -29,9 +29,9 @@ id_ecdsa
 id_ed25519
 .netrc
 .git-credentials
-# 虚拟环境与本地缓存（P10、P17）
-.venv/
-.cache/
+# 虚拟环境与本地缓存（P10、P17；不加尾部斜杠以同时忽略 worktree 共享目录符号链接，与 node_modules 一致）
+.venv
+.cache
 # 作品目录只提交源码与描述（D10）：产物只写 films/<名>/out/，媒体与帧序列兜底忽略（P02、P10）
 films/*/out/
 films/**/*.mp4

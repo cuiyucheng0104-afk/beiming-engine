@@ -1,0 +1,8 @@
+scripts:
+  setup: node tools/env/setup.mjs
+  archive: node tools/env/worktree-archive.mjs
+worktree:
+  sharedDirectories:
+    - node_modules
+    - .venv
+    - .cache

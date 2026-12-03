@@ -10,7 +10,7 @@
 //            没有 uv：找 Python 3.12 → python -m venv .venv → pip install --require-hashes --only-binary :all: -r requirements.lock；
 //            装完导入一次 numpy / scipy / numba / soundfile / soxr / PIL（新环境第一次加载原生库要 30–60 秒，提前付掉）
 //   钩子     仓库有 .githooks/ 时设 git config core.hooksPath .githooks
-// 退出码：0 成功；2 用法错误；3 缺前置条件（Node 太旧、没有 uv 也没有 Python 3.12、拒绝改动链接的 node_modules）；1 某一步执行失败；124 超时；130/143 被中断（已结束子进程）。
+// 退出码：0 成功；2 用法错误；3 缺前置条件（Node 太旧、没有 uv 也没有 Python 3.12、拒绝改动链接的 node_modules 或 .venv）；1 某一步执行失败；124 超时；130/143 被中断（已结束子进程）。
 import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, CliError, runCli, isMain, log } from './lib/cli.mjs';
@@ -69,14 +69,22 @@ async function must(s, cmd, args, { timeout, cwd = ROOT, env = process.env, what
   return r;
 }
 
+function describeSymlinkTarget(linkPath) {
+  try { return fs.realpathSync(linkPath); } catch { /* 悬空符号链接无法 realpath，退回原始链接目标 */ }
+  try { return fs.readlinkSync(linkPath); } catch { return '未知目标'; }
+}
+
 async function stepNpm(o, spec) {
   const s = step('npm', 'npm 依赖（package-lock.json）');
   if (o['skip-npm']) return finishStep(s, 'skipped', '--skip-npm');
   const c = C.checkNpm(ROOT);
   if (c.ok) return finishStep(s, 'skipped', c.found);
   const nm = path.join(ROOT, 'node_modules');
-  if (fs.existsSync(nm) && fs.lstatSync(nm).isSymbolicLink()) {
-    throw Object.assign(new CliError(EXIT.ENV, 'linked-node-modules', `node_modules 是指向 ${fs.realpathSync(nm)} 的链接，且与锁文件不一致：${c.found}`,
+  const nmStat = fs.lstatSync(nm, { throwIfNoEntry: false });
+  if (nmStat?.isSymbolicLink()) {
+    const target = describeSymlinkTarget(nm);
+    const reason = fs.existsSync(nm) ? `且与锁文件不一致：${c.found}` : '且目标不存在（断开的符号链接）';
+    throw Object.assign(new CliError(EXIT.ENV, 'linked-node-modules', `node_modules 是指向 ${target} 的链接，${reason}`,
       '在它指向的检出里运行 npm ci，或删掉这个链接后重跑 npm run setup；setup 不会清空别处的 node_modules'), { step: s });
   }
   if (o['dry-run']) return finishStep(s, 'planned', `npm ci（原因：${c.found}）`);
@@ -147,13 +155,25 @@ async function stepPython(o, spec) {
   const venvName = o.venv ? venv : spec.python.venv;
   const lockPath = path.join(ROOT, spec.python.lock);
   const lockSha = sha256(fs.readFileSync(lockPath));
+  const venvStat = fs.lstatSync(venv, { throwIfNoEntry: false });
+  const isLinkedVenv = !!venvStat?.isSymbolicLink();
   let st = await venvState(venv, spec, lockSha);
   if (st.exists && st.versionOk && st.lockOk && !o['recreate-venv']) {
     const v = await verifyVenv(venv, spec);
     if (v.ok) {
-      if (!o['dry-run']) ensureVenvIgnored(venv);
+      if (!o['dry-run'] && !isLinkedVenv) ensureVenvIgnored(venv);
       return finishStep(s, 'skipped', `已与锁文件一致：${v.found}`);
     }
+  }
+  if (isLinkedVenv) {
+    const target = describeSymlinkTarget(venv);
+    const reason = !st.exists
+      ? '且目标不存在（断开的符号链接）'
+      : o['recreate-venv']
+        ? '且传入了 --recreate-venv'
+        : '且与锁文件不一致或不可用';
+    throw Object.assign(new CliError(EXIT.ENV, 'linked-venv', `${venvName} 是指向 ${target} 的链接，${reason}；setup 不会改动或删除共享虚拟环境`,
+      '在它指向的主检出里运行 npm run setup，或删掉这个链接后重跑 npm run setup'), { step: s });
   }
   const uv = o['no-uv'] ? null : which('uv');
   const base = uv ? null : await baseInterpreter(o, spec);
