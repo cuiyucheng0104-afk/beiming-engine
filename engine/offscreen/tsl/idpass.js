@@ -171,7 +171,9 @@ export function createIdPass({ THREE, TSL, renderer }) {
       }
       scene.background = null; renderer.shadowMap.autoUpdate = false;
       renderer.setRenderTarget(target);
-      renderer.setClearColor(0x000000, 0); renderer.clear(true, true, true);
+      renderer.setClearColor(0x000000, 0);
+      if (!renderer.autoClear || renderer.autoClearColor === false ||
+          renderer.autoClearDepth === false || renderer.autoClearStencil === false) renderer.clear(true, true, true);
       renderer.render(scene, camera);
     } finally {
       for (let i = swaps.length - 1; i >= 0; i--) swaps[i][0].material = swaps[i][1];

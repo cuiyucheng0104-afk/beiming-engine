@@ -31,7 +31,7 @@ import { setFilmFps } from '../core/clock.js';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { renderFrames, renderFrameList } from './frames.mjs';
-import { MASTER_CQ, resolveEncodeAsync, startEncoder } from './encode.mjs';
+import { AMF_MASTER_QP, MASTER_CQ, resolveEncodeAsync, startEncoder } from './encode.mjs';
 import { createGpuTimer, attachGpuTimer, detachGpuTimer } from './gputimer.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
@@ -381,9 +381,10 @@ export async function executeOffscreenJob({
       if (encPick.reason) onLog(encPick.reason);
       const { encoder, pixFmt, mode: encodeMode } = encPick;
       const cq = encoder === 'nvenc' ? (params.cq ?? MASTER_CQ) : null;
+      const qp = encoder === 'amf' ? (params.qp ?? AMF_MASTER_QP) : null;
       enc = startEncoder({
         width: params.width, height: params.height, fps: params.fps, out: partial,
-        crf: params.crf ?? 14, preset: params.preset ?? 'medium', encoder, cq: params.cq ?? MASTER_CQ, pixFmt,
+        crf: params.crf ?? 14, preset: params.preset ?? 'medium', encoder, cq: params.cq ?? MASTER_CQ, qp: params.qp ?? AMF_MASTER_QP, pixFmt,
         gop: params.gop ?? null, timescale: params.timescale ?? null,
       });
       const total = params.to - params.from;
@@ -409,7 +410,7 @@ export async function executeOffscreenJob({
       fs.renameSync(partial, params.out);
       const data = {
         frames: total, from: params.from, to: params.to, width: params.width, height: params.height, fps: params.fps,
-        pixFmt, encoder, mode: encodeMode, cq, profile: encPick.profile, reason: encPick.reason,
+        pixFmt, encoder, mode: encodeMode, cq, qp, profile: encPick.profile, reason: encPick.reason,
         seconds: +seconds(t0).toFixed(2), renderFps: +(total / Math.max(renderS, 1e-6)).toFixed(1), adapter, frameHashes: hashes,
       };
       humanLines.push(`完成 ${repoRel(params.out).startsWith('..') ? params.out : repoRel(params.out)}  ${total} 帧（${params.from}–${params.to - 1}）  ${params.width}×${params.height} ${params.fps} fps  ${data.seconds}s（渲染+编码 ${data.renderFps} 帧/秒）`);

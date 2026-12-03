@@ -59,12 +59,16 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
   const tile0 = new THREE.RenderTarget(TW, TH, { type: THREE.HalfFloatType, depthBuffer: false, ...NEAREST });
   const tileH = new THREE.RenderTarget(TW, TH, { type: THREE.HalfFloatType, depthBuffer: false, ...NEAREST });
   const tileReach = new THREE.RenderTarget(TW, TH, { type: THREE.HalfFloatType, depthBuffer: false, ...NEAREST });
-  const line = new THREE.RenderTarget(LW, LH, { type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  // 合成与调试只读 R 覆盖率；单通道 r8unorm 比 RGBA8 省 75% 显存。
+  const line = new THREE.RenderTarget(LW, LH, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   const idPass = createIdPass({ THREE, TSL, renderer });
   const fx = createFullscreen({ THREE, renderer });
 
-  const idTex = texture(idTarget.texture), depthTex = texture(idTarget.depthTexture), edgeTex = texture(edge.texture);
-  const tile0Tex = texture(tile0.texture), tileHTex = texture(tileH.texture), tileReachTex = texture(tileReach.texture);
+  const noMatrix = node => node.setUpdateMatrix?.(false) ?? node;
+  const idTex = noMatrix(texture(idTarget.texture)), depthTex = noMatrix(texture(idTarget.depthTexture)), edgeTex = noMatrix(texture(edge.texture));
+  const tile0Tex = noMatrix(texture(tile0.texture)), tileHTex = noMatrix(texture(tileH.texture)), tileReachTex = noMatrix(texture(tileReach.texture));
+  // r187 的 load() 克隆纹理节点，矩阵开关需要在克隆上也关闭。
+  const load = (tex, coord) => noMatrix(tex.load(coord));
   const mx = ivec2(LW - 1, LH - 1);
   const U = {
     ...fogUniforms({ THREE, TSL }),
@@ -80,37 +84,41 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
   edgeMaterial.fragmentNode = Fn(() => {
     const p = ivec2(screenCoordinate.xy);
     const gid = s => s.x.add(s.y.mul(2048));
-    const s0 = idTex.load(p);
-    const id0 = gid(s0);
+    const s0 = load(idTex, p).toVar();
+    const id0 = gid(s0).toVar();
     const out = vec4(0).toVar();
     // 空白天底或透明处必不出线：整段跳过邻域深度读取与雾算术
     If(id0.greaterThanEqual(0.5).and(s0.w.greaterThanEqual(0.002)), () => {
       const lzD = d => select(U.ortho.greaterThan(0.5), orthographicDepthToViewZ(d, U.near, U.far), perspectiveDepthToViewZ(d, U.near, U.far)).negate();
-      const lz = q => lzD(depthTex.load(q).x);
-      const d0 = depthTex.load(p).x;
-      const z0 = lzD(d0), iz0 = float(1).div(z0);
+      const lz = q => {
+        const d = load(depthTex, q).x.toVar();
+        return lzD(d).toVar();
+      };
+      const d0 = load(depthTex, p).x.toVar();
+      const z0 = lzD(d0).toVar(), iz0 = float(1).div(z0).toVar();
       const e = float(0).toVar(), gap = float(0).toVar();
 
-      // ① ID 跳变（4 邻域），顺便记下 4 个轴向邻域的视空间深度给 ② 复用
-      const zCard = [];
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      // ID 跳变：取轴向邻域深度，同时复用它检查轮廓所属的一侧。
+      const checkId = (dx, dy) => {
         const q = clamp(p.add(ivec2(dx, dy)), ivec2(0), mx);
-        const idq = gid(idTex.load(q));
+        const idq = gid(load(idTex, q)).toVar();
         const zq = lz(q);
-        zCard.push(zq);
         const rel = zq.sub(z0).div(z0);
         const own = rel.greaterThan(0.002).or(rel.greaterThan(-0.002).and(id0.greaterThan(idq)));
         If(abs(idq.sub(id0)).greaterThan(0.5).and(own), () => { e.assign(1); gap.assign(max(gap, rel)); });
-      }
-      // ② 深度断层 / 折痕：1/z 的二阶差分（平面上恒为 0）；只在近的一侧出线
+        return zq;
+      };
+      // 深度断层 / 折痕：1/z 的二阶差分（平面上恒为 0）；只在近的一侧出线。
       const checkLap = (zp, zm) => {
         const lap = float(1).div(zp).add(float(1).div(zm)).sub(iz0.mul(2)).div(iz0);
         If(lap.lessThan(U.depthThr.negate()), () => { e.assign(1); gap.assign(max(gap, max(zp, zm).div(z0).sub(1))); });
       };
-      checkLap(zCard[0], zCard[1]);
-      checkLap(zCard[2], zCard[3]);
+      checkLap(checkId(1, 0), checkId(-1, 0));
+      checkLap(checkId(0, 1), checkId(0, -1));
       for (const [dx, dy] of [[1, 1], [1, -1]]) {
-        checkLap(lz(clamp(p.add(ivec2(dx, dy)), ivec2(0), mx)), lz(clamp(p.sub(ivec2(dx, dy)), ivec2(0), mx)));
+        const zp = lz(clamp(p.add(ivec2(dx, dy)), ivec2(0), mx));
+        const zm = lz(clamp(p.sub(ivec2(dx, dy)), ivec2(0), mx));
+        checkLap(zp, zm);
       }
       If(e.greaterThan(0.5), () => {
         const uvTop = screenCoordinate.xy.div(vec2(LW, LH));
@@ -137,7 +145,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
       { start: int(0), end: int(TILE), type: 'int', condition: '<', name: 'lx' }, ({ lx, ly }) => {
         const ex = bx.add(lx), ey = by.add(ly);
         const body = () => {
-          const E = edgeTex.load(ivec2(ex, ey));
+          const E = load(edgeTex, ivec2(ex, ey)).toVar();
           If(E.x.greaterThan(0), () => {
             hasEdge.assign(1);
             maxHw.assign(max(maxHw, E.y));
@@ -163,7 +171,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
     const x0 = max(int(0), tp.x.sub(pad)), x1 = min(int(TW - 1), tp.x.add(pad));
     const maxHw = float(0).toVar(), hasAny = float(0).toVar();
     Loop({ start: x0, end: x1, type: 'int', condition: '<=', name: 'nx' }, ({ nx }) => {
-      const t = tile0Tex.load(ivec2(nx, tp.y));
+      const t = load(tile0Tex, ivec2(nx, tp.y)).toVar();
       maxHw.assign(max(maxHw, t.x));
       hasAny.assign(max(hasAny, t.w));
     });
@@ -177,7 +185,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
     const y0 = max(int(0), tp.y.sub(pad)), y1 = min(int(TH - 1), tp.y.add(pad));
     const maxHw = float(0).toVar(), hasAny = float(0).toVar();
     Loop({ start: y0, end: y1, type: 'int', condition: '<=', name: 'ny' }, ({ ny }) => {
-      const t = tileHTex.load(ivec2(tp.x, ny));
+      const t = load(tileHTex, ivec2(tp.x, ny)).toVar();
       maxHw.assign(max(maxHw, t.x));
       hasAny.assign(max(hasAny, t.w));
     });
@@ -190,7 +198,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
   const strokeMat = new THREE.NodeMaterial();
   strokeMat.fragmentNode = Fn(() => {
     const pTL = ivec2(screenCoordinate.xy);
-    const reach = tileReachTex.load(ivec2(pTL.x.shiftRight(uint(3)), pTL.y.shiftRight(uint(3))));
+    const reach = load(tileReachTex, ivec2(pTL.x.shiftRight(uint(3)), pTL.y.shiftRight(uint(3)))).toVar();
     const cov = float(0).toVar();
     If(reach.w.greaterThan(0.5), () => {
       const c = glCoord(TSL, LH);   // 与 gl_FragCoord 同约定（左下角原点）
@@ -223,7 +231,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
 
         Loop({ start: tMinY, end: tMaxY, type: 'int', condition: '<=', name: 'ty' },
           { start: tMinX, end: tMaxX, type: 'int', condition: '<=', name: 'tx' }, ({ tx, ty }) => {
-            const T = tile0Tex.load(ivec2(tx, ty));
+            const T = load(tile0Tex, ivec2(tx, ty)).toVar();
             If(T.w.greaterThan(0.5), () => {
               const gx = int(T.y.add(0.5)), gy = int(T.z.add(0.5));
               const baseX = tx.shiftLeft(uint(3)), baseY = ty.shiftLeft(uint(3));
@@ -242,7 +250,7 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
                   const sy1 = min(by1, int(floor(qTL.y.add(tRadSafe).sub(0.5))));
                   Loop({ start: sy0, end: sy1, type: 'int', condition: '<=', name: 'ey' },
                     { start: sx0, end: sx1, type: 'int', condition: '<=', name: 'ex' }, ({ ex, ey }) => {
-                      const E = edgeTex.load(ivec2(ex, ey));
+                      const E = load(edgeTex, ivec2(ex, ey)).toVar();
                       If(E.x.greaterThan(0), () => {
                         // 与优化前完全相同的距离算式（e.y 为左下角坐标 = LH - 1 - ey）
                         const d = length(q.sub(vec2(float(ex).add(0.5), float(int(LH - 1).sub(ey)).add(0.5))));

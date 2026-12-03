@@ -69,6 +69,7 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
     let dirty = false;   // 画布上可能有上一帧画的内容（与「这帧叠不叠图」分开跟踪）
     return {
       dur,
+      depthBuffer: false,   // 宿主只接收全屏合成；场景深度保存在 look 的内部目标。
       ...(events ? { events } : {}),
       ...(timeline ? { timeline } : {}),
       ...(stateKey ? { stateKey } : {}),
