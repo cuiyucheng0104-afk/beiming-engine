@@ -623,8 +623,8 @@ def case_bump_chain(scene):
     cube(scene, m, rotation=(0.4, 0.3, 0.9))
 
 
-def _reflect_bump_stage(scene, mirror_roughness, blur_glossy, name):
-    """45° 镜面/光泽金属反射凹凸方块：验证二次弹射光线微分（glossyIndirect）"""
+def _reflect_bump_stage(scene, mirror_roughness, blur_glossy, name, metallic=1.0, base_color=(0.95, 0.95, 0.95, 1.0), specular_ior_level=None):
+    """45° 镜面/光泽金属或混合电介质反射凹凸方块：验证二次弹射光线微分（glossyIndirect）"""
     next(n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND').inputs['Strength'].default_value = 0.0
     scene.cycles.blur_glossy = blur_glossy
     scene.camera.location = (0.0, -4.6, 0.0)
@@ -634,9 +634,11 @@ def _reflect_bump_stage(scene, mirror_roughness, blur_glossy, name):
     lamp.data.energy = 260.0
     # 45° 反射板（pass_index = 1）
     mm, _, mb = material(f'{name}_mirror')
-    mb.inputs['Base Color'].default_value = (0.95, 0.95, 0.95, 1.0)
-    mb.inputs['Metallic'].default_value = 1.0
+    mb.inputs['Base Color'].default_value = base_color
+    mb.inputs['Metallic'].default_value = metallic
     mb.inputs['Roughness'].default_value = mirror_roughness
+    if specular_ior_level is not None:
+        mb.inputs['Specular IOR Level'].default_value = specular_ior_level
     qmesh = bpy.data.meshes.new(f'{name}_mirror')
     qmesh.from_pydata([(-1.2, 0.0, -1.0), (1.2, 0.0, -1.0), (1.2, 0.0, 1.0), (-1.2, 0.0, 1.0)], [], [(0, 1, 2, 3)])
     qmesh.materials.append(mm)
@@ -668,6 +670,19 @@ def case_mirror_bump(scene):
 def case_glossy_bump_fg(scene):
     """二次光泽反射（roughness = 0.12，blur_glossy = 1.0）看凹凸表面：验证 bsdf_widen_dD"""
     _reflect_bump_stage(scene, mirror_roughness=0.12, blur_glossy=1.0, name='glossy_bump_fg')
+
+
+def case_dielectric_bump_fg(scene):
+    """混合 Principled 电介质（漫反射 + GGX 高光，roughness = 0.25，blur_glossy = 1.0）反射凹凸面：验证多瓣 MIS 加权微分"""
+    _reflect_bump_stage(
+        scene,
+        mirror_roughness=0.25,
+        blur_glossy=1.0,
+        name='dielectric_bump_fg',
+        metallic=0.0,
+        base_color=(0.35, 0.32, 0.28, 1.0),
+        specular_ior_level=1.0,
+    )
 
 
 def _neg_spec_default(pack):
@@ -749,6 +764,7 @@ NEGATIVES = {
     'bump_chain': {'dropFirst': _neg_bump_drop_normal},
     'mirror_bump': {'flatTarget': _neg_flat_target_bump},
     'glossy_bump_fg': {'flatTarget': _neg_flat_target_bump},
+    'dielectric_bump_fg': {'flatTarget': _neg_flat_target_bump},
 }
 
 

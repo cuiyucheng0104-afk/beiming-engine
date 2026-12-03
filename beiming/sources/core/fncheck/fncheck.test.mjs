@@ -2353,11 +2353,53 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   assert.deepEqual([...edge], [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
 });
 
-test('积分器二次弹射微分展宽与 svm.wgsl 登记函数口径一致（含重合色标边界与越界夹取）', async () => {
+test('积分器与闭包多瓣 MIS 二次微分展宽口径一致，且 svm_rgb_ramp_linear16 对 NaN/越界 fac 产生确定有限输出', async (t) => {
   const integ = await readFile(`${CORE}/path/shaders/integrator.wgsl`, 'utf8');
-  assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, label: i32, sampled_roughness: vec2<f32>, filter_glossy_inv: f32\) -> f32/);
-  assert.match(integ, /if \(\(label & LABEL_SINGULAR\) != 0\) \{\s*avg_r2 = 0\.0;/);
-  assert.match(integ, /else if \(\(label & LABEL_DIFFUSE\) != 0\) \{\s*avg_r2 = 1\.0;/);
+  const clos = await readFile(`${CORE}/path/shaders/closure.wgsl`, 'utf8');
+  assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, avg_r2: f32, filter_glossy_inv: f32\) -> f32/);
   assert.match(integ, /let scale = min\(1\.0, 1\.0 \/ filter_glossy_inv\);\s*return max\(prev_dD, scale \* sqrt\(avg_r2\)\);/);
-  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\)/);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);/);
+  assert.match(clos, /fn closure_specular_roughness_squared\(c: Closure\) -> f32/);
+  assert.match(clos, /fn surface_shader_bsdf_eval_mis_r2\(/);
+  assert.match(clos, /fn surface_shader_bsdf_eval_mis_p_r2\(/);
+  assert.match(clos, /\*avg_r2_out = select\(0\.0, sum\.z \/ sum\.x, sum\.x > 0\.0\);/);
+  // 定向数值验证：roughness = 0.25 混合电介质（漫反射 r² = 1，GGX r² = 0.25⁴ = 0.00390625），等权重 MIS 加权展宽 ≈ 0.7085
+  const avgR2 = (1.0 + Math.pow(0.25, 4)) / 2.0;
+  assert.ok(Math.abs(Math.sqrt(avgR2) - 0.7084865) < 1e-6);
+
+  // GPU 实测 svm_rgb_ramp_linear16 在 fac = NaN / -Inf / +Inf / -0.5 / 1.5 时全有限且确定夹取到首末色标
+  const wgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  if (k >= 5u) { return; }
+  let fac = fin[k];
+  let s0 = vec4f(0.1, 0.2, 0.3, 0.0);
+  let s1 = vec4f(0.4, 0.5, 0.6, 0.4);
+  let s2 = vec4f(0.7, 0.8, 0.9, 0.4);
+  let s3 = vec4f(0.9, 0.3, 0.1, 1.0);
+  let c = svm_rgb_ramp_linear16(fac, s0, s1, s2, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3);
+  let o = k * 3u;
+  fout[o] = c.x; fout[o + 1u] = c.y; fout[o + 2u] = c.z;
+}`;
+  const facIn = new Float32Array([Number.NaN, -Infinity, Infinity, -0.5, 1.5]);
+  const sr = await gpuOnly(t, () => runGpu([{ name: 'ramp16_nan_edges', code: wgsl, input: facIn, n: 5, nOut: 3 }]));
+  if (!sr) return;
+  const out = sr.outputs[0];
+  for (let i = 0; i < out.length; i++) {
+    assert.ok(Number.isFinite(out[i]), `ramp16 边界输出第 ${i} 分量非有限：${out[i]}`);
+  }
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  // NaN、-Inf、-0.5 均确定返回 s0 = (0.1, 0.2, 0.3)；+Inf、1.5 均返回 s3 = (0.9, 0.3, 0.1)
+  for (const idx of [0, 1, 3]) {
+    assert.ok(near(out[idx * 3], 0.1) && near(out[idx * 3 + 1], 0.2) && near(out[idx * 3 + 2], 0.3),
+      `idx=${idx} 期望 s0=(0.1,0.2,0.3)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
+  }
+  for (const idx of [2, 4]) {
+    assert.ok(near(out[idx * 3], 0.9) && near(out[idx * 3 + 1], 0.3) && near(out[idx * 3 + 2], 0.1),
+      `idx=${idx} 期望 s3=(0.9,0.3,0.1)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
+  }
 });

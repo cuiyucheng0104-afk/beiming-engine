@@ -444,6 +444,26 @@ impl<'a> Compiler<'a> {
                 stack.pop();
             }
         }
+        // 直接检查每个凹凸节点 height 输入的整条上游依赖链，禁止出现任何凹凸节点（含常量高度 Bump 经中间节点中转）
+        for i in 0..n {
+            let Some(hname) = self.spec(i).get("bump").and_then(|b| b["height"].as_str()) else { continue };
+            let Some(Input::Link { node, output }) = self.graph.nodes[i].inputs.get(hname) else { continue };
+            let (start, _) = self.target(node, output, "").expect("validate_all 先查过每条连线");
+            let mut seen = vec![false; n];
+            let mut work = vec![start];
+            seen[start] = true;
+            while let Some(u) = work.pop() {
+                if self.spec(u).get("bump").is_some() {
+                    return Err(fail(UNSUPPORTED, &format!("{}.nodes[{i}].inputs.{hname}", self.at), format!("{} 接在另一个凹凸节点的高度上，核心还不支持", self.who(u))));
+                }
+                for (_, prev, _, _) in self.links(u) {
+                    if !seen[prev] {
+                        seen[prev] = true;
+                        work.push(prev);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2344,6 +2364,22 @@ o.roughness = min(max(v12, 0.0), 1.0);
         let (code, msg) = code_of(nested);
         assert_eq!(code, UNSUPPORTED);
         assert!(msg.contains("接在另一个凹凸节点的高度上"), "{msg}");
+
+        // 即使上游 Bump 的高度是常数（moves == false），经 LayerWeight 接入下一级 Bump.Height 同样必须拒收
+        let const_bump_in_height = json!({
+            "nodes": [
+                { "id": "b1", "type": "bump", "invert": false,
+                  "inputs": { "strength": 0.5, "distance": 0.1, "filterWidth": 0.1, "height": 0.5 } },
+                { "id": "lw", "type": "layer_weight",
+                  "inputs": { "blend": 0.5, "normal": { "node": "b1", "output": "normal" } } },
+                { "id": "b2", "type": "bump", "invert": false,
+                  "inputs": { "strength": 0.8, "distance": 0.1, "filterWidth": 0.1, "height": { "node": "lw", "output": "fresnel" } } }
+            ],
+            "outputs": { "normal": { "node": "b2", "output": "normal" } }
+        });
+        let (code_c, msg_c) = code_of(const_bump_in_height);
+        assert_eq!(code_c, UNSUPPORTED);
+        assert!(msg_c.contains("接在另一个凹凸节点的高度上"), "{msg_c}");
     }
 
     /// 一条 n 个加法节点的链，末端接粗糙度。
