@@ -173,7 +173,9 @@ fn ty(v: &Value) -> Ty {
 
 /// f32 的字面量：最短的、读回来是同一个数的十进制写法。
 fn lit(x: f64) -> String {
-    let s = format!("{:?}", x as f32);
+    let f = x as f32;
+    assert!(f.is_finite(), "lit 收到超出单精度有限范围的数 {x}");
+    let s = format!("{f:?}");
     if s.starts_with('-') { format!("({s})") } else { s }
 }
 
@@ -251,6 +253,8 @@ struct Compiler<'a> {
     /// 每个节点的值随不随凹凸偏移变（标了 `position` 的节点与连到它上面的节点）；`analyse` 填。
     moves: Vec<Option<bool>>,
     lines: Vec<String>,
+    lines_bytes: usize,
+    max_bytes: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -497,7 +501,12 @@ impl<'a> Compiler<'a> {
             // 输入都填好了：写这一行
             let f = stack.pop().unwrap();
             let var = format!("v{}", self.lines.len());
-            self.lines.push(format!("let {var} = {};", f.emit));
+            let line = format!("let {var} = {};", f.emit);
+            self.lines_bytes = self.lines_bytes.saturating_add(line.len() + 1);
+            if self.lines_bytes > self.max_bytes {
+                return Err(fail(UNSUPPORTED, self.at, format!("材质 {} 的节点图编出超过 {} 字节的着色代码，核心只收不超过 {} 字节", self.material, self.max_bytes, self.max_bytes)));
+            }
+            self.lines.push(line);
             let t = ty(&self.spec(f.key.0)["outputs"][&f.key.1]["type"]);
             self.done.insert(f.key, var.clone());
             result = Some((var, t));
@@ -567,77 +576,159 @@ struct ClosureStats {
     has_transmission: bool,
     has_anisotropic: bool,
     has_shadow_trans: bool,
+    has_effect: bool,
 }
 
-fn input_const_f64(inp: Option<&Input>) -> Option<f64> {
+fn input_const_f32(inp: Option<&Input>) -> Option<f32> {
     match inp {
-        Some(Input::Float(x)) => Some(*x),
+        Some(Input::Float(x)) => Some(*x as f32),
         _ => None,
     }
 }
 
-fn input_const_zero_vec3(inp: Option<&Input>) -> bool {
+fn input_const_zero_vec3_f32(inp: Option<&Input>) -> bool {
     match inp {
-        Some(Input::Vec3(c)) => c.iter().all(|&v| v <= 0.0),
-        Some(Input::Float(x)) => *x <= 0.0,
+        Some(Input::Vec3(c)) => c.iter().all(|&v| (v as f32) <= 0.0_f32),
+        Some(Input::Float(x)) => (*x as f32) <= 0.0_f32,
         _ => false,
     }
 }
 
-fn analyze_closure_subtree(c: &Compiler<'_>, i: usize) -> R<ClosureStats> {
+/// 镜像 WGSL `principled_specular_f0_eta(ior, specular_ior_level).y`（`shaders/util.wgsl:383`）的 `f32` 计算。
+fn principled_specular_eta_f32(ior: f32, specular_ior_level: f32) -> f32 {
+    let ior_clamped = ior.max(1e-5_f32);
+    let sior = specular_ior_level.max(0.0_f32);
+    let mut eta = ior_clamped;
+    let t = (eta - 1.0_f32) / (eta + 1.0_f32);
+    let mut f0 = t * t;
+    if sior != 0.5_f32 {
+        f0 *= 2.0_f32 * sior;
+        let sqrt_f0 = f0.clamp(0.0_f32, 0.99_f32).sqrt();
+        eta = (1.0_f32 + sqrt_f0) / (1.0_f32 - sqrt_f0);
+        if ior_clamped < 1.0_f32 {
+            eta = 1.0_f32 / eta;
+        }
+    }
+    eta
+}
+
+/// 镜像 WGSL `bsdf_thin_glass_transmission_roughness(alpha, ior)`（`shaders/microfacet.wgsl:1566`）的 `f32` 计算。
+fn thin_glass_trans_roughness_f32(roughness: f32, ior: f32) -> f32 {
+    let r = roughness.clamp(0.0_f32, 1.0_f32);
+    let alpha = (r * r).clamp(0.0_f32, 1.0_f32);
+    let eta = ior.max(1e-5_f32);
+    let d = eta - 0.5_f32;
+    let inner = (3.4_f32 * (eta - 1.0_f32) * (d * d) / (eta * eta * eta)).max(0.0_f32);
+    (alpha * inner.sqrt()).clamp(0.0_f32, 1.0_f32)
+}
+
+fn check_ctx_f32(x: f64, material: &str, at: &str, label: &str) -> R<()> {
+    if (x as f32).is_finite() {
+        Ok(())
+    } else {
+        Err(fail(UNSUPPORTED, at, format!("材质 {material} 的静态参数 {label} = {x} 超过内核单精度有限范围")))
+    }
+}
+
+/// 闭包组合树展开预算：边生成边检查字节与节点访问上限，防共享子图指数展开耗尽时间或内存。
+struct CodeBudget {
+    max_bytes: usize,
+    used_bytes: usize,
+    visits: usize,
+    max_visits: usize,
+}
+
+impl CodeBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self { max_bytes, used_bytes: 0, visits: 0, max_visits: max_bytes.max(1024) }
+    }
+
+    fn visit(&mut self, material: &str, at: &str, what: &str) -> R<()> {
+        self.visits = self.visits.saturating_add(1);
+        if self.visits > self.max_visits {
+            return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的{what}展开节点数超过核心上限 {}", self.max_visits)));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, stmts: &mut Vec<String>, line: String, prefix_bytes: usize, material: &str, at: &str, what: &str) -> R<()> {
+        self.used_bytes = self.used_bytes.saturating_add(line.len() + 1);
+        let total = self.used_bytes.saturating_add(prefix_bytes);
+        if total > self.max_bytes {
+            return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的{what}编出 {total} 字节的着色代码，核心只收不超过 {} 字节", self.max_bytes)));
+        }
+        stmts.push(line);
+        Ok(())
+    }
+}
+
+fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<ClosureStats>]) -> R<ClosureStats> {
+    if let Some(cached) = memo[i] {
+        return Ok(cached);
+    }
     let n = &c.graph.nodes[i];
     let nat = format!("{}.nodes[{i}]", c.at);
-    match n.kind.as_str() {
+    let res = match n.kind.as_str() {
         "emission" => {
-            let zero_str = input_const_f64(n.inputs.get("strength")).is_some_and(|s| s <= 0.0);
-            let zero_col = input_const_zero_vec3(n.inputs.get("color"));
-            Ok(ClosureStats { has_emission: !(zero_str || zero_col), ..Default::default() })
+            let zero_str = input_const_f32(n.inputs.get("strength")).is_some_and(|s| s <= 0.0_f32);
+            let zero_col = input_const_zero_vec3_f32(n.inputs.get("color"));
+            ClosureStats { has_emission: !(zero_str || zero_col), has_effect: true, ..Default::default() }
         }
         "transparent_bsdf" => {
-            let zero_col = input_const_zero_vec3(n.inputs.get("color"));
-            Ok(ClosureStats { has_transparent: !zero_col, has_shadow_trans: !zero_col, ..Default::default() })
+            let zero_col = input_const_zero_vec3_f32(n.inputs.get("color"));
+            ClosureStats { has_transparent: !zero_col, has_shadow_trans: !zero_col, has_effect: true, ..Default::default() }
         }
         "glass_bsdf" | "refraction_bsdf" => {
-            Ok(ClosureStats { non_trans_slots: 1, has_transmission: true, ..Default::default() })
+            ClosureStats { non_trans_slots: 1, has_transmission: true, has_effect: true, ..Default::default() }
         }
         "principled_bsdf" => {
             let aniso_active = match n.inputs.get("anisotropic") {
                 Some(Input::Link { .. }) => true,
-                Some(Input::Float(a)) => *a >= 1e-5,
+                Some(Input::Float(a)) => (*a as f32).clamp(0.0_f32, 1.0_f32) >= 1e-5_f32,
                 _ => false,
             };
             if aniso_active && !n.inputs.contains_key("tangent") {
                 return Err(fail(UNSUPPORTED, &format!("{nat}.inputs.tangent"), format!("{} 启用了各向异性但缺少 tangent 输入", c.who(i))));
             }
             let thin_wall = n.options.get("thinWall").and_then(Value::as_bool).unwrap_or(false);
-            let met_c = input_const_f64(n.inputs.get("metallic"));
-            let tr_c = input_const_f64(n.inputs.get("transmissionWeight"));
-            let ior_c = input_const_f64(n.inputs.get("ior"));
-            let sior_c = input_const_f64(n.inputs.get("specularIorLevel"));
-            let rough_c = input_const_f64(n.inputs.get("roughness"));
-            let base_zero = input_const_zero_vec3(n.inputs.get("baseColor"));
-            let em_zero = input_const_f64(n.inputs.get("emissionStrength")).is_some_and(|s| s <= 0.0)
-                || input_const_zero_vec3(n.inputs.get("emissionColor"));
+            let met_f32 = input_const_f32(n.inputs.get("metallic")).map(|m| m.clamp(0.0_f32, 1.0_f32));
+            let tr_f32 = input_const_f32(n.inputs.get("transmissionWeight")).map(|t| t.clamp(0.0_f32, 1.0_f32));
+            let ior_f32 = input_const_f32(n.inputs.get("ior")).map(|x| x.max(1e-5_f32));
+            let sior_f32 = input_const_f32(n.inputs.get("specularIorLevel")).map(|x| x.max(0.0_f32));
+            let rough_f32 = input_const_f32(n.inputs.get("roughness")).map(|r| r.clamp(0.0_f32, 1.0_f32));
+            let base_zero = input_const_zero_vec3_f32(n.inputs.get("baseColor"));
+            let em_zero = input_const_f32(n.inputs.get("emissionStrength")).is_some_and(|s| s <= 0.0_f32)
+                || input_const_zero_vec3_f32(n.inputs.get("emissionColor"));
 
             let mut slots = 0u32;
             let mut has_tr_closure = false;
             let mut has_shadow_tr = false;
             let mut has_trans = false;
 
-            let met_zero = met_c.is_some_and(|m| m <= 1e-5);
-            let met_full = met_c.is_some_and(|m| m >= 1.0 - 1e-5);
+            // 与 GPU `closure_append_principled` 的 `f32` 分支严格对齐：
+            // 仅当 `metallic == 1.0_f32` 时 `1.0 - metallic` 恒为 0（`0.99999_f32` 的余量 `1.00136e-5 >= 1e-5` 仍可分配电介质槽）；
+            // 同理仅当 `trans_w == 1.0_f32` 时透射后剩余权重恒为 0。
+            let met_zero = met_f32.is_some_and(|m| !(m > 1e-5_f32));
+            let met_full = met_f32.is_some_and(|m| m == 1.0_f32);
             if !met_zero {
                 slots += 1;
             }
             if !met_full {
-                let tr_zero = tr_c.is_some_and(|t| t <= 1e-5);
-                let tr_full = tr_c.is_some_and(|t| t >= 1.0 - 1e-5);
+                let tr_zero = tr_f32.is_some_and(|t| !(t > 1e-5_f32));
+                let tr_full = tr_f32.is_some_and(|t| t == 1.0_f32);
                 if !tr_zero {
                     has_trans = true;
                     if thin_wall {
-                        // 薄壁玻璃在相机射线占 2 非透明槽（反射 + 薄壁透射），非相机光滑射线将透射叶合并进透明槽
+                        // 薄壁玻璃在相机射线占 2 非透明槽（反射 + 薄壁透射），非相机光滑射线将透射叶合并进透明槽；
+                        // 有效透射粗糙度照 GPU `bsdf_thin_glass_transmission_roughness` 判定（ior <= 1.0 时恒为 0），临界值或节点驱动保守启用透明槽与阴影图。
                         slots += 2;
-                        let smooth_possible = rough_c.is_none_or(|r| r * r <= 0.05);
+                        let smooth_possible = match (rough_f32, ior_f32) {
+                            (Some(r), Some(eta)) => {
+                                let tr = thin_glass_trans_roughness_f32(r, eta);
+                                (tr * tr) <= 1e-8_f32
+                            }
+                            _ => true,
+                        };
                         if smooth_possible {
                             has_tr_closure = true;
                             has_shadow_tr = true;
@@ -647,7 +738,11 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize) -> R<ClosureStats> {
                     }
                 }
                 if !tr_full {
-                    let no_spec = ior_c.is_some_and(|x| (x - 1.0).abs() <= 1e-6) || sior_c.is_some_and(|x| x <= 0.0);
+                    let no_spec = match (ior_f32, sior_f32) {
+                        (Some(eta), Some(sior)) => principled_specular_eta_f32(eta, sior) == 1.0_f32,
+                        (_, Some(sior)) if sior == 0.0_f32 => true,
+                        _ => false,
+                    };
                     if !no_spec {
                         slots += 1;
                     }
@@ -656,48 +751,50 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize) -> R<ClosureStats> {
                     }
                 }
             }
-            Ok(ClosureStats {
+            ClosureStats {
                 non_trans_slots: slots,
                 has_transparent: has_tr_closure,
                 has_emission: !em_zero,
                 has_transmission: has_trans,
                 has_anisotropic: aniso_active,
                 has_shadow_trans: has_shadow_tr,
-            })
+                has_effect: true,
+            }
         }
         "add_closure" => {
             let a = match n.inputs.get("shader1") {
                 Some(Input::Link { node, output }) => {
                     let (j, _) = c.target(node, output, &format!("{nat}.inputs.shader1"))?;
-                    analyze_closure_subtree(c, j)?
+                    analyze_closure_subtree(c, j, memo)?
                 }
                 _ => ClosureStats::default(),
             };
             let b = match n.inputs.get("shader2") {
                 Some(Input::Link { node, output }) => {
                     let (j, _) = c.target(node, output, &format!("{nat}.inputs.shader2"))?;
-                    analyze_closure_subtree(c, j)?
+                    analyze_closure_subtree(c, j, memo)?
                 }
                 _ => ClosureStats::default(),
             };
-            Ok(ClosureStats {
+            ClosureStats {
                 non_trans_slots: a.non_trans_slots.saturating_add(b.non_trans_slots),
                 has_transparent: a.has_transparent || b.has_transparent,
                 has_emission: a.has_emission || b.has_emission,
                 has_transmission: a.has_transmission || b.has_transmission,
                 has_anisotropic: a.has_anisotropic || b.has_anisotropic,
                 has_shadow_trans: a.has_shadow_trans || b.has_shadow_trans,
-            })
+                has_effect: a.has_effect || b.has_effect,
+            }
         }
         "mix_closure" => {
-            let fac_c = input_const_f64(n.inputs.get("fac"));
-            let take1 = fac_c.is_none_or(|f| f < 1.0);
-            let take2 = fac_c.is_none_or(|f| f > 0.0);
+            let fac_f32 = input_const_f32(n.inputs.get("fac")).map(|f| f.clamp(0.0_f32, 1.0_f32));
+            let take1 = fac_f32.is_none_or(|f| f < 1.0_f32);
+            let take2 = fac_f32.is_none_or(|f| f > 0.0_f32);
             let a = if take1 {
                 match n.inputs.get("shader1") {
                     Some(Input::Link { node, output }) => {
                         let (j, _) = c.target(node, output, &format!("{nat}.inputs.shader1"))?;
-                        analyze_closure_subtree(c, j)?
+                        analyze_closure_subtree(c, j, memo)?
                     }
                     _ => ClosureStats::default(),
                 }
@@ -708,77 +805,92 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize) -> R<ClosureStats> {
                 match n.inputs.get("shader2") {
                     Some(Input::Link { node, output }) => {
                         let (j, _) = c.target(node, output, &format!("{nat}.inputs.shader2"))?;
-                        analyze_closure_subtree(c, j)?
+                        analyze_closure_subtree(c, j, memo)?
                     }
                     _ => ClosureStats::default(),
                 }
             } else {
                 ClosureStats::default()
             };
-            Ok(ClosureStats {
+            ClosureStats {
                 non_trans_slots: a.non_trans_slots.saturating_add(b.non_trans_slots),
                 has_transparent: a.has_transparent || b.has_transparent,
                 has_emission: a.has_emission || b.has_emission,
                 has_transmission: a.has_transmission || b.has_transmission,
                 has_anisotropic: a.has_anisotropic || b.has_anisotropic,
                 has_shadow_trans: a.has_shadow_trans || b.has_shadow_trans,
-            })
+                has_effect: a.has_effect || b.has_effect,
+            }
         }
-        other => Err(fail(UNSUPPORTED, &nat, format!("{} 不是可编译的闭包节点（{other}）", c.who(i)))),
-    }
+        other => return Err(fail(UNSUPPORTED, &nat, format!("{} 不是可编译的闭包节点（{other}）", c.who(i)))),
+    };
+    memo[i] = Some(res);
+    Ok(res)
 }
 
-fn emit_closure_tree(c: &mut Compiler<'_>, i: usize, w_expr: &str, out_stmts: &mut Vec<String>, mw_id: &mut usize) -> R<()> {
+fn emit_closure_tree(
+    c: &mut Compiler<'_>,
+    i: usize,
+    w_expr: &str,
+    memo: &[Option<ClosureStats>],
+    out_stmts: &mut Vec<String>,
+    mw_id: &mut usize,
+    budget: &mut CodeBudget,
+) -> R<()> {
+    if !memo[i].is_some_and(|s| s.has_effect) {
+        return Ok(());
+    }
+    budget.visit(c.material, c.at, "闭包组合图")?;
     let kind = c.graph.nodes[i].kind.clone();
     let nat = format!("{}.nodes[{i}]", c.at);
     match kind.as_str() {
         "add_closure" => {
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                emit_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                emit_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
             }
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                emit_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                emit_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
             }
         }
         "mix_closure" => {
-            let fac_c = input_const_f64(c.graph.nodes[i].inputs.get("fac"));
-            if fac_c.is_some_and(|f| f <= 0.0) {
+            let fac_f32 = input_const_f32(c.graph.nodes[i].inputs.get("fac")).map(|f| f.clamp(0.0_f32, 1.0_f32));
+            if fac_f32.is_some_and(|f| f <= 0.0_f32) {
                 if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                     let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                    emit_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                    emit_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
                 }
                 return Ok(());
             }
-            if fac_c.is_some_and(|f| f >= 1.0) {
+            if fac_f32.is_some_and(|f| f >= 1.0_f32) {
                 if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                     let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                    emit_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                    emit_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
                 }
                 return Ok(());
             }
             let fac_expr = c.eval_input(i, "fac", Ty::Float, None)?;
             let var = format!("mw{}", *mw_id);
             *mw_id += 1;
-            out_stmts.push(format!("let {var} = svm_mix_closure_weights({fac_expr}, {w_expr});"));
+            budget.push(out_stmts, format!("let {var} = svm_mix_closure_weights({fac_expr}, {w_expr});"), c.lines_bytes, c.material, c.at, "闭包组合图")?;
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                emit_closure_tree(c, j, &format!("{var}.x"), out_stmts, mw_id)?;
+                emit_closure_tree(c, j, &format!("{var}.x"), memo, out_stmts, mw_id, budget)?;
             }
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                emit_closure_tree(c, j, &format!("{var}.y"), out_stmts, mw_id)?;
+                emit_closure_tree(c, j, &format!("{var}.y"), memo, out_stmts, mw_id, budget)?;
             }
         }
         "emission" => {
             let col = c.eval_input(i, "color", Ty::Color, None)?;
             let str_e = c.eval_input(i, "strength", Ty::Float, None)?;
-            out_stmts.push(format!("(*sd).emission += svm_closure_emission_weight({col}, {str_e}, {w_expr});"));
+            budget.push(out_stmts, format!("(*sd).emission += svm_closure_emission_weight({col}, {str_e}, {w_expr});"), c.lines_bytes, c.material, c.at, "闭包组合图")?;
         }
         "transparent_bsdf" => {
             let col = c.eval_input(i, "color", Ty::Color, None)?;
-            out_stmts.push(format!("cg_tr_w += svm_closure_transparent_weight({col}, {w_expr});"));
+            budget.push(out_stmts, format!("cg_tr_w += svm_closure_transparent_weight({col}, {w_expr});"), c.lines_bytes, c.material, c.at, "闭包组合图")?;
         }
         "glass_bsdf" => {
             let col = c.eval_input(i, "color", Ty::Color, None)?;
@@ -786,14 +898,14 @@ fn emit_closure_tree(c: &mut Compiler<'_>, i: usize, w_expr: &str, out_stmts: &m
             let ior = c.eval_input(i, "ior", Ty::Float, None)?;
             let norm = c.eval_input(i, "normal", Ty::Vector, Some("(*sd).N"))?;
             let multi_ggx = c.graph.nodes[i].options.get("distribution").and_then(Value::as_str) == Some("multi_ggx");
-            out_stmts.push(format!("closure_append_glass(sd, &cg_n, {w_expr}, {col}, {rough}, {ior}, {norm}, {multi_ggx}, flags);"));
+            budget.push(out_stmts, format!("closure_append_glass(sd, &cg_n, {w_expr}, {col}, {rough}, {ior}, {norm}, {multi_ggx}, flags);"), c.lines_bytes, c.material, c.at, "闭包组合图")?;
         }
         "refraction_bsdf" => {
             let col = c.eval_input(i, "color", Ty::Color, None)?;
             let rough = c.eval_input(i, "roughness", Ty::Float, None)?;
             let ior = c.eval_input(i, "ior", Ty::Float, None)?;
             let norm = c.eval_input(i, "normal", Ty::Vector, Some("(*sd).N"))?;
-            out_stmts.push(format!("closure_append_refraction(sd, &cg_n, {w_expr}, {col}, {rough}, {ior}, {norm});"));
+            budget.push(out_stmts, format!("closure_append_refraction(sd, &cg_n, {w_expr}, {col}, {rough}, {ior}, {norm});"), c.lines_bytes, c.material, c.at, "闭包组合图")?;
         }
         "principled_bsdf" => {
             let base = c.eval_input(i, "baseColor", Ty::Color, None)?;
@@ -810,65 +922,80 @@ fn emit_closure_tree(c: &mut Compiler<'_>, i: usize, w_expr: &str, out_stmts: &m
             let norm = c.eval_input(i, "normal", Ty::Vector, Some("(*sd).N"))?;
             let tan = c.eval_input(i, "tangent", Ty::Vector, Some("vec3f(0.0)"))?;
             let thin_wall = c.graph.nodes[i].options.get("thinWall").and_then(Value::as_bool).unwrap_or(false);
-            out_stmts.push(format!(
-                "closure_append_principled(sd, &cg_n, &cg_tr_w, {w_expr}, {base}, {met}, {rough}, {ior}, {sior}, {stint}, {aniso}, {arot}, {trw}, {ecol}, {estr}, {norm}, {tan}, {thin_wall}, flags);"
-            ));
+            budget.push(
+                out_stmts,
+                format!(
+                    "closure_append_principled(sd, &cg_n, &cg_tr_w, {w_expr}, {base}, {met}, {rough}, {ior}, {sior}, {stint}, {aniso}, {arot}, {trw}, {ecol}, {estr}, {norm}, {tan}, {thin_wall}, flags);"
+                ),
+                c.lines_bytes,
+                c.material,
+                c.at,
+                "闭包组合图",
+            )?;
         }
         other => return Err(fail(UNSUPPORTED, &nat, format!("{} 不是可编译的闭包节点（{other}）", c.who(i)))),
     }
     Ok(())
 }
 
-fn emit_shadow_closure_tree(c: &mut Compiler<'_>, i: usize, w_expr: &str, out_stmts: &mut Vec<String>, mw_id: &mut usize) -> R<()> {
-    let stats = analyze_closure_subtree(c, i)?;
-    if !stats.has_shadow_trans {
+fn emit_shadow_closure_tree(
+    c: &mut Compiler<'_>,
+    i: usize,
+    w_expr: &str,
+    memo: &[Option<ClosureStats>],
+    out_stmts: &mut Vec<String>,
+    mw_id: &mut usize,
+    budget: &mut CodeBudget,
+) -> R<()> {
+    if !memo[i].is_some_and(|s| s.has_shadow_trans) {
         return Ok(());
     }
+    budget.visit(c.material, c.at, "阴影精简图")?;
     let kind = c.graph.nodes[i].kind.clone();
     let nat = format!("{}.nodes[{i}]", c.at);
     match kind.as_str() {
         "add_closure" => {
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                emit_shadow_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                emit_shadow_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
             }
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                emit_shadow_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                emit_shadow_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
             }
         }
         "mix_closure" => {
-            let fac_c = input_const_f64(c.graph.nodes[i].inputs.get("fac"));
-            if fac_c.is_some_and(|f| f <= 0.0) {
+            let fac_f32 = input_const_f32(c.graph.nodes[i].inputs.get("fac")).map(|f| f.clamp(0.0_f32, 1.0_f32));
+            if fac_f32.is_some_and(|f| f <= 0.0_f32) {
                 if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                     let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                    emit_shadow_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                    emit_shadow_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
                 }
                 return Ok(());
             }
-            if fac_c.is_some_and(|f| f >= 1.0) {
+            if fac_f32.is_some_and(|f| f >= 1.0_f32) {
                 if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                     let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                    emit_shadow_closure_tree(c, j, w_expr, out_stmts, mw_id)?;
+                    emit_shadow_closure_tree(c, j, w_expr, memo, out_stmts, mw_id, budget)?;
                 }
                 return Ok(());
             }
             let fac_expr = c.eval_input(i, "fac", Ty::Float, None)?;
             let var = format!("mw{}", *mw_id);
             *mw_id += 1;
-            out_stmts.push(format!("let {var} = svm_mix_closure_weights({fac_expr}, {w_expr});"));
+            budget.push(out_stmts, format!("let {var} = svm_mix_closure_weights({fac_expr}, {w_expr});"), c.lines_bytes, c.material, c.at, "阴影精简图")?;
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader1").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader1"))?;
-                emit_shadow_closure_tree(c, j, &format!("{var}.x"), out_stmts, mw_id)?;
+                emit_shadow_closure_tree(c, j, &format!("{var}.x"), memo, out_stmts, mw_id, budget)?;
             }
             if let Some(Input::Link { node, output }) = c.graph.nodes[i].inputs.get("shader2").cloned() {
                 let (j, _) = c.target(&node, &output, &format!("{nat}.inputs.shader2"))?;
-                emit_shadow_closure_tree(c, j, &format!("{var}.y"), out_stmts, mw_id)?;
+                emit_shadow_closure_tree(c, j, &format!("{var}.y"), memo, out_stmts, mw_id, budget)?;
             }
         }
         "transparent_bsdf" => {
             let col = c.eval_input(i, "color", Ty::Color, None)?;
-            out_stmts.push(format!("cg_sh_tr += svm_closure_transparent_weight({col}, {w_expr});"));
+            budget.push(out_stmts, format!("cg_sh_tr += svm_closure_transparent_weight({col}, {w_expr});"), c.lines_bytes, c.material, c.at, "阴影精简图")?;
         }
         "principled_bsdf" => {
             let base = c.eval_input(i, "baseColor", Ty::Color, None)?;
@@ -878,9 +1005,14 @@ fn emit_shadow_closure_tree(c: &mut Compiler<'_>, i: usize, w_expr: &str, out_st
             let stint = c.eval_input(i, "specularTint", Ty::Color, None)?;
             let trw = c.eval_input(i, "transmissionWeight", Ty::Float, None)?;
             let norm = c.eval_input(i, "normal", Ty::Vector, Some("(*sd).N"))?;
-            out_stmts.push(format!(
-                "cg_sh_tr += closure_thin_principled_shadow(sd, {w_expr}, {base}, {met}, {rough}, {ior}, {stint}, {trw}, {norm});"
-            ));
+            budget.push(
+                out_stmts,
+                format!("cg_sh_tr += closure_thin_principled_shadow(sd, {w_expr}, {base}, {met}, {rough}, {ior}, {stint}, {trw}, {norm});"),
+                c.lines_bytes,
+                c.material,
+                c.at,
+                "阴影精简图",
+            )?;
         }
         _ => {}
     }
@@ -915,7 +1047,8 @@ fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str, ctx: Valu
     if graph.nodes.len() > max_nodes {
         return Err(fail(UNSUPPORTED, &format!("{at}.nodes"), format!("材质 {material} 的节点图有 {} 个节点，核心只收不超过 {max_nodes} 个", graph.nodes.len())));
     }
-    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: false, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![] };
+    let max_bytes = limit(caps, "wgslBytes");
+    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: false, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![], lines_bytes: 0, max_bytes };
     c.validate_all(limit(caps, "depth"))?;
     let mut assigns = vec![];
     let mut sss_radius_expr: Option<String> = None;
@@ -951,17 +1084,44 @@ fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str, ctx: Valu
         }
     }
     if sss_radius_expr.is_some() || sss_scale_expr.is_some() {
-        let r_expr = sss_radius_expr.unwrap_or_else(|| format!("vec3f({}, {}, {})", lit(ctx.static_radius[0]), lit(ctx.static_radius[1]), lit(ctx.static_radius[2])));
-        let s_expr = sss_scale_expr.unwrap_or_else(|| lit(ctx.static_scale));
+        let r_expr = match sss_radius_expr {
+            Some(e) => e,
+            None => {
+                for (k, &x) in ctx.static_radius.iter().enumerate() {
+                    check_ctx_f32(x, material, at, &format!("subsurfaceRadius[{k}]"))?;
+                }
+                format!("vec3f({}, {}, {})", lit(ctx.static_radius[0]), lit(ctx.static_radius[1]), lit(ctx.static_radius[2]))
+            }
+        };
+        let s_expr = match sss_scale_expr {
+            Some(e) => e,
+            None => {
+                check_ctx_f32(ctx.static_scale, material, at, "subsurfaceScale")?;
+                lit(ctx.static_scale)
+            }
+        };
         assigns.push(format!("o.subsurface_radius = max(({r_expr}) * ({s_expr}), vec3f(0.0));"));
     }
     if em_color_expr.is_some() || em_strength_expr.is_some() {
-        let c_expr = em_color_expr.unwrap_or_else(|| format!("vec3f({}, {}, {})", lit(ctx.static_emission_color[0]), lit(ctx.static_emission_color[1]), lit(ctx.static_emission_color[2])));
-        let s_expr = em_strength_expr.unwrap_or_else(|| lit(ctx.static_emission_strength));
+        let c_expr = match em_color_expr {
+            Some(e) => e,
+            None => {
+                for (k, &x) in ctx.static_emission_color.iter().enumerate() {
+                    check_ctx_f32(x, material, at, &format!("emissionColor[{k}]"))?;
+                }
+                format!("vec3f({}, {}, {})", lit(ctx.static_emission_color[0]), lit(ctx.static_emission_color[1]), lit(ctx.static_emission_color[2]))
+            }
+        };
+        let s_expr = match em_strength_expr {
+            Some(e) => e,
+            None => {
+                check_ctx_f32(ctx.static_emission_strength, material, at, if ctx.is_emission { "strength" } else { "emissionStrength" })?;
+                lit(ctx.static_emission_strength)
+            }
+        };
         assigns.push(format!("o.emission = svm_closure_emission_weight({c_expr}, {s_expr}, 1.0);"));
     }
     let body: String = c.lines.iter().chain(&assigns).map(|l| format!("{l}\n")).collect();
-    let max_bytes = limit(caps, "wgslBytes");
     if body.len() > max_bytes {
         return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的节点图编出 {} 字节的着色代码，核心只收不超过 {max_bytes} 字节", body.len())));
     }
@@ -975,7 +1135,8 @@ pub fn compile_transparent_shadow_graph(graph: &Graph, material: &str, at: &str)
     if graph.nodes.len() > max_nodes {
         return Err(fail(UNSUPPORTED, &format!("{at}.nodes"), format!("材质 {material} 的节点图有 {} 个节点，核心只收不超过 {max_nodes} 个", graph.nodes.len())));
     }
-    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: true, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![] };
+    let max_bytes = limit(&caps, "wgslBytes");
+    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: true, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![], lines_bytes: 0, max_bytes };
     c.validate_all(limit(&caps, "depth"))?;
     let oat = format!("{at}.outputs.color");
     let Input::Link { node, output } = graph.outputs.get("color").ok_or_else(|| fail(BAD_VALUE, &oat, format!("材质 {material} 的透明阴影图缺少 color 输出")))? else {
@@ -990,7 +1151,6 @@ pub fn compile_transparent_shadow_graph(graph: &Graph, material: &str, at: &str)
     let mut lines = c.lines;
     lines.push(format!("return svm_closure_transparent_weight({expr}, 1.0);"));
     let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    let max_bytes = limit(&caps, "wgslBytes");
     if body.len() > max_bytes {
         return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的阴影节点图编出 {} 字节的着色代码，核心只收不超过 {max_bytes} 字节", body.len())));
     }
@@ -1006,7 +1166,7 @@ pub fn compile_closure_graph(graph: &Graph, material: &str, at: &str) -> R<Compi
     }
     let max_depth = limit(&caps, "depth");
     let max_bytes = limit(&caps, "wgslBytes");
-    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: false, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![] };
+    let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: false, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![], lines_bytes: 0, max_bytes };
     c.validate_all(max_depth)?;
     if graph.outputs.len() != 1 || !graph.outputs.contains_key("surface") {
         return Err(fail(BAD_VALUE, &format!("{at}.outputs"), format!("材质 {material} 的 closure = \"graph\" 节点图必须且仅能输出 surface")));
@@ -1017,38 +1177,48 @@ pub fn compile_closure_graph(graph: &Graph, material: &str, at: &str) -> R<Compi
     if from != Ty::Closure {
         return Err(fail(BAD_VALUE, &oat, format!("材质 {material} 的 surface 输出必须连接闭包端口")));
     }
-    let stats = analyze_closure_subtree(&c, root)?;
-    let worst_slots = stats.non_trans_slots + u32::from(stats.has_transparent);
+    let mut memo = vec![None; graph.nodes.len()];
+    let stats = analyze_closure_subtree(&c, root, &mut memo)?;
+    let worst_slots = stats.non_trans_slots.saturating_add(u32::from(stats.has_transparent));
     if worst_slots > 6 {
         return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的闭包组合图静态最坏需要 {worst_slots} 个闭包槽，超过核心上限 6 槽")));
     }
-    let mut stmts = vec!["var cg_n = 0u;".to_string(), "var cg_tr_w = vec3f(0.0);".to_string()];
+    let mut stmts = vec![];
+    let mut budget = CodeBudget::new(max_bytes);
+    budget.push(&mut stmts, "var cg_n = 0u;".to_string(), c.lines_bytes, material, at, "闭包组合图")?;
+    budget.push(&mut stmts, "var cg_tr_w = vec3f(0.0);".to_string(), c.lines_bytes, material, at, "闭包组合图")?;
     let mut mw_id = 0usize;
-    emit_closure_tree(&mut c, root, "1.0", &mut stmts, &mut mw_id)?;
+    emit_closure_tree(&mut c, root, "1.0", &memo, &mut stmts, &mut mw_id, &mut budget)?;
     if stats.has_transparent {
-        stmts.push("let cg_tr_sw = closure_sample_weight(cg_tr_w);".to_string());
-        stmts.push("if (cg_tr_sw > 0.0 && cg_n < MAX_CLOSURE) {".to_string());
-        stmts.push("    var cg_tr_c = Closure();".to_string());
-        stmts.push("    cg_tr_c.kind = CLOSURE_BSDF_TRANSPARENT;".to_string());
-        stmts.push("    cg_tr_c.weight = cg_tr_w;".to_string());
-        stmts.push("    cg_tr_c.sample_weight = cg_tr_sw;".to_string());
-        stmts.push("    cg_tr_c.N = (*sd).N;".to_string());
-        stmts.push("    closure_store(sd, cg_n, cg_tr_c);".to_string());
-        stmts.push("    cg_n += 1u;".to_string());
-        stmts.push("}".to_string());
+        for line in [
+            "let cg_tr_sw = closure_sample_weight(cg_tr_w);",
+            "if (cg_tr_sw > 0.0 && cg_n < MAX_CLOSURE) {",
+            "    var cg_tr_c = Closure();",
+            "    cg_tr_c.kind = CLOSURE_BSDF_TRANSPARENT;",
+            "    cg_tr_c.weight = cg_tr_w;",
+            "    cg_tr_c.sample_weight = cg_tr_sw;",
+            "    cg_tr_c.N = (*sd).N;",
+            "    closure_store(sd, cg_n, cg_tr_c);",
+            "    cg_n += 1u;",
+            "}",
+        ] {
+            budget.push(&mut stmts, line.to_string(), c.lines_bytes, material, at, "闭包组合图")?;
+        }
     }
-    stmts.push("(*sd).num_closure = cg_n;".to_string());
+    budget.push(&mut stmts, "(*sd).num_closure = cg_n;".to_string(), c.lines_bytes, material, at, "闭包组合图")?;
     let closure_body: String = c.lines.iter().chain(&stmts).map(|l| format!("{l}\n")).collect();
     if closure_body.len() > max_bytes {
         return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的闭包组合图编出 {} 字节的着色代码，核心只收不超过 {max_bytes} 字节", closure_body.len())));
     }
     let shadow_body = if stats.has_shadow_trans {
-        let mut sc = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: true, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![] };
+        let mut sc = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, shadow_mode: true, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![], lines_bytes: 0, max_bytes };
         sc.validate_all(max_depth)?;
-        let mut sh_stmts = vec!["var cg_sh_tr = vec3f(0.0);".to_string()];
+        let mut sh_stmts = vec![];
+        let mut sh_budget = CodeBudget::new(max_bytes);
+        sh_budget.push(&mut sh_stmts, "var cg_sh_tr = vec3f(0.0);".to_string(), sc.lines_bytes, material, at, "阴影精简图")?;
         let mut sh_mw = 0usize;
-        emit_shadow_closure_tree(&mut sc, root, "1.0", &mut sh_stmts, &mut sh_mw)?;
-        sh_stmts.push("return cg_sh_tr;".to_string());
+        emit_shadow_closure_tree(&mut sc, root, "1.0", &memo, &mut sh_stmts, &mut sh_mw, &mut sh_budget)?;
+        sh_budget.push(&mut sh_stmts, "return cg_sh_tr;".to_string(), sc.lines_bytes, material, at, "阴影精简图")?;
         let body: String = sc.lines.iter().chain(&sh_stmts).map(|l| format!("{l}\n")).collect();
         if body.len() > max_bytes {
             return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的阴影精简图编出 {} 字节的着色代码，核心只收不超过 {max_bytes} 字节", body.len())));
@@ -1480,7 +1650,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
     let metallic = clamp(metallic_in, 0.0, 1.0);
     let base_w = select(w, (1.0 - metallic) * w, metallic > 1e-5);
     let tw_in = trans_w * base_w;
-    if (!(tw_in > 1e-5)) { return vec3<f32>(0.0); }
+    if (!(tw_in > 0.0)) { return vec3<f32>(0.0); }
     let alpha = saturate(roughness_to_alpha(clamp(roughness_in, 0.0, 1.0)));
     let ior = max(ior_in, 1e-5);
     let trans_rough = bsdf_thin_glass_transmission_roughness(alpha, ior);
@@ -2301,5 +2471,105 @@ o.T = v5;
         }), "g").unwrap();
         let em_only_body = compile_value_graph(&em_only, "lamp", "g", ValueGraphContext { is_emission: true, static_emission_color: [1.0, 1.0, 1.0], static_emission_strength: 4.0, ..Default::default() }).unwrap();
         assert!(em_only_body.contains("o.emission = svm_closure_emission_weight(v0, 4.0, 1.0);"), "{em_only_body}");
+    }
+
+    #[test]
+    fn closure_graph_dag_budget_f32_slots_thin_wall_and_f32_ctx() {
+        // 1. 共享菱形闭包子图（30 层、仅 31 个节点）：不卡死、不耗尽内存，毫秒级拒收
+        let make_diamond = |leaf: Value, leaf_out: &str| {
+            let mut nodes = vec![leaf];
+            for k in 1..=30 {
+                let prev = if k == 1 { "leaf".to_string() } else { format!("a{}", k - 1) };
+                let out = if k == 1 { leaf_out } else { "shader" };
+                nodes.push(json!({
+                    "id": format!("a{k}"),
+                    "type": "add_closure",
+                    "inputs": {
+                        "shader1": { "node": prev, "output": out },
+                        "shader2": { "node": prev, "output": out }
+                    }
+                }));
+            }
+            json!({ "nodes": nodes, "outputs": { "surface": { "node": "a30", "output": "shader" } } })
+        };
+        let t0 = std::time::Instant::now();
+        let em_diamond = make_diamond(json!({ "id": "leaf", "type": "emission", "inputs": { "color": [1.0, 1.0, 1.0], "strength": 1.0 } }), "emission");
+        let err_em = compile_closure_graph(&Graph::parse(&em_diamond, "g").unwrap(), "em_dag", "g").unwrap_err();
+        assert_eq!(err_em.code, UNSUPPORTED);
+        let bsdf_diamond = make_diamond(principled_node("leaf", false, 0.0, 0.0, 0.0), "bsdf");
+        let err_bsdf = compile_closure_graph(&Graph::parse(&bsdf_diamond, "g").unwrap(), "bsdf_dag", "g").unwrap_err();
+        assert_eq!(err_bsdf.code, UNSUPPORTED);
+        let empty_diamond = make_diamond(json!({ "id": "leaf", "type": "add_closure", "inputs": {} }), "shader");
+        let ok_empty = compile_closure_graph(&Graph::parse(&empty_diamond, "g").unwrap(), "empty_dag", "g").unwrap();
+        assert_eq!(ok_empty.worst_slots, 0);
+        assert!(t0.elapsed().as_secs() < 2, "共享菱形闭包子图编译耗时异常：{:?}", t0.elapsed());
+
+        // 2. 与 GPU f32 一致的 6 槽上界：metallic=0.99999（1 - metallic ≈ 1.00136e-5 >= 1e-5）在 GPU 占 2 槽，
+        //    与 4 个折射 + 1 个透明相加总计 7 槽必须拒收；改为 metallic=1.0 时确为 6 槽通过
+        let make_edge_slots = |metallic: f64| {
+            let mut nodes = vec![json!({
+                "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false,
+                "inputs": {
+                    "baseColor": [1.0, 1.0, 1.0], "metallic": metallic, "roughness": 0.25, "ior": 1.0,
+                    "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                    "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 0.0,
+                    "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+                }
+            })];
+            for k in 0..4 {
+                nodes.push(json!({
+                    "id": format!("r{k}"), "type": "refraction_bsdf", "distribution": "ggx",
+                    "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 }
+                }));
+            }
+            nodes.push(json!({ "id": "t", "type": "transparent_bsdf", "inputs": { "color": [1.0, 1.0, 1.0] } }));
+            nodes.push(json!({ "id": "a0", "type": "add_closure", "inputs": { "shader1": { "node": "p", "output": "bsdf" }, "shader2": { "node": "r0", "output": "bsdf" } } }));
+            nodes.push(json!({ "id": "a1", "type": "add_closure", "inputs": { "shader1": { "node": "a0", "output": "shader" }, "shader2": { "node": "r1", "output": "bsdf" } } }));
+            nodes.push(json!({ "id": "a2", "type": "add_closure", "inputs": { "shader1": { "node": "a1", "output": "shader" }, "shader2": { "node": "r2", "output": "bsdf" } } }));
+            nodes.push(json!({ "id": "a3", "type": "add_closure", "inputs": { "shader1": { "node": "a2", "output": "shader" }, "shader2": { "node": "r3", "output": "bsdf" } } }));
+            nodes.push(json!({ "id": "a4", "type": "add_closure", "inputs": { "shader1": { "node": "a3", "output": "shader" }, "shader2": { "node": "t", "output": "bsdf" } } }));
+            json!({ "nodes": nodes, "outputs": { "surface": { "node": "a4", "output": "shader" } } })
+        };
+        let err_near_metal = compile_closure_graph(&Graph::parse(&make_edge_slots(0.99999), "g").unwrap(), "near_m", "g").unwrap_err();
+        assert_eq!(err_near_metal.code, UNSUPPORTED);
+        assert!(err_near_metal.message.contains("7 个闭包槽"), "{}", err_near_metal.message);
+        let ok_pure_metal = compile_closure_graph(&Graph::parse(&make_edge_slots(1.0), "g").unwrap(), "pure_m", "g").unwrap();
+        assert_eq!(ok_pure_metal.worst_slots, 6);
+
+        // 3. 薄壁有效透射粗糙度：roughness=0.5、ior=1.0 时等效透射粗糙度为 0，必须启用透明槽与阴影图；
+        //    roughness=0.5、ior=1.5 时不透明；节点驱动 ior 保守启用透明槽与阴影图
+        let make_thin = |rough: f64, ior: Value| json!({
+            "nodes": [
+                { "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 1.0, "b": 0.0, "c": 0.0 } },
+                { "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": true,
+                  "inputs": {
+                      "baseColor": [1.0, 1.0, 1.0], "metallic": 0.0, "roughness": rough, "ior": ior,
+                      "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                      "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 1.0,
+                      "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+                  } }
+            ],
+            "outputs": { "surface": { "node": "p", "output": "bsdf" } }
+        });
+        let thin_ior1 = compile_closure_graph(&Graph::parse(&make_thin(0.5, json!(1.0)), "g").unwrap(), "thin1", "g").unwrap();
+        assert!(thin_ior1.has_transparent && thin_ior1.shadow_body.as_deref().is_some_and(|s| s.contains("closure_thin_principled_shadow(")));
+        assert!(thin_ior1.closure_body.contains("CLOSURE_BSDF_TRANSPARENT"));
+        let thin_rough = compile_closure_graph(&Graph::parse(&make_thin(0.5, json!(1.5)), "g").unwrap(), "thin_r", "g").unwrap();
+        assert!(!thin_rough.has_transparent && thin_rough.shadow_body.is_none());
+        let thin_dyn = compile_closure_graph(&Graph::parse(&make_thin(0.5, json!({ "node": "m", "output": "value" })), "g").unwrap(), "thin_d", "g").unwrap();
+        assert!(thin_dyn.has_transparent && thin_dyn.shadow_body.is_some());
+
+        // 4. ValueGraphContext 静态回退参数超出 f32 有限范围时拒收，不向 WGSL 写出 inf
+        let em_color_only = Graph::parse(&json!({
+            "nodes": [{ "id": "c", "type": "combine_xyz", "inputs": { "x": 1.0, "y": 1.0, "z": 1.0 } }],
+            "outputs": { "color": { "node": "c", "output": "vector" } }
+        }), "g").unwrap();
+        let err_inf = compile_value_graph(
+            &em_color_only,
+            "lamp_inf",
+            "g",
+            ValueGraphContext { is_emission: true, static_emission_color: [1.0; 3], static_emission_strength: 1e39, ..Default::default() },
+        ).unwrap_err();
+        assert_eq!(err_inf.code, UNSUPPORTED);
     }
 }

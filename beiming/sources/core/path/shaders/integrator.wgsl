@@ -832,6 +832,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (tk.t >= 0.0) {
                     // 散射数到了上限的路径照 Cycles 在介质里只衰减、不散射（shade_volume.h:1738-1742）：撞上就停，期望里乘的正是透过率
                     if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) { break; }
+                    @if(n2_closures) if ((state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) { break; }
                     let x = ray.P + ray.D * tk.t;
                     state.throughput *= tk.albedo;
                     if (depth == 0u) {
@@ -960,6 +961,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         @if(n2_vol_homo) if (!skip_seg && has(F_VOL_HOMO)) {
             let vc = hit_vol_crossing(hit, ray.P, ray.D);
             if (hit_is_volume_only(vc)) {
+                // 对齐 Cycles shade_surface.h:873：透明弹射触顶后碰到纯体积边界面即终止，不再进入新体积
+                @if(n2_closures) if ((state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) { break; }
                 if (depth == 0u) {
                     @if(aux) if (state.first_hit_object == OBJECT_NONE) {
                         state.first_hit_object = vc.object;

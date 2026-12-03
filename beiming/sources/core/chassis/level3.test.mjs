@@ -1,14 +1,17 @@
 // 对拍阶梯第 3 级（level3.mjs）的测试。纯逻辑部分任何机器都跑；端到端部分要参考包（标准答案机的产物，不在仓库里）
 // 与编好的渲染程序：BEIMING_CORE_LADDER_ROOT 指参考包根目录，没设、或没有编好的程序又没设 BEIMING_CHASSIS_E2E=1，就跳过。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
-import { OUT, sourceKey } from './build.mjs';
+import { OUT, PRESETS, buildRenderer, sourceKey } from './build.mjs';
 import { ENV_NEGATIVE, MATCH, NEGATIVE, SEEDS, ballReadings, level3Packs, runLevel3 } from './level3.mjs';
+import { IDENTITY, translate, writePack } from './scenepack.mjs';
 
 const ROOT = process.env.BEIMING_CORE_LADDER_ROOT;
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
@@ -75,4 +78,179 @@ test('端到端：第 3 级六包过两道门，负对照判得出', { timeout: 
   assert.ok(rep.negative?.caught, '负对照（关能量补偿）两道门都过了，门判不出来');
   assert.ok(rep.envNegative?.caught, '负对照（常量世界开回环境的光源采样）两道门都过了，门判不出来');
   assert.ok(rep.ok);
+});
+
+test('端到端：Add(Emission, Transparent) 透明底 RGB/Alpha 与透明弹射触顶进入散射均质体积', { timeout: 600_000 }, (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = E2E ? buildRenderer().bin : path.join(OUT, 'bin', `core-render-${sourceKey([])}${process.platform === 'win32' ? '.exe' : ''}`);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'level3-trans-vol-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const quad = (name, hw, hh, z) => ({
+    name,
+    positions: [-hw, -hh, z, hw, -hh, z, hw, hh, z, -hw, hh, z],
+    normals: [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+    indices: [0, 1, 2, 0, 2, 3],
+  });
+  const box = (name, hx, hy, hz) => {
+    const faces = [
+      [[0, 0, 1], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]],
+      [[0, 0, -1], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]],
+      [[1, 0, 0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]],
+      [[-1, 0, 0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]],
+      [[0, 1, 0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]],
+      [[0, -1, 0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]],
+    ];
+    const positions = [], normals = [], indices = [];
+    for (const [n, vs] of faces) {
+      const b = positions.length / 3;
+      for (const v of vs) { positions.push(...v); normals.push(...n); }
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { name, positions, normals, indices };
+  };
+  const renderRgba = (packDir, outDir, override, extra = [], spp = 32) => {
+    const r = spawnSync(bin, [
+      'render-pack', packDir, '--frame', '0', '--width', '32', '--height', '32', '--spp', String(spp), '--seed', '1',
+      '--presets', PRESETS, '--override', JSON.stringify({ native: override }), '--passes', outDir,
+      '-o', path.join(outDir, 'out.png'), ...extra,
+    ], { encoding: 'utf8', maxBuffer: 1 << 28 });
+    if (r.status !== 0 && !E2E && /没有可用的|no suitable|adapter/i.test(r.stderr)) {
+      t.skip('当前环境没有可用的 GPU 适配器');
+      return null;
+    }
+    assert.equal(r.status, 0, r.stderr);
+    const buf = fs.readFileSync(path.join(outDir, 'color.f32'));
+    return new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+  };
+  const statsRgba = (f) => {
+    const n = f.length / 4;
+    let r = 0, g = 0, b = 0, a = 0, aMin = Infinity, aMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      r += f[4 * i]; g += f[4 * i + 1]; b += f[4 * i + 2];
+      const ai = f[4 * i + 3];
+      a += ai;
+      if (ai < aMin) aMin = ai;
+      if (ai > aMax) aMax = ai;
+    }
+    return { avg: [r / n, g / n, b / n, a / n], aMin, aMax };
+  };
+
+  // 1. Add(Emission, Transparent) 在透明底上：同时保留前景自发光 RGB 与按透射率计算的 Alpha，且开 --light-paths 逐位一致
+  const addDir = path.join(root, 'add-em-trans');
+  const addMesh = quad('card', 4, 4, 0);
+  writePack(addDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:level3-add-em-trans@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: addMesh.name, tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['card'], class: ['part'] },
+      materials: [{
+        name: 'add_et', closure: 'graph', params: {},
+        graph: {
+          nodes: [
+            { id: 'e', type: 'emission', inputs: { color: [0.8, 0.4, 0.2], strength: 2.0 } },
+            { id: 't', type: 'transparent_bsdf', inputs: { color: [0.6, 0.3, 0.9] } },
+            { id: 'a', type: 'add_closure', inputs: { shader1: { node: 'e', output: 'emission' }, shader2: { node: 't', output: 'bsdf' } } },
+          ],
+          outputs: { surface: { node: 'a', output: 'shader' } },
+        },
+      }],
+      lights: [],
+      world: { color: [0.2, 0.3, 0.4], visibleToCamera: false },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 0, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/level3@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [addMesh],
+    rows: [[0, 0, 1, 0]],
+    tables: { instances: IDENTITY, camera: [...translate(0, 0, 3), 0.25], lights: [] },
+  });
+  const baseOv = MATCH({ bounces: { max: 4, diffuse: 4, glossy: 4, transmission: 4, transparent: 4 } });
+  const addStd = renderRgba(addDir, path.join(root, 'out-add-std'), baseOv);
+  if (!addStd) return;
+  const addLp = renderRgba(addDir, path.join(root, 'out-add-lp'), baseOv, ['--light-paths']);
+  const [ar, ag, ab, aa] = statsRgba(addStd).avg;
+  assert.ok(Math.abs(ar - 1.6) < 1e-4 && Math.abs(ag - 0.8) < 1e-4 && Math.abs(ab - 0.4) < 1e-4, `Add(Emission, Transparent) 前景自发光失配：${[ar, ag, ab]}`);
+  assert.ok(Math.abs(aa - 0.4) < 1e-4, `Add(Emission, Transparent) 透明底 Alpha 失配：实测=${aa} 期望=0.4`);
+  assert.ok(Buffer.from(addStd.buffer, addStd.byteOffset, addStd.byteLength).equals(Buffer.from(addLp.buffer, addLp.byteOffset, addLp.byteLength)), '--light-paths 与默认路径 RGBA 应 0 bit 逐位一致');
+
+  // 2. 透明弹射预算触顶（maxTransparentBounces=1）进入散射均质体积（对齐 Cycles shade_volume.h:1738 与 shade_surface.h:873）：
+  //    2a. 同体透明+散射自发光体积盒：=1 仅保留解析自发光并跳过散射；=2 开启散射且穿透背面到达透明底
+  const boxDir = path.join(root, 'trans-vol-box');
+  const cloudMesh = box('cloud', 3, 3, 0.5);
+  writePack(boxDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:level3-trans-vol-box@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: cloudMesh.name, tris: 12, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['cloud'], class: ['part'] },
+      materials: [{
+        name: 'tr_vol', closure: 'transparent', params: { color: [0.6, 0.6, 0.6] },
+        volume: { homogeneous: true, kind: 'principled', color: [0.8, 0.8, 0.8], density: 0.5, anisotropy: 0.0, absorptionColor: [0.0, 0.0, 0.0], emissionStrength: 0.3, emissionColor: [0.4, 0.8, 0.2] },
+      }],
+      lights: [{ name: 'lamp', type: 'point', watts: 1500, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0, 0, 0], visibleToCamera: false },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/level3@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [cloudMesh],
+    rows: [[0, 0, 1, 0]],
+    tables: { instances: translate(0, 0, -0.5), camera: [...translate(0, 0, 3), 0.03], lights: translate(0, 0.5, -0.5) },
+  });
+  const ov1 = MATCH({ bounces: { max: 4, diffuse: 4, glossy: 4, transmission: 4, transparent: 1 } });
+  const ov2 = MATCH({ bounces: { max: 4, diffuse: 4, glossy: 4, transmission: 4, transparent: 2 } });
+  const box1 = statsRgba(renderRgba(boxDir, path.join(root, 'out-box-cap1'), ov1, [], 4));
+  const box2 = statsRgba(renderRgba(boxDir, path.join(root, 'out-box-cap2'), ov2, [], 32));
+  const trVol = Math.exp(-0.5);
+  const emFac = 0.6 * (1 - trVol) / 0.5;
+  const expRgb = [0.12 * emFac, 0.24 * emFac, 0.06 * emFac];
+  for (let c = 0; c < 3; c++) {
+    assert.ok(Math.abs(box1.avg[c] - expRgb[c]) < 0.002, `透明+体积盒触顶段应仅留自发光[${c}]：实测=${box1.avg[c]} 理论=${expRgb[c]}`);
+  }
+  assert.ok(Math.abs(box1.avg[3] - 1) < 1e-4, `背面触顶终止 Alpha 应为 1：实测=${box1.avg[3]}`);
+  assert.ok(box2.avg[0] > box1.avg[0] * 10, `对照组 maxTransparentBounces=2 应出现体积散射直接光：${box2.avg} vs ${box1.avg}`);
+  assert.ok(Math.abs(box2.avg[3] - (1 - 0.36 * trVol)) < 0.04, `对照组 maxTransparentBounces=2 透明底 Alpha 失配：${box2.avg[3]}`);
+
+  //    2b. 透明面入彩色世界散射体积（sigma_t=[0,0.5,0.5]、透明底）：=1 跳过面后散射并保留无衰减通道透射率（Alpha ≈ 0.8）
+  const wvDir = path.join(root, 'trans-world-vol');
+  const planeMesh = quad('plane', 4, 4, 0);
+  writePack(wvDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:level3-trans-world-vol@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: planeMesh.name, tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['plane'], class: ['part'] },
+      materials: [{ name: 'trans', closure: 'transparent', params: { color: [0.6, 0.6, 0.6] } }],
+      lights: [{ name: 'lamp', type: 'point', watts: 1500, color: [1, 1, 1], visibleToCamera: false }],
+      world: {
+        color: [0, 0, 0], visibleToCamera: false,
+        volume: { homogeneous: true, kind: 'scatter', color: [0, 1, 1], density: 0.5, anisotropy: 0.0 },
+      },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/level3@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [planeMesh],
+    rows: [[0, 0, 1, 0]],
+    tables: { instances: translate(0, 0, 2.9), camera: [...translate(0, 0, 3), 0.03], lights: translate(0, 0.5, 0) },
+  });
+  const ov4 = MATCH({ bounces: { max: 4, diffuse: 4, glossy: 4, transmission: 4, transparent: 4 } });
+  const wv1 = statsRgba(renderRgba(wvDir, path.join(root, 'out-wv-cap1'), ov1, [], 32));
+  const wv4 = statsRgba(renderRgba(wvDir, path.join(root, 'out-wv-cap4'), ov4, [], 32));
+  assert.ok(wv4.avg[1] > wv1.avg[1] * 20, `透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：${wv1.avg} vs ${wv4.avg}`);
+  assert.ok(Math.abs(wv1.avg[3] - 0.8) < 0.02, `透明面后彩色世界体积触顶时透明底 Alpha 失配（理论 0.8）：${wv1.avg[3]}`);
 });
