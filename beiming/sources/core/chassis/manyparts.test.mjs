@@ -36,8 +36,10 @@ test('缩小的包：清单过契约的判定，几何文件里每个网格的�
     assert.equal(m.name, manifest.geometry.meshes[k].name);
     assert.equal(doc.accessors[m.primitives[0].indices].count / 3, manifest.geometry.meshes[k].tris);
   });
-  const rows = new Uint32Array(fs.readFileSync(path.join(dir, 'instances.u32')).buffer.slice(0));
-  const mats = new Float32Array(fs.readFileSync(path.join(dir, 'frames/instances.f32')).buffer.slice(0));
+  // 读出来的 Buffer 可能是一块共用内存里的一段（byteOffset 不是 0），只取它自己那一段
+  const typed = (file, T) => { const b = fs.readFileSync(path.join(dir, file)); return new T(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
+  const rows = typed('instances.u32', Uint32Array);
+  const mats = typed('frames/instances.f32', Float32Array);
   const det = (m) => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
   for (let i = 0; i < r.rows; i++) assert.equal(det(mats.subarray(16 * i, 16 * i + 16)) < 0, rows[4 * i + 3] === 1, `第 ${i} 行`);
   assert.equal(r.unique, manifest.geometry.meshes.reduce((a, m) => a + m.tris, 0));
