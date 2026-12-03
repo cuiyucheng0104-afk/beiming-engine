@@ -128,9 +128,12 @@ test('invalid updates leave all uniforms untouched and valid updates reuse the n
   assert.throws(() => evaluateGrade({color:{width:1,height:1,channels:4,data:Float32Array.of(1)}},params,[1,1]));
   assert.throws(() => pass.setLayers({shaft:2}),/texture/);
   const {renderer,shaders} = buildRenderer(), dst = hdrTarget(THREE,width,height), src = texture(image,width,height);
+  pass.setState({time:46.6});
+  assert.equal(u.time.value,46.6);
   pass.render(renderer,src,dst);
   assert.match(shaders[0],/textureLoad/);
   assert.match(shaders[0],/smoothstep\(/);
+  assert.match(shaders[0],/fract\(/);
   const blackLayout = pass.object.material.customProgramCacheKey();
   pass.setLayers({bloom:src});
   pass.render(renderer,src,dst);
@@ -164,7 +167,7 @@ test('Dawn matches display bytes before and after live updates and auxiliary HDR
     };
     const initial = await check(params);
     const updated = {...params,exposure:0.8,kick:1.2,fringe:0.8,ring:[0.25,0.7,0.15,0.1],ringShape:[1.8,0.8,0.6,0.1],
-      flash:0.7,bloom:0.25,shaftColor:[0.3,0.1,0.01],grain:0.012,ditherMode:'triangular',time:0.25};
+      flash:0.7,bloom:0.25,shaftColor:[0.3,0.1,0.01],grain:0.018,ditherMode:'triangular',time:46.6};
     const {caBase,kick,fringe,ring,ringShape,...grade} = updated;
     pass.setState({...grade, ca:caBase, lens:{kick,fringe,ring:{
       x:ring[0],y:ring[1],radius:ring[2],strength:ring[3],squash:ringShape[0],
