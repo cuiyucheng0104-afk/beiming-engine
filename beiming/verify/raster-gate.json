@@ -20,7 +20,33 @@
             "shadow-deform",
             "surface-layers",
             "instanced-tints"
-          ]
+          ],
+          "variantsByScene": {
+            "bands-rim-fill-sky": [
+              "tint-rim-sky/default",
+              "tint-rim-sky/rest",
+              "tint-rim-sky/noid-translucent",
+              "tint-rim-sky/hooks"
+            ],
+            "shadow-deform": [
+              "custom/default",
+              "custom/rest",
+              "custom/noid-translucent",
+              "custom/hooks"
+            ],
+            "surface-layers": [
+              "layers/default",
+              "layers/rest",
+              "layers/noid-translucent",
+              "layers/hooks"
+            ],
+            "instanced-tints": [
+              "plain/default",
+              "plain/rest",
+              "plain/noid-translucent",
+              "plain/hooks"
+            ]
+          }
         },
         "keyframes": {
           "work": "beiming-10s",

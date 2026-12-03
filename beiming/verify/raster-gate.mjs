@@ -2,39 +2,41 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-const HERE = path.dirname(fileURLToPath(import.meta.url)), freeze = (o) => { if (o && typeof o === 'object') { for (const v of Object.values(o)) freeze(v); Object.freeze(o); } return o; };
+import { types } from 'node:util';
+const HERE = path.dirname(fileURLToPath(import.meta.url)), NO_ARG = Symbol('no-arg'), freeze = (o) => { if (o && typeof o === 'object') { for (const v of Object.values(o)) freeze(v); Object.freeze(o); } return o; };
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v), isNum = (v) => typeof v === 'number' && Number.isFinite(v), isIntGe = (v, min) => isNum(v) && Number.isInteger(v) && v >= min;
-const fmt = (v) => (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string' ? String(v) : Array.isArray(v) ? '[Array]' : typeof v === 'object' ? '[Object]' : `[${typeof v}]`);
+const fmt = (v) => (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string' ? String(v) : types.isProxy(v) ? '[Proxy]' : Array.isArray(v) ? '[Array]' : typeof v === 'object' ? '[Object]' : `[${typeof v}]`);
 const getAt = (obj, p) => p.split('.').reduce((c, k) => (isObj(c) && Object.hasOwn(c, k) ? c[k] : undefined), obj);
-export const RASTER_GATES = freeze(JSON.parse(fs.readFileSync(path.join(HERE, 'raster-gate.json'), 'utf8')));
-export const DEFAULT_M4_GATES = freeze(JSON.parse(fs.readFileSync(path.join(HERE, '../bench/questions/level-4/gates-m4.json'), 'utf8')));
-function snapshot(val, seen = new WeakSet(), p = '$') {
+export const RASTER_GATES = freeze(JSON.parse(fs.readFileSync(path.join(HERE, 'raster-gate.json'), 'utf8'))), DEFAULT_M4_GATES = freeze(JSON.parse(fs.readFileSync(path.join(HERE, '../bench/questions/level-4/gates-m4.json'), 'utf8')));
+function snapshot(val, seen = new WeakSet(), p = '$', depth = 0) {
+  if (depth > 32) return { ok: false, error: `${p} 嵌套深度超过上限 32` };
   if (val === null || val === undefined || typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string') return { ok: true, value: val };
-  if (typeof val !== 'object') return { ok: false, error: `${p} 含不支持的类型 ${typeof val}` };
+  if (typeof val !== 'object' || types.isProxy(val)) return { ok: false, error: `${p} 含不支持的类型或 Proxy` };
   if (seen.has(val)) return { ok: false, error: `${p} 存在循环引用` };
   const isArr = Array.isArray(val), proto = Object.getPrototypeOf(val);
-  if ((!isArr && proto !== Object.prototype && proto !== null) || Object.getOwnPropertySymbols(val).length) return { ok: false, error: `${p} 必须是无 Symbol 键的普通对象或数组` };
+  if ((isArr ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) || Object.getOwnPropertySymbols(val).length) return { ok: false, error: `${p} 必须是无 Symbol 键的普通对象或普通数组` };
   seen.add(val);
   try {
     const out = isArr ? new Array(val.length) : Object.create(null);
     for (const k of Object.getOwnPropertyNames(val)) {
       if (isArr && k === 'length') continue;
-      if (k === '__proto__' || (isArr && !/^(0|[1-9]\d*)$/.test(k))) return { ok: false, error: `${p} 含非法键 ${k}` };
+      if (k === '__proto__' || (isArr && (!/^(0|[1-9]\d*)$/.test(k) || Number(k) >= val.length))) return { ok: false, error: `${p} 含非法键 ${k}` };
       const d = Object.getOwnPropertyDescriptor(val, k); if (!d || !('value' in d) || d.get || d.set) return { ok: false, error: `${p}.${k} 禁止使用访问器` };
-      const child = snapshot(d.value, seen, `${p}.${k}`); if (!child.ok) return child; out[k] = child.value;
+      const child = snapshot(d.value, seen, `${p}.${k}`, depth + 1); if (!child.ok) return child; out[k] = child.value;
     }
     if (isArr) for (let i = 0; i < val.length; i++) if (!Object.hasOwn(val, i)) return { ok: false, error: `${p}[${i}] 禁止稀疏数组` };
     return { ok: true, value: out };
   } finally { seen.delete(val); }
 }
 const DOMAINS = { count0: (v) => isIntGe(v, 0), psnr: (v) => isNum(v) && v >= 0, unit: (v) => isNum(v) && v >= 0 && v <= 1, pct: (v) => isNum(v) && v >= 0 && v <= 100, nonNeg: (v) => isNum(v) && v >= 0, deg: (v) => isNum(v) && v >= 0 && v <= 180 };
-const SS = 'stepping_stone_1_post_chain.', FS = 'full_shot_fire_breath.';
+const SS = 'stepping_stone_1_post_chain.', FS = 'full_shot_fire_breath.', VM = ['default', 'rest', 'noid-translucent', 'hooks'];
 const SPECS = freeze({
   gate1: [['determinismDiffCount', 'determinismDiffCountMax', '<=', 'count0', [0, 0]], ['unitScenes.psnrDb', 'unitScenes.psnrMinDb', '>=', 'psnr', [45, 100]], ['unitScenes.ssim', 'unitScenes.ssimMin', '>=', 'unit', [0.992, 1]], ['unitScenes.diffGt5Pct', 'unitScenes.diffGt5PctMax', '<=', 'pct', [0, 0.2]], ['keyframes.psnrDb', 'keyframes.psnrMinDb', '>=', 'psnr', [42, 100]], ['keyframes.ssim', 'keyframes.ssimMin', '>=', 'unit', [0.99, 1]], ['keyframes.diffGt5Pct', 'keyframes.diffGt5PctMax', '<=', 'pct', [0, 0.5]], ['keyframes.inkMaskIou', 'keyframes.inkMaskIouMin', '>=', 'unit', [0.95, 1]]],
   gate2: [['color.psnrDb', 'color.psnrMinDb', '>=', 'psnr', [45, 100]], ['color.ssim', 'color.ssimMin', '>=', 'unit', [0.992, 1]], ['color.diffGt5Pct', 'color.diffGt5PctMax', '<=', 'pct', [0, 0.2]], ['skinning.bbox2dIou', 'skinning.bbox2dIouMin', '>=', 'unit', [0.95, 1]], ['skinning.depthRelError', 'skinning.depthRelErrorMax', '<=', 'nonNeg', [0, 0.001]], ['skinning.normalAngleRmsDeg', 'skinning.normalAngleRmsDegMax', '<=', 'deg', [0, 1]], ['orderRunsDiffCount', 'orderRunsDiffCountMax', '<=', 'count0', [0, 0]]],
   gate3: [['finalSrgb.psnrDb', 'finalSrgb.psnrMinDb', '>=', 'psnr', [50, 100], `${SS}finalSrgbPsnrMinDb`], ['finalSrgb.rmse', 'finalSrgb.rmseMax', '<=', 'nonNeg', [0, 0.00316228], `${SS}finalSrgbRmseMax`], ['finalSrgb.diffGe5Pct', 'finalSrgb.diffGe5PctMax', '<=', 'pct', [0, 0.1], `${SS}finalSrgbDiffGe5PxRatioMaxPct`], ['intermediate.aoRmse', 'intermediate.aoRmseMax', '<=', 'nonNeg', [0, 0.002]], ['intermediate.shaftRmse', 'intermediate.shaftRmseMax', '<=', 'nonNeg', [0, 0.003]], ['intermediate.hdrSceneRelError', 'intermediate.hdrSceneRelErrorMax', '<=', 'nonNeg', [0, 0.01]], ['intermediate.hdrFxRelError', 'intermediate.hdrFxRelErrorMax', '<=', 'nonNeg', [0, 0.01]], ['semantic.peakPositionRelError', 'semantic.peakPositionMaxRelError', '<=', 'nonNeg', [0, 0.03], `${FS}peakPositionMaxRelError`], ['semantic.plumeLengthRelError', 'semantic.plumeLengthMaxRelError', '<=', 'nonNeg', [0, 0.1], `${FS}plumeLengthMaxRelError`], ['semantic.bloomRadiusRelError', 'semantic.bloomRadiusMaxRelError', '<=', 'nonNeg', [0, 0.15], `${FS}bloomRadiusMaxRelError`], ['semantic.fireVigorRelError', 'semantic.fireVigorMaxRelError', '<=', 'nonNeg', [0, 0.2], `${FS}fireVigorMaxRelError`]],
 });
-const COV = freeze({ g1Scenes: ['bands-rim-fill-sky', 'shadow-deform', 'surface-layers', 'instanced-tints'], g1Frames: [0, 40, 73, 120, 200, 239], g2Frames: Array.from({ length: 48 }, (_, i) => i), g2Channels: ['color', 'objectId', 'depth', 'normal'], g2Modes: ['sequential', 'single', 'shuffled'], g3Stages: ['post.ao', 'particle.soft', 'post.bloom', 'post.volumetric', 'post.grade-cl', 'post.lens-fx'] });
+export const GATE1_VARIANTS_BY_SCENE = freeze({ 'bands-rim-fill-sky': VM.map((m) => `tint-rim-sky/${m}`), 'shadow-deform': VM.map((m) => `custom/${m}`), 'surface-layers': VM.map((m) => `layers/${m}`), 'instanced-tints': VM.map((m) => `plain/${m}`) });
+const COV = freeze({ g1Scenes: Object.keys(GATE1_VARIANTS_BY_SCENE), g1Frames: [0, 40, 73, 120, 200, 239], g2Frames: Array.from({ length: 48 }, (_, i) => i), g2Channels: ['color', 'objectId', 'depth', 'normal'], g2Modes: ['sequential', 'single', 'shuffled'], g3Stages: ['post.ao', 'particle.soft', 'post.bloom', 'post.volumetric', 'post.grade-cl', 'post.lens-fx'] });
 export const GATE_IDS = Object.freeze(Object.keys(SPECS));
 export const HARD_BOUNDS = freeze(Object.fromEntries(GATE_IDS.map((id) => [id, Object.fromEntries(SPECS[id].map(([, t, , , b]) => [t, b]))])));
 export const REQUIRED_NEGATIVE_CONTROLS = freeze({ gate1: ['disable-ink', 'disable-kuwahara', 'shift-step1-0.15'], gate2: ['freeze-bind-pose', 'skip-skinning-aux-or-shadow'], gate3: ['ablate-post-ao', 'ablate-particle-soft', 'ablate-post-bloom', 'ablate-post-volumetric', 'ablate-post-grade-cl', 'ablate-post-lens-fx', 'zero-depth-texture'] });
@@ -72,11 +74,12 @@ function validateConfigSnap(cfg, m4) {
     for (const it of gate.negativeControls) { if (!isObj(it) || typeof it.id !== 'string' || !it.id.trim() || it.id === '__proto__' || typeof it.description !== 'string' || !it.description.trim()) { errs.push(`gates.${id}.negativeControls 条目非法`); continue; } if (seen.has(it.id)) errs.push(`gates.${id}.negativeControls 重复 id: ${it.id}`); else seen.add(it.id); }
     for (const reqId of REQUIRED_NEGATIVE_CONTROLS[id]) if (!seen.has(reqId)) errs.push(`gates.${id}.negativeControls 缺少必测负对照 "${reqId}"`);
   }
+  const vbs = getAt(cfg, 'gates.gate1.targets.unitScenes.variantsByScene');
+  if (!isObj(vbs)) errs.push('gates.gate1.targets.unitScenes.variantsByScene 缺失'); else if (exactSet(Object.keys(vbs), COV.g1Scenes, 'gate1.variantsByScene', errs)) for (const sc of COV.g1Scenes) exactSet(vbs[sc], GATE1_VARIANTS_BY_SCENE[sc], `gate1.variantsByScene.${sc}`, errs);
   if (!isObj(m4)) errs.push('缺少 gates-m4.json 锚定对象');
   else for (const [, tPath, , , , m4Path] of SPECS.gate3) if (m4Path) {
     const anchor = getAt(m4, m4Path), actual = getAt(cfg, `gates.gate3.thresholds.${tPath}`);
-    if (!isNum(anchor)) errs.push(`gates-m4.json 缺少有效数值 ${m4Path}`);
-    else { if (isObj(m4.gates) && getAt(m4.gates, m4Path) !== anchor) errs.push(`gates-m4.json 顶层与 gates.${m4Path} 不一致`); if (actual !== anchor) errs.push(`gates.gate3.thresholds.${tPath}=${fmt(actual)} 与 gates-m4.json (${m4Path}=${anchor}) 脱钩`); }
+    if (!isNum(anchor)) errs.push(`gates-m4.json 缺少有效数值 ${m4Path}`); else { if (isObj(m4.gates) && getAt(m4.gates, m4Path) !== anchor) errs.push(`gates-m4.json 顶层与 gates.${m4Path} 不一致`); if (actual !== anchor) errs.push(`gates.gate3.thresholds.${tPath}=${fmt(actual)} 与 gates-m4.json (${m4Path}=${anchor}) 脱钩`); }
   }
   return errs;
 }
@@ -84,12 +87,9 @@ function evalSampleSnap(gateId, s, thresholds) {
   const cov = [], m = Object.create(null);
   if (gateId === 'gate1') {
     if (!isObj(s.determinism) || !isIntGe(s.determinism.runs, 2)) cov.push('determinism.runs 必须是 >= 2 的整数');
-    m.determinismDiffCount = getAt(s, 'determinism.diffCount');
-    if (exactSet(Array.isArray(s.unitScenes) ? s.unitScenes.map((r) => (isObj(r) ? r.scene : undefined)) : null, COV.g1Scenes, 'unitScenes.scene', cov)) {
-      let sum = 0; for (const r of s.unitScenes) if (!isIntGe(r.variantCount, 1)) cov.push(`unitScenes(${r.scene}).variantCount 非法`); else sum += r.variantCount;
-      if (sum !== 16) cov.push(`unitScenes 总变体数必须为 16（收到 ${sum}）`);
-    }
-    m.unitScenes = reduceRows(s.unitScenes, [['psnrDb', 'min', 'psnr'], ['ssim', 'min', 'unit'], ['diffGt5Pct', 'max', 'pct']], 'unitScenes', cov);
+    m.determinismDiffCount = getAt(s, 'determinism.diffCount'); const allVars = [];
+    if (exactSet(Array.isArray(s.unitScenes) ? s.unitScenes.map((r) => (isObj(r) ? r.scene : undefined)) : null, COV.g1Scenes, 'unitScenes.scene', cov)) for (const r of s.unitScenes) if (exactSet(Array.isArray(r.variants) ? r.variants.map((v) => (isObj(v) ? v.id : undefined)) : null, GATE1_VARIANTS_BY_SCENE[r.scene], `unitScenes(${r.scene}).variants`, cov)) allVars.push(...r.variants);
+    m.unitScenes = reduceRows(allVars, [['psnrDb', 'min', 'psnr'], ['ssim', 'min', 'unit'], ['diffGt5Pct', 'max', 'pct']], 'unitScenes.variants', cov);
     exactSet(Array.isArray(s.keyframes) ? s.keyframes.map((r) => (isObj(r) ? r.frame : undefined)) : null, COV.g1Frames, 'keyframes.frame', cov);
     m.keyframes = reduceRows(s.keyframes, [['psnrDb', 'min', 'psnr'], ['ssim', 'min', 'unit'], ['diffGt5Pct', 'max', 'pct'], ['inkMaskIou', 'min', 'unit']], 'keyframes', cov);
   } else if (gateId === 'gate2') {
@@ -124,8 +124,9 @@ export function evaluateRasterSample(gateId, sample, cfg = RASTER_GATES, m4Gates
   const p = prepareInput(gateId, sample, 'sample', cfg, m4Gates); if (p.errors.length) return { gateId, pass: false, checks: [], failures: p.errors };
   const r = evalSampleSnap(gateId, p.data, p.gate.thresholds); return { gateId, pass: r.pass, coverageOk: r.coverageOk, checks: r.checks, failures: r.failures };
 }
-export function evaluateRasterGate(gateId, submission, cfg = RASTER_GATES, m4Gates = DEFAULT_M4_GATES) {
-  const p = prepareInput(gateId, submission, 'submission', cfg, m4Gates); if (p.errors.length) return { gateId, pass: false, checks: [], failures: p.errors };
+export function evaluateRasterGate(gateId, submission, ...extra) {
+  if (extra.some((arg, i) => arg !== undefined && arg !== (i === 0 ? RASTER_GATES : i === 1 ? DEFAULT_M4_GATES : NO_ARG))) return { gateId, pass: false, checks: [], failures: ['正式验收入口禁止覆盖仓库锁定的闸配置或锚点'] };
+  const p = prepareInput(gateId, submission, 'submission', RASTER_GATES, DEFAULT_M4_GATES); if (p.errors.length) return { gateId, pass: false, checks: [], failures: p.errors };
   const primary = evalSampleSnap(gateId, p.data, p.gate.thresholds), failures = [...primary.failures], results = Object.create(null);
   const reqIds = [...new Set([...REQUIRED_NEGATIVE_CONTROLS[gateId], ...p.gate.negativeControls.map((c) => c.id)])], reqSet = new Set(reqIds); let allCaught = true;
   if (!Object.hasOwn(p.data, 'negativeControls') || !isObj(p.data.negativeControls)) { allCaught = false; failures.push('缺少必测 negativeControls 对象'); }
