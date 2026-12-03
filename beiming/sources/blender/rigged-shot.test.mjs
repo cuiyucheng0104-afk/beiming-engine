@@ -245,8 +245,8 @@ class PoseBone:
         self.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
         self.location = (0.0, 0.0, 0.0)
         self.scale = (1.0, 1.0, 1.0)
-    def path_from_id(self, p):
-        return f'pose.bones["{self.name}"].{p}'
+    def path_from_id(self, p=None):
+        return f'pose.bones["{self.name}"]' if p is None else f'pose.bones["{self.name}"].{p}'
     def keyframe_insert(self, data_path, frame):
         full = self.path_from_id(data_path)
         line = next((c for c in self.id_data.curves if c.data_path == full), None)
@@ -313,6 +313,18 @@ with check.assertRaises(ValueError):
         'objects': {upper: {'scale': (1.0, 1.0, 1.0)}},
         'pose_bones': {upper_alias: {'scale': (1.0, 1.0, 1.0)}},
     })
+# 普通对象仅提供 hide_render 且不认 location 路径时不能被 _target_key 误伤；pose_bones 传入非 PoseBone 目标须报 ValueError
+class HideOnlyObj:
+    def __init__(self):
+        self.id_data = self
+    def path_from_id(self, p):
+        if p != 'hide_render':
+            raise ValueError('unsupported prop')
+        return p
+hide_only = HideOnlyObj()
+assert rt._channels({'objects': {hide_only: {'hide_render': True}}}) == {(hide_only, 'hide_render'): True}
+with check.assertRaises(ValueError):
+    rt._channels({'pose_bones': {arm: {'location': (0, 0, 0)}}})
 # PoseBone 直接放在 objects 中且只带变换属性也允许
 ch = rt._channels({'objects': {upper: {'rotation_euler': (0.1, 0.2, 0.3)}}})
 assert ch[upper, 'rotation_euler'] == (0.1, 0.2, 0.3)
@@ -496,7 +508,7 @@ assert len(bpy.data.meshes) == meshes_before, (meshes_before, len(bpy.data.meshe
 assert boxes['static_plus_empty'] == boxes['static_box']
 assert len(boxes['hair']) == 10 and all(b is not None and len(b) == 6 for b in boxes['hair'])
 
-# 4. 对照测试：Armature 修改器 show_viewport=False, show_render=True 仍必须按渲染态产出相同形变包围盒并还原 show_viewport
+# 4. 对照测试：Armature 修改器 show_viewport=False, show_render=True 仍必须按 RENDER 依赖图产出相同形变包围盒且不改 show_viewport
 arm_mod = next(m for m in limb.modifiers if m.type == 'ARMATURE')
 arm_mod.show_viewport = False
 arm_mod.show_render = True
@@ -505,16 +517,67 @@ boxes_render_only = worker.world_boxes(scene, [{'name': 'hero.Limb', '_objects':
 assert arm_mod.show_viewport is False and arm_mod.show_render is True
 assert boxes_render_only['hero.Limb'] == boxes['hero.Limb']
 
-# 反对照：show_viewport=True, show_render=False 渲染期未启用蒙皮，包围盒保持静止并还原原开关
+# 反对照：show_viewport=True, show_render=False 渲染期未启用蒙皮，包围盒保持静止且保持 _is_deforming 为真以覆盖关键帧切换
 arm_mod.show_viewport = True
 arm_mod.show_render = False
-assert worker._is_deforming(limb) is False
+assert worker._is_deforming(limb) is True
 boxes_vp_only = worker.world_boxes(scene, [{'name': 'hero.Limb', '_objects': [limb.name]}], 8)
 assert arm_mod.show_viewport is True and arm_mod.show_render is False
 assert boxes_vp_only['hero.Limb'][8] == boxes_vp_only['hero.Limb'][1]
+
+# 4b. 关键帧切换 show_render（f=0..2 为 False，f=3..7 切 True）：首帧为 False 也必须逐帧跟随形变
+arm_mod.show_viewport = False
+arm_mod.show_render = False
+arm_mod.keyframe_insert(data_path='show_render', frame=0)
+arm_mod.show_render = True
+arm_mod.keyframe_insert(data_path='show_render', frame=3)
+ad = limb.animation_data
+for g in (
+    [s.channelbag(ad.action_slot).fcurves for l in ad.action.layers for s in l.strips]
+    if getattr(ad.action, 'is_action_layered', False)
+    else [ad.action.fcurves]
+):
+    for fc in g:
+        if fc.data_path.endswith('.show_render'):
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'CONSTANT'
+boxes_anim_sr = worker.world_boxes(scene, [{'name': 'hero.Limb', '_objects': [limb.name]}], 8)
+# f=0, 1, 2 渲染态关闭蒙皮（与静止 T-pose 一致），f=3..7 渲染态开启蒙皮（与完整形变一致）
+assert boxes_anim_sr['hero.Limb'][1] == boxes_vp_only['hero.Limb'][1]
+assert boxes_anim_sr['hero.Limb'][3] == boxes_vp_only['hero.Limb'][1]
+assert boxes_anim_sr['hero.Limb'][4] == boxes['hero.Limb'][4]
+assert boxes_anim_sr['hero.Limb'][8] == boxes['hero.Limb'][8]
+limb.animation_data_clear()
+arm_mod.show_viewport = True
 arm_mod.show_render = True
 
-# 5. 两个 Armature 共享同一分槽 Action、同名骨骼且旋转模式不同（XYZ Euler vs QUATERNION），验证写键与跨帧 query_pose 完整恢复
+# 4c. Geometry Nodes Is Viewport 回归：视口为空网格、终渲输出 2×2×2 立方体，world_boxes 必须从 RENDER 依赖图拿到非空精确包围盒
+bpy.ops.mesh.primitive_cube_add(size=0.2, location=(0.0, 0.0, 0.0))
+gn_vp = bpy.context.object
+gn_vp.name = 'gn_is_viewport'
+gn_mod = gn_vp.modifiers.new('GN', 'NODES')
+gn_tree = bpy.data.node_groups.new('IsViewportProbeTree', 'GeometryNodeTree')
+gn_tree.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+gn_tree.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+gn_mod.node_group = gn_tree
+n_out = gn_tree.nodes.new('NodeGroupOutput')
+n_vp = gn_tree.nodes.new('GeometryNodeIsViewport')
+n_cube = gn_tree.nodes.new('GeometryNodeMeshCube')
+n_cube.inputs['Size'].default_value = (2.0, 2.0, 2.0)
+n_sw = gn_tree.nodes.new('GeometryNodeSwitch')
+n_sw.input_type = 'GEOMETRY'
+gn_tree.links.new(n_vp.outputs['Is Viewport'], n_sw.inputs['Switch'])
+gn_tree.links.new(n_cube.outputs['Mesh'], n_sw.inputs['False'])
+gn_tree.links.new(n_sw.outputs['Output'], n_out.inputs['Geometry'])
+# 确认视口依赖图确实产出 0 顶点（正反对照）
+bpy.context.view_layer.update()
+assert worker._evaluated_local_points(gn_vp.evaluated_get(bpy.context.evaluated_depsgraph_get())) is None
+boxes_gn = worker.world_boxes(scene, [{'name': 'gn_is_viewport', '_objects': [gn_vp.name]}], 2)
+assert len(boxes_gn['gn_is_viewport']) == 4
+for b in boxes_gn['gn_is_viewport']:
+    assert b is not None and all(abs(a - e) < 1e-4 for a, e in zip(b, [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0])), b
+
+# 5. 两个 Armature 共享同一分槽 Action、同名骨骼且旋转模式不同（XYZ Euler vs QUATERNION），验证写键与跨帧 query_pose 切换旋转模式后完整恢复
 runtime = load_mod('runtime')
 rig_b_loaded = assets.load(glb_path, 'glb', 'twin', scene)
 limb_b = rig_b_loaded['Limb']
@@ -552,7 +615,9 @@ def dual_state(f):
 
 dual_kernel = runtime.StateKernel(dual_state)
 dual_kernel.write(scene, 2)
-assert rig.animation_data.action is not rig_b.animation_data.action
+# 按 Blender ID 指针与名称确认共享 Action 已真正拆分为两个独立 ID
+act_a, act_b = rig.animation_data.action, rig_b.animation_data.action
+assert act_a != act_b and act_a.as_pointer() != act_b.as_pointer() and act_a.name != act_b.name
 assert pb_a.rotation_mode == 'XYZ' and pb_b.rotation_mode == 'QUATERNION'
 
 def _tip_ymin(obj):
@@ -566,14 +631,29 @@ y_a_f2 = _tip_ymin(limb)
 y_b_f2 = _tip_ymin(limb_b)
 assert abs(y_a_f2 - y_b_f2) < 1e-4, (y_a_f2, y_b_f2)
 
-with dual_kernel.query_pose(scene, 7):
+# 在 query_pose 期间故意用相反的旋转模式驱动两根骨骼（pb_a 切 QUATERNION、pb_b 切 XYZ Euler），验证退出后完整恢复
+def swapped_mode_state(f):
+    u = max(0.0, min(1.0, f / 7.0))
+    theta = u * (math.pi / 2.0)
+    return {
+        'pose_bones': {
+            pb_a: {'rotation_quaternion': (math.cos(theta / 2.0), -math.sin(theta / 2.0), 0.0, 0.0)},
+            pb_b: {'rotation_euler': (-theta, 0.0, 0.0)},
+        },
+    }
+
+swapped_kernel = runtime.StateKernel(swapped_mode_state)
+with swapped_kernel.query_pose(scene, 7):
+    assert pb_a.rotation_mode == 'QUATERNION' and pb_b.rotation_mode == 'XYZ'
     y_a_f7 = _tip_ymin(limb)
     y_b_f7 = _tip_ymin(limb_b)
     assert y_a_f7 < -0.2 and y_b_f7 < -0.2, (y_a_f7, y_b_f7)
     assert abs(y_a_f7 - y_b_f7) < 1e-4, (y_a_f7, y_b_f7)
 
-# 退出 query_pose 后必须完整恢复原帧 (2) 姿态、各自旋转模式及 [1, 2, 3] F-Curve
+# 退出 query_pose 后必须完整恢复原帧 (2) 姿态、各自原旋转模式、独立 Action ID 及 [1, 2, 3] F-Curve
 assert scene.frame_current == 2
+assert rig.animation_data.action.as_pointer() == act_a.as_pointer()
+assert rig_b.animation_data.action.as_pointer() == act_b.as_pointer()
 assert pb_a.rotation_mode == 'XYZ' and pb_b.rotation_mode == 'QUATERNION'
 assert abs(_tip_ymin(limb) - y_a_f2) < 1e-4
 assert abs(_tip_ymin(limb_b) - y_b_f2) < 1e-4

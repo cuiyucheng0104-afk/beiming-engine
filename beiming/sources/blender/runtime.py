@@ -201,13 +201,25 @@ def _is_pose_bone(target):
             (rna is None and type(target).__name__ == 'PoseBone'))
 
 
-def _target_key(target):
-    if hasattr(target, 'id_data') and hasattr(target, 'path_from_id'):
-        return (target.id_data, target.path_from_id('location'))
+def _target_key(target, require_pose_bone=False):
+    if require_pose_bone and not _is_pose_bone(target):
+        raise ValueError('pose_bones 的键必须是 PoseBone 目标')
+    if _is_pose_bone(target):
+        owner = getattr(target, 'id_data', None)
+        path_from_id = getattr(target, 'path_from_id', None)
+        if owner is None or not callable(path_from_id):
+            raise ValueError('骨骼目标缺少 id_data 或 path_from_id()')
+        try:
+            path = path_from_id()
+        except TypeError:
+            path = path_from_id('location')
+        if not isinstance(path, str) or not path:
+            raise ValueError('骨骼目标的 RNA 路径无效')
+        return (owner, path)
     return target
 
 
-def _expand_transform(target, props, out, seen_channels, rot_kind, allow_visibility):
+def _expand_transform(target, props, out, seen_channels, rot_kind, allow_visibility, require_pose_bone=False):
     allowed = (_TRANSFORM | _VISIBILITY | {'matrix'}) if allow_visibility else (_TRANSFORM | {'matrix'})
     _fields(props, allowed)
     if 'matrix' in props:
@@ -222,7 +234,7 @@ def _expand_transform(target, props, out, seen_channels, rot_kind, allow_visibil
                  'location': loc, 'rotation_quaternion': rot, 'scale': scale}
     if 'rotation_quaternion' in props and 'rotation_euler' in props:
         raise ValueError('旋转只能使用一种表示')
-    tkey = _target_key(target)
+    tkey = _target_key(target, require_pose_bone=require_pose_bone)
     for p, v in props.items():
         if p in _VISIBILITY:
             if type(v) is not bool:
@@ -247,7 +259,7 @@ def _channels(row):
     for obj, props in _dict(row.get('objects', {}), 'objects').items():
         _expand_transform(obj, props, out, seen_channels, rot_kind, allow_visibility=not _is_pose_bone(obj))
     for bone, props in _dict(row.get('pose_bones', {}), 'pose_bones').items():
-        _expand_transform(bone, props, out, seen_channels, rot_kind, allow_visibility=False)
+        _expand_transform(bone, props, out, seen_channels, rot_kind, allow_visibility=False, require_pose_bone=True)
     for key, v in _dict(row.get('sockets', {}), 'sockets').items():
         if not isinstance(key, tuple) or len(key) != 3 or not isinstance(key[2], str):
             raise ValueError('sockets 键要 (node, index, expected_type)')
