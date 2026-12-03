@@ -115,7 +115,8 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
         if (!sceneTarget) {
           sceneTarget = ensureScene();
           renderer.setRenderTarget(sceneTarget);
-          renderer.clear(true, true, true);
+          if (!renderer.autoClear || renderer.autoClearColor === false ||
+              renderer.autoClearDepth === false || renderer.autoClearStencil === false) renderer.clear(true, true, true);
           renderer.render(scene, camera);
         }
         snapshot = token !== null ? { key: token, scene, camera, target: sceneTarget, ids: null } : null;
