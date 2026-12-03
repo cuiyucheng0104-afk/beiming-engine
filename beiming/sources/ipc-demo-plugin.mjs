@@ -5,6 +5,8 @@
 // 交得出的：颜色层 color.f32（RGBA f32 交错、预乘、场景线性 rec709，着色就是反射率本身、不带光照）、编号层 objectId.u32、
 // 深度层 depth.f32（平面深度，米；没打到写 1e10）、法线层 normal.f32（相机空间；没打到写 (0, 0, 0)）、每帧元数据 meta/0.1。
 // 出帧计划（画幅、采样数、快门）的取值规则和 registry.mjs 的 planExtRender 相同：两边算出的画幅必须一致。
+// 种子与子帧采样数按帧源接口契约 5.11、5.9：有锁文件时种子取锁里记的值、子帧采样数在这次调用没给时取锁里记的值；没有锁时种子必须写在镜头条目里。
+// 这个参考实现不做子帧累积：生效快门角大于 0 的 render 一律按 contract.unsupported-option 拒收，不静默按整数帧出一张「没开快门」的帧。
 // 契约示例 examples/caps-ext-full.json 只演示能力声明的写法；这里声明的是这个参考实现真能交的几层。
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -13,7 +15,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 export const NAME = 'ext.full-demo';
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 // 执行器摘要：帧源名加版本的 SHA-256。插件的出帧行为变了就升版本，摘要跟着变，帧缓存不会再命中旧执行器出的帧
 export const EXECUTOR_DIGEST = `sha256:${createHash('sha256').update(`${NAME} executor ${VERSION}`).digest('hex')}`;
 export const CAPS = Object.freeze({
@@ -54,15 +56,15 @@ export const SCENE = Object.freeze({
 const { cameraZ: CAMERA_Z, fovYDeg: FOV_Y_DEG, near: NEAR, far: FAR } = SCENE.camera;
 const CUBE = SCENE.cube, STEPS = SCENE.steps;
 const TAN_HALF = Math.tan((FOV_Y_DEG * Math.PI) / 360);
-const CODES = new Set(['usage.bad-argument', 'contract.unsupported-output', 'contract.unsupported-query', 'contract.unsupported-input', 'contract.unsupported-mode', 'contract.unsupported-option', 'contract.shutter-conflict', 'failure.source-worker']);
+const CODES = new Set(['usage.bad-argument', 'contract.unsupported-output', 'contract.unsupported-query', 'contract.unsupported-input', 'contract.unsupported-mode', 'contract.unsupported-option', 'contract.shutter-conflict', 'env.lock-required', 'failure.source-worker']);
 
 const bad = (message) => Object.assign(new Error(message), { code: 'usage.bad-argument' });
 const coded = (code, message) => Object.assign(new Error(message), { code });
 const isPlain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => JSON.stringify(v) ?? String(v);
 
-/** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本 */
-export function plan(caps, shot, size, tier, opts = {}, want) {
+/** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 锁文件 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本、不做子帧累积 */
+export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
   const missing = want.filter((n) => (n === 'meta' ? caps.outputs.meta !== true : !isPlain(caps.outputs[n])));
   if (missing.length) throw coded('contract.unsupported-output', `这个帧源交不出：${missing.join('、')}`);
@@ -70,10 +72,12 @@ export function plan(caps, shot, size, tier, opts = {}, want) {
   const optShutter = opts.shutter === undefined ? {} : opts.shutter;
   const shotShutter = isPlain(shot.shutter) ? shot.shutter : {};
   const angleDeg = optShutter.angleDeg ?? shotShutter.angleDeg ?? 0;
-  const shutterSamples = optShutter.samples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
+  const shutterSamples = optShutter.samples ?? locked?.shutterSamples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
   if (!Number.isInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw coded('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
+  // 没做子帧累积就不能收下带快门的请求：按整数帧出一张、还把元数据的快门角写成 0，是静默交一张错的帧（F12、F18）
+  if (angleDeg > 0) throw coded('contract.unsupported-option', `这个帧源不做子帧累积，接不了生效快门角 ${angleDeg} 度的请求（只接 0 度）`);
   if (!['draft', 'final'].includes(tier) || !isPlain(caps[tier])) throw bad(`未知档位 ${show(tier)}`);
   const preset = isPlain(shot.tiers?.[tier]) ? shot.tiers[tier] : {};
   const scale = opts.scale ?? preset.scale ?? caps[tier].scale;
@@ -160,15 +164,15 @@ const lumaStats = (color) => {
 
 const sha256 = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
-/** 一次 render：算帧、把层文件写进 env.workspace、交回元数据和层引用 */
+/** 一次 render：算帧、把层文件写进 env.workspace、交回元数据和层引用。种子和锁里的子帧采样数在 open 时就定好了（session.seed、session.locked） */
 export function renderFrame(session, frame, opts, want) {
   const { input, env } = session;
   const shot = input.shot;
-  const p = plan(CAPS, shot, input.output.size, env.tier, opts, want);
+  const p = plan(CAPS, shot, input.output.size, env.tier, opts, want, session.locked);
   if (!Number.isSafeInteger(frame) || frame < 0 || frame >= session.manifest.frames) throw bad(`帧号必须是 [0, ${session.manifest.frames}) 里的整数，给的是 ${show(frame)}`);
   const [w, h] = p.size;
   const t0 = performance.now();
-  const seed = Number.isSafeInteger(shot.seed) ? shot.seed : 0;
+  const seed = session.seed;
   const entities = layout(frame, seed, w, h);
   const { color, ids, depth, normal } = rasterize(entities, w, h);
   const tRender = performance.now();
@@ -216,16 +220,33 @@ async function serve() {
     if (!isPlain(input) || !isPlain(input.shot) || !Number.isSafeInteger(input.shot.in) || !Number.isSafeInteger(input.shot.out) || input.shot.out <= input.shot.in) throw bad('镜头输入要带 in、out 是整数帧的 shot');
     if (!isPlain(input.output) || !Array.isArray(input.output.size) || input.output.size.length !== 2 || !input.output.size.every((n) => Number.isSafeInteger(n) && n >= 1)) throw bad('镜头输入的 output.size 必须是 [宽, 高]');
     if (!isPlain(env) || !['draft', 'final'].includes(env.tier) || typeof env.workspace !== 'string' || !env.workspace) throw bad('env 要带档位 tier 和放产物的目录 workspace');
-    if (input.shot.host !== undefined && !CAPS.hosts.includes(input.shot.host)) throw coded('contract.unsupported-mode', `这个帧源没有宿主 ${show(input.shot.host)}`);
-    if (input.shot.mode !== undefined && !CAPS.modes.includes(input.shot.mode)) throw coded('contract.unsupported-mode', `这个帧源没有作者模式 ${show(input.shot.mode)}`);
-    if (input.shot.colorRef !== undefined && input.shot.colorRef !== 'scene') throw coded('contract.unsupported-output', `这个帧源只出场景参考（scene）的帧，镜头要的是 ${show(input.shot.colorRef)}`);
+    if (env.lock !== undefined && env.lock !== null && !isPlain(env.lock)) throw bad('env.lock 必须是锁文件对象或 null');
+    // 生效的渲染器：镜头条目写了 renderer 就是它（片子描述契约 3.3），宿主和作者模式按它校验
+    const shot = input.shot;
+    const eff = isPlain(shot.renderer) ? shot.renderer : shot;
+    if (eff.source !== undefined && eff.source !== NAME) throw bad(`这个帧源不是 ${show(eff.source)}`);
+    if (eff.host !== undefined && !CAPS.hosts.includes(eff.host)) throw coded('contract.unsupported-mode', `这个帧源没有宿主 ${show(eff.host)}`);
+    if (eff.mode !== undefined && !CAPS.modes.includes(eff.mode)) throw coded('contract.unsupported-mode', `这个帧源没有作者模式 ${show(eff.mode)}`);
+    if (shot.colorRef !== undefined && shot.colorRef !== 'scene') throw coded('contract.unsupported-output', `这个帧源只出场景参考（scene）的帧，镜头要的是 ${show(shot.colorRef)}`);
+    // 种子与子帧采样数（帧源接口契约 5.11、5.9）：有锁一律读锁里记的值；没有锁时种子必须写在镜头条目里
+    let seed;
+    let locked = null;
+    if (env.lock === undefined || env.lock === null) {
+      if (!Number.isSafeInteger(shot.seed)) throw coded('env.lock-required', `没有锁文件，镜头 ${show(shot.id)} 也没带整数 seed：种子必须来自锁文件`);
+      seed = shot.seed;
+    } else {
+      seed = env.lock.seeds?.[shot.id];
+      const shutterSamples = env.lock.shots?.[shot.id]?.shutterSamples;
+      if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(shutterSamples)) throw bad(`锁文件里没有镜头 ${show(shot.id)} 的种子或子帧采样数`);
+      locked = { shutterSamples };
+    }
     // 镜头的 params.piece 和 assets（片子描述契约 D16、D17 要求 ext 镜头带的「重放哪个作品」）这个参考实现只认、不用，画面都一样；
     // 卡和叠加层装不了（契约 F26）：有一样就整个 open 报错，不少装一样照常装载
     const count = (v) => (Array.isArray(v) ? v.length : isPlain(v) ? Object.keys(v).length : 0);
-    if (count(input.shot.cards) + count(input.overlays) > 0) throw coded('contract.unsupported-input', '这个帧源不装卡和叠加层');
+    if (count(shot.cards) + count(input.overlays) > 0) throw coded('contract.unsupported-input', '这个帧源不装卡和叠加层');
     const sessionId = ++nextSession;
-    const manifest = { frames: input.shot.out - input.shot.in, entities: [CUBE, ...STEPS].map(({ id, name, class: cls }) => ({ id, name, class: cls })) };
-    sessions.set(sessionId, { input, env, manifest });
+    const manifest = { frames: shot.out - shot.in, entities: [CUBE, ...STEPS].map(({ id, name, class: cls }) => ({ id, name, class: cls })) };
+    sessions.set(sessionId, { input, env, manifest, seed, locked });
     return { sessionId, manifest };
   };
   const session = (sessionId) => {

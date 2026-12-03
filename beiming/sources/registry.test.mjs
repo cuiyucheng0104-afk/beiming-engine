@@ -2,7 +2,7 @@
 // 不依赖 FFmpeg、浏览器、Blender；临时路径比较用 realpathSync.native，脚本里的 URL 用 pathToFileURL 生成。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, after, before } from 'node:test';
@@ -111,8 +111,42 @@ lines.on('line', (line) => {
   if (op === 'caps') send({ id, ok: true, result: CAPS });
 });
 `);
+// 收到 open 起一个孙进程、把两个 pid 写下来，然后自己立刻退出（stdin 还没关）：父进程走了，后代还在
+const ORPHAN = helper('orphan', `
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const grandchild = spawn(process.execPath, ['--input-type=module', '-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: CAPS });
+  else if (op === 'open') { writeFileSync(PIDFILE, JSON.stringify([process.pid, grandchild.pid])); process.exit(0); }
+}
+`);
+// 收到 open 写一行带换行的超长回包：内容是合法 JSON，只是比上限长（换行符和内容在同一次 write 里）
+const PADDED = helper('padded', `
+import { writeFileSync } from 'node:fs';
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: CAPS });
+  else if (op === 'open') {
+    writeFileSync(PIDFILE, String(process.pid));
+    process.stdout.write(JSON.stringify({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1, pad: 'p'.repeat(10000) } } }) + '\\n');
+  }
+}
+`);
+// 每收到一次 caps 就把自己的 pid 追加一行：起了几个进程、握手了几次，数这个文件
+const COUNT = helper('count', `
+import { appendFileSync } from 'node:fs';
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') { appendFileSync(PIDFILE, String(process.pid) + '\\n'); send({ id, ok: true, result: CAPS }); }
+  else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } });
+  else if (op === 'close') send({ id, ok: true, result: null });
+}
+`);
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const coded = (code) => (e) => e?.code === code && !(e instanceof TypeError) && !(e instanceof RangeError) && !(e instanceof SyntaxError);
 const readPids = (name) => { const text = readFileSync(join(root, `${name}.pid`), 'utf8').trim(); return (text.startsWith('[') ? JSON.parse(text) : [Number(text)]).flat(); };
 /** 等这些 pid 都不在了；返回还活着的 */
 async function waitDead(pids, ms = 8000) {
@@ -398,6 +432,13 @@ test('ext.full-demo 参考插件经进程外驱动：握手 → open → manifes
   assert.deepEqual(Object.keys(draftFrame.layers).sort(), ['color', 'depth', 'normal', 'objectId']);
   await draft.close();
   await draft.close();
+  // 契约 5.11：一致性套件里至少有一次 open 带着锁文件（锁里的种子和镜头条目的一样，画面逐字节相同）
+  const lockOf = (seed, shutterSamples = 1) => ({ format: 'lock/1.0', machine: { class: 'workstation', driver: 'test-driver' }, assets: {}, cards: {}, seeds: { s01: seed }, shots: { s01: { shutterSamples } }, sources: {} });
+  const locked = await source.open(input, { ...env, lock: lockOf(7) });
+  const lockedFrame = await locked.render(3, {}, want);
+  assert.equal(lockedFrame.meta.seed, 7);
+  assert.equal(lockedFrame.meta.hash.color, rendered.get(3).meta.hash.color, '锁里的种子与镜头条目的种子相同：同一帧逐字节相同');
+  await locked.close();
   // 装不了的输入：宿主、作者模式、颜色参考、卡
   for (const [patch, code] of [
     [{ host: 'page' }, 'contract.unsupported-mode'], [{ mode: 'cards-data' }, 'contract.unsupported-mode'], [{ colorRef: 'display' }, 'contract.unsupported-output'],
@@ -572,4 +613,113 @@ test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；不理 
   const again = await stubborn.start();
   assert.equal(again.caps().id, NAME, '停了之后能再起');
   assert.deepEqual(await again.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+});
+
+test('stop：插件先起后台子进程再自己退出——父进程退出后照样把整组后代清干净，核实过才报 complete', { timeout: 60000 }, async (t) => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [ORPHAN], caps: CAPS });
+  const source = await driver.start();
+  const opened = await source.open({ shot: { id: 'o' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  assert.equal(opened?.code, 'failure.source-worker', opened?.message);
+  assert.match(opened.message, /退出码 0/);
+  const pids = readPids('orphan');
+  assert.equal(pids.length, 2);
+  t.after(() => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* 已经不在了 */ } } });
+  // 父进程已经退出、ctl.done 早就落定：stop 仍然要扫一遍进程组/进程树，不能因为父进程走了就报 complete
+  assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+  assert.deepEqual(await waitDead(pids), [], '插件和它起的孙进程都结束了，没有残留');
+  assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] }, 'stop 幂等');
+});
+
+test('一行回包带换行符超过 maxLineBytes：解析之前就判坏、进程被杀', { timeout: 60000 }, async () => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PADDED], maxLineBytes: 4096, caps: CAPS });
+  const source = await driver.start();
+  const opened = await source.open({ shot: { id: 'p' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  assert.equal(opened?.code, 'failure.source-worker', opened?.message);
+  assert.match(opened.message, /4096/);
+  assert.doesNotMatch(opened.message, /不是 JSON/, '内容是合法 JSON：按上限拒收，不是因为解析失败');
+  const [pid] = readPids('padded');
+  assert.deepEqual(await waitDead([pid]), [], '写超长行的进程被结束');
+  assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+});
+
+test('并发 start()：共享在途的那一次启动，只起一个进程、握手一次，两个句柄都能用', { timeout: 60000 }, async () => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [COUNT], caps: CAPS });
+  const [a, b] = await Promise.all([driver.start(), driver.start()]);
+  assert.equal(a, b, '两个并发调用拿到同一个帧源句柄');
+  assert.equal(await driver.start(), a);
+  const handshakes = readFileSync(join(root, 'count.pid'), 'utf8').trim().split('\n');
+  assert.equal(handshakes.length, 1, `只起了一个进程、握手了一次：${handshakes.join('、')}`);
+  for (const src of [a, b]) {
+    const session = await src.open({ shot: { id: 'c' } }, { tier: 'final', workspace: root });
+    assert.equal(session.manifest().frames, 1);
+    await session.close();
+  }
+  assert.deepEqual(await a.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+});
+
+test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁读锁里的种子与子帧采样数、带快门的请求拒收', { timeout: 120000 }, async (t) => {
+  const driver = demoDriver();
+  const source = await driver.start();
+  t.after(() => source.stop());
+  const base = { id: 's01', source: NAME, host: 'process', mode: 'native-code', in: 0, out: 3, seed: 7, colorRef: 'scene', params: { piece: 'demo_piece' } };
+  const noSeed = { ...base };
+  delete noSeed.seed;
+  const inputOf = (shot) => ({ film: 'f_ipc_demo', output: { size: SIZE, fps: '24/1' }, shot, assets: { demo_piece: 'asset:demo@1' }, events: { events: [] } });
+  const lockOf = (seed, shutterSamples = 1) => ({ format: 'lock/1.0', machine: { class: 'workstation', driver: 'test-driver' }, assets: {}, cards: {}, seeds: { s01: seed }, shots: { s01: { shutterSamples } }, sources: {} });
+  const want = ['color', 'meta'];
+
+  // 运动模糊：这个参考实现不做子帧累积，生效快门角大于 0 的 render 一律拒收，一帧都不出
+  const wsBlur = mkdtempSync(join(root, 'ws-blur-'));
+  const blurEnv = { tier: 'final', workspace: wsBlur, lock: null };
+  const blur = await source.open(inputOf(base), blurEnv);
+  for (const opts of [{ shutter: { angleDeg: 180, samples: 8 } }, { shutter: { angleDeg: 180 } }, { shutter: { angleDeg: 0.5 } }]) {
+    await assert.rejects(blur.render(0, opts, want), coded('contract.unsupported-option'));
+  }
+  const shotBlur = await source.open(inputOf({ ...base, shutter: { angleDeg: 90, samples: 2 } }), blurEnv);
+  await assert.rejects(shotBlur.render(0, {}, want), coded('contract.unsupported-option'), '镜头条目自己写了快门也一样');
+  assert.deepEqual(readdirSync(wsBlur), [], '拒收的请求一帧都不出');
+  // 快门角是 0 时子帧采样数大于 1 仍然是自相矛盾（F13），不因为不做累积就放过
+  await assert.rejects(blur.render(0, { shutter: { angleDeg: 0, samples: 4 } }, want), coded('contract.shutter-conflict'));
+  const sharp = await blur.render(0, {}, want);
+  assert.equal(sharp.meta.camera.shutterAngleDeg, 0, '只接 0 度的请求，元数据的快门角就是生效的 0（F12）');
+  await blur.close();
+
+  // 生效的渲染器：写了 renderer 就按它校验 host/mode，顶层写错不算数
+  const overridden = await source.open(inputOf({ ...base, host: 'page', mode: 'cards-data', renderer: { source: NAME, host: 'process', mode: 'native-code' } }), { tier: 'final', workspace: root, lock: null });
+  assert.equal(overridden.manifest().frames, 3);
+  await overridden.close();
+  for (const [renderer, code] of [
+    [{ source: NAME, host: 'page', mode: 'native-code' }, 'contract.unsupported-mode'],
+    [{ source: NAME, host: 'process', mode: 'cards-data' }, 'contract.unsupported-mode'],
+    [{ source: 'ext.other', host: 'process', mode: 'native-code' }, 'usage.bad-argument'],
+  ]) {
+    await assert.rejects(source.open(inputOf({ ...base, renderer }), { tier: 'final', workspace: root, lock: null }), coded(code));
+  }
+
+  // 种子：有锁读锁里记的值，镜头条目自带的 seed 不作数；两把锁的种子不同，颜色层就不同
+  const locked = [];
+  for (const seed of [1, 2]) {
+    const session = await source.open(inputOf(noSeed), { tier: 'final', workspace: root, lock: lockOf(seed) });
+    const frame = await session.render(0, {}, want);
+    locked.push({ metaSeed: frame.meta.seed, hash: frame.meta.hash.color });
+    await session.close();
+  }
+  assert.deepEqual(locked.map((r) => r.metaSeed), [1, 2], '元数据里的种子是锁里记的那个');
+  assert.notEqual(locked[0].hash, locked[1].hash, '两把锁的种子不同，颜色层不同');
+  const overriddenSeed = await source.open(inputOf(base), { tier: 'final', workspace: root, lock: lockOf(2) });
+  assert.equal((await overriddenSeed.render(0, {}, want)).meta.hash.color, locked[1].hash, '有锁时镜头条目自带的 seed 不作数');
+  await overriddenSeed.close();
+  // 锁里缺这个镜头的种子或子帧采样数：装不了
+  for (const lock of [{ ...lockOf(1), seeds: {} }, { ...lockOf(1), shots: {} }]) {
+    await assert.rejects(source.open(inputOf(noSeed), { tier: 'final', workspace: root, lock }), coded('usage.bad-argument'));
+  }
+  // 没有锁：种子必须写在镜头条目里（F14）
+  await assert.rejects(source.open(inputOf(noSeed), { tier: 'final', workspace: root, lock: null }), coded('env.lock-required'));
+  await assert.rejects(source.open(inputOf(noSeed), { tier: 'final', workspace: root }), coded('env.lock-required'), 'env 里没有 lock 键等同没有锁');
+  await assert.rejects(source.open(inputOf(base), { tier: 'final', workspace: root, lock: 'lock.json' }), coded('usage.bad-argument'), 'lock 不是对象也不是 null');
+  // 锁里的子帧采样数顶替镜头条目和能力声明：快门角是 0 而锁里写 4 就是自相矛盾；这次调用给了 shutter.samples 就用它的
+  const four = await source.open(inputOf(base), { tier: 'final', workspace: root, lock: lockOf(7, 4) });
+  await assert.rejects(four.render(0, {}, want), coded('contract.shutter-conflict'));
+  assert.equal((await four.render(0, { shutter: { angleDeg: 0, samples: 1 } }, want)).meta.seed, 7);
+  await four.close();
 });

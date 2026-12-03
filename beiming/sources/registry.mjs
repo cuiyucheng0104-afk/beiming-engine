@@ -219,8 +219,10 @@ const handshakeProblems = (caps, declared, name) => {
 /**
  * 进程外的外部帧源插件驱动（帧源名 ext.<名字>）。command、args 起插件；子进程的环境只有 envAllowlist 里的变量
  * （Windows 另加 SystemRoot、ComSpec 和 WINDOWS_INHERITED_ENV 里父进程有的那些）。
- * maxWallMs 是单个请求（含握手）的单调时钟时限，超时杀整棵进程树并报 timeout.budget；maxLineBytes 是一行回包的上限，超了立即判坏；
- * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树）。
+ * maxWallMs 是单个请求（含握手）的单调时钟时限，超时杀整棵进程树并报 timeout.budget；maxLineBytes 是一行回包的上限（连换行符一起算），超了立即判坏；
+ * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树）；
+ * 进程退出之后再把整组/整棵树扫一遍并核实没有后代留下（插件先起后台子进程再自己退出也清得掉），核实不了就如实报 complete: false 与 source-stop-descendants。
+ * 并发的 start() 共享在途的那一次启动，只起一个进程、只握手一次。
  * caps 是登记的能力声明（不起进程也拿得到，出帧计划和帧缓存键用它），握手时和插件报的逐项核对；planRender 缺省用 planExtRender。
  * 协议里出的错（回的不是 JSON、不成形、进程意外退出、报了没登记的错误码）一律封装成带已登记错误码的 Error，不往外漏原生异常。
  */
@@ -264,6 +266,8 @@ export function createIpcSourceDriver(options) {
 
   let live = null; // 起着的那一个进程
   let started = null; // start() 的返回值：起着期间重复 start 给同一个
+  let starting = null; // 在途的那一次启动：并发的 start() 共享它，不各起一个进程
+  let residue = null; // 上一次 stop 之后还留着后代的控制器：下次 stop 再扫一遍
 
   /** 起进程、接管道。返回这次的控制器：request、killTree、done（进程结束就落定） */
   function boot() {
@@ -326,7 +330,7 @@ export function createIpcSourceDriver(options) {
       ctl.stderr.push(chunk);
       while (ctl.stderr.length > 1 && ctl.stderrBytes - ctl.stderr[0].length >= STDERR_TAIL_BYTES) ctl.stderrBytes -= ctl.stderr.shift().length;
     });
-    // stdout 按字节累计：见到换行才算一行；没换行的部分超过 maxLineBytes 立即判坏，不等它写完
+    // stdout 按字节累计：见到换行才算一行；整行（连换行符）超过 maxLineBytes 在解析之前就判坏，没换行的部分超过上限也立即判坏
     let buffer = Buffer.alloc(0);
     const onLine = (line) => {
       let msg;
@@ -350,6 +354,11 @@ export function createIpcSourceDriver(options) {
     child.stdout.on('data', (chunk) => {
       buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
       for (let nl = buffer.indexOf(10); nl >= 0 && ctl.phase === 'running'; nl = buffer.indexOf(10)) {
+        // 这一行连换行符一共 nl + 1 字节：先按上限判，超长的整行不交给 onLine（内容再像 JSON 也不解析）
+        if (nl + 1 > maxLineBytes) {
+          buffer = Buffer.alloc(0);
+          return ctl.crash(`一行回包有 ${nl + 1} 字节，超过上限 ${maxLineBytes} 字节`);
+        }
         let line = buffer.subarray(0, nl);
         buffer = buffer.subarray(nl + 1);
         if (line.length && line[line.length - 1] === 13) line = line.subarray(0, line.length - 1);
@@ -423,8 +432,8 @@ export function createIpcSourceDriver(options) {
     };
   }
 
-  async function start() {
-    if (started) return started.src;
+  /** 起进程、握手、给出帧源句柄。握手不过或起不来：进程树不能留着 */
+  async function launch() {
     const ctl = boot();
     live = ctl;
     try {
@@ -435,7 +444,6 @@ export function createIpcSourceDriver(options) {
       started = { src, ctl };
       return src;
     } catch (error) {
-      // 握手不过、起不来：进程树不能留着
       await waitBounded(ctl.killTree('SIGKILL'), 2_000);
       await waitBounded(ctl.done, 2_000);
       live = null;
@@ -443,35 +451,106 @@ export function createIpcSourceDriver(options) {
     }
   }
 
+  /** 进程自己退了之后把还在的后代清干净，并核实一个都不剩。POSIX 上插件自成进程组（组号 -pid），父进程走了组里的后代还在；
+   *  Windows 上没有进程组，父进程退出后后代的 ParentProcessId 仍指向它，按父子关系找出来逐个 taskkill /T /F。返回是否确认清空 */
+  async function sweepDescendants(ctl, budgetMs) {
+    const pid = ctl.child?.pid;
+    if (!pid) return true;
+    const deadline = performance.now() + budgetMs;
+    if (process.platform !== 'win32') {
+      // 组里还有活着的（ESRCH 才是空组；EPERM 是有但不属于我们，照样算活着）
+      const groupAlive = () => { try { process.kill(-pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+      if (!groupAlive()) return true;
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* 组已经没了 */ }
+      while (groupAlive() && performance.now() < deadline) await new Promise((resolve) => { setTimeout(resolve, 20); });
+      return !groupAlive();
+    }
+    // PowerShell 一次把后代树算出来、逐个 taskkill /T /F，再重新枚举核实；LEFT=0 才算清空
+    const script = [
+      '$ErrorActionPreference = "SilentlyContinue"',
+      `$root = ${pid}`,
+      '$left = -1',
+      'for ($i = 0; $i -lt 3; $i++) {',
+      '  $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)',
+      '  $kids = @($root)',
+      '  do { $before = $kids.Count; foreach ($p in $all) { if (($kids -contains [int]$p.ParentProcessId) -and -not ($kids -contains [int]$p.ProcessId)) { $kids += [int]$p.ProcessId } } } while ($kids.Count -ne $before)',
+      '  $live = @($all | Where-Object { $kids -contains [int]$_.ProcessId })',
+      '  $left = $live.Count',
+      '  if ($left -eq 0) { break }',
+      '  foreach ($p in $live) { & taskkill.exe /PID $p.ProcessId /T /F | Out-Null }',
+      '  Start-Sleep -Milliseconds 150',
+      '}',
+      'Write-Output "LEFT=$left"',
+    ].join('\n');
+    return await new Promise((resolve) => {
+      let sweeper;
+      let out = '';
+      let settled = false;
+      const finish = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+      const timer = setTimeout(() => { try { sweeper?.kill('SIGKILL'); } catch { /* 已经退了 */ } finish(false); }, Math.max(1, Math.ceil(budgetMs)));
+      try {
+        sweeper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      } catch {
+        return finish(false);
+      }
+      sweeper.stdout.on('data', (chunk) => { out += chunk; });
+      sweeper.once('error', () => finish(false));
+      sweeper.once('close', () => { const left = out.match(/LEFT=(\d+)/); finish(Boolean(left) && Number(left[1]) === 0); });
+    });
+  }
+
+  /** start() 的返回值：并发的调用共享在途的那一次启动，只起一个进程、只握手一次 */
+  function start() {
+    if (started) return Promise.resolve(started.src);
+    if (!starting) starting = launch().finally(() => { starting = null; });
+    return starting;
+  }
+
   async function stop({ timeoutMs = stopTimeoutMs } = {}) {
     // 参数不对就什么都不动：进程照常起着，调用方可以带着对的参数再停
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw bad(`stop 的 timeoutMs 必须是正数，给的是 ${show(timeoutMs)}`);
-    const ctl = started?.ctl ?? live;
+    const ctl = started?.ctl ?? live ?? residue;
     started = null;
     live = null;
-    if (!ctl || ['exited', 'failed'].includes(ctl.phase)) return { ok: true, complete: true, timedOut: false, errors: [] };
+    residue = null;
+    if (!ctl) return { ok: true, complete: true, timedOut: false, errors: [] };
     const deadline = performance.now() + timeoutMs;
-    // 先礼：给还开着的会话发 close、关 stdin（EOF），等它自己退
-    for (const sessionId of ctl.sessions) {
-      try { ctl.child.stdin.write(`${JSON.stringify({ id: ++ctl.nextId, op: 'close', sessionId })}\n`); } catch { /* 发不出去就等下面的强杀 */ }
-    }
-    ctl.sessions.clear();
-    try { ctl.child.stdin.end(); } catch { /* 已经关了 */ }
-    ctl.phase = 'stopping';
     const left = () => deadline - performance.now();
-    let exited = await waitBounded(ctl.done, Math.floor(left() * 0.6));
+    const running = () => !['exited', 'failed'].includes(ctl.phase);
+    // treeKilled：进程还活着的时候发过整棵树的 kill（Windows 上 taskkill /T /F 只有这时找得到孙进程）
+    let treeKilled = false;
+    let exited = !running();
     if (!exited) {
-      // 第二步：POSIX 上先 SIGTERM 请它自己退（进程组连子进程一起）；Windows 上没有这个礼节，直接整棵树强杀。
-      // 发 kill 本身也有上限（taskkill 卡住也不拖过 stop 的时限）
-      await waitBounded(ctl.killTree(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM'), 2_000);
-      exited = await waitBounded(ctl.done, Math.min(1_000, left() / 2));
-    }
-    if (!exited) {
-      await waitBounded(ctl.killTree('SIGKILL'), 2_000);
-      exited = await waitBounded(ctl.done, left());
+      // 先礼：给还开着的会话发 close、关 stdin（EOF），等它自己退
+      for (const sessionId of ctl.sessions) {
+        try { ctl.child.stdin.write(`${JSON.stringify({ id: ++ctl.nextId, op: 'close', sessionId })}\n`); } catch { /* 发不出去就等下面的强杀 */ }
+      }
+      ctl.sessions.clear();
+      try { ctl.child.stdin.end(); } catch { /* 已经关了 */ }
+      ctl.phase = 'stopping';
+      exited = await waitBounded(ctl.done, Math.floor(left() * 0.6));
+      if (!exited) {
+        // 第二步：POSIX 上先 SIGTERM 请它自己退（进程组连子进程一起）；Windows 上没有这个礼节，直接整棵树强杀。
+        // 发 kill 本身也有上限（taskkill 卡住也不拖过 stop 的时限）
+        treeKilled = running();
+        await waitBounded(ctl.killTree(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM'), 2_000);
+        exited = await waitBounded(ctl.done, Math.min(1_000, left() / 2));
+      }
+      if (!exited) {
+        treeKilled = treeKilled || running();
+        await waitBounded(ctl.killTree('SIGKILL'), 2_000);
+        exited = await waitBounded(ctl.done, left());
+      }
     }
     const timedOut = !exited;
-    return { ok: exited, complete: exited, timedOut, errors: timedOut ? ['source-stop-timeout'] : [] };
+    // 插件自己退了（EOF、退出码、或者被我们杀了）不代表它起的后代也退了：进程退出后照样把整组/整棵树清一遍并核实
+    const swept = process.platform === 'win32' && treeKilled ? true : await sweepDescendants(ctl, Math.max(500, Math.min(left(), 5_000)));
+    const errors = [];
+    if (timedOut) errors.push('source-stop-timeout');
+    if (!swept) errors.push('source-stop-descendants');
+    const ok = exited && swept;
+    if (!ok) residue = ctl;
+    return { ok, complete: ok, timedOut, errors };
   }
 
   return Object.freeze({
