@@ -2729,11 +2729,14 @@ impl Moment {
     }
 }
 
-/// 第 `fa`、`fb` 帧的矩阵 `a`、`b` 之间 `s` 处：两行逐位相同的原样用；要插值的矩阵拆了再合回不到原样
-/// （`cycles_transform::recomposes`）报不支持，`at` 是报错的路径。
+/// 第 `fa`、`fb` 帧的矩阵 `a`、`b` 之间 `s` 处：两行逐位相同的、`s` 落在整帧上（0 或 1）的原样用那一行；要插值的矩阵拆了再合回
+/// 不到原样（`cycles_transform::recomposes`）报不支持，`at` 是报错的路径。
 fn between_rows(a: Mat4, b: Mat4, (fa, fb): (usize, usize), s: f64, at: &str) -> Result<Moment> {
-    if a == b {
+    if a == b || s == 0.0 {
         return Ok(Moment::Row(a));
+    }
+    if s == 1.0 {
+        return Ok(Moment::Row(b));
     }
     if let Some(f) = [(a, fa), (b, fb)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
         return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
@@ -2768,6 +2771,22 @@ pub fn camera_at(p: &Pack, k: usize, t: f64) -> Result<Moment> {
     Ok(cam)
 }
 
+/// 北冥：motion 层在快门里那一刻的 fovY：相邻两行之间按半视角的正切线性插值（Cycles 的透视运动插值光栅到相机的矩阵，变的是
+/// 这个正切），落在整帧上就是那一行的，所以 360 度从帧起点打开的读数等于整帧差分。颜色样本的快门里 fovY 照旧取第 k 行（一帧之内
+/// 变焦不支持）。
+fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
+    let fov = |f: usize| p.frames_camera.field(p.frames_camera.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64);
+    Ok(match moment_rows(p, k, t)? {
+        None => fov(k),
+        Some((a, _, s)) if s == 0.0 => fov(a),
+        Some((_, b, s)) if s == 1.0 => fov(b),
+        Some((a, b, s)) => {
+            let (ta, tb) = ((fov(a) * 0.5).tan(), (fov(b) * 0.5).tan());
+            2.0 * (ta + (tb - ta) * s).atan()
+        }
+    })
+}
+
 /// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[−1, 1)，以帧起点为中心、在帧起点关上的快门窗口
 /// 伸到这一帧之前，t 是负的）的状态建成内核的场景。每帧状态表的第 k 行是第 k 帧起点的状态（场景包契约第 6 节），帧与帧之间的
 /// 时刻取相邻两行插值（t > 0 取第 k、k + 1 行，t < 0 取第 k − 1、k 行）：实例与相机的矩阵照 Cycles 变换分解后插值
@@ -2800,15 +2819,12 @@ pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option
 /// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。快门角为 0（`shutter` 是 None）：另一帧取第 k + 1 帧，第 k 帧是最后一帧时
 /// 取第 k − 1 帧（向后差分），只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。
 /// 开着快门（`shutter` 是快门角 ÷ 360 与快门位置）：两个时刻是快门打开与关上的那一刻（时间键契约 5.5），实例与相机的矩阵照颜色
-/// 样本的快门取（`instance_at`、`camera_at`，插值用双精度的同一种，fovY 取第 k 行的），两个屏幕位置之差除以快门角 ÷ 360。每个这一帧画出来的实例行：
-/// 它在内核物体表里的下标 → 命中点到两个时刻的刚体变换（另一帧里被隐藏的是 None，motion 写 0，见 `motion::rigid`）；两行落到
-/// 同一个物体上时分不出命中的是哪一行，报错。
+/// 样本的快门取（`instance_at`、`camera_at`，插值用双精度的同一种），fovY 照 `fov_at`，两个屏幕位置之差除以快门角 ÷ 360；相邻行
+/// 被隐藏的实例和颜色一样整个窗口取第 k 行，只剩相机的运动。每个这一帧画出来的实例行：它在内核物体表里的下标 → 命中点到两个时刻
+/// 的刚体变换（快门角为 0 时另一帧里被隐藏的是 None，motion 写 0，见 `motion::rigid`）；两行落到同一个物体上时分不出命中的是哪一行，报错。
 pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Option<(f64, ShutterPosition)>) -> Result<Option<crate::motion::Step>> {
     let aspect = size.0 as f64 / size.1.max(1) as f64;
-    let cam = |m: glam::DMat4, f: usize| {
-        let t = &p.frames_camera;
-        crate::motion::Cam::new(m, t.field(t.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64), aspect)
-    };
+    let cam = |m: glam::DMat4, fov: f64| crate::motion::Cam::new(m, fov, aspect);
     let drawn = || b.placed.iter().filter(|x| x.drawn).filter_map(|x| x.object.map(|o| (o, x.row)));
     let mut objects = HashMap::new();
     let (here, there, forward, window) = match shutter {
@@ -2824,7 +2840,7 @@ pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Opt
                     return Err(anyhow::anyhow!("实例表第 {row} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行"));
                 }
             }
-            (cam(camera_at(p, k, open)?.f64(), k), cam(camera_at(p, k, close)?.f64(), k), true, Some(w))
+            (cam(camera_at(p, k, open)?.f64(), fov_at(p, k, open)?), cam(camera_at(p, k, close)?.f64(), fov_at(p, k, close)?), true, Some(w))
         }
         None => {
             let Some(g) = (if k + 1 < p.count { Some(k + 1) } else { k.checked_sub(1) }) else { return Ok(None) };
@@ -2833,7 +2849,7 @@ pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Opt
                     return Err(anyhow::anyhow!("实例表第 {row} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行"));
                 }
             }
-            (cam(p.camera_matrix(k).as_dmat4(), k), cam(p.camera_matrix(g).as_dmat4(), g), g > k, None)
+            (cam(p.camera_matrix(k).as_dmat4(), fov_at(p, k, 0.0)?), cam(p.camera_matrix(g).as_dmat4(), fov_at(p, g, 0.0)?), g > k, None)
         }
     };
     Ok(Some(crate::motion::Step { here, there, forward, window, objects }))
@@ -4036,38 +4052,64 @@ mod tests {
     }
 
     /// 开着快门的 motion（输出通道契约 5.6）：命中点在快门关上那一刻的屏幕位置减打开那一刻的，除以快门角 ÷ 360。第 1 行匀速平移、
-    /// 绕 z 轴匀速转，相机不动：Cycles 的插值在这种运动下就是解析的运动，三种快门位置、半帧与整帧的窗口，读数都在解析值的 1e-4 像素
-    /// 以内；拿从帧起点打开的读数当以帧为中心的（窗口放错位置）对不上。
+    /// 绕 z 轴（视线）匀速转，相机不动：Cycles 的插值在这种运动下就是解析的运动，三种快门位置、四分之一帧到整帧的窗口，读数都在解析值的
+    /// 1e-4 像素以内；每帧只转 0.06 弧度、离转轴近千像素的点也是（Cycles 这里走四元数线性插值，motion 层的双精度插值不走）。拿从帧起点
+    /// 打开的读数当以帧为中心的（窗口放错位置）对不上。
     #[test]
     fn motion_with_the_shutter_open_spans_the_window() {
         use glam::{DMat4, DVec2, DVec3};
-        let moving = |k: f64| DMat4::from_translation(DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * DMat4::from_rotation_z(0.3 * k);
-        let p = three_frames(moving);
-        let size = (640u32, 320u32);
-        let b = build(&p, 1, size, None, &presets(), None).unwrap();
-        let o = b.placed[1].object.unwrap();
-        let fov = p.frames_camera.field(p.frames_camera.row(1, 0), "fovY").unwrap()[0] as f64;
-        let cam = crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0);
-        let mf = p.instance_matrix(1, 1).as_dmat4();
         let mut got_of = std::collections::HashMap::new();
-        for (pos, w) in [(ShutterPosition::Start, 0.5), (ShutterPosition::Center, 0.5), (ShutterPosition::End, 0.5), (ShutterPosition::Center, 1.0), (ShutterPosition::End, 1.0)] {
-            let s = motion_step(&p, 1, size, &b, Some((w, pos))).unwrap().unwrap();
-            let mut worst = 0.0f64;
-            for local in [DVec3::new(0.3, -0.2, 0.0), DVec3::new(-0.4, 0.5, 0.1), DVec3::new(0.0, 0.0, 0.0)] {
-                let hit = moving(1.0).transform_point3(local).as_vec3();
-                let x = hit.as_dvec3();
-                let screen = |t: f64| cam.screen((moving(1.0 + t) * mf.inverse()).transform_point3(x), size.0, size.1).unwrap();
-                let want = (screen(pos.open(w) + w) - screen(pos.open(w))) / w;
-                let got = s.motion([hit.x, hit.y, hit.z, (o + 1) as f32], size.0, size.1).unwrap();
-                worst = worst.max((DVec2::new(got[0] as f64, got[1] as f64) - want).abs().max_element());
-                got_of.insert((pos, (w * 2.0) as u32, (local * 10.0).as_ivec3().to_array()), want);
+        for spin in [0.3, 0.06] {
+            let moving = |k: f64| DMat4::from_translation(DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * DMat4::from_rotation_z(spin * k);
+            let p = three_frames(moving);
+            let size = (1280u32, 640u32);
+            let b = build(&p, 1, size, None, &presets(), None).unwrap();
+            let o = b.placed[1].object.unwrap();
+            let fov = p.frames_camera.field(p.frames_camera.row(1, 0), "fovY").unwrap()[0] as f64;
+            let cam = crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0);
+            let mf = p.instance_matrix(1, 1).as_dmat4();
+            for (pos, w) in [(ShutterPosition::Start, 0.5), (ShutterPosition::Center, 0.5), (ShutterPosition::End, 0.5), (ShutterPosition::Center, 1.0), (ShutterPosition::End, 1.0), (ShutterPosition::Start, 0.25)] {
+                let s = motion_step(&p, 1, size, &b, Some((w, pos))).unwrap().unwrap();
+                let mut worst = 0.0f64;
+                for local in [DVec3::new(0.3, -0.2, 0.0), DVec3::new(-0.4, 0.5, 0.1), DVec3::new(0.0, 0.0, 0.0), DVec3::new(-5.0, 0.0, 0.0)] {
+                    let hit = moving(1.0).transform_point3(local).as_vec3();
+                    let x = hit.as_dvec3();
+                    let screen = |t: f64| cam.screen((moving(1.0 + t) * mf.inverse()).transform_point3(x), size.0, size.1).unwrap();
+                    let want = (screen(pos.open(w) + w) - screen(pos.open(w))) / w;
+                    let got = s.motion([hit.x, hit.y, hit.z, (o + 1) as f32], size.0, size.1).unwrap();
+                    worst = worst.max((DVec2::new(got[0] as f64, got[1] as f64) - want).abs().max_element());
+                    got_of.insert((spin.to_bits(), pos, (w * 4.0) as u32, (local * 10.0).as_ivec3().to_array()), want);
+                }
+                assert!(worst < 1e-4, "每帧转 {spin} 弧度，{pos:?} 快门 {w} 帧：和解析值最多差 {worst} 像素");
             }
-            assert!(worst < 1e-4, "{pos:?} 快门 {w} 帧：和解析值最多差 {worst} 像素");
         }
         // 负对照：窗口放错位置，读数差出来远大于 1e-4 像素
-        let key = |pos| (pos, 1u32, [3, -2, 0]);
+        let key = |pos| (0.3f64.to_bits(), pos, 2u32, [3, -2, 0]);
         let shift: f64 = (got_of[&key(ShutterPosition::Start)] - got_of[&key(ShutterPosition::Center)]).abs().max_element();
         assert!(shift > 1e-2, "从帧起点打开与以帧为中心的读数只差 {shift} 像素");
+    }
+
+    /// 快门开满一整帧时，motion 的两个端点落在整帧上，取的就是那两行（矩阵与 fovY）：360 度从帧起点打开等于往后差分，在帧起点关上
+    /// 的最后一帧等于向后差分（输出通道契约 5.6），相邻两帧变焦时也是。
+    #[test]
+    fn shutter_motion_over_a_whole_frame_is_the_frame_difference() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k);
+        let mut p = three_frames(moving);
+        for (k, fov) in [0.8f32, 0.9, 1.05].into_iter().enumerate() {
+            p.frames_camera.data[k * 19 + 16] = fov;
+        }
+        let size = (640u32, 320u32);
+        for (k, position) in [(1, ShutterPosition::Start), (2, ShutterPosition::End)] {
+            let b = build(&p, k, size, None, &presets(), None).unwrap();
+            let o = b.placed[1].object.unwrap();
+            let (whole, diff) = (motion_step(&p, k, size, &b, Some((1.0, position))).unwrap().unwrap(), motion_step(&p, k, size, &b, None).unwrap().unwrap());
+            for local in [glam::DVec3::new(0.3, -0.2, 0.0), glam::DVec3::new(-0.4, 0.5, 0.1)] {
+                let x = moving(k as f64).transform_point3(local).as_vec3();
+                let hit = [x.x, x.y, x.z, (o + 1) as f32];
+                let (a, b) = (whole.motion(hit, size.0, size.1).unwrap(), diff.motion(hit, size.0, size.1).unwrap());
+                assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4, "第 {k} 帧 {position:?}：{a:?} 对整帧差分 {b:?}");
+            }
+        }
     }
 
     /// 窗口里动不动（`rows_in_motion`）：窗口要插值的相邻两行不同就动，有一行被隐藏的不动。只被一行用的网格，照 Cycles 开着运动模糊时
@@ -4096,8 +4138,9 @@ mod tests {
         assert_eq!(attrs(&mut p, -0.25), attrs(&mut p, 0.25), "动的不烘，两个时刻相同");
     }
 
-    /// 快门的各步原位改（gpu.rs `update_shutter_step`）与每步整份重传逐位相同（要显卡，没有就跳过）：第 1 行在快门里匀速平移并
-    /// 转动，八个样本分四步。原位改时四步都没重传（硬件求交）；软件求交摊平的三角形挪了，每步照旧整份重传。
+    /// 快门的各步原位改（gpu.rs `update_shutter_step`）与每步整份重传逐字节相同（要显卡，没有就跳过）：第 1 行在快门里匀速平移并
+    /// 转动，八个样本分四步，中间两步故意让三角形属性不同、整份重传，之后接着和重传的那一份比、原位改。软件求交摊平的三角形挪了，
+    /// 每步照旧整份重传。
     #[test]
     fn shutter_steps_updated_in_place_render_as_full_uploads() {
         let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
@@ -4128,7 +4171,14 @@ mod tests {
                 if i == steps {
                     return Ok(None);
                 }
-                let mut sc = build_at(&mut p, 1, -0.25 + (f64::from(i) + 0.5) / f64::from(steps) * 0.5, size, None, &presets(), None)?.scene;
+                // 第 1 步把法线照旧烘进世界空间：三角形属性和前一份不同，整份重传；第 2 步又和重传的那一份不同；第 3 步接着原位改
+                let saved = std::mem::take(&mut p.in_motion);
+                if i != 1 {
+                    p.in_motion = saved.clone();
+                }
+                let built = build_at(&mut p, 1, -0.25 + (f64::from(i) + 0.5) / f64::from(steps) * 0.5, size, None, &presets(), None);
+                p.in_motion = saved;
+                let mut sc = built?.scene;
                 let prep = crate::prepare(&g, &mut sc, &mut vec![]);
                 let params = prep.params;
                 i += 1;
@@ -4136,13 +4186,14 @@ mod tests {
             };
             let mut timings = vec![];
             let color = g.render_uploaded(&mut up, size.0, size.1, prep.params, spp, false, &mut timings, Some(&mut next)).unwrap().color;
-            (color, timings.iter().find(|t| t.0 == "shutter_in_place").map(|t| t.1))
+            (bytemuck::cast_slice::<_, u8>(&color).to_vec(), timings.iter().find(|t| t.0 == "shutter_in_place").map(|t| t.1))
         };
         let (fast, in_place) = render(true);
         let (full, none) = render(false);
-        assert!(fast.iter().flatten().any(|c| *c > 0.0), "画面是黑的，比不出东西");
-        assert_eq!(fast, full, "原位改与整份重传的颜色应逐位相同");
-        assert_eq!((in_place, none), (Some(if g.hwrt { f64::from(steps) } else { 0.0 }), Some(0.0)));
+        assert!(bytemuck::cast_slice::<_, f32>(&fast).iter().any(|c| *c > 0.0), "画面是黑的，比不出东西");
+        assert!(fast == full, "原位改与整份重传的颜色应逐字节相同");
+        // 第 0、3 步原位改，第 1、2 步整份重传（软件求交摊平的三角形挪了，每步都重传）
+        assert_eq!((in_place, none), (Some(if g.hwrt { 2.0 } else { 0.0 }), Some(0.0)));
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。

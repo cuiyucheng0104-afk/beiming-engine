@@ -3036,6 +3036,8 @@ impl Gpu {
                     if self.update_shutter_step(target, &step)? {
                         in_place += 1;
                     } else {
+                        // 上一份整份重传的已经渲完：先放掉再传这一份，显卡上至多同时有最初那一份与这一份（和原来一样）
+                        drop(fresh.take());
                         let mut f = self.upload(&step.scene, &b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
                         if keep {
                             // 下一步与这一份比；最初那一份的副本用不着了，放掉

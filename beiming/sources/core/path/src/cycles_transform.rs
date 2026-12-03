@@ -11,8 +11,9 @@
 //! 运算照原文用 32 位浮点（`transform_to_quat` 里原文就是双精度的地方照旧）；`double` 是同一份代码的双精度版，motion 层用。
 
 /// 同一份移植生成两份：32 位浮点（颜色样本的快门用，和 Cycles 一样）在这一层；双精度（motion 层用）在 `double` 里。
+/// `$linear_above`：两个四元数的点积大过它时改走线性插值再归一（Cycles 的 0.9995）。
 macro_rules! cycles_motion {
-    ($f:ident, $vec3:ident, $vec4:ident, $mat:ident, $sqrt2:expr) => {
+    ($f:ident, $vec3:ident, $vec4:ident, $mat:ident, $sqrt2:expr, $linear_above:expr) => {
         /// Cycles 的 `Transform`：3 行 4 列，`m[行][列]`，第 4 列是平移。
         type Transform = [[$f; 4]; 3];
 
@@ -141,7 +142,7 @@ macro_rules! cycles_motion {
             // NOTE: this does not ensure rotation around shortest angle, q1 and q2
             // are assumed to be matched already in transform_motion_decompose
             let costheta = q1.dot(q2);
-            if costheta > 0.9995 {
+            if costheta > $linear_above {
                 // linear interpolation in degenerate case
                 return ((1.0 - t) * q1 + t * q2).normalize();
             }
@@ -210,13 +211,15 @@ macro_rules! cycles_motion {
 }
 
 use glam::{Mat4, Vec3, Vec4};
-cycles_motion!(f32, Vec3, Vec4, Mat4, std::f32::consts::SQRT_2);
+cycles_motion!(f32, Vec3, Vec4, Mat4, std::f32::consts::SQRT_2, 0.9995);
 
 /// 北冥：双精度的同一份插值。运动矢量（motion 层）在宿主一侧求快门打开、关上两个时刻的矩阵用它，不带 32 位浮点的舍入：
-/// 绕定轴慢转时 32 位的球面插值（反余弦取在 1 附近）差到 1e-7 弧度的量级，投到画面上是 1e-4 像素的量级。
+/// 绕定轴慢转时 32 位的球面插值（反余弦取在 1 附近）差到 1e-7 弧度的量级，投到画面上是 1e-4 像素的量级。也不走 Cycles 在小角度时
+/// 改用线性插值的那一支（两帧之间转不到 0.063 弧度时，转角差到 θ³ 的量级，离转轴 1000 像素的点在 90 度快门下差到 3e-3 像素），
+/// 只在两帧之间转不到约 3e-6 弧度时才线性插值，那里差到 1e-17 弧度的量级。
 pub mod double {
     use glam::{DMat4, DVec3, DVec4};
-    cycles_motion!(f64, DVec3, DVec4, DMat4, std::f64::consts::SQRT_2);
+    cycles_motion!(f64, DVec3, DVec4, DMat4, std::f64::consts::SQRT_2, 1.0 - 1e-12);
 }
 
 #[cfg(test)]
@@ -278,6 +281,12 @@ mod tests {
             worst32 = worst32.max((angle(s.as_dmat4()) - want).abs());
         }
         assert!(worst32 > 1e-9, "32 位的那一份应带舍入：{worst32}");
+        // 每帧只转 0.03 弧度：Cycles 在这里走四元数线性插值再归一，转角差到 1e-7 弧度的量级；双精度那份照样走球面插值
+        let (a, b) = (Mat4::from_rotation_y(0.03), Mat4::from_rotation_y(0.06));
+        let (ta, tb) = (angle(a.as_dmat4()), angle(b.as_dmat4()));
+        let want = ta + (tb - ta) * 0.25;
+        assert!((angle(double::interpolate(a.as_dmat4(), b.as_dmat4(), 0.25)) - want).abs() < 1e-12);
+        assert!((angle(interpolate(a, b, 0.25).as_dmat4()) - want).abs() > 1e-8, "32 位的那一份走线性插值，应差出来");
     }
 
     /// 第二列是 (1, 1, 0) 的镜像切变矩阵（x 轴取反、y 列带 x 方向的切变）。
