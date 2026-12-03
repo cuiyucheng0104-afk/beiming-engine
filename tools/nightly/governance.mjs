@@ -65,11 +65,18 @@ export function analyzeAlignmentCommits(commits, options = {}) {
 }
 
 export function readGitCommitsSince(options = {}) {
-  const { cwd, since, maxCount } = fields(options, ['cwd', 'since', 'maxCount']);
+  const { cwd, since, until, maxCount, noMerges = false } = fields(options, ['cwd', 'since', 'until', 'maxCount', 'noMerges']);
+  requireValue(cwd === undefined || nonblank(cwd), 'cwd 必须是目录路径');
+  requireValue(typeof noMerges === 'boolean', 'noMerges 必须为布尔值');
   const args = ['log', '--no-notes', '--no-show-signature', '-z', '--format=%H%x00%s'];
+  if (noMerges) args.push('--no-merges');
   if (since !== undefined) {
-    requireValue(nonblank(since), 'since 必须是日期');
+    requireValue(nonblank(since) && !since.trimStart().startsWith('-'), 'since 必须是日期');
     args.push(`--since=${since}`);
+  }
+  if (until !== undefined) {
+    requireValue(nonblank(until) && !until.trimStart().startsWith('-'), 'until 必须是日期');
+    args.push(`--until=${until}`);
   }
   if (maxCount !== undefined) {
     requireValue(count(maxCount), 'maxCount 必须为非负整数');

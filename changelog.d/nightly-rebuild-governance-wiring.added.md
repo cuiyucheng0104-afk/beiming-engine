@@ -1,0 +1,2 @@
+- 夜间重建入口（`tools/nightly/rebuild.mjs`）新增 `--governance` 与 `--governance-input <文件>`，支持按 `--date` UTC 日窗自动采集非合并提交与看板历史、生成治理快照并写入 `report.json`、`report.md`、`board-controllability.json` 及 `--board-out` 看板（含同日无损合并与独立夜跑看板）。
+- `tools/nightly/governance.mjs` 的 `readGitCommitsSince` 新增可选 `until` 与 `noMerges` 参数并加固选项前缀校验。
