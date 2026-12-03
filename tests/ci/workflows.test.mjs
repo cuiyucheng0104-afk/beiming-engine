@@ -132,9 +132,9 @@ test('工作流里状态检查函数（cancelled / always / success / failure）
   assert.deepEqual(bad, [], `GitHub Actions 状态检查函数禁止出现在非 if: 表达式中：\n${bad.join('\n')}`);
 });
 
-test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit-node24 与 smoke-render、env-smoke、windows-paths 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
+test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 unit-matrix 与汇总门 unit、轻量纯单测 unit-node24 与 smoke-render、env-smoke、windows-paths 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
-  assert.deepEqual(Object.keys(jobs), ['filter', 'unit', 'unit-node24', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths']);
+  assert.deepEqual(Object.keys(jobs), ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths']);
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
   assert.match(jobs.filter, /fetch-depth: 0\b/);
   assert.match(jobs.filter, /if: github\.event_name == 'pull_request' && !inputs\.from_call\b/);
@@ -439,9 +439,9 @@ fi
   for (const [k, v] of Object.entries(jobs)) assert.match(v, /timeout-minutes:\s*\d+/, `${k} 没有 timeout-minutes`);
   assert.match(text, /^permissions:\n {2}contents: read$/m);
   // Node 24 + Linux 全量由 unit-node24 与 render (tests-*) 合起来覆盖，unit 只留没有浏览器与 FFmpeg 的 Node 22
-  assert.match(jobs.unit, /node: \['22'\]/);
-  for (const k of ['unit', 'unit-node24', 'windows-paths-matrix']) assert.match(jobs[k], /node tools\/run-tests\.mjs --parallel /, `${k} 要用 --parallel 让 Python 组与 Node 组同时跑`);
-  assert.match(jobs.unit, /python-version: '3\.12'/);
+  assert.match(jobs['unit-matrix'], /node-version: '22'/);
+  for (const k of ['unit-matrix', 'unit-node24', 'windows-paths-matrix']) assert.match(jobs[k], /node tools\/run-tests\.mjs --parallel /, `${k} 要用 --parallel 让 Python 组与 Node 组同时跑`);
+  assert.match(jobs['unit-matrix'], /python-version: '3\.12'/);
   assert.match(jobs.render, /BEIMING_ANGLE: swiftshader/);
   assert.match(jobs.render, /sha256sum -c/);
   assert.match(jobs['windows-paths-matrix'], /shell: pwsh/);
@@ -559,6 +559,35 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四路、
     assert.deepEqual([...seen.keys()].sort(), all, 'windows-paths-matrix 各路并起来要恰好等于不分片时的全集');
   }
 
+  // 1b) Node 22 的 unit-matrix 各片不重不漏：并起来恰好等于不分片时的全集；最后一片用 --skip 其余各片的并集，新增的域自动落进它
+  const unitShards = shardArgs(jobs['unit-matrix']);
+  assert.ok(unitShards.length >= 3 && unitShards.length <= 4, 'unit-matrix 应有 3 到 4 片');
+  {
+    const seen = new Map();
+    for (const [part, args] of unitShards) {
+      for (const f of shardFiles(args)) {
+        assert.ok(!seen.has(f), `unit-matrix：${f} 同时在 ${seen.get(f)} 与 ${part} 两路里跑`);
+        seen.set(f, part);
+      }
+    }
+    assert.deepEqual([...seen.keys()].sort(), all, 'unit-matrix 各片并起来要恰好等于不分片时的全集');
+    const onlyDomains = unitShards.flatMap(([, args]) => (args[0] === '--only' ? args[1].split(',') : [])).sort();
+    const skipShards = unitShards.filter(([, args]) => args[0] === '--skip');
+    assert.equal(skipShards.length, 1, 'unit-matrix 要恰有一片用 --skip 兜底');
+    assert.deepEqual(skipShards[0][1][1].split(',').sort(), onlyDomains, '兜底片的 --skip 必须恰好等于其余各片 --only 的并集');
+    assert.match(jobs['unit-matrix'], /name: unit-shard \(\$\{\{ matrix\.part \}\}\)\n/, '各片的检查名是 unit-shard (<片名>)');
+    assert.match(jobs['unit-matrix'], /--report out\/ci\/unit-node22-\$\{\{ matrix\.part \}\}\.json/, '各片的报告文件各用自己的名字，不撞');
+    assert.match(jobs['unit-matrix'], /name: unit-node22-\$\{\{ matrix\.part \}\}\n/, '各片的报告产物各用自己的名字，不撞');
+    assert.match(jobs['unit-matrix'], /timeout-minutes: 15\b/, '单片上限保持 15 分钟，不放宽');
+    assert.doesNotMatch(jobs['unit-matrix'], /needs:|\n {4}if:/, 'unit-matrix 不挂 filter：文档类 PR 也始终跑');
+    assert.match(jobs['unit-matrix'], /fail-fast: false/);
+    assert.deepEqual(
+      /EXPECTED_LEGS: \|\n((?: {12}[^\n]+\n)+)/.exec(jobs.unit)[1].trim().split(/\r?\n/).map(x => x.trim()),
+      unitShards.map(([part]) => `unit-shard (${part})`),
+      'unit 汇总门的 EXPECTED_LEGS 要与 unit-matrix 各片逐项一致',
+    );
+  }
+
   // 2) Node 24（unit-node24 + render 五片）不重不漏
   const unit24Only = /--only ([\w,-]+)/.exec(jobs['unit-node24'])[1];
   const renderLegs = renderMatrixLegs(jobs.render);
@@ -615,6 +644,51 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四路、
   assert.match(jobs['windows-paths'], /^ {4}name: windows-paths$/m, '汇总门沿用必需检查名 windows-paths');
   assert.match(jobs['windows-paths'], /needs: \[filter, windows-paths-matrix\]/);
   assert.match(jobs['windows-paths'], /if: always\(\)/);
+});
+
+test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、超时、被取消或缺失都失败，不依赖 filter，轮询逻辑与其他汇总门逐字一致', () => {
+  const jobs = jobsOf(read('.github/workflows/ci.yml'));
+  assert.match(jobs.unit, /^ {4}name: unit \(Node 22\)$/m);
+  assert.match(jobs.unit, /needs: unit-matrix\n/);
+  assert.match(jobs.unit, /if: always\(\)/);
+  assert.doesNotMatch(jobs.unit, /needs\.filter|FILTER_RESULT|needs: \[filter/, '汇总门不看 filter：文档类 PR 也始终要求 unit (Node 22)');
+  assert.match(jobs.unit, /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n/);
+  assert.match(jobs.unit, /GATE_PREFIX: unit-shard\n/);
+  const blocks = runBlocks(jobs.unit, '.github/workflows/ci.yml');
+  assert.equal(blocks.length, 2);
+  const [cancelScript, script] = [blocks[0].text, blocks[1].text];
+  const tailOf = t => t.slice(t.indexOf('if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then'));
+  const winBlocks = runBlocks(jobs['windows-paths'], '.github/workflows/ci.yml');
+  assert.equal(tailOf(script), tailOf(winBlocks[1].text), 'check_legs 与只读轮询逻辑必须与 windows-paths 汇总门逐字一致');
+  if (process.platform === 'win32') return;
+  const legs = ['tests-beiming', 'tests-audio', 'tests-media', 'tests-rest'].map(p => `unit-shard (${p})`);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-unit-gate-'));
+  try {
+    const run = (env, jobsJson) => {
+      const env2 = { ...process.env, GITHUB_ACTIONS: '', JOBS_JSON_FILE: '', GATE_PREFIX: 'unit-shard', EXPECTED_LEGS: legs.join('\n'), ...env };
+      if (jobsJson) {
+        const f = path.join(tmp, 'jobs.json');
+        fs.writeFileSync(f, JSON.stringify({ jobs: jobsJson }));
+        env2.JOBS_JSON_FILE = f;
+      }
+      return spawnSync('bash', ['-c', script], { env: env2, encoding: 'utf8' });
+    };
+    const ok = legs.map((name, i) => ({ id: i + 1, run_attempt: 1, name, status: 'completed', conclusion: 'success' }));
+    const mk = (idx, patch) => ok.map((j, i) => (i === idx ? { ...j, ...patch } : j));
+    assert.equal(spawnSync('bash', ['-c', cancelScript], { encoding: 'utf8' }).status, 1, '取消兜底步骤必须失败');
+    assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }).status, 0);
+    for (const r of ['failure', 'cancelled', 'skipped', '']) {
+      assert.equal(run({ UNIT_RESULT: r, NEEDS_RESULTS: JSON.stringify([r]) }).status, 1, `unit-matrix 为 ${r || '空'} 时汇总门必须失败`);
+    }
+    assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }, ok).status, 0);
+    for (const [name, patch] of [['failure', { conclusion: 'failure' }], ['cancelled（超时被取消）', { conclusion: 'cancelled' }], ['skipped', { conclusion: 'skipped' }]]) {
+      assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }, mk(2, patch)).status, 1, `任一片 ${name}，即使 needs 报 success 也必须失败`);
+    }
+    assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }, ok.slice(0, 3)).status, 1, '缺一片必须失败');
+    assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }, [...ok, { id: 9, run_attempt: 1, name: 'unit-shard (tests-extra)', status: 'completed', conclusion: 'failure' }]).status, 1, '多出来的 unit-shard 片失败也要拦');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('release.yml：标签触发、复用 ci.yml、只有建草稿的 job 有写权限，发布由人工点', () => {
