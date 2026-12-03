@@ -1,0 +1,1017 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  TAKEOVER_THRESHOLDS, evaluateTakeoverGate, renderTakeoverMarkdown, resolveHardSurfaceRenderer,
+  verifyBlindGate, verifyHiddenLevel5Gate, verifyPackParityGate, verifySpeedGate, verifyTakeoverRecord,
+} from './takeover.mjs';
+
+const hash = 'sha256:' + 'a'.repeat(64), otherHash = 'sha256:' + 'b'.repeat(64);
+const decidedAt = '2028-02-01T12:00:00.000000001Z';
+const measuredCommit = 'acde123';
+const prereg = Object.freeze({
+  preregCommit: 'a0fac13', preregCommittedAt: '2024-01-01T01:00:00Z', pairManifestDigest: otherHash,
+  preregisteredAt: '2024-01-01T09:00:00+08:00', effectiveSampleSize: 30, kCritFailAtOrAbove: 20, negativeCalibrationTotal: 2, dynamicClipsCount: 3,
+});
+function speedEvidence(steadySecPerFrame = 2.97, packSecPerFrame = 5, coreCommit = measuredCommit) {
+  const run = { sceneId: 'hard-surface-heavy', frame: 70, width: 1920, height: 1080, spp: 256, platform: 'linux',
+    backend: 'vulkan', device: 'RTX 5090', hash, steadySecPerFrame, packSecPerFrame, coreCommit };
+  return { width: 1920, height: 1080, spp: 256, steadySecPerFrame, packSecPerFrame, twoRunBitExact: true,
+    run1Hash: hash, run2Hash: hash, run1: { ...run, runId: 'first-run', statsDigest: hash,
+      startedAt: '2023-12-31T23:00:00Z', finishedAt: '2023-12-31T23:00:15Z' },
+    run2: { ...run, runId: 'second-run', statsDigest: otherHash, startedAt: '2023-12-31T23:00:15Z', finishedAt: '2023-12-31T23:00:30Z' } };
+}
+const channelNames = ['color', 'diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect',
+  'transmissionIndirect', 'emission', 'environment', 'lightgroup:key', 'lightgroup:fill', 'lightgroup:rim'];
+function referenceEvidence() {
+  const channels = channelNames.map(name => name === 'emission'
+    ? { name, refBlack: true, coreBlack: true, energyRatio: null, hdrFlipRatio: null }
+    : { name, refBlack: false, coreBlack: false, energyRatio: 1, hdrFlipRatio: 1.25 });
+  Object.assign(channels[0], { floorMean: 0.04, hdrFlipValue: 0.05 });
+  return { channels, channelsChecked: channels.length, failedChannels: 0, blackChannelMismatches: 0,
+    hdrFlipRatio: 1.25, energyRatioMin: 0.95, energyRatioMax: 1.05, lumaP01Diff: -0.03, lumaP50Diff: 0, lumaP99Diff: 0.03 };
+}
+const defaultPackSpec = { requiredScenes: ['brushed-metal', 'cast-metal'], minFramesPerScene: 2 };
+const defaultHiddenSpec = { scenes: ['hidden-01', 'hidden-02', 'hidden-03'].map(sceneId => ({ sceneId, lightgroups: ['key', 'fill', 'rim'] })) };
+const packOptions = packParitySpec => ({ packParitySpec, expectedPackParitySpecDigest: independentDigest(packParitySpec) });
+const hiddenOptions = hiddenSpec => ({ hiddenSpec, expectedHiddenSpecDigest: independentDigest(hiddenSpec) });
+const checkPack = (raw, spec = defaultPackSpec) => verifyPackParityGate(raw, packOptions(spec));
+const checkHidden = raw => verifyHiddenLevel5Gate(raw, hiddenOptions(defaultHiddenSpec));
+function fixture(coreCommit = measuredCommit) {
+  const pack = { frameCount: 5, mismatchCount: 0, maxChannelDiff: 0.001 };
+  return {
+    decidedAt, coreCommit, blindPrereg: { ...prereg }, expectedPreregDigest: independentDigest(prereg),
+    ...packOptions(structuredClone(defaultPackSpec)), ...hiddenOptions(structuredClone(defaultHiddenSpec)),
+    blind: {
+      ...prereg, firstViewedAt: '2024-01-01T01:00:00.000000001Z', correctCount: 19,
+      negativeCalibrationCaught: 2, dynamicClipsPassed: true, preregDigest: independentDigest(prereg),
+    },
+    speed: speedEvidence(2.97, 5, coreCommit),
+    packParity: { coreCommit, scenes: ['brushed-metal', 'cast-metal'].map(id => ({
+      id, ...pack, enginePackHash: independentDigest(['engine', id]), referencePackHash: independentDigest(['reference', id]),
+    })) },
+    hiddenLevel5: { coreCommit, scenes: ['hidden-01', 'hidden-02', 'hidden-03'].map(sceneId => ({
+      sceneId, physical: referenceEvidence(), production: referenceEvidence(), renderNegativeCaught: true, lightNegativeCaught: true,
+    })) },
+  };
+}
+const roundTrip = value => JSON.parse(JSON.stringify(value));
+const pinned = plan => ({ prereg: plan, expectedPreregDigest: independentDigest(plan) });
+const blindCheck = raw => verifyBlindGate(raw, pinned(prereg));
+const check = { blind: blindCheck, speed: verifySpeedGate, packParity: checkPack, hiddenLevel5: checkHidden };
+const issue = () => evaluateTakeoverGate(fixture());
+const releasePins = r => ({ expectedDigest: r.recordDigest, expectedCommit: r.coreCommit });
+
+test('四门边界通过，工程目标独立于接管上限', () => {
+  assert.ok(Object.isFrozen(TAKEOVER_THRESHOLDS));
+  assert.equal(TAKEOVER_THRESHOLDS.parallelComparisonDays, 28);
+  for (const [key, verify] of Object.entries(check)) assert.deepEqual(verify(fixture()[key]).reasons, []);
+  const { speed } = fixture();
+  assert.equal(verifySpeedGate(speed).withinEngineeringTarget, false);
+  assert.equal(verifySpeedGate(speedEvidence(1.38)).withinEngineeringTarget, true);
+  assert.equal(verifySpeedGate(speedEvidence(2.97, 0)).passed, true);
+  assert.equal(issue().approved, true);
+});
+
+test('逐项拒绝缺字段、未知字段、数值字符串和伪布尔值', () => {
+  for (const [key, verify] of Object.entries(check)) {
+    const raw = fixture()[key];
+    const item = raw.scenes?.[0] ?? raw;
+    const wrap = x => raw.scenes ? { ...raw, scenes: [x, ...raw.scenes.slice(1)] } : x;
+    assert.throws(() => verify({ ...raw, unexpected: 0 }));
+    assert.throws(() => verify(wrap({ ...item, unexpected: 0 })));
+    for (const [field, value] of Object.entries(item)) {
+      const missing = { ...item };
+      delete missing[field];
+      assert.throws(() => verify(wrap(missing)), field);
+      const invalid = typeof value === 'string' ? [null, {}, true] : [String(value), null, NaN, Infinity];
+      for (const replacement of invalid) assert.throws(() => verify(wrap({ ...item, [field]: replacement })), field);
+    }
+  }
+});
+
+test('盲选重算预登记顺序、拒绝线、样本、负校准和动态片段', () => {
+  const { blind } = fixture();
+  for (const [patch, reason] of [
+    [{ preregisteredAt: blind.firstViewedAt }, /严格早于/],
+    [{ preregisteredAt: '2028-01-02T00:00:00Z' }, /严格早于/],
+    [{ effectiveSampleSize: 29 }, /有效样本/], [{ negativeCalibrationTotal: 1, negativeCalibrationCaught: 1 }, /负校准/],
+    [{ negativeCalibrationCaught: 1 }, /漏抓/], [{ correctCount: 20 }, /拒绝线/],
+    [{ dynamicClipsCount: 2 }, /动态片段/], [{ dynamicClipsPassed: false }, /动态片段/],
+  ]) {
+    const plan = { ...prereg };
+    for (const key of Object.keys(plan)) if (Object.hasOwn(patch, key)) plan[key] = patch[key];
+    const raw = { ...blind, ...patch, preregDigest: independentDigest(plan), passed: true, ok: true };
+    const verify = evidence => verifyBlindGate(evidence, pinned(plan));
+    assert.equal(verify(raw).passed, false);
+    assert.match(verify(raw).reasons.join(' '), reason);
+    assert.throws(() => verify({ ...raw, pass: true }), /矛盾/);
+    assert.throws(() => verify({ ...raw, verdict: 'pass' }), /矛盾/);
+    assert.equal(verify({ ...raw, pass: false, verdict: 'fail' }).passed, false);
+  }
+  assert.equal(blindCheck({ ...blind, pass: true, verdict: 'pass', ok: false, passed: false }).passed, true);
+  assert.throws(() => blindCheck({ ...blind, pass: false }), /矛盾/);
+  assert.throws(() => blindCheck({ ...blind, verdict: false }), /矛盾/);
+  for (const patch of [
+    { correctCount: 31 }, { correctCount: -1 }, { kCritFailAtOrAbove: 31 }, { kCritFailAtOrAbove: 0 },
+    { effectiveSampleSize: 30.5 }, { effectiveSampleSize: Number.MAX_SAFE_INTEGER + 1 },
+    { negativeCalibrationCaught: 3 }, { negativeCalibrationCaught: -1 }, { negativeCalibrationTotal: 0 }, { dynamicClipsCount: 0 },
+    { preregDigest: hash.toUpperCase() }, { preregisteredAt: '2027-02-29T00:00:00Z' }, { firstViewedAt: '2028-01-02' },
+    { pass: 'true' }, { verdict: 'unknown' }, { ok: 1 }, { passed: 'false' },
+  ]) assert.throws(() => blindCheck({ ...blind, ...patch }));
+});
+
+test('预登记逐项绑定，匹配双方摘要也不能放宽精确右尾拒绝线', () => {
+  const { blind } = fixture();
+  assert.throws(() => verifyBlindGate(blind));
+  assert.throws(() => evaluateTakeoverGate({ ...fixture(), blindPrereg: null }));
+  for (const [field, value] of Object.entries({ preregisteredAt: '2024-01-01T01:00:00Z', effectiveSampleSize: 31,
+    kCritFailAtOrAbove: 30, negativeCalibrationTotal: 3, dynamicClipsCount: 4, preregCommit: 'fabcd01',
+    preregCommittedAt: '2023-12-31T00:00:00Z', pairManifestDigest: hash })) {
+    const changed = { ...prereg, [field]: value };
+    assert.throws(() => blindCheck({ ...blind, [field]: value }), /预登记/);
+    assert.throws(() => verifyBlindGate(blind, pinned(changed)), /预登记/);
+    assert.throws(() => verifyBlindGate({ ...blind, preregDigest: independentDigest(changed) }, pinned(changed)), /预登记/);
+  }
+  const run = (n, k, correctCount) => {
+    const plan = { ...prereg, effectiveSampleSize: n, kCritFailAtOrAbove: k };
+    return verifyBlindGate({ ...blind, ...plan, correctCount, preregDigest: independentDigest(plan) }, pinned(plan));
+  };
+  for (const [n, k] of [[30, 20], [31, 21], [40, 26], [64, 40]]) {
+    assert.equal(run(n, k, k - 1).passed, true);
+    assert.equal(run(n, k, k).passed, false);
+    for (const wrong of [k - 1, k + 1, n]) assert.throws(() => run(n, wrong, k), /精确单侧/);
+  }
+  assert.throws(() => run(Number.MAX_SAFE_INTEGER, 20, 19), /计数/);
+  assert.throws(() => verifyBlindGate(blind, pinned({ ...prereg, ignored: false })), /未登记字段/);
+  const reversed = Object.fromEntries(Object.entries(prereg).reverse());
+  assert.equal(verifyBlindGate(blind, pinned(reversed)).passed, true);
+});
+
+test('外部预登记摘要阻止两份材料同步改写样本、拒绝线或提交号', () => {
+  const input = fixture(), { blind, expectedPreregDigest } = input;
+  assert.throws(() => verifyBlindGate(blind, { prereg }), /expectedPreregDigest/);
+  delete input.expectedPreregDigest;
+  assert.throws(() => evaluateTakeoverGate(input), /expectedPreregDigest/);
+  for (const pin of [otherHash, 'invalid', null]) {
+    assert.throws(() => verifyBlindGate(blind, { prereg, expectedPreregDigest: pin }));
+  }
+  for (const change of [{ effectiveSampleSize: 31, kCritFailAtOrAbove: 21 }, { preregCommit: 'decaf00' }]) {
+    const plan = { ...prereg, ...change };
+    const rewritten = { ...blind, ...plan, correctCount: 20, preregDigest: independentDigest(plan) };
+    assert.throws(() => verifyBlindGate(rewritten, { prereg: plan, expectedPreregDigest }), /可信预登记/);
+    assert.throws(() => evaluateTakeoverGate({ ...input, blind: rewritten, blindPrereg: plan, expectedPreregDigest }), /可信预登记/);
+  }
+});
+
+test('速度拒绝超时、错误画幅、低采样及相互矛盾的双运行哈希', () => {
+  const { speed } = fixture();
+  for (const patch of [
+    speedEvidence(2.97001), speedEvidence(2.97, 5.001), { twoRunBitExact: false },
+    { twoRunBitExact: false, run2Hash: otherHash, run2: { ...speed.run2, hash: otherHash } },
+  ]) assert.equal(verifySpeedGate({ ...speed, ...patch }).passed, false);
+  for (const patch of [{ run2Hash: otherHash }, { run1Hash: 'invalid' }, { run2Hash: 'invalid' }, { spp: 256.5 },
+    { width: 1 }, { height: 1 }, { spp: 255 }, { steadySecPerFrame: 0 }, { packSecPerFrame: -1 }]) assert.throws(() => verifySpeedGate({ ...speed, ...patch }));
+});
+
+test('预登记来源与配对清单必填，两份材料一起改也须满足摘要格式和提交时间序', () => {
+  const { blind } = fixture();
+  const verifyPlan = plan => verifyBlindGate({ ...blind, ...plan, preregDigest: independentDigest(plan) }, pinned(plan));
+  for (const key of ['preregCommit', 'preregCommittedAt', 'pairManifestDigest']) {
+    const missing = { ...prereg }; delete missing[key];
+    assert.throws(() => verifyPlan(missing), new RegExp(key));
+  }
+  for (const [key, bad] of Object.entries({ preregCommit: 'no-commit', preregCommittedAt: '2024-02-30T00:00:00Z', pairManifestDigest: 'no-digest' })) {
+    assert.throws(() => verifyPlan({ ...prereg, [key]: bad }));
+  }
+  assert.equal(verifyPlan({ ...prereg, preregCommittedAt: prereg.preregisteredAt }).passed, true);
+  assert.throws(() => verifyPlan({ ...prereg, preregCommittedAt: blind.firstViewedAt }), /提交晚于登记/);
+});
+
+test('两遍回执必须有独立编号、严格有序的开始时刻及同一被测提交', () => {
+  const { speed } = fixture();
+  assert.throws(() => verifySpeedGate({ ...speed, run2: { ...speed.run1 } }), /不同回执/);
+  for (const patch of [
+    { runId: '' }, { runId: ' ' }, { runId: speed.run1.runId }, { startedAt: '2024' },
+    { startedAt: '2024-01-01T07:00:00+08:00' }, { startedAt: '2023-12-31T22:59:59.999999999Z' },
+    { coreCommit: 'invalid' }, { coreCommit: 'decaf00' },
+  ]) assert.throws(() => verifySpeedGate({ ...speed, run2: { ...speed.run2, ...patch } }));
+  for (const key of ['run1', 'run2']) for (const field of ['runId', 'startedAt', 'finishedAt', 'statsDigest', 'coreCommit']) {
+    const copy = roundTrip(speed); delete copy[key][field];
+    assert.throws(() => verifySpeedGate(copy), new RegExp(field));
+  }
+});
+
+test('速度回执摘要须独立，两段实测区间均须在签发前结束', () => {
+  const { speed } = fixture();
+  for (const [name, patch] of [
+    ['run1', { finishedAt: speed.run1.startedAt }], ['run1', { finishedAt: '2023-12-31T23:00:15.000000001Z' }],
+    ['run2', { startedAt: speed.run2.finishedAt }], ['run2', { finishedAt: speed.run1.startedAt }],
+    ['run1', { finishedAt: 'invalid' }], ['run2', { statsDigest: speed.run1.statsDigest }], ['run1', { statsDigest: 'invalid' }],
+  ]) assert.throws(() => verifySpeedGate({ ...speed, [name]: { ...speed[name], ...patch } }));
+  // 第一遍结束可与第二遍开始重合，第二遍结束可与签发重合。
+  const input = fixture(); input.speed.run2.finishedAt = decidedAt;
+  assert.equal(evaluateTakeoverGate(input).approved, true);
+  const late = '2028-02-01T12:00:00.000000002Z';
+  input.speed.run2.finishedAt = late;
+  assert.throws(() => evaluateTakeoverGate(input), /签发时完成/);
+  const altered = roundTrip(issue());
+  altered.evidence.speed.run2.finishedAt = late;
+  altered.evidenceDigests.speed = independentDigest(altered.evidence.speed);
+  delete altered.recordDigest; altered.recordDigest = independentDigest(altered);
+  assert.throws(() => verifyTakeoverRecord(altered, releasePins(altered)), /签发时完成/);
+  input.speed.run1.startedAt = late;
+  input.speed.run1.finishedAt = input.speed.run2.startedAt = '2028-02-02T00:00:00Z';
+  input.speed.run2.finishedAt = '2028-02-03T00:00:00Z';
+  assert.throws(() => evaluateTakeoverGate(input), /签发时完成/);
+});
+
+test('分别核对两遍运行各自的耗时总和，复验拒绝纳秒级的虚假时间窗', () => {
+  const input = fixture();
+  input.speed.run1.finishedAt = '2023-12-31T23:00:07.970000000Z';
+  input.speed.run2.finishedAt = '2023-12-31T23:00:22.970000000Z';
+  assert.equal(evaluateTakeoverGate(input).approved, true);
+  for (const [run, short, oneNs] of [
+    ['run1', '2023-12-31T23:00:07.969999999Z', '2023-12-31T23:00:00.000000001Z'],
+    ['run2', '2023-12-31T23:00:22.969999999Z', '2023-12-31T23:00:15.000000001Z'],
+  ]) {
+    for (const finishedAt of [short, oneNs]) {
+      const speed = roundTrip(input.speed);
+      speed[run].finishedAt = finishedAt;
+      assert.throws(() => verifySpeedGate(speed), /耗时之和/);
+      assert.throws(() => evaluateTakeoverGate({ ...input, speed }), /耗时之和/);
+      const record = roundTrip(issue());
+      record.evidence.speed = speed;
+      record.evidenceDigests.speed = independentDigest(speed);
+      delete record.recordDigest; record.recordDigest = independentDigest(record);
+      assert.throws(() => verifyTakeoverRecord(record), /耗时之和/);
+    }
+  }
+  input.speed.run1.steadySecPerFrame = 1;
+  input.speed.run1.finishedAt = '2023-12-31T23:00:06Z';
+  input.speed.run2.packSecPerFrame = 2;
+  input.speed.run2.finishedAt = '2023-12-31T23:00:19.97Z';
+  assert.equal(evaluateTakeoverGate(input).approved, true);
+});
+
+test('签发和读回均拒绝跨提交的速度、帧包或隐藏场景证据', () => {
+  const foreign = fixture('decaf00');
+  for (const key of ['speed', 'packParity', 'hiddenLevel5']) {
+    assert.throws(() => evaluateTakeoverGate({ ...fixture(), [key]: foreign[key] }), /实测提交/);
+    const record = roundTrip(issue());
+    record.evidence[key] = foreign[key];
+    record.evidenceDigests[key] = independentDigest(foreign[key]);
+    delete record.recordDigest;
+    record.recordDigest = independentDigest(record);
+    assert.throws(() => verifyTakeoverRecord(record, releasePins(record)), /实测提交/);
+  }
+  for (const key of ['packParity', 'hiddenLevel5']) {
+    const input = fixture(); delete input[key].coreCommit;
+    assert.throws(() => check[key](input[key]), /缺少 coreCommit/);
+    input[key].coreCommit = false;
+    assert.throws(() => check[key](input[key]), /coreCommit/);
+  }
+});
+
+test('不同场景分别核验两侧帧包的唯一性，签发与复验都检查必测清单', () => {
+  const input = fixture(), pack = input.packParity;
+  for (const key of ['enginePackHash', 'referencePackHash']) {
+    const copy = roundTrip(pack);
+    copy.scenes[1][key] = copy.scenes[0][key];
+    copy.scenes[1].id = copy.scenes[0].id + '@1';
+    assert.throws(() => checkPack(copy), new RegExp(key));
+  }
+  const requiredScenes = pack.scenes.map(s => s.id).reverse();
+  const packParitySpec = { requiredScenes, minFramesPerScene: 2 };
+  const record = evaluateTakeoverGate({ ...input, ...packOptions(packParitySpec) });
+  assert.deepEqual(record.packParitySpec.requiredScenes, requiredScenes);
+  assert.ok(Object.isFrozen(record.packParitySpec.requiredScenes));
+  assert.deepEqual(verifyTakeoverRecord(roundTrip(record)), record);
+  assert.throws(() => checkPack(pack, { ...packParitySpec, requiredScenes: requiredScenes.slice(0, 1) }), /必测场景清单/);
+  requiredScenes.push('omitted');
+  assert.throws(() => evaluateTakeoverGate({ ...input, ...packOptions(packParitySpec) }), /未覆盖/);
+  assert.throws(() => checkPack(pack, packParitySpec), /未覆盖/);
+  const changed = roundTrip(record); changed.packParitySpec.requiredScenes.push('omitted');
+  changed.expectedPackParitySpecDigest = independentDigest(changed.packParitySpec);
+  delete changed.recordDigest; changed.recordDigest = independentDigest(changed);
+  assert.throws(() => verifyTakeoverRecord(changed), /未覆盖/);
+  for (const ids of [[], [false], ['duplicate', 'duplicate'], 'named']) {
+    assert.throws(() => checkPack(pack, { ...packParitySpec, requiredScenes: ids }));
+  }
+});
+
+test('拒绝交换两侧的重复帧包对，允许同一场景两侧相同', () => {
+  const input = fixture(), [first, second] = input.packParity.scenes;
+  second.enginePackHash = first.referencePackHash;
+  second.referencePackHash = first.enginePackHash;
+  assert.throws(() => evaluateTakeoverGate(input), /无序帧包对/);
+  const altered = roundTrip(issue()); altered.evidence.packParity = input.packParity;
+  altered.evidenceDigests.packParity = independentDigest(input.packParity);
+  delete altered.recordDigest; altered.recordDigest = independentDigest(altered);
+  assert.throws(() => verifyTakeoverRecord(altered), /无序帧包对/);
+  first.referencePackHash = first.enginePackHash;
+  second.referencePackHash = second.enginePackHash;
+  assert.equal(evaluateTakeoverGate(input).approved, true);
+});
+
+test('签发和复验必须有至少两个不同场景的清单，并核对每个场景的最低帧数', () => {
+  const input = fixture(), { packParitySpec } = input;
+  delete input.packParitySpec;
+  assert.throws(() => evaluateTakeoverGate(input), /packParitySpec/);
+  for (const spec of [null, { requiredScenes: packParitySpec.requiredScenes }, { ...packParitySpec, minFramesPerScene: 1 },
+    { ...packParitySpec, minFramesPerScene: '2' }, { ...packParitySpec, minFramesPerScene: 2.5 }]) {
+    assert.throws(() => evaluateTakeoverGate({ ...input, ...packOptions(spec) }));
+  }
+  input.packParity.scenes[1].frameCount = 4;
+  assert.throws(() => evaluateTakeoverGate({ ...input, ...packOptions({ ...packParitySpec, minFramesPerScene: 5 }) }), /帧数/);
+  for (const missing of [true, false]) {
+    const altered = roundTrip(issue());
+    if (missing) delete altered.packParitySpec;
+    else {
+      altered.packParitySpec.minFramesPerScene = 6;
+      altered.expectedPackParitySpecDigest = independentDigest(altered.packParitySpec);
+    }
+    delete altered.recordDigest; altered.recordDigest = independentDigest(altered);
+    assert.throws(() => verifyTakeoverRecord(altered), missing ? /packParitySpec/ : /帧数/);
+  }
+});
+
+test('发布方预先固定两份清单，拒绝同时从对拍证据与清单删除失败场景', () => {
+  const input = fixture(), spec = input.packParitySpec;
+  const id = 'painted-metal';
+  spec.requiredScenes.push(id);
+  input.expectedPackParitySpecDigest = independentDigest(spec);
+  input.packParity.scenes.push({ ...input.packParity.scenes[0], id, enginePackHash: hash, referencePackHash: otherHash, mismatchCount: 1 });
+  const refused = evaluateTakeoverGate(input);
+  assert.equal(refused.approved, false);
+  input.packParity.scenes.pop();
+  assert.throws(() => evaluateTakeoverGate(input), /未覆盖/);
+  spec.requiredScenes.pop();
+  assert.throws(() => evaluateTakeoverGate(input), /expectedPackParitySpecDigest/);
+  const forged = roundTrip(refused);
+  forged.packParitySpec = spec; forged.evidence.packParity = input.packParity;
+  forged.evidenceDigests.packParitySpec = independentDigest(spec);
+  forged.evidenceDigests.packParity = independentDigest(input.packParity);
+  delete forged.recordDigest; forged.recordDigest = independentDigest(forged);
+  assert.throws(() => verifyTakeoverRecord(forged), /expectedPackParitySpecDigest/);
+  for (const pin of ['expectedPackParitySpecDigest', 'expectedHiddenSpecDigest']) {
+    const incomplete = fixture(); delete incomplete[pin];
+    assert.throws(() => evaluateTakeoverGate(incomplete), new RegExp(pin));
+    for (const value of [null, 'invalid', otherHash]) {
+      assert.throws(() => evaluateTakeoverGate({ ...fixture(), [pin]: value }), new RegExp(pin));
+    }
+  }
+  assert.throws(() => verifyPackParityGate(input.packParity, { packParitySpec: spec }), /expectedPackParitySpecDigest/);
+  assert.throws(() => verifyHiddenLevel5Gate(input.hiddenLevel5, { hiddenSpec: input.hiddenSpec }), /expectedHiddenSpecDigest/);
+});
+
+test('隐藏清单逐场核验两套参考，拒绝同时删除失败的分灯组', () => {
+  const input = fixture(), scene = input.hiddenLevel5.scenes[0];
+  for (const profile of ['physical', 'production']) {
+    const p = scene[profile]; p.channels.find(ch => ch.name === 'lightgroup:rim').energyRatio = 1.2; p.failedChannels++;
+  }
+  const refused = evaluateTakeoverGate(input);
+  assert.equal(refused.approved, false);
+  for (const profile of ['physical', 'production']) {
+    const p = scene[profile]; p.channels = p.channels.filter(ch => ch.name !== 'lightgroup:rim'); p.failedChannels--; p.channelsChecked--;
+  }
+  assert.throws(() => evaluateTakeoverGate(input), /清单要求的分灯组/);
+  const forged = roundTrip(refused);
+  forged.evidence.hiddenLevel5 = input.hiddenLevel5;
+  forged.evidenceDigests.hiddenLevel5 = independentDigest(input.hiddenLevel5);
+  delete forged.recordDigest; forged.recordDigest = independentDigest(forged);
+  assert.throws(() => verifyTakeoverRecord(forged), /清单要求的分灯组/);
+  input.hiddenSpec.scenes[0].lightgroups.pop();
+  assert.throws(() => evaluateTakeoverGate(input), /expectedHiddenSpecDigest/);
+  forged.hiddenSpec = input.hiddenSpec; forged.evidenceDigests.hiddenSpec = independentDigest(input.hiddenSpec);
+  delete forged.recordDigest; forged.recordDigest = independentDigest(forged);
+  assert.throws(() => verifyTakeoverRecord(forged), /expectedHiddenSpecDigest/);
+});
+
+test('隐藏场景清单严格检查字段、唯一性、集合覆盖与私有路径', () => {
+  const input = fixture(), { hiddenLevel5 } = input;
+  const verify = scenes => verifyHiddenLevel5Gate(hiddenLevel5, hiddenOptions({ scenes }));
+  const [first, ...others] = input.hiddenSpec.scenes;
+  assert.equal(verify([...others, first]).passed, true);
+  for (const invalid of [null, [], others, [first, ...others, first], [...others, { ...first, sceneId: 'named' }],
+    [...others, { ...first, sceneId: 'hidden-04' }], [...others, first, { ...first, sceneId: 'hidden-04' }],
+    [...others, { ...first, extra: true }], [first, { ...first, sceneId: 'hidden-001' }, ...others]]) {
+    assert.throws(() => verify(invalid));
+  }
+  for (const lightgroups of [[], [''], ['key', 'key'], ['other'], ['lightgroup:key'], [false], null, 'key']) {
+    assert.throws(() => verify([{ ...first, lightgroups }, ...others]));
+  }
+  const privatePath = ['private', 'sample'].join('/');
+  for (const field of [{ lightgroups: [privatePath] }, { [privatePath]: 0 }]) {
+    assert.throws(() => verify([{ ...first, ...field }, ...others]), e => /私有路径/.test(e.message) && !e.message.includes(privatePath));
+  }
+  hiddenLevel5.scenes.push({ ...hiddenLevel5.scenes[0], sceneId: 'hidden-04' });
+  assert.throws(() => checkHidden(hiddenLevel5), /清单不符/);
+});
+
+test('物理与生产参考分别检查实际通道数、失败数和全黑通道失配', () => {
+  for (const profile of ['physical', 'production']) {
+    for (const [field, reason] of [['failedChannels', /通道检查失败/], ['blackChannelMismatches', /全黑通道失配/]]) {
+      const input = fixture();
+      const p = input.hiddenLevel5.scenes[1][profile];
+      p.failedChannels = 1;
+      if (field === 'blackChannelMismatches') {
+        p.channels.find(ch => ch.refBlack).coreBlack = false;
+        p.blackChannelMismatches = 1;
+      } else p.channels[0].energyRatio = 1.2;
+      const record = evaluateTakeoverGate(input);
+      assert.equal(record.approved, false);
+      assert.match(record.gates.hiddenLevel5.reasons[0], reason);
+      assert.ok(record.gates.hiddenLevel5.reasons[0].includes(profile));
+      assert.equal(verifyTakeoverRecord(roundTrip(record)).gates.hiddenLevel5.passed, false);
+    }
+    for (const patch of [{ channelsChecked: 0 }, { channelsChecked: 1.5 }, { failedChannels: -1 }, { failedChannels: 13 },
+      { blackChannelMismatches: -1 }, { blackChannelMismatches: 0.5 }]) {
+      const { hiddenLevel5 } = fixture(); Object.assign(hiddenLevel5.scenes[0][profile], patch);
+      assert.throws(() => checkHidden(hiddenLevel5), /计数/);
+    }
+  }
+});
+
+test('两套参考均须覆盖九个光路和分灯组，删掉全黑通道并重报计数仍被拒绝', () => {
+  const mandatory = channelNames.slice(0, 9);
+  assert.deepEqual(TAKEOVER_THRESHOLDS.hiddenRequiredChannels, mandatory);
+  assert.ok(Object.isFrozen(TAKEOVER_THRESHOLDS.hiddenRequiredChannels));
+  for (const name of ['physical', 'production']) {
+    for (const omitted of [...mandatory, 'all-groups', 'lightgroup:rim']) {
+      const { hiddenLevel5 } = fixture(), p = hiddenLevel5.scenes[0][name];
+      p.channels = p.channels.filter(ch => omitted === 'all-groups' ? !ch.name.startsWith('lightgroup:') : ch.name !== omitted);
+      p.channelsChecked = p.channels.length;
+      assert.throws(() => checkHidden(hiddenLevel5), /通道|分灯组/);
+    }
+    for (const patch of [{ name: 'color' }, { name: 'lightgroup:' }, { name: 'other' }, { name: 1 },
+      { refBlack: 1 }, { coreBlack: 'false' }, { energyRatio: null }, { hdrFlipRatio: null }, { hdrFlipRatio: -1 }]) {
+      const { hiddenLevel5 } = fixture();
+      Object.assign(hiddenLevel5.scenes[0][name].channels[1], patch);
+      assert.throws(() => checkHidden(hiddenLevel5));
+    }
+    for (const patch of [{ energyRatio: 0.9499 }, { energyRatio: 1.0501 }, { hdrFlipRatio: 1.2501, hdrFlipValue: 1.2501 * 0.04 }, { coreBlack: true }]) {
+      const { hiddenLevel5 } = fixture(), p = hiddenLevel5.scenes[0][name];
+      Object.assign(p.channels[0], patch);
+      assert.throws(() => checkHidden(hiddenLevel5), /重算/);
+      p.failedChannels = 1;
+      assert.equal(checkHidden(hiddenLevel5).passed, false);
+    }
+    const { hiddenLevel5 } = fixture(), p = hiddenLevel5.scenes[0][name];
+    p.channels[0].energyRatio = 0.95;
+    p.channels[1].energyRatio = 1.05;
+    const black = p.channels.find(ch => ch.refBlack);
+    black.hdrFlipRatio = 0;
+    assert.equal(checkHidden(hiddenLevel5).passed, true);
+    black.coreBlack = false;
+    assert.throws(() => checkHidden(hiddenLevel5), /重算/);
+    p.failedChannels = p.blackChannelMismatches = 1;
+    assert.equal(checkHidden(hiddenLevel5).passed, false);
+    p.channels = p.channels.filter(ch => ch !== black);
+    p.channelsChecked--; p.failedChannels = p.blackChannelMismatches = 0;
+    assert.throws(() => checkHidden(hiddenLevel5), /必测光路/);
+  }
+});
+
+test('color 必须有非零地板，从原始 HDR 差重算上限并校对可选比值', () => {
+  for (const profile of ['physical', 'production']) {
+    const input = fixture(), p = input.hiddenLevel5.scenes[1][profile];
+    const color = p.channels.find(ch => ch.name === 'color');
+    for (const field of ['floorMean', 'hdrFlipValue']) {
+      const old = color[field]; delete color[field];
+      assert.throws(() => evaluateTakeoverGate(input), new RegExp(field)); color[field] = old;
+    }
+    for (const patch of [{ floorMean: 0 }, { floorMean: -1 }, { floorMean: 1.0001 }, { floorMean: 4, hdrFlipValue: 0.2 }, { floorMean: '0.04' },
+      { hdrFlipValue: -1 }, { hdrFlipValue: 1.0001 }, { hdrFlipValue: null }, { refBlack: true, coreBlack: true }, { hdrFlipRatio: null }, { hdrFlipRatio: 1.249998 }]) {
+      const bad = roundTrip(input); Object.assign(bad.hiddenLevel5.scenes[1][profile].channels[0], patch);
+      assert.throws(() => evaluateTakeoverGate(bad));
+    }
+    const edge = roundTrip(input); Object.assign(edge.hiddenLevel5.scenes[1][profile].channels[0], { floorMean: 1, hdrFlipValue: 1, hdrFlipRatio: 1 });
+    assert.equal(evaluateTakeoverGate(edge).approved, true);
+    delete color.hdrFlipRatio;
+    assert.equal(evaluateTakeoverGate(input).approved, true);
+    color.hdrFlipRatio = 1.25; color.hdrFlipValue = 1.2500005 * color.floorMean;
+    assert.throws(() => evaluateTakeoverGate(input), /通道计数/);
+    p.failedChannels = 1;
+    assert.equal(evaluateTakeoverGate(input).approved, false);
+    p.failedChannels = 0; color.hdrFlipValue = 0; color.hdrFlipRatio = 1e-6;
+    assert.equal(evaluateTakeoverGate(input).approved, true);
+    const record = roundTrip(evaluateTakeoverGate(input));
+    record.evidence.hiddenLevel5.scenes[1][profile].channels[0].floorMean = 0;
+    record.evidenceDigests.hiddenLevel5 = independentDigest(record.evidence.hiddenLevel5);
+    delete record.recordDigest; record.recordDigest = independentDigest(record);
+    assert.throws(() => verifyTakeoverRecord(record), /floorMean/);
+  }
+});
+
+test('两遍运行逐项绑定基准、哈希与耗时，任一遍超时即未过门', () => {
+  const { speed } = fixture();
+  assert.ok(Object.isFrozen(TAKEOVER_THRESHOLDS.speedSpec));
+  for (const key of ['run1', 'run2']) {
+    for (const [field, value] of Object.entries({ sceneId: 'light-scene', frame: 0, width: 1280, height: 720, spp: 64,
+      platform: 'other', backend: '', device: 'other', hash: otherHash, steadySecPerFrame: 4, packSecPerFrame: 8 })) {
+      const run = { ...speed[key], [field]: value };
+      assert.throws(() => verifySpeedGate({ ...speed, [key]: run }));
+      delete run[field];
+      assert.throws(() => verifySpeedGate({ ...speed, [key]: run }));
+    }
+    const slow = { ...speed[key], steadySecPerFrame: 3 };
+    assert.equal(verifySpeedGate({ ...speed, [key]: slow, steadySecPerFrame: 3 }).passed, false);
+  }
+  const light = { ...speed.run1, sceneId: 'light-scene' };
+  assert.throws(() => verifySpeedGate({ ...speed, run1: light, run2: light }), /冻结重场景/);
+  assert.throws(() => verifySpeedGate({ ...speed, run2Hash: otherHash, run2: { ...speed.run2, hash: otherHash } }), /逐位相同/);
+  assert.throws(() => verifySpeedGate({ ...speed, speedSpec: light }), /未登记字段/);
+});
+
+test('帧包逐场判定，隐藏场景检查上下界与负对照', () => {
+  const { packParity, hiddenLevel5 } = fixture();
+  const p = packParity.scenes[0];
+  const pack = patch => ({ ...packParity, scenes: [p, { ...packParity.scenes[1], ...patch }] });
+  assert.equal(checkPack(pack({})).passed, true);
+  assert.equal(checkPack(pack({ id: 'panel@1' }), { ...defaultPackSpec, requiredScenes: [p.id, 'panel@1'] }).passed, true);
+  assert.throws(() => checkPack(pack({ maxChannelDiff: 0.25, threshold: 0.25 })), /未登记字段/);
+  assert.throws(() => checkPack({ ...packParity, scenes: [p] }), /数量不足/);
+  assert.throws(() => checkPack(pack({ frameCount: 1 })), /frameCount/);
+  for (const patch of [{ mismatchCount: 1 }, { maxChannelDiff: 0.011 }]) assert.equal(checkPack(pack(patch)).passed, false);
+  for (const patch of [{ id: p.id }, { id: '' }, { threshold: 0 }, { maxChannelDiff: -1 }, { frameCount: 0 }, { mismatchCount: -1 },
+    { referencePackHash: 'missing' }, { enginePackHash: 'missing' }]) assert.throws(() => checkPack(pack(patch)));
+  for (const scenes of [[], {}, null]) assert.throws(() => checkPack({ ...packParity, scenes }));
+  const hidden = patch => ({ ...hiddenLevel5, scenes: [...hiddenLevel5.scenes.slice(0, 2), { ...hiddenLevel5.scenes[2], ...patch }] });
+  const scene = hiddenLevel5.scenes[2];
+  for (const profile of ['physical', 'production']) {
+    for (const patch of [{ hdrFlipRatio: 1.251 }, { energyRatioMin: 0.949 }, { energyRatioMax: 1.051 },
+      ...['lumaP01Diff', 'lumaP50Diff', 'lumaP99Diff'].flatMap(key => [{ [key]: -0.031 }, { [key]: 0.031 }])]) {
+      const result = checkHidden(hidden({ [profile]: { ...scene[profile], ...patch } }));
+      assert.equal(result.passed, false);
+      assert.ok(result.reasons[0].includes('hidden-03 ' + profile));
+    }
+    for (const key of Object.keys(scene[profile])) {
+      const part = { ...scene[profile] }; delete part[key];
+      assert.throws(() => checkHidden(hidden({ [profile]: part })));
+      for (const bad of [null, '0.01', NaN]) assert.throws(() => checkHidden(hidden({ [profile]: { ...part, [key]: bad } })));
+    }
+    for (const patch of [{ energyRatioMin: 0 }, { hdrFlipRatio: -1 }, { energyRatioMin: 1.01, energyRatioMax: 1 }]) {
+      assert.throws(() => checkHidden(hidden({ [profile]: { ...scene[profile], ...patch } })));
+    }
+    const missing = { ...scene }; delete missing[profile];
+    assert.throws(() => checkHidden({ ...hiddenLevel5, scenes: [missing, ...hiddenLevel5.scenes.slice(0, 2)] }));
+  }
+  for (const key of ['renderNegativeCaught', 'lightNegativeCaught']) {
+    assert.equal(checkHidden(hidden({ [key]: false })).passed, false);
+    assert.throws(() => checkHidden(hidden({ [key]: 'true' })));
+  }
+  for (const patch of [{ sceneId: 'named' }, { sceneId: 'hidden-01' }, { sceneId: 'hidden-001' }, { passed: true }, { negativeControlCaught: true }]) {
+    assert.throws(() => checkHidden(hidden(patch)));
+  }
+  assert.throws(() => checkHidden({ ...hiddenLevel5, scenes: hiddenLevel5.scenes.slice(1) }));
+});
+
+test('扫描所有层级的键和值并隐去路径', () => {
+  const { hiddenLevel5 } = fixture();
+  const local = ['Users', 'home', 'tmp', 'var'].map(dir => ['', dir, 'private-item'].join('/'));
+  const paths = [...local, ['~', 'private-item'].join('/'), ['C:', 'private-item'].join('\\'),
+    ['file:', '', '', 'private-item'].join('/'), 'nested/oracle/private-item', 'nested\\Oracle\\private-item',
+    ['', 'unknown-root', 'private-item'].join('/'), ['https:', '', 'example.invalid', 'private-item'].join('/'),
+    'C:private-item', 'nested/../private-item'];
+  for (const unsafe of paths) {
+    for (const extra of [{ [unsafe]: 0 }, { nested: [{ value: unsafe }] }]) {
+      assert.throws(() => checkHidden({ ...hiddenLevel5, extra }), e => e instanceof RangeError && !e.message.includes(unsafe) && /私有路径/.test(e.message));
+    }
+    for (const [key, verify] of Object.entries(check)) {
+      assert.throws(() => verify({ ...fixture()[key], extra: unsafe }), /私有路径/);
+    }
+    assert.throws(() => resolveHardSurfaceRenderer({ record: { approved: false, extra: [{ fallback: unsafe }] } }),
+      e => /私有路径/.test(e.message) && !e.message.includes(unsafe));
+  }
+});
+
+test('拒绝代理、访问器、继承字段、稀疏数组、环和污染键，且不触发陷阱', () => {
+  let calls = 0;
+  const trap = () => { calls++; throw new Error('陷阱已执行'); };
+  const { blind, hiddenLevel5 } = fixture();
+  const getter = Object.defineProperty({ ...blind }, 'correctCount', { enumerable: true, get: trap });
+  const cyclic = {}; cyclic.self = cyclic;
+  for (const raw of [
+    new Proxy(blind, { get: trap, ownKeys: trap, getPrototypeOf: trap }), getter, Object.create(blind), cyclic,
+    { ...blind, [Symbol('private')]: 1 }, Object.defineProperty({ ...blind }, 'extra', { value: 0 }),
+    { ...blind, ...JSON.parse('{"__proto__":{"approved":true}}') }, { ...blind, constructor: {} }, { ...blind, prototype: {} },
+  ]) assert.throws(() => blindCheck(raw));
+  const scenes = hiddenLevel5.scenes;
+  const sparse = [...scenes]; delete sparse[1];
+  for (const list of [sparse, Object.assign([...scenes], { extra: 1 }),
+    Object.defineProperty([...scenes], '0', { get: trap }), new Proxy(scenes, { get: trap })]) {
+    assert.throws(() => checkHidden({ scenes: list }));
+  }
+  assert.throws(() => evaluateTakeoverGate(Object.defineProperty(fixture(), 'blind', { get: trap })));
+  assert.throws(() => resolveHardSurfaceRenderer({ record: new Proxy({}, { get: trap }) }));
+  assert.throws(() => verifyTakeoverRecord(Object.defineProperty(roundTrip(issue()), 'approved', { get: trap })));
+  Object.defineProperty(Object.prototype, 'preregDigest', { get: trap, configurable: true });
+  try {
+    const raw = { ...blind }; delete raw.preregDigest;
+    assert.throws(() => blindCheck(raw), /缺少 preregDigest/);
+    assert.equal(blindCheck(blind).passed, true);
+  } finally { delete Object.prototype.preregDigest; }
+  assert.equal(calls, 0);
+});
+
+function independentDigest(value) {
+  const sorted = JSON.stringify(value, (_, part) => part && typeof part === 'object' && !Array.isArray(part)
+    ? Object.fromEntries(Object.keys(part).sort().map(key => [key, part[key]])) : part);
+  return 'sha256:' + createHash('sha256').update(sorted).digest('hex');
+}
+
+test('独立核对证据、规格和总记录的规范摘要，记录深冻结且与调用方隔离', () => {
+  const input = fixture(), record = evaluateTakeoverGate(input);
+  assert.equal(record.format, 'takeover-record/0.1');
+  assert.equal(record.filmType, 'hard-surface');
+  assert.deepEqual(verifyTakeoverRecord(roundTrip(record)), record);
+  for (const key of [...Object.keys(check), 'blindPrereg', 'packParitySpec', 'hiddenSpec']) {
+    assert.equal(record.evidenceDigests[key], independentDigest(input[key]));
+  }
+  const { recordDigest, ...body } = record;
+  assert.equal(recordDigest, independentDigest(body));
+  const signedZero = fixture();
+  signedZero.speed = speedEvidence(2.97, -0);
+  assert.equal(evaluateTakeoverGate(signedZero).evidence.speed.packSecPerFrame, 0);
+  function checkFrozen(value) {
+    if (value && typeof value === 'object') {
+      assert.ok(Object.isFrozen(value));
+      Object.values(value).forEach(checkFrozen);
+    }
+  }
+  checkFrozen(record);
+  input.hiddenLevel5.scenes[1].production.energyRatioMax = 1.2;
+  assert.equal(record.evidence.hiddenLevel5.scenes[1].production.energyRatioMax, 1.05);
+  const reordered = fixture();
+  reordered.blind = Object.fromEntries(Object.entries(reordered.blind).reverse());
+  assert.equal(evaluateTakeoverGate(reordered).recordDigest, recordDigest);
+  for (const patch of [{ filmType: 'toon' }, { filmType: null }, { decidedAt: 'invalid' }, { coreCommit: '' },
+    { coreCommit: 'zzz1234' }, { surprise: true }]) assert.throws(() => evaluateTakeoverGate({ ...input, ...patch }));
+});
+
+test('四门任一失败即不签发批准，拒绝记录也可复验', () => {
+  for (const change of [
+    f => { f.blind.negativeCalibrationCaught = 0; }, f => { f.speed = speedEvidence(2.97, 6); },
+    f => { f.packParity.scenes[0].mismatchCount = 1; }, f => { f.hiddenLevel5.scenes[0].renderNegativeCaught = false; },
+  ]) {
+    const input = fixture(); change(input);
+    const rejected = evaluateTakeoverGate(input);
+    assert.equal(rejected.approved, false);
+    assert.equal(verifyTakeoverRecord(roundTrip(rejected)).approved, false);
+    assert.deepEqual(resolveHardSurfaceRenderer({ record: rejected, ...releasePins(rejected), explicitSource: 'core' }), {
+      defaultSource: 'blender', takeoverActive: false, parallelComparisonActive: false, legacyRole: 'primary', effectiveSource: 'core',
+    });
+    assert.match(renderTakeoverMarkdown(rejected), /未批准/);
+  }
+});
+
+test('签发时间序精确到纳秒，复验拒绝重新计算了全部摘要的逆序记录', () => {
+  const input = fixture();
+  assert.equal(evaluateTakeoverGate({ ...input, decidedAt: input.blind.firstViewedAt }).approved, true);
+  const tooEarly = '2024-01-01T01:00:00Z';
+  assert.throws(() => evaluateTakeoverGate({ ...input, decidedAt: tooEarly }), /签发/);
+  for (const time of [input.blind.firstViewedAt, decidedAt]) {
+    const blindPrereg = { ...prereg, preregisteredAt: time };
+    const blind = { ...input.blind, ...blindPrereg, preregDigest: independentDigest(blindPrereg) };
+    assert.throws(() => evaluateTakeoverGate({ ...input, blind, blindPrereg, expectedPreregDigest: blind.preregDigest }), /签发/);
+  }
+  const { recordDigest, ...record } = issue();
+  const forged = { ...record, decidedAt: tooEarly };
+  assert.notEqual(independentDigest(forged), recordDigest);
+  assert.throws(() => verifyTakeoverRecord({ ...forged, recordDigest: independentDigest(forged) }), /签发/);
+});
+
+test('重新计算证据摘要与记录摘要也不能用旧的通过结论签发', () => {
+  for (const [gate, change] of [
+    ['blind', r => { r.evidence.blind.correctCount = 20; }],
+    ['speed', r => { r.evidence.speed = speedEvidence(4); }],
+    ['packParity', r => { r.evidence.packParity.scenes[1].maxChannelDiff = 0.25; }],
+    ['hiddenLevel5', r => { r.evidence.hiddenLevel5.scenes[1].physical.lumaP50Diff = -0.04; }],
+  ]) {
+    const copy = roundTrip(issue());
+    change(copy);
+    copy.evidenceDigests[gate] = independentDigest(copy.evidence[gate]);
+    delete copy.recordDigest;
+    copy.recordDigest = independentDigest(copy);
+    assert.throws(() => verifyTakeoverRecord(copy, { expectedDigest: copy.recordDigest }), /重算/);
+  }
+});
+
+test('外部可信摘要和提交号独立校验，覆盖重新签发的改期或换版记录', () => {
+  const original = issue(), pins = { expectedDigest: original.recordDigest, expectedCommit: original.coreCommit };
+  assert.deepEqual(verifyTakeoverRecord(roundTrip(original), pins), original);
+  for (const [key, value] of Object.entries({ decidedAt: '2027-01-01T00:00:00Z', coreCommit: 'decaf00' })) {
+    const changed = evaluateTakeoverGate(key === 'coreCommit' ? fixture(value) : { ...fixture(), [key]: value });
+    assert.throws(() => verifyTakeoverRecord(changed, { expectedDigest: pins.expectedDigest }), /外部可信摘要/);
+    assert.throws(() => resolveHardSurfaceRenderer({ record: changed, asOf: decidedAt, ...pins }), /外部可信摘要/);
+    if (key === 'coreCommit') assert.throws(() => verifyTakeoverRecord(changed, { expectedCommit: pins.expectedCommit }), /待发布提交/);
+  }
+  const refused = evaluateTakeoverGate({ ...fixture(), speed: speedEvidence(3) });
+  assert.throws(() => resolveHardSurfaceRenderer({ record: refused, ...pins }), /外部可信摘要/);
+  assert.throws(() => resolveHardSurfaceRenderer({ ...pins }), /缺少对应记录/);
+  for (const opts of [{ expectedDigest: null }, { expectedCommit: 123 }, { expectedCommit: '' }, { extra: true }]) {
+    assert.throws(() => verifyTakeoverRecord(original, opts));
+  }
+});
+
+test('离线一致性与发布路由分别核验，重签摘要不能替代发布方固定的摘要', () => {
+  const original = issue(), trusted = releasePins(original);
+  const revised = evaluateTakeoverGate({ ...fixture(), decidedAt: '2027-01-01T00:00:00Z' });
+  assert.notEqual(revised.recordDigest, trusted.expectedDigest);
+  assert.equal(verifyTakeoverRecord(revised).approved, true);
+  const query = { record: revised, asOf: decidedAt };
+  assert.equal(resolveHardSurfaceRenderer({ ...query, allowUntrustedOffline: true }).legacyRole, 'oracle-only');
+  for (const partial of [{}, { expectedCommit: trusted.expectedCommit }, { expectedDigest: revised.recordDigest }]) {
+    assert.throws(() => resolveHardSurfaceRenderer({ ...query, ...partial }), /缺少 expected/);
+  }
+  assert.throws(() => resolveHardSurfaceRenderer({ ...query, ...trusted }), /外部可信摘要/);
+  assert.throws(() => resolveHardSurfaceRenderer({ ...query, ...trusted, allowUntrustedOffline: true }), /外部可信摘要/);
+  assert.throws(() => resolveHardSurfaceRenderer({ record: original, asOf: decidedAt, ...trusted, expectedDigest: revised.recordDigest }), /外部可信摘要/);
+  for (const value of [1, 'true', null]) assert.throws(() => resolveHardSurfaceRenderer({ ...query, allowUntrustedOffline: value }), /布尔/);
+  assert.throws(() => resolveHardSurfaceRenderer({ ...query, record: { approved: false }, allowUntrustedOffline: true }));
+  const rejected = evaluateTakeoverGate({ ...fixture(), speed: speedEvidence(3) });
+  assert.throws(() => resolveHardSurfaceRenderer({ record: rejected }), /缺少 expected/);
+});
+
+test('逐层复验记录，替换摘要或修改判定后重算外层摘要均被拒绝', () => {
+  const record = issue();
+  for (const key of Object.keys(record)) {
+    const copy = roundTrip(record); delete copy[key];
+    assert.throws(() => verifyTakeoverRecord(copy), key);
+  }
+  for (const edit of [
+    r => { r.format = 'unknown'; }, r => { r.approved = false; }, r => { r.coreCommit = '0000000'; },
+    r => { r.decidedAt = '2028-04-01T00:00:00Z'; }, r => { r.recordDigest = hash; },
+    r => { r.extra = 0; }, r => { r.gates.speed.extra = true; }, r => { r.evidence.hiddenLevel5.scenes.reverse(); },
+    r => { r.evidence.packParity.scenes[0].threshold = 1; }, r => { r.evidenceDigests.blind = otherHash; },
+  ]) {
+    const copy = roundTrip(record); edit(copy);
+    assert.throws(() => verifyTakeoverRecord(copy));
+    assert.throws(() => renderTakeoverMarkdown(copy));
+  }
+  for (const edit of [
+    r => { r.gates.hiddenLevel5.reasons.push('伪造结论'); }, r => { r.evidenceDigests.packParity = otherHash; },
+    r => { r.gates.speed.withinEngineeringTarget = true; }, r => { r.approved = false; },
+    r => { r.evidence.speed.packSecPerFrame = 8; r.evidenceDigests.speed = independentDigest(r.evidence.speed); },
+  ]) {
+    const copy = roundTrip(record); edit(copy); delete copy.recordDigest;
+    copy.recordDigest = independentDigest(copy);
+    assert.throws(() => verifyTakeoverRecord(copy));
+    if (copy.approved) assert.throws(() => resolveHardSurfaceRenderer({ record: copy, asOf: decidedAt, ...releasePins(copy) }));
+  }
+});
+
+test('默认路由保留显式帧源，满四周的准确瞬间结束并行对照', () => {
+  const primary = { defaultSource: 'blender', takeoverActive: false, parallelComparisonActive: false, legacyRole: 'primary', effectiveSource: 'blender' };
+  assert.deepEqual(resolveHardSurfaceRenderer(), primary);
+  assert.deepEqual(resolveHardSurfaceRenderer({ record: undefined, explicitSource: undefined }), primary);
+  assert.throws(() => resolveHardSurfaceRenderer({ record: { approved: false }, explicitSource: 'core' }));
+  assert.throws(() => resolveHardSurfaceRenderer({ explicitSource: {} }));
+  const record = roundTrip(issue());
+  assert.throws(() => resolveHardSurfaceRenderer({ record, ...releasePins(record) }), /asOf/);
+  const policy = (asOf, explicitSource) => resolveHardSurfaceRenderer({ record, ...releasePins(record), asOf, explicitSource });
+  const parallel = { defaultSource: 'core', takeoverActive: true, parallelComparisonActive: true, comparisonDaysRemaining: 28, legacyRole: 'parallel-comparison', effectiveSource: 'core' };
+  assert.deepEqual(policy(decidedAt), parallel);
+  assert.deepEqual(policy('2028-02-02T12:00:00.000000001Z', 'blender'), { ...parallel, comparisonDaysRemaining: 27, effectiveSource: 'blender' });
+  assert.deepEqual(policy('2028-02-29T20:00:00+08:00'), { ...parallel, comparisonDaysRemaining: 1 });
+  const ended = { ...parallel, parallelComparisonActive: false, comparisonDaysRemaining: 0, legacyRole: 'oracle-only' };
+  assert.deepEqual(policy('2028-02-29T12:00:00.000000001Z'), ended);
+  assert.deepEqual(policy('2028-03-01T12:00:00Z', 'blender'), { ...ended, effectiveSource: 'blender', legacyOracleOverride: true });
+  assert.deepEqual(policy('2028-03-01T12:00:00Z', 'three'), { ...ended, effectiveSource: 'three' });
+  assert.throws(() => policy('2028-02-01T12:00:00Z'), /早于/);
+  assert.throws(() => policy('2028-02-31T00:00:00Z'));
+  assert.throws(() => resolveHardSurfaceRenderer({ record: { approved: true } }));
+  const report = renderTakeoverMarkdown(record);
+  for (const label of ['批准', '盲选', '稳态 2.97', '负校准 2/2', '帧包', 'hidden-03', '28 天', '余 0']) assert.ok(report.includes(label));
+});
+
+test('CLI 从真实 Git 对象读取预登记，核对来源提交、实际提交时间与盲选摘要', t => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'takeover-git-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const opts = { cwd: dir, encoding: 'utf8', env };
+  const git = (args, input) => execFileSync('git', args, { ...opts, input }).trim();
+  git(['init', '--quiet', '--template=']);
+  const rules = { ...prereg }; delete rules.preregCommit; delete rules.preregCommittedAt;
+  const first = 1704067200;
+  function storePlan(plan, seconds = first) {
+    const blob = git(['hash-object', '-w', '--stdin'], JSON.stringify(plan));
+    const tree = git(['mktree'], '100644 blob ' + blob + '\tprereg.json\n');
+    const identity = 'Fixture <> ' + seconds + ' +0000';
+    const commit = git(['hash-object', '-w', '-t', 'commit', '--stdin'],
+      'tree ' + tree + '\nauthor ' + identity + '\ncommitter ' + identity + '\n\nPre-registration\n');
+    return { commit, blob };
+  }
+  const { commit, blob } = storePlan(rules);
+  const input = fixture();
+  const flags = ['--core-commit', input.coreCommit, '--decided-at', input.decidedAt, '--json',
+    '--expected-pack-parity-spec-digest', input.expectedPackParitySpecDigest, '--expected-hidden-spec-digest', input.expectedHiddenSpecDigest];
+  const write = (name, value) => fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
+  for (const [key, flag] of Object.entries({ speed: 'speed', packParity: 'pack-parity', packParitySpec: 'pack-parity-spec', hiddenLevel5: 'hidden-level5', hiddenSpec: 'hidden-spec' })) {
+    write(key, input[key]); flags.push('--' + flag, key);
+  }
+  function bindBlind(oid, at) {
+    const plan = { ...rules, preregCommit: oid, preregCommittedAt: at };
+    write('blind', { ...input.blind, ...plan, preregDigest: independentDigest(plan) });
+    return plan;
+  }
+  const invoke = (ref, ...extra) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'takeover.mjs'), 'verify', ...flags,
+    '--blind', 'blind', '--blind-prereg-ref', ref, ...extra], opts);
+  const committedAt = '2024-01-01T00:00:00Z';
+  const plan = bindBlind(commit, committedAt);
+  const originalPin = independentDigest(plan);
+  const verify = (ref, ...extra) => invoke(ref, '--expected-prereg-digest', originalPin, ...extra);
+  write('prereg.json', { ...plan, effectiveSampleSize: 31 });
+  const ref = commit + ':prereg.json';
+  const noPin = invoke(ref);
+  assert.equal(noPin.status, 2);
+  assert.match(noPin.stderr, /expected-prereg-digest/);
+  const run = verify(ref);
+  assert.equal(run.status, 0, run.stderr);
+  const record = JSON.parse(run.stdout).data;
+  assert.deepEqual(record.blindPrereg, plan);
+  assert.equal(independentDigest(plan), record.expectedPreregDigest);
+  assert.equal(verifyTakeoverRecord(record).approved, true);
+  assert.equal(invoke(ref, '--expected-prereg-digest', otherHash).status, 4);
+  assert.equal(verify(ref, '--blind-prereg', 'prereg.json').status, 2);
+  bindBlind('decaf00', committedAt);
+  assert.equal(verify(ref).status, 4);
+  for (const invalid of [commit + ':../private-item', commit + ':sub/../private-item', 'HEAD:prereg.json']) {
+    const bad = verify(invalid);
+    assert.equal(bad.status, 2); assert.ok(!(bad.stdout + bad.stderr).includes(invalid));
+  }
+  for (const invalid of ['0'.repeat(commit.length) + ':prereg.json', blob + ':prereg.json', commit + ':private-item']) {
+    const bad = verify(invalid);
+    assert.equal(bad.status, 4); assert.ok(!(bad.stdout + bad.stderr).includes(invalid));
+  }
+  for (const declared of [{ preregCommit: 'decaf00' }, { preregCommittedAt: '2023-12-01T00:00:00Z' }]) {
+    const stored = storePlan({ ...rules, ...declared });
+    bindBlind(stored.commit, committedAt);
+    assert.match(verify(stored.commit + ':prereg.json').stderr, /Git 来源不符/);
+  }
+  const late = storePlan(rules, first + 3601);
+  const latePlan = bindBlind(late.commit, '2024-01-01T01:00:01Z');
+  const rejected = invoke(late.commit + ':prereg.json', '--expected-prereg-digest', independentDigest(latePlan));
+  assert.equal(rejected.status, 4);
+  assert.match(rejected.stderr, /提交晚于登记/);
+  const changedRules = { ...rules, effectiveSampleSize: 31, kCritFailAtOrAbove: 21 };
+  const replacement = storePlan(changedRules, first - 1);
+  const changedPlan = { ...changedRules, preregCommit: replacement.commit, preregCommittedAt: '2023-12-31T23:59:59Z' };
+  write('blind', { ...input.blind, ...changedPlan, correctCount: 20, preregDigest: independentDigest(changedPlan) });
+  const changed = verify(replacement.commit + ':prereg.json');
+  assert.equal(changed.status, 4);
+  assert.match(changed.stderr, /可信预登记/);
+});
+
+test('CLI 实际读写、复验和路由，失败不覆盖原记录或回显输入路径', t => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'takeover-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cli = (...args) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'takeover.mjs'), ...args], { cwd: dir, encoding: 'utf8' });
+  const write = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data));
+  const input = fixture(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: import.meta.dirname, encoding: 'utf8' }).trim());
+  const approved = evaluateTakeoverGate(input);
+  const pins = ['--expected-digest', approved.recordDigest, '--expected-commit', input.coreCommit];
+  const flags = { blind: 'blind', speed: 'speed', packParity: 'pack-parity', hiddenLevel5: 'hidden-level5', blindPrereg: 'blind-prereg',
+    packParitySpec: 'pack-parity-spec', hiddenSpec: 'hidden-spec' };
+  const args = Object.entries(flags).flatMap(([key, flag]) => { write(key, input[key]); return ['--' + flag, key]; });
+  args.push('--expected-prereg-digest', input.expectedPreregDigest, '--expected-pack-parity-spec-digest', input.expectedPackParitySpecDigest,
+    '--expected-hidden-spec-digest', input.expectedHiddenSpecDigest);
+  let run = cli('verify', ...args, '--out', 'record.json', '--json');
+  assert.equal(run.status, 0, run.stderr);
+  const stored = () => fs.readFileSync(path.join(dir, 'record.json'), 'utf8');
+  assert.equal(verifyTakeoverRecord(JSON.parse(stored())).recordDigest, JSON.parse(run.stdout).data.recordDigest);
+  assert.match(JSON.parse(stored()).coreCommit, /^[a-f0-9]{40,64}$/);
+  const current = JSON.parse(run.stdout).data;
+  run = cli('resolve', '--record', 'record.json', '--expected-digest', current.recordDigest, '--expected-commit', input.coreCommit, '--json');
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(JSON.parse(run.stdout).data.parallelComparisonActive, true);
+  run = cli('verify', ...args, '--core-commit', input.coreCommit, '--decided-at', decidedAt, '--out', 'record.json');
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trimEnd(), renderTakeoverMarkdown(approved).trimEnd());
+  assert.equal(JSON.parse(stored()).recordDigest, approved.recordDigest);
+  const route = ['resolve', '--record', 'record.json', '--as-of', '2028-03-01T12:00:00Z', '--override', 'blender', '--json'];
+  run = cli(...route, ...pins);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(JSON.parse(run.stdout).data.legacyOracleOverride, true);
+
+  for (const incomplete of [[], pins.slice(0, 2), pins.slice(2), ['--allow-untrusted-offline']]) {
+    run = cli(...route, ...incomplete);
+    assert.equal(run.status, 2);
+    assert.equal(JSON.parse(run.stdout).data, null);
+  }
+  for (const [digest, commit] of [[otherHash, input.coreCommit], [approved.recordDigest, 'decaf00']]) {
+    run = cli(...route, '--expected-digest', digest, '--expected-commit', commit);
+    assert.equal(run.status, 4);
+    assert.equal(JSON.parse(run.stdout).data, null);
+  }
+  const previous = fs.readFileSync(path.join(dir, 'record.json'));
+  const unchanged = () => assert.deepEqual(fs.readFileSync(path.join(dir, 'record.json')), previous);
+  const revised = evaluateTakeoverGate({ ...input, decidedAt: '2027-01-01T00:00:00Z' });
+  write('revised.json', revised);
+  run = cli('resolve', '--record', 'revised.json', '--as-of', decidedAt, ...pins, '--json');
+  assert.equal(run.status, 4);
+  assert.match(JSON.parse(run.stdout).error.message, /外部可信摘要/);
+  run = cli('resolve', '--record', 'revised.json', '--as-of', decidedAt, ...pins, '--expected-digest', revised.recordDigest, '--json');
+  assert.equal(run.status, 2);
+  assert.equal(JSON.parse(run.stdout).data, null);
+
+  const evidenceBytes = new Map(Object.keys(flags).map(name => [name, fs.readFileSync(path.join(dir, name))]));
+  const checkAlias = out => {
+    const result = cli('verify', ...args, '--out', out, '--json');
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(JSON.parse(result.stdout).error.message, /输入证据重合/);
+    for (const [name, bytes] of evidenceBytes) assert.deepEqual(fs.readFileSync(path.join(dir, name)), bytes);
+  };
+  for (const name of evidenceBytes.keys()) checkAlias('./' + name);
+  run = cli('verify', '--blind', 'record.json', ...args, '--out', 'record.json', '--json');
+  assert.equal(run.status, 2);
+  unchanged();
+  fs.symlinkSync(dir, path.join(dir, 'input-alias'), 'junction');
+  checkAlias(path.join('input-alias', 'blindPrereg'));
+  fs.linkSync(path.join(dir, 'speed'), path.join(dir, 'speed-copy'));
+  checkAlias('speed-copy');
+  if (process.platform === 'win32') checkAlias('BLINDPREREG');
+  run = cli('verify', ...args, '--out', 'with-spec.json', '--json');
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout).data.packParitySpec.requiredScenes, input.packParity.scenes.map(s => s.id));
+
+  // 只替换子进程的一项文件操作，其余读写、重命名与退出均走真实 CLI。
+  const failOperation = method => {
+    const hook = `import fs from 'node:fs'; fs.${method} = () => { process.stderr.write('injected-failure\\n'); throw new Error('injected'); };`;
+    return spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook),
+      path.join(import.meta.dirname, 'takeover.mjs'), 'verify', ...args, '--out', 'record.json', '--json'], { cwd: dir, encoding: 'utf8' });
+  };
+  run = failOperation('renameSync');
+  assert.equal(run.status, 1, run.stderr);
+  assert.match(run.stderr, /injected-failure/);
+  unchanged();
+  run = failOperation('rmSync');
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /injected-failure/);
+  assert.notEqual(stored(), previous.toString());
+  assert.equal(verifyTakeoverRecord(JSON.parse(stored())).recordDigest, JSON.parse(run.stdout).data.recordDigest);
+  fs.writeFileSync(path.join(dir, 'record.json'), previous);
+  for (const target of ['C:private-item', 'record.json/', 'record.json\\', 'record.json/.', '', ['https:', '', 'example.invalid', 'record.json'].join('/')]) {
+    run = cli('verify', ...args, '--out', target, '--json');
+    assert.equal(run.status, 2, run.stderr);
+    if (target) assert.ok(!(run.stdout + run.stderr).includes(target));
+    unchanged();
+  }
+  fs.mkdirSync(path.join(dir, 'nested'));
+  run = cli('verify', ...args, '--out', 'nested/result.json', '--json');
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(verifyTakeoverRecord(JSON.parse(fs.readFileSync(path.join(dir, 'nested/result.json')))).approved, true);
+  const missingDir = path.join(dir, 'absent', 'private-item');
+  for (const bad of [missingDir, path.join(dir, 'nested')]) {
+    run = cli('verify', ...args, '--out', bad, '--json');
+    assert.equal(run.status, 1, run.stderr);
+    assert.ok(!(run.stdout + run.stderr).includes(bad));
+  }
+  for (const flag of ['--pack-parity-spec', '--hidden-spec', '--expected-prereg-digest', '--expected-pack-parity-spec-digest', '--expected-hidden-spec-digest']) {
+    const index = args.indexOf(flag), incomplete = args.toSpliced(index, 2);
+    run = cli('verify', ...incomplete, '--out', 'record.json', '--json');
+    assert.equal(run.status, 2); assert.ok(run.stderr.includes(flag));
+    unchanged();
+  }
+  unchanged();
+  write('blindPrereg', { ...input.blindPrereg, kCritFailAtOrAbove: 30 });
+  run = cli('verify', ...args, '--out', 'record.json', '--json');
+  assert.equal(run.status, 4, run.stderr);
+  assert.equal(JSON.parse(run.stdout).data, null);
+  unchanged();
+  write('blindPrereg', input.blindPrereg);
+  write('speed', speedEvidence(8, 5, input.coreCommit));
+  run = cli('verify', ...args, '--out', 'record.json', '--decided-at', decidedAt, '--json');
+  assert.equal(run.status, 4, run.stderr);
+  assert.equal(JSON.parse(run.stdout).data.approved, false);
+  unchanged();
+  const refused = JSON.parse(run.stdout).data;
+  write('refused', refused);
+  assert.equal(JSON.parse(cli('resolve', '--record', 'refused', '--expected-digest', refused.recordDigest, '--expected-commit', input.coreCommit).stdout).legacyRole, 'primary');
+  assert.equal(JSON.parse(cli(...route, ...pins).stdout).data.defaultSource, 'core');
+  run = cli('verify', ...args, '--out', 'unapproved');
+  assert.equal(run.status, 4);
+  assert.match(run.stdout, /未批准/);
+  assert.equal(fs.existsSync(path.join(dir, 'unapproved')), false);
+  fs.writeFileSync(path.join(dir, 'blind'), '{"correctCount":0,"correctCount":1}');
+  run = cli('verify', ...args, '--out', 'record.json', '--json');
+  assert.equal(run.status, 4, run.stderr);
+  assert.match(JSON.parse(run.stdout).error.message, /重复键/);
+  unchanged();
+  const missing = path.join(dir, 'private-item');
+  run = cli('resolve', '--record', missing, '--json', ...pins);
+  assert.equal(run.status, 1);
+  assert.ok(!(run.stdout + run.stderr).includes(missing));
+  assert.equal(cli('verify', '--json').status, 2);
+  for (const forged of [{ approved: false }, { ...JSON.parse(previous), approved: false }]) {
+    write('forged', forged);
+    run = cli('resolve', '--record', 'forged', '--json', ...pins);
+    assert.equal(run.status, 4);
+    assert.equal(JSON.parse(run.stdout).data, null);
+  }
+});

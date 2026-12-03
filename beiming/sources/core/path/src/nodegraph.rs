@@ -1433,10 +1433,10 @@ pub const KERNEL_HELPERS: &str = "\
 // 或软件求交时摊平在世界空间里的）拿不到物体的矩阵，按世界坐标算，只在矩阵是单位阵时才对：别的情形场景包读入器在建场景时
 // 或渲染前报错（pack.rs build、check_traversal），走不到这里。
 fn node_graph_texco_object(sd: ptr<function, ShadingPoint>, width: f32, bump_offset: u32, bump_filter_width: f32) -> vec3f {
-    let d = differential_from_compact((*sd).Ng, width);
+    let d = differential_from_compact(svm_world_to_cycles((*sd).Ng), width);
     var p = (*sd).P;
-    var dx = d.dx;
-    var dy = d.dy;
+    var dx = svm_world_from_cycles(d.dx);
+    var dy = svm_world_from_cycles(d.dy);
     if ((*sd).inst != NO_INST) {
         let r = instance_at((*sd).inst);
         p = proc_point(r, p);
