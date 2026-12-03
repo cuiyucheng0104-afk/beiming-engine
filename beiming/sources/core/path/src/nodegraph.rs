@@ -330,6 +330,12 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
+        // 校验闭包自发光常量乘积（对齐 util.wgsl:709 `max(color, 0) * max(strength, 0)` 的 f32 运算顺序），防运行时溢出 Inf 清黑样本
+        match n.kind.as_str() {
+            "emission" => check_const_emission_product(n.inputs.get("color"), n.inputs.get("strength"), &format!("{nat}.inputs.color"), &self.who(i))?,
+            "principled_bsdf" => check_const_emission_product(n.inputs.get("emissionColor"), n.inputs.get("emissionStrength"), &format!("{nat}.inputs.emissionColor"), &self.who(i))?,
+            _ => {}
+        }
         self.options.push(filled);
         Ok(())
     }
@@ -567,16 +573,50 @@ pub struct CompiledClosureGraph {
     pub worst_slots: u32,
 }
 
-/// 闭包子树静态分析结果。
+/// 闭包子树静态分析结果：分别追踪相机路径与非相机路径的最坏闭包槽数（薄壁光滑透射仅在非相机路径转入共享透明槽，绝不重复计槽）。
 #[derive(Clone, Copy, Debug, Default)]
 struct ClosureStats {
-    non_trans_slots: u32,
-    has_transparent: bool,
+    cam_non_trans_slots: u32,
+    cam_has_transparent: bool,
+    /// 非相机路径下，该子树不向共享透明累加器写入时的最大非透明槽数。
+    noncam_no_tr_slots: u32,
+    /// 非相机路径下，该子树至少有一个叶节点写入共享透明累加器时的最大非透明槽数（不含共享透明槽本身）。
+    noncam_with_tr_slots: Option<u32>,
     has_emission: bool,
     has_transmission: bool,
     has_anisotropic: bool,
     has_shadow_trans: bool,
     has_effect: bool,
+    /// 可静态确定的自发光与透明累加下界，用于检查 `add_closure` 常量叠加是否溢出 `f32::INFINITY`。
+    static_emission: [f32; 3],
+    static_transparent: [f32; 3],
+}
+
+impl ClosureStats {
+    fn has_transparent_slot(&self) -> bool {
+        self.cam_has_transparent || self.noncam_with_tr_slots.is_some()
+    }
+
+    fn worst_slots(&self) -> u32 {
+        let cam = self.cam_non_trans_slots.saturating_add(u32::from(self.cam_has_transparent));
+        let noncam_tr = self.noncam_with_tr_slots.map_or(0, |s| s.saturating_add(1));
+        cam.max(self.noncam_no_tr_slots).max(noncam_tr)
+    }
+
+    fn combine_noncam_with_tr(a: &Self, b: &Self) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        for cand in [
+            a.noncam_with_tr_slots.map(|x| x.saturating_add(b.noncam_no_tr_slots)),
+            b.noncam_with_tr_slots.map(|y| a.noncam_no_tr_slots.saturating_add(y)),
+            a.noncam_with_tr_slots.zip(b.noncam_with_tr_slots).map(|(x, y)| x.saturating_add(y)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            best = Some(best.map_or(cand, |cur| cur.max(cand)));
+        }
+        best
+    }
 }
 
 fn input_const_f32(inp: Option<&Input>) -> Option<f32> {
@@ -586,12 +626,34 @@ fn input_const_f32(inp: Option<&Input>) -> Option<f32> {
     }
 }
 
-fn input_const_zero_vec3_f32(inp: Option<&Input>) -> bool {
+fn input_const_vec3_f32(inp: Option<&Input>) -> Option<[f32; 3]> {
     match inp {
-        Some(Input::Vec3(c)) => c.iter().all(|&v| (v as f32) <= 0.0_f32),
-        Some(Input::Float(x)) => (*x as f32) <= 0.0_f32,
-        _ => false,
+        Some(Input::Vec3(c)) => Some([c[0] as f32, c[1] as f32, c[2] as f32]),
+        Some(Input::Float(x)) => Some([*x as f32; 3]),
+        _ => None,
     }
+}
+
+fn input_const_zero_vec3_f32(inp: Option<&Input>) -> bool {
+    input_const_vec3_f32(inp).is_some_and(|c| c.iter().all(|&v| v <= 0.0_f32))
+}
+
+/// 按 WGSL `util.wgsl:709` `max(color, 0) * max(strength, 0)` 的单精度运算顺序校验静态发光乘积是否有限。
+fn const_emission_product_f32(col: Option<&Input>, strength: Option<&Input>) -> Option<[f32; 3]> {
+    let c = input_const_vec3_f32(col)?;
+    let s = input_const_f32(strength)?.max(0.0_f32);
+    Some([c[0].max(0.0_f32) * s, c[1].max(0.0_f32) * s, c[2].max(0.0_f32) * s])
+}
+
+fn check_const_emission_product(col: Option<&Input>, strength: Option<&Input>, at: &str, who: &str) -> R<()> {
+    if let Some(prod) = const_emission_product_f32(col, strength) {
+        for (k, &v) in prod.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(fail(UNSUPPORTED, at, format!("{who} 的静态自发光颜色与强度单精度乘积（分量 {k}）超出有限范围")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 镜像 WGSL `principled_specular_f0_eta(ior, specular_ior_level).y`（`shaders/util.wgsl:383`）的 `f32` 计算。
@@ -621,6 +683,11 @@ fn thin_glass_trans_roughness_f32(roughness: f32, ior: f32) -> f32 {
     let inner = (3.4_f32 * (eta - 1.0_f32) * (d * d) / (eta * eta * eta)).max(0.0_f32);
     (alpha * inner.sqrt()).clamp(0.0_f32, 1.0_f32)
 }
+
+/// 与 `shaders/microfacet.wgsl:159` `roughness_is_almost_specular` 阈值 `2e-10` 对齐，仅在阈值附近保留极小跨卡 `f32` 舍入裕量。
+const ALMOST_SPECULAR_GPU_CUTOFF: f32 = 2e-10_f32;
+const ALMOST_SPECULAR_HI: f32 = ALMOST_SPECULAR_GPU_CUTOFF * 1.005_f32;
+const ALMOST_SPECULAR_LO: f32 = ALMOST_SPECULAR_GPU_CUTOFF * 0.995_f32;
 
 fn check_ctx_f32(x: f64, material: &str, at: &str, label: &str) -> R<()> {
     if (x as f32).is_finite() {
@@ -672,14 +739,29 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
         "emission" => {
             let zero_str = input_const_f32(n.inputs.get("strength")).is_some_and(|s| s <= 0.0_f32);
             let zero_col = input_const_zero_vec3_f32(n.inputs.get("color"));
-            ClosureStats { has_emission: !(zero_str || zero_col), has_effect: true, ..Default::default() }
+            let static_emission = const_emission_product_f32(n.inputs.get("color"), n.inputs.get("strength")).unwrap_or([0.0; 3]);
+            ClosureStats { has_emission: !(zero_str || zero_col), has_effect: true, static_emission, ..Default::default() }
         }
         "transparent_bsdf" => {
             let zero_col = input_const_zero_vec3_f32(n.inputs.get("color"));
-            ClosureStats { has_transparent: !zero_col, has_shadow_trans: !zero_col, has_effect: true, ..Default::default() }
+            let static_transparent = input_const_vec3_f32(n.inputs.get("color")).map_or([0.0; 3], |c| c.map(|x| x.max(0.0_f32)));
+            ClosureStats {
+                cam_has_transparent: !zero_col,
+                noncam_with_tr_slots: (!zero_col).then_some(0),
+                has_shadow_trans: !zero_col,
+                has_effect: true,
+                static_transparent,
+                ..Default::default()
+            }
         }
         "glass_bsdf" | "refraction_bsdf" => {
-            ClosureStats { non_trans_slots: 1, has_transmission: true, has_effect: true, ..Default::default() }
+            ClosureStats {
+                cam_non_trans_slots: 1,
+                noncam_no_tr_slots: 1,
+                has_transmission: true,
+                has_effect: true,
+                ..Default::default()
+            }
         }
         "principled_bsdf" => {
             let aniso_active = match n.inputs.get("anisotropic") {
@@ -699,11 +781,13 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
             let base_zero = input_const_zero_vec3_f32(n.inputs.get("baseColor"));
             let em_zero = input_const_f32(n.inputs.get("emissionStrength")).is_some_and(|s| s <= 0.0_f32)
                 || input_const_zero_vec3_f32(n.inputs.get("emissionColor"));
+            let static_emission = const_emission_product_f32(n.inputs.get("emissionColor"), n.inputs.get("emissionStrength")).unwrap_or([0.0; 3]);
 
-            let mut slots = 0u32;
-            let mut has_tr_closure = false;
-            let mut has_shadow_tr = false;
+            let mut base_slots = 0u32;
             let mut has_trans = false;
+            let mut thin_active = false;
+            let mut thin_smooth_possible = false;
+            let mut thin_rough_possible = false;
 
             // 与 GPU `closure_append_principled` 的 `f32` 分支严格对齐：
             // 仅当 `metallic == 1.0_f32` 时 `1.0 - metallic` 恒为 0（`0.99999_f32` 的余量 `1.00136e-5 >= 1e-5` 仍可分配电介质槽）；
@@ -711,7 +795,7 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
             let met_zero = met_f32.is_some_and(|m| !(m > 1e-5_f32));
             let met_full = met_f32.is_some_and(|m| m == 1.0_f32);
             if !met_zero {
-                slots += 1;
+                base_slots += 1;
             }
             if !met_full {
                 let tr_zero = tr_f32.is_some_and(|t| !(t > 1e-5_f32));
@@ -719,22 +803,23 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
                 if !tr_zero {
                     has_trans = true;
                     if thin_wall {
-                        // 薄壁玻璃在相机射线占 2 非透明槽（反射 + 薄壁透射），非相机光滑射线将透射叶合并进透明槽；
-                        // 有效透射粗糙度照 GPU `bsdf_thin_glass_transmission_roughness` 判定（ior <= 1.0 时恒为 0），临界值或节点驱动保守启用透明槽与阴影图。
-                        slots += 2;
-                        let smooth_possible = match (rough_f32, ior_f32) {
+                        // 薄壁玻璃在相机路径占 2 非透明槽（反射 + 薄壁透射）；非相机路径下若有效透射粗糙度平方
+                        // 落入 GPU 阈值 `2e-10`（`microfacet.wgsl:159`），透射叶并入共享透明槽而不再占非透明槽。
+                        thin_active = true;
+                        match (rough_f32, ior_f32) {
                             (Some(r), Some(eta)) => {
                                 let tr = thin_glass_trans_roughness_f32(r, eta);
-                                (tr * tr) <= 1e-8_f32
+                                let tr2 = tr * tr;
+                                thin_smooth_possible = tr2 <= ALMOST_SPECULAR_HI;
+                                thin_rough_possible = tr2 >= ALMOST_SPECULAR_LO;
                             }
-                            _ => true,
-                        };
-                        if smooth_possible {
-                            has_tr_closure = true;
-                            has_shadow_tr = true;
+                            _ => {
+                                thin_smooth_possible = true;
+                                thin_rough_possible = true;
+                            }
                         }
                     } else {
-                        slots += 1;
+                        base_slots += 1;
                     }
                 }
                 if !tr_full {
@@ -744,21 +829,33 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
                         _ => false,
                     };
                     if !no_spec {
-                        slots += 1;
+                        base_slots += 1;
                     }
                     if !base_zero {
-                        slots += 1;
+                        base_slots += 1;
                     }
                 }
             }
+            let (cam_non_trans_slots, noncam_no_tr_slots, noncam_with_tr_slots, has_shadow_trans) = if thin_active {
+                let cam = base_slots + 2;
+                let noncam_no_tr = if thin_rough_possible { base_slots + 2 } else { base_slots + 1 };
+                let noncam_with_tr = thin_smooth_possible.then_some(base_slots + 1);
+                (cam, noncam_no_tr, noncam_with_tr, thin_smooth_possible)
+            } else {
+                (base_slots, base_slots, None, false)
+            };
             ClosureStats {
-                non_trans_slots: slots,
-                has_transparent: has_tr_closure,
+                cam_non_trans_slots,
+                cam_has_transparent: false,
+                noncam_no_tr_slots,
+                noncam_with_tr_slots,
                 has_emission: !em_zero,
                 has_transmission: has_trans,
                 has_anisotropic: aniso_active,
-                has_shadow_trans: has_shadow_tr,
+                has_shadow_trans,
                 has_effect: true,
+                static_emission,
+                static_transparent: [0.0; 3],
             }
         }
         "add_closure" => {
@@ -776,14 +873,26 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
                 }
                 _ => ClosureStats::default(),
             };
+            let static_emission = [0, 1, 2].map(|k| a.static_emission[k] + b.static_emission[k]);
+            if static_emission.iter().any(|v| !v.is_finite()) {
+                return Err(fail(UNSUPPORTED, &nat, format!("{} 的静态自发光叠加结果超出单精度有限范围", c.who(i))));
+            }
+            let static_transparent = [0, 1, 2].map(|k| a.static_transparent[k] + b.static_transparent[k]);
+            if static_transparent.iter().any(|v| !v.is_finite()) {
+                return Err(fail(UNSUPPORTED, &nat, format!("{} 的静态透明权重叠加结果超出单精度有限范围", c.who(i))));
+            }
             ClosureStats {
-                non_trans_slots: a.non_trans_slots.saturating_add(b.non_trans_slots),
-                has_transparent: a.has_transparent || b.has_transparent,
+                cam_non_trans_slots: a.cam_non_trans_slots.saturating_add(b.cam_non_trans_slots),
+                cam_has_transparent: a.cam_has_transparent || b.cam_has_transparent,
+                noncam_no_tr_slots: a.noncam_no_tr_slots.saturating_add(b.noncam_no_tr_slots),
+                noncam_with_tr_slots: ClosureStats::combine_noncam_with_tr(&a, &b),
                 has_emission: a.has_emission || b.has_emission,
                 has_transmission: a.has_transmission || b.has_transmission,
                 has_anisotropic: a.has_anisotropic || b.has_anisotropic,
                 has_shadow_trans: a.has_shadow_trans || b.has_shadow_trans,
                 has_effect: a.has_effect || b.has_effect,
+                static_emission,
+                static_transparent,
             }
         }
         "mix_closure" => {
@@ -812,14 +921,34 @@ fn analyze_closure_subtree(c: &Compiler<'_>, i: usize, memo: &mut [Option<Closur
             } else {
                 ClosureStats::default()
             };
+            let (static_emission, static_transparent) = match fac_f32 {
+                Some(t) => {
+                    let w1 = 1.0_f32 - t;
+                    let w2 = t;
+                    let em = [0, 1, 2].map(|k| a.static_emission[k] * w1 + b.static_emission[k] * w2);
+                    if em.iter().any(|v| !v.is_finite()) {
+                        return Err(fail(UNSUPPORTED, &nat, format!("{} 的静态自发光混合结果超出单精度有限范围", c.who(i))));
+                    }
+                    let tr = [0, 1, 2].map(|k| a.static_transparent[k] * w1 + b.static_transparent[k] * w2);
+                    if tr.iter().any(|v| !v.is_finite()) {
+                        return Err(fail(UNSUPPORTED, &nat, format!("{} 的静态透明权重混合结果超出单精度有限范围", c.who(i))));
+                    }
+                    (em, tr)
+                }
+                None => ([0.0; 3], [0.0; 3]),
+            };
             ClosureStats {
-                non_trans_slots: a.non_trans_slots.saturating_add(b.non_trans_slots),
-                has_transparent: a.has_transparent || b.has_transparent,
+                cam_non_trans_slots: a.cam_non_trans_slots.saturating_add(b.cam_non_trans_slots),
+                cam_has_transparent: a.cam_has_transparent || b.cam_has_transparent,
+                noncam_no_tr_slots: a.noncam_no_tr_slots.saturating_add(b.noncam_no_tr_slots),
+                noncam_with_tr_slots: ClosureStats::combine_noncam_with_tr(&a, &b),
                 has_emission: a.has_emission || b.has_emission,
                 has_transmission: a.has_transmission || b.has_transmission,
                 has_anisotropic: a.has_anisotropic || b.has_anisotropic,
                 has_shadow_trans: a.has_shadow_trans || b.has_shadow_trans,
                 has_effect: a.has_effect || b.has_effect,
+                static_emission,
+                static_transparent,
             }
         }
         other => return Err(fail(UNSUPPORTED, &nat, format!("{} 不是可编译的闭包节点（{other}）", c.who(i)))),
@@ -1179,7 +1308,7 @@ pub fn compile_closure_graph(graph: &Graph, material: &str, at: &str) -> R<Compi
     }
     let mut memo = vec![None; graph.nodes.len()];
     let stats = analyze_closure_subtree(&c, root, &mut memo)?;
-    let worst_slots = stats.non_trans_slots.saturating_add(u32::from(stats.has_transparent));
+    let worst_slots = stats.worst_slots();
     if worst_slots > 6 {
         return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的闭包组合图静态最坏需要 {worst_slots} 个闭包槽，超过核心上限 6 槽")));
     }
@@ -1189,7 +1318,7 @@ pub fn compile_closure_graph(graph: &Graph, material: &str, at: &str) -> R<Compi
     budget.push(&mut stmts, "var cg_tr_w = vec3f(0.0);".to_string(), c.lines_bytes, material, at, "闭包组合图")?;
     let mut mw_id = 0usize;
     emit_closure_tree(&mut c, root, "1.0", &memo, &mut stmts, &mut mw_id, &mut budget)?;
-    if stats.has_transparent {
+    if stats.has_transparent_slot() {
         for line in [
             "let cg_tr_sw = closure_sample_weight(cg_tr_w);",
             "if (cg_tr_sw > 0.0 && cg_n < MAX_CLOSURE) {",
@@ -1231,7 +1360,7 @@ pub fn compile_closure_graph(graph: &Graph, material: &str, at: &str) -> R<Compi
         closure_body,
         shadow_body,
         has_emission: stats.has_emission,
-        has_transparent: stats.has_transparent || stats.has_shadow_trans,
+        has_transparent: stats.has_transparent_slot() || stats.has_shadow_trans,
         has_cycles_transmission: stats.has_transmission,
         has_anisotropic: stats.has_anisotropic,
         worst_slots,
@@ -2559,7 +2688,63 @@ o.T = v5;
         let thin_dyn = compile_closure_graph(&Graph::parse(&make_thin(0.5, json!({ "node": "m", "output": "value" })), "g").unwrap(), "thin_d", "g").unwrap();
         assert!(thin_dyn.has_transparent && thin_dyn.shadow_body.is_some());
 
-        // 4. ValueGraphContext 静态回退参数超出 f32 有限范围时拒收，不向 WGSL 写出 inf
+        // 3b. 薄壁相机/非相机分路径计槽与 2e-10 GPU 阈值对齐：
+        //     ior=1.5、roughness=0.01（tr² ≈ 5.04e-9 > 2e-10）不进透明槽，与 4 折射相加总计 6 槽放行；
+        //     ior=1.5、roughness=0.0 或节点驱动粗糙度与 4 折射相加时，非相机路径透射转入透明槽不重复计槽，仍为 6 槽放行；
+        //     ior=1.0、roughness=0.5 与 4 折射 + 1 透明相加相机路径需 7 槽必须拒收，减至 3 折射 + 1 透明则 6 槽放行
+        let make_thin_plus = |rough: Value, ior: f64, n_refr: usize, with_trans: bool| {
+            let mut nodes = vec![
+                json!({ "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.0, "b": 0.0, "c": 0.0 } }),
+                json!({
+                    "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": true,
+                    "inputs": {
+                        "baseColor": [1.0, 1.0, 1.0], "metallic": 0.0, "roughness": rough, "ior": ior,
+                        "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                        "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 1.0,
+                        "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+                    }
+                }),
+            ];
+            let mut cur = ("p".to_string(), "bsdf");
+            for k in 0..n_refr {
+                let rid = format!("r{k}");
+                nodes.push(json!({
+                    "id": rid, "type": "refraction_bsdf", "distribution": "ggx",
+                    "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 }
+                }));
+                let aid = format!("ar{k}");
+                nodes.push(json!({
+                    "id": aid, "type": "add_closure",
+                    "inputs": { "shader1": { "node": cur.0, "output": cur.1 }, "shader2": { "node": rid, "output": "bsdf" } }
+                }));
+                cur = (aid, "shader");
+            }
+            if with_trans {
+                nodes.push(json!({ "id": "t", "type": "transparent_bsdf", "inputs": { "color": [1.0, 1.0, 1.0] } }));
+                nodes.push(json!({
+                    "id": "at", "type": "add_closure",
+                    "inputs": { "shader1": { "node": cur.0, "output": cur.1 }, "shader2": { "node": "t", "output": "bsdf" } }
+                }));
+                cur = ("at".to_string(), "shader");
+            }
+            json!({ "nodes": nodes, "outputs": { "surface": { "node": cur.0, "output": cur.1 } } })
+        };
+        let thin_001_ok = compile_closure_graph(&Graph::parse(&make_thin_plus(json!(0.01), 1.5, 4, false), "g").unwrap(), "thin001", "g").unwrap();
+        assert_eq!(thin_001_ok.worst_slots, 6);
+        assert!(!thin_001_ok.has_transparent && thin_001_ok.shadow_body.is_none());
+        let thin_smooth_ok = compile_closure_graph(&Graph::parse(&make_thin_plus(json!(0.0), 1.5, 4, false), "g").unwrap(), "thin0", "g").unwrap();
+        assert_eq!(thin_smooth_ok.worst_slots, 6);
+        assert!(thin_smooth_ok.has_transparent && thin_smooth_ok.shadow_body.is_some());
+        let thin_dyn_ok = compile_closure_graph(&Graph::parse(&make_thin_plus(json!({ "node": "m", "output": "value" }), 1.5, 4, false), "g").unwrap(), "thin_dyn6", "g").unwrap();
+        assert_eq!(thin_dyn_ok.worst_slots, 6);
+        assert!(thin_dyn_ok.has_transparent && thin_dyn_ok.shadow_body.is_some());
+        let thin_ior1_7 = compile_closure_graph(&Graph::parse(&make_thin_plus(json!(0.5), 1.0, 4, true), "g").unwrap(), "thin_ior1_7", "g").unwrap_err();
+        assert_eq!(thin_ior1_7.code, UNSUPPORTED);
+        let thin_ior1_6 = compile_closure_graph(&Graph::parse(&make_thin_plus(json!(0.5), 1.0, 3, true), "g").unwrap(), "thin_ior1_6", "g").unwrap();
+        assert_eq!(thin_ior1_6.worst_slots, 6);
+        assert!(thin_ior1_6.has_transparent && thin_ior1_6.shadow_body.is_some());
+
+        // 4. ValueGraphContext 与闭包图内部静态发光乘积/叠加溢出 f32 均拒收（contract.unsupported-input）
         let em_color_only = Graph::parse(&json!({
             "nodes": [{ "id": "c", "type": "combine_xyz", "inputs": { "x": 1.0, "y": 1.0, "z": 1.0 } }],
             "outputs": { "color": { "node": "c", "output": "vector" } }
@@ -2571,5 +2756,35 @@ o.T = v5;
             ValueGraphContext { is_emission: true, static_emission_color: [1.0; 3], static_emission_strength: 1e39, ..Default::default() },
         ).unwrap_err();
         assert_eq!(err_inf.code, UNSUPPORTED);
+
+        let cg_em_overflow = json!({
+            "nodes": [{ "id": "e", "type": "emission", "inputs": { "color": [1e30, 1.0, 1.0], "strength": 1e20 } }],
+            "outputs": { "surface": { "node": "e", "output": "emission" } }
+        });
+        assert_eq!(compile_closure_graph(&Graph::parse(&cg_em_overflow, "g").unwrap(), "em_ovf", "g").unwrap_err().code, UNSUPPORTED);
+
+        let cg_pb_overflow = json!({
+            "nodes": [{
+                "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false,
+                "inputs": {
+                    "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5, "ior": 1.5,
+                    "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                    "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 0.0,
+                    "emissionColor": [1e30, 1.0, 1.0], "emissionStrength": 1e20
+                }
+            }],
+            "outputs": { "surface": { "node": "p", "output": "bsdf" } }
+        });
+        assert_eq!(compile_closure_graph(&Graph::parse(&cg_pb_overflow, "g").unwrap(), "pb_ovf", "g").unwrap_err().code, UNSUPPORTED);
+
+        let cg_add_em_overflow = json!({
+            "nodes": [
+                { "id": "e1", "type": "emission", "inputs": { "color": [2e38, 0.0, 0.0], "strength": 1.0 } },
+                { "id": "e2", "type": "emission", "inputs": { "color": [2e38, 0.0, 0.0], "strength": 1.0 } },
+                { "id": "a", "type": "add_closure", "inputs": { "shader1": { "node": "e1", "output": "emission" }, "shader2": { "node": "e2", "output": "emission" } } }
+            ],
+            "outputs": { "surface": { "node": "a", "output": "shader" } }
+        });
+        assert_eq!(compile_closure_graph(&Graph::parse(&cg_add_em_overflow, "g").unwrap(), "add_ovf", "g").unwrap_err().code, UNSUPPORTED);
     }
 }

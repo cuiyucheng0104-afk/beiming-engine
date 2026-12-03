@@ -221,9 +221,54 @@ test('端到端：Add(Emission, Transparent) 透明底 RGB/Alpha 与透明弹射
   assert.ok(box2.avg[0] > box1.avg[0] * 10, `对照组 maxTransparentBounces=2 应出现体积散射直接光：${box2.avg} vs ${box1.avg}`);
   assert.ok(Math.abs(box2.avg[3] - (1 - 0.36 * trVol)) < 0.04, `对照组 maxTransparentBounces=2 透明底 Alpha 失配：${box2.avg[3]}`);
 
-  //    2b. 透明面入彩色世界散射体积（sigma_t=[0,0.5,0.5]、透明底）：=1 跳过面后散射并保留无衰减通道透射率（Alpha ≈ 0.8）
-  const wvDir = path.join(root, 'trans-world-vol');
+  //    2b. 独立透明面后接 volume_only 盒：maxTransparentBounces=0 与 1 均在进栈前退出（全黑 + Alpha=1），=2 正常进出散射
+  const voDir = path.join(root, 'trans-plane-vol-only');
   const planeMesh = quad('plane', 4, 4, 0);
+  writePack(voDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:level3-trans-vol-only@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: {
+        file: 'geometry.glb',
+        meshes: [
+          { name: planeMesh.name, tris: 2, attrs: ['position', 'cornerNormal'] },
+          { name: cloudMesh.name, tris: 12, attrs: ['position', 'cornerNormal'] },
+        ],
+      },
+      instances: { file: 'instances.u32', shape: [2, 4], names: ['plane', 'cloud'], class: ['part', 'part'] },
+      materials: [
+        { name: 'trans', closure: 'transparent', params: { color: [0.6, 0.6, 0.6] } },
+        {
+          name: 'cloud_vol', closure: 'volume_only', params: {},
+          volume: { homogeneous: true, kind: 'principled', color: [0.8, 0.8, 0.8], density: 0.5, anisotropy: 0.0, absorptionColor: [0.0, 0.0, 0.0], emissionStrength: 0.3, emissionColor: [0.4, 0.8, 0.2] },
+        },
+      ],
+      lights: [{ name: 'lamp', type: 'point', watts: 1500, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0, 0, 0], visibleToCamera: false },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/level3@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [planeMesh, cloudMesh],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    tables: { instances: [...translate(0, 0, 1), ...translate(0, 0, -0.5)], camera: [...translate(0, 0, 3), 0.03], lights: translate(0, 0.5, -0.5) },
+  });
+  const ov0 = MATCH({ bounces: { max: 4, diffuse: 4, glossy: 4, transmission: 4, transparent: 0 } });
+  for (const [tb, ov] of [[0, ov0], [1, ov1]]) {
+    const vo = statsRgba(renderRgba(voDir, path.join(root, `out-vo-cap${tb}`), ov, [], 4));
+    assert.ok(vo.avg[0] < 1e-6 && vo.avg[1] < 1e-6 && vo.avg[2] < 1e-6, `独立透明面+volume_only 在 maxTransparentBounces=${tb} 应进栈前终止全黑：${vo.avg}`);
+    assert.ok(Math.abs(vo.avg[3] - 1) < 1e-4, `独立透明面+volume_only 在 maxTransparentBounces=${tb} 终止 Alpha 应为 1：${vo.avg[3]}`);
+  }
+  const vo2 = statsRgba(renderRgba(voDir, path.join(root, 'out-vo-cap2'), ov2, [], 32));
+  assert.ok(vo2.avg[0] > 3, `独立透明面+volume_only 在 maxTransparentBounces=2 应正常进入散射：${vo2.avg}`);
+  assert.ok(Math.abs(vo2.avg[3] - (1 - 0.6 * trVol)) < 0.04, `独立透明面+volume_only 在 maxTransparentBounces=2 透明底 Alpha 失配：${vo2.avg[3]}`);
+
+  //    2c. 透明面入彩色世界散射体积（sigma_t=[0,0.5,0.5]、透明底）：=1 跳过面后散射并保留无衰减通道透射率（Alpha ≈ 0.8）
+  const wvDir = path.join(root, 'trans-world-vol');
   writePack(wvDir, {
     manifest: {
       format: 'scene-pack/0.1', id: 'pack:level3-trans-world-vol@1', units: { meter: 1, up: 'Y', hand: 'right' },
@@ -253,4 +298,56 @@ test('端到端：Add(Emission, Transparent) 透明底 RGB/Alpha 与透明弹射
   const wv4 = statsRgba(renderRgba(wvDir, path.join(root, 'out-wv-cap4'), ov4, [], 32));
   assert.ok(wv4.avg[1] > wv1.avg[1] * 20, `透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：${wv1.avg} vs ${wv4.avg}`);
   assert.ok(Math.abs(wv1.avg[3] - 0.8) < 0.02, `透明面后彩色世界体积触顶时透明底 Alpha 失配（理论 0.8）：${wv1.avg[3]}`);
+
+  // 3. 合法 6 槽薄壁场景包（ior=1.5、roughness=0.01、transmissionWeight=1、metallic=0 + 4 折射）经 pack-info 与 render-pack 全链放行
+  const thin6Dir = path.join(root, 'thin-six-slots');
+  writePack(thin6Dir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:level3-thin-six-slots@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: addMesh.name, tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['card'], class: ['part'] },
+      materials: [{
+        name: 'thin_six', closure: 'graph', params: {},
+        graph: {
+          nodes: [
+            {
+              id: 'p', type: 'principled_bsdf', distribution: 'multi_ggx', thinWall: true,
+              inputs: {
+                baseColor: [1, 1, 1], metallic: 0, roughness: 0.01, ior: 1.5,
+                specularIorLevel: 0.5, specularTint: [1, 1, 1],
+                anisotropic: 0, anisotropicRotation: 0, transmissionWeight: 1,
+                emissionColor: [0, 0, 0], emissionStrength: 0,
+              },
+            },
+            { id: 'r0', type: 'refraction_bsdf', distribution: 'ggx', inputs: { color: [1, 1, 1], roughness: 0.1, ior: 1.45 } },
+            { id: 'r1', type: 'refraction_bsdf', distribution: 'ggx', inputs: { color: [1, 1, 1], roughness: 0.1, ior: 1.45 } },
+            { id: 'r2', type: 'refraction_bsdf', distribution: 'ggx', inputs: { color: [1, 1, 1], roughness: 0.1, ior: 1.45 } },
+            { id: 'r3', type: 'refraction_bsdf', distribution: 'ggx', inputs: { color: [1, 1, 1], roughness: 0.1, ior: 1.45 } },
+            { id: 'a0', type: 'add_closure', inputs: { shader1: { node: 'p', output: 'bsdf' }, shader2: { node: 'r0', output: 'bsdf' } } },
+            { id: 'a1', type: 'add_closure', inputs: { shader1: { node: 'a0', output: 'shader' }, shader2: { node: 'r1', output: 'bsdf' } } },
+            { id: 'a2', type: 'add_closure', inputs: { shader1: { node: 'a1', output: 'shader' }, shader2: { node: 'r2', output: 'bsdf' } } },
+            { id: 'a3', type: 'add_closure', inputs: { shader1: { node: 'a2', output: 'shader' }, shader2: { node: 'r3', output: 'bsdf' } } },
+          ],
+          outputs: { surface: { node: 'a3', output: 'shader' } },
+        },
+      }],
+      lights: [],
+      world: { color: [0.5, 0.5, 0.5], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 0, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/level3@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [addMesh],
+    rows: [[0, 0, 1, 0]],
+    tables: { instances: IDENTITY, camera: [...translate(0, 0, 3), 0.25], lights: [] },
+  });
+  const pi = spawnSync(bin, ['pack-info', thin6Dir, '--presets', PRESETS], { encoding: 'utf8', maxBuffer: 1 << 24 });
+  assert.equal(pi.status, 0, pi.stderr);
+  const thin6 = statsRgba(renderRgba(thin6Dir, path.join(root, 'out-thin6'), baseOv, [], 4));
+  assert.ok(thin6.avg.every((v) => Number.isFinite(v)) && thin6.avg[0] > 0.1, `合法 6 槽薄壁场景包应正常出片：${thin6.avg}`);
 });
