@@ -1,26 +1,44 @@
 #!/usr/bin/env node
-// 独立合成编码工作进程：校验 comp-job/0.1、母版编码围栏与亲和预算，零拷贝解析 ArtifactRef，隔离进程执行交付。
+// 独立合成编码工作进程：校验 comp-job/0.1、母版编码围栏、执行后端能力与亲和预算，零拷贝解析 ArtifactRef，隔离进程执行交付。
+import { Buffer } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
-import { createInterface } from 'node:readline';
 import { clearTimeout, setTimeout } from 'node:timers';
-import { fileURLToPath } from 'node:url';
+import { URL, fileURLToPath } from 'node:url';
+import { eventsTable } from '../kernel/eval/index.mjs';
 import { checkContract } from './audio.mjs';
 import { deliver } from './deliver.mjs';
-import { checkLocalityGuard, errorExitCode, resolveEncoderProfile } from './profiles.mjs';
-import { framePath } from './stitch.mjs';
+import { encode } from './encode.mjs';
+import { assertSafeSegment, checkLocalityGuard, errorExitCode, resolveEncoderProfile, resolveExecutionEncoder } from './profiles.mjs';
+import { framePath, stitchGraph } from './stitch.mjs';
 import { CompError, bad } from './tool.mjs';
 
 export const WORKER_PATH = fileURLToPath(import.meta.url);
+export const MAX_SERVE_LINE_BYTES = 16 * 1024 * 1024;
 const CAS_RE = /^cas:\/\/sha256\/([0-9a-f]{64})$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 const sha256File = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
 const serializeError = (err) => ({ code: typeof err?.code === 'string' ? err.code : 'failure.comp-worker', message: String(err?.message ?? err), hint: typeof err?.hint === 'string' ? err.hint : '' });
 const deserializeError = (obj) => new CompError(obj?.code || 'failure.comp-worker', obj?.message || 'comp-worker 执行失败', obj?.hint || '');
+const sleepAsync = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+const sleepSync = (ms) => Atomics.wait(SYNC_SLEEP_BUF, 0, 0, ms);
+const monoMs = () => Number(process.hrtime.bigint()) / 1e6;
+
+function safeChildPath(baseDir, seg, label, { mustNotExist = true } = {}) {
+  const safe = assertSafeSegment(seg, label);
+  const base = resolve(baseDir);
+  const dst = resolve(base, safe);
+  if (dirname(dst) !== base || dst === base) throw bad(`${label} 越界：${JSON.stringify(seg)}`);
+  if (mustNotExist && existsSync(dst)) throw bad(`${label} 目标已存在，禁止覆写：${safe}`);
+  return dst;
+}
 
 function linkZeroCopy(src, dst) {
   try { linkSync(src, dst); return; } catch {}
@@ -28,19 +46,36 @@ function linkZeroCopy(src, dst) {
   copyFileSync(src, dst);
 }
 
-/** 零拷贝解析单个 ArtifactRef 并校验存在性、字节数与可选 sha256。 */
+/** 零拷贝解析单个 ArtifactRef：始终校验 uri 格式与 UNC 禁令、单段安全 name、存在性、字节数与可选 sha256。 */
 export function resolveArtifactRef(ref, { casRoot, verifySha256 = true } = {}) {
   if (!ref || typeof ref !== 'object' || typeof ref.uri !== 'string') throw bad('ArtifactRef 缺少有效的 uri');
-  if (!Number.isInteger(ref.bytes) || ref.bytes < 0) throw bad(`ArtifactRef bytes 必须是非负整数：${ref.uri}`);
+  if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw bad(`ArtifactRef bytes 必须是非负安全整数：${ref.uri}`);
+  if (ref.name !== undefined) assertSafeSegment(ref.name, 'ArtifactRef.name');
   const casMatch = CAS_RE.exec(ref.uri);
-  if (!casMatch && !ref.uri.startsWith('file://')) throw bad(`ArtifactRef uri 仅支持 cas://sha256/<64hex> 或 file://：${ref.uri}`);
+  let uriFilePath = null;
+  if (!casMatch) {
+    if (!ref.uri.startsWith('file://')) throw bad(`ArtifactRef uri 仅支持 cas://sha256/<64hex> 或 file://：${ref.uri}`);
+    let parsed;
+    try { parsed = new URL(ref.uri); } catch (e) { throw bad(`无法解析 file:// URI：${ref.uri}（${e.message}）`); }
+    if (parsed.protocol !== 'file:') throw bad(`ArtifactRef uri 协议非法：${ref.uri}`);
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      throw bad(`ArtifactRef 禁止远端 UNC 主机 file:// URI：${ref.uri}`);
+    }
+    try { uriFilePath = fileURLToPath(parsed); } catch (e) { throw bad(`无法解析 file:// URI：${ref.uri}（${e.message}）`); }
+  }
   if (ref.sha256 !== undefined && !SHA_RE.test(ref.sha256)) throw bad(`ArtifactRef sha256 格式非法：${ref.sha256}`);
   if (casMatch && ref.sha256 !== undefined && ref.sha256 !== casMatch[1]) throw bad(`ArtifactRef uri 摘要 ${casMatch[1]} 与 sha256 字段 ${ref.sha256} 不一致`);
   let filePath = null;
   if (typeof ref.localPath === 'string' && ref.localPath.trim()) {
     filePath = resolve(ref.localPath);
-  } else if (ref.uri.startsWith('file://')) {
-    try { filePath = fileURLToPath(ref.uri); } catch (e) { throw bad(`无法解析 file:// URI：${ref.uri}（${e.message}）`); }
+    if (uriFilePath) {
+      const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+      if (norm(filePath) !== norm(resolve(uriFilePath))) {
+        throw bad(`ArtifactRef localPath（${filePath}）与 file:// URI（${uriFilePath}）不一致`);
+      }
+    }
+  } else if (uriFilePath) {
+    filePath = uriFilePath;
   } else if (casMatch) {
     if (!casRoot) throw new CompError('contract.delivery-mismatch', `无法解析 CAS 引用 ${ref.uri}：未提供 localPath 或 casRoot`);
     const hex = casMatch[1];
@@ -59,19 +94,36 @@ export function resolveArtifactRef(ref, { casRoot, verifySha256 = true } = {}) {
   return { path: filePath, bytes: st.size, sha256: expectedHash };
 }
 
+function inferSequenceKind(seq, artifacts, defaultKind) {
+  if (seq.kind === 'exr' || seq.kind === 'png') return seq.kind;
+  const probeExt = (s) => (typeof s === 'string' ? (/\.png(?:$|[?#])/i.test(s) ? 'png' : /\.exr(?:$|[?#])/i.test(s) ? 'exr' : null) : null);
+  const fromPattern = probeExt(seq.pattern);
+  if (fromPattern) return fromPattern;
+  const first = artifacts?.[0];
+  if (typeof first?.mime === 'string') {
+    if (/png/i.test(first.mime)) return 'png';
+    if (/exr/i.test(first.mime)) return 'exr';
+  }
+  return probeExt(first?.localPath) ?? probeExt(first?.name) ?? probeExt(first?.uri) ?? defaultKind ?? 'exr';
+}
+
 function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label, defaultKind }) {
   const { artifacts, overlay, ...rest } = seq;
   const start = seq.start ?? 0;
   let pattern = seq.pattern;
   if (Array.isArray(artifacts) && artifacts.length > 0) {
     const resolved = artifacts.map((r) => resolveArtifactRef(r, { casRoot, verifySha256 }));
+    const ext = inferSequenceKind(seq, artifacts, defaultKind);
     if (!(Boolean(pattern) && resolved.every((r, i) => resolve(framePath(pattern, start + i)) === r.path))) {
-      const ext = seq.kind ?? defaultKind ?? 'exr';
-      const dir = join(ensureStageDir(), label);
-      mkdirSync(dir, { recursive: true });
-      for (let i = 0; i < resolved.length; i++) linkZeroCopy(resolved[i].path, join(dir, `f${String(i).padStart(4, '0')}.${ext}`));
+      const dir = safeChildPath(ensureStageDir(), label, '帧暂存目录');
+      mkdirSync(dir);
+      for (let i = 0; i < resolved.length; i++) {
+        const dst = safeChildPath(dir, `f${String(i).padStart(4, '0')}.${ext}`, '帧暂存文件');
+        linkZeroCopy(resolved[i].path, dst);
+      }
       pattern = join(dir, `f%04d.${ext}`);
       rest.start = 0;
+      rest.kind ??= ext;
     }
   }
   const out = { ...rest, pattern };
@@ -79,11 +131,37 @@ function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label, de
   return out;
 }
 
+function runPreviewEncode({ film, lock, frames, view, outDir, execEnc, timeoutMs }) {
+  const destination = resolve(outDir);
+  const st = lstatSync(destination, { throwIfNoEntry: false });
+  if (st) {
+    if (!st.isDirectory()) throw bad('输出路径已存在且不是目录');
+    if (readdirSync(destination).length) throw bad('输出目录必须为空');
+  } else {
+    mkdirSync(destination, { recursive: true });
+  }
+  const lockObj = typeof lock === 'string' ? JSON.parse(readFileSync(lock, 'utf8')) : lock;
+  checkContract({ format: 'lock-check/0.1', film, lock: lockObj }, 'lock-check/0.1');
+  const hasScene = film.shots.some((s) => s.colorRef === 'scene');
+  const lockedChain = lockObj.viewChain?.[film.style.view.scene];
+  const chain = hasScene && lockedChain && view.chainDir ? { dir: resolve(view.chainDir), chain: lockedChain } : undefined;
+  const shots = film.shots.map((s) => ({ ...frames[s.id], id: s.id, in: s.in, out: s.out, colorRef: s.colorRef }));
+  const graph = stitchGraph({
+    shots, size: film.output.size, fps: film.output.fps, view: { ...view, chain },
+    finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lockObj.seeds,
+  });
+  const previewPath = join(destination, 'preview.mp4');
+  encode({ graph, outputs: [{ preset: 'preview', path: previewPath }], tier: execEnc.compTier, hwEncoder: execEnc.hwEncoder, timeoutMs });
+  const buf = readFileSync(previewPath);
+  return { dir: destination, files: { 'preview.mp4': { bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') } } };
+}
+
 /** 在当前进程内校验并执行一条 comp-job/0.1 合成作业。 */
 export function executeCompJob(job, { localityGroup, verifySha256 = true } = {}) {
   if (!job || typeof job !== 'object' || Array.isArray(job) || job.format !== 'comp-job/0.1') throw bad('输入须为 comp-job/0.1 对象');
   const profile = resolveEncoderProfile({ deliveryTier: job.deliveryTier, encoder: job.encoder });
   const locality = checkLocalityGuard(job, { workerLocalityGroup: localityGroup });
+  const execEnc = resolveExecutionEncoder(profile);
   checkContract(job, 'comp-job/0.1');
 
   const { inputs, output } = job;
@@ -91,54 +169,108 @@ export function executeCompJob(job, { localityGroup, verifySha256 = true } = {})
   let stageDir = null;
   const ensureStageDir = () => (stageDir ??= mkdtempSync(join(tmpdir(), 'beiming-comp-stage-')));
   try {
+    const declaredShots = new Set(inputs.film.shots.map((s) => s.id));
+    for (const key of Object.keys(inputs.frames)) {
+      assertSafeSegment(key, 'inputs.frames 镜头键');
+      if (!declaredShots.has(key)) throw bad(`inputs.frames 包含未在 film.shots 中声明的镜头：${key}`);
+    }
     const lock = typeof inputs.lock?.uri === 'string' ? resolveArtifactRef(inputs.lock, { casRoot, verifySha256 }).path : inputs.lock;
     const frames = {};
-    for (const [shotId, seq] of Object.entries(inputs.frames)) {
-      frames[shotId] = resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label: `shot-${shotId}` });
+    for (const shot of inputs.film.shots) {
+      const shotId = assertSafeSegment(shot.id, 'shot.id');
+      frames[shotId] = resolveSequence(inputs.frames[shotId], { casRoot, verifySha256, ensureStageDir, label: `shot-${shotId}` });
     }
     const view = {};
     if (inputs.view?.shaper) view.shaper = inputs.view.shaper;
     if (inputs.view?.lut) {
       const r = resolveArtifactRef(inputs.view.lut, { casRoot, verifySha256 });
-      if (r.path.toLowerCase().endsWith('.cube')) view.lutPath = r.path;
-      else { const dst = join(ensureStageDir(), inputs.view.lut.name ?? 'view.cube'); linkZeroCopy(r.path, dst); view.lutPath = dst; }
+      if (inputs.view.lut.name !== undefined) assertSafeSegment(inputs.view.lut.name, 'inputs.view.lut.name');
+      if (r.path.toLowerCase().endsWith('.cube')) {
+        view.lutPath = r.path;
+      } else {
+        const rawName = inputs.view.lut.name ?? 'view.cube';
+        const lutName = rawName.toLowerCase().endsWith('.cube') ? rawName : `${rawName}.cube`;
+        const dst = safeChildPath(ensureStageDir(), lutName, 'inputs.view.lut.name');
+        linkZeroCopy(r.path, dst);
+        view.lutPath = dst;
+      }
     }
     if (inputs.view?.chainDir) {
       for (const ref of inputs.view.chainArtifacts ?? []) resolveArtifactRef(ref, { casRoot, verifySha256 });
       view.chainDir = resolve(inputs.view.chainDir);
     } else if (Array.isArray(inputs.view?.chainArtifacts) && inputs.view.chainArtifacts.length > 0) {
-      const chainDir = join(ensureStageDir(), 'view-chain');
-      mkdirSync(chainDir, { recursive: true });
+      const chainDir = safeChildPath(ensureStageDir(), 'view-chain', 'view-chain 暂存目录');
+      mkdirSync(chainDir);
       for (const ref of inputs.view.chainArtifacts) {
         const r = resolveArtifactRef(ref, { casRoot, verifySha256 });
-        linkZeroCopy(r.path, join(chainDir, ref.name ?? basename(r.path)));
+        const seg = ref.name ?? basename(r.path);
+        const dst = safeChildPath(chainDir, seg, 'inputs.view.chainArtifacts[].name');
+        linkZeroCopy(r.path, dst);
       }
       view.chainDir = chainDir;
     }
     const tracks = (inputs.tracks ?? []).map((t) => ({
       path: resolveArtifactRef(t.artifact, { casRoot, verifySha256 }).path, at: t.at ?? 0, ...(t.gainDb !== undefined ? { gainDb: t.gainDb } : {}),
     }));
-    const events = inputs.events ?? { format: 'events/0.1', film: inputs.film.id, fps: inputs.film.output.fps, frames: inputs.film.output.frames, events: [] };
-    const bundle = deliver({
-      film: inputs.film, events, lock, frames, view, outDir: output.outDir, tier: profile.compTier, tracks,
-      ...(inputs.bed !== undefined ? { bed: inputs.bed } : {}),
-      ...(inputs.audioScript !== undefined ? { audioScript: inputs.audioScript } : {}),
-      ...(job.timeoutMs !== undefined ? { timeoutMs: job.timeoutMs } : {}),
-    });
-    return { ...bundle, workerPid: process.pid, profile, locality };
+    const events = inputs.events ?? eventsTable(inputs.film);
+    const result = execEnc.mode === 'preview'
+      ? runPreviewEncode({ film: inputs.film, lock, frames, view, outDir: output.outDir, execEnc, timeoutMs: job.timeoutMs })
+      : deliver({
+        film: inputs.film, events, lock, frames, view, outDir: output.outDir, tier: execEnc.compTier, tracks,
+        ...(inputs.bed !== undefined ? { bed: inputs.bed } : {}),
+        ...(inputs.audioScript !== undefined ? { audioScript: inputs.audioScript } : {}),
+        ...(job.timeoutMs !== undefined ? { timeoutMs: job.timeoutMs } : {}),
+      });
+    return { ...result, workerPid: process.pid, profile, effectiveEncoder: execEnc.effectiveEncoder, locality };
   } finally {
     if (stageDir) rmSync(stageDir, { recursive: true, force: true });
   }
 }
 
+function isGroupAlive(pid) {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 1) return false;
+  try { process.kill(-pid, 0); return true; }
+  catch (e) { return e?.code === 'EPERM'; }
+}
+
 function killWorkerTree(pid, force = false) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return;
   if (process.platform === 'win32') {
-    try { spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true }); } catch {}
+    try { spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); } catch {}
     return;
   }
   const sig = force ? 'SIGKILL' : 'SIGTERM';
   try { process.kill(-pid, sig); } catch { try { process.kill(pid, sig); } catch {} }
+}
+
+async function reapWorkerTree(pid, graceMs = 250) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  if (process.platform === 'win32') { killWorkerTree(pid, true); return; }
+  killWorkerTree(pid, false);
+  const softUntil = monoMs() + graceMs;
+  while (monoMs() < softUntil) {
+    if (!isGroupAlive(pid)) return;
+    await sleepAsync(20);
+  }
+  if (!isGroupAlive(pid)) return;
+  killWorkerTree(pid, true);
+  const hardUntil = monoMs() + 500;
+  while (monoMs() < hardUntil && isGroupAlive(pid)) await sleepAsync(20);
+}
+
+function reapWorkerTreeSync(pid, graceMs = 200) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  if (process.platform === 'win32') { killWorkerTree(pid, true); return; }
+  killWorkerTree(pid, false);
+  const softUntil = monoMs() + graceMs;
+  while (monoMs() < softUntil) {
+    if (!isGroupAlive(pid)) return;
+    sleepSync(20);
+  }
+  if (!isGroupAlive(pid)) return;
+  killWorkerTree(pid, true);
+  const hardUntil = monoMs() + 400;
+  while (monoMs() < hardUntil && isGroupAlive(pid)) sleepSync(20);
 }
 
 function mapProcessFailure(status, stderrText, outPath) {
@@ -155,35 +287,35 @@ function mapProcessFailure(status, stderrText, outPath) {
   return { ok: false, error: new CompError(code, `comp-worker 异常退出（code=${status}）${tail ? `：${tail}` : ''}`) };
 }
 
-/** 宿主可编程异步入口：以独立 Node 子进程执行 comp-worker，支持 signal 取消与受控进程树清理。 */
+/** 宿主可编程异步入口：以独立 Node 子进程执行 comp-worker，支持 signal 取消、超时与完整进程组清理。 */
 export function runCompWorkerJob(job, { localityGroup, signal, timeoutMs, onSpawn, onExit } = {}) {
   if (signal?.aborted) return Promise.reject(signal.reason ?? new CompError('failure.comp-worker', '合成作业已取消'));
   const effectiveTimeout = timeoutMs ?? job?.timeoutMs;
   const work = mkdtempSync(join(tmpdir(), 'beiming-comp-worker-'));
   const jobPath = join(work, 'job.json'), outPath = join(work, 'result.json');
-  writeFileSync(jobPath, JSON.stringify(job));
+  try {
+    writeFileSync(jobPath, JSON.stringify(job));
+  } catch (err) {
+    rmSync(work, { recursive: true, force: true });
+    return Promise.reject(err);
+  }
   const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, ...(localityGroup ? ['--locality', localityGroup] : [])];
 
   return new Promise((resolvePromise, rejectPromise) => {
-    let settled = false, aborted = false, timedOut = false, killTimer = null, timeoutHandle = null, stderr = '';
-    const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
+    let settled = false, aborted = false, timedOut = false, timeoutHandle = null, reapPromise = null, stderr = '';
+    const child = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
     const pid = child.pid;
     child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-8192); });
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
       if (timeoutHandle) clearTimeout(timeoutHandle);
-      if (killTimer) clearTimeout(killTimer);
       if (signal) signal.removeEventListener('abort', onAbort);
       if (pid) try { onExit?.(pid); } catch {}
       rmSync(work, { recursive: true, force: true });
       if (err) rejectPromise(err); else resolvePromise(value);
     };
-    const terminate = () => {
-      killWorkerTree(pid, false);
-      killTimer = setTimeout(() => killWorkerTree(pid, true), 250);
-      killTimer.unref?.();
-    };
+    const terminate = () => { reapPromise ??= reapWorkerTree(pid, 250); };
     const onAbort = () => { aborted = true; terminate(); };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     if (Number.isFinite(effectiveTimeout) && effectiveTimeout > 0) {
@@ -192,17 +324,20 @@ export function runCompWorkerJob(job, { localityGroup, signal, timeoutMs, onSpaw
     }
     child.on('error', (err) => finish(new CompError('failure.comp-worker', `无法启动 comp-worker：${err.message}`)));
     child.on('close', (code) => {
-      if (aborted) return finish(signal?.reason ?? new CompError('failure.comp-worker', '合成作业已取消'));
-      if (timedOut) return finish(CompError.toolTimeout('comp-worker', effectiveTimeout));
-      const mapped = mapProcessFailure(code, stderr, outPath);
-      return mapped.ok ? finish(null, mapped.result) : finish(mapped.error);
+      const waitGroup = reapPromise ?? (isGroupAlive(pid) ? reapWorkerTree(pid, 250) : Promise.resolve());
+      waitGroup.finally(() => {
+        if (aborted) return finish(signal?.reason ?? new CompError('failure.comp-worker', '合成作业已取消'));
+        if (timedOut) return finish(CompError.toolTimeout('comp-worker', effectiveTimeout));
+        const mapped = mapProcessFailure(code, stderr, outPath);
+        return mapped.ok ? finish(null, mapped.result) : finish(mapped.error);
+      });
     });
     if (pid) try { onSpawn?.(pid); } catch {}
     if (signal?.aborted && !aborted) onAbort();
   });
 }
 
-/** 宿主同步调用入口：同样在独立 Node 子进程执行 comp-worker，兼容既有同步调用方。 */
+/** 宿主同步调用入口：在脱离进程组的独立 Node 子进程执行 comp-worker，超时/异常时完整清理进程树。 */
 export function runCompWorkerJobSync(job, { localityGroup, timeoutMs } = {}) {
   const effectiveTimeout = timeoutMs ?? job?.timeoutMs;
   const work = mkdtempSync(join(tmpdir(), 'beiming-comp-worker-'));
@@ -210,7 +345,11 @@ export function runCompWorkerJobSync(job, { localityGroup, timeoutMs } = {}) {
   try {
     writeFileSync(jobPath, JSON.stringify(job));
     const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, ...(localityGroup ? ['--locality', localityGroup] : [])];
-    const run = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: effectiveTimeout, windowsHide: true });
+    const run = spawnSync(process.execPath, args, {
+      stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', timeout: effectiveTimeout,
+      detached: process.platform !== 'win32', windowsHide: true,
+    });
+    if (run.pid && (run.error || run.signal || isGroupAlive(run.pid))) reapWorkerTreeSync(run.pid, 200);
     if (run.error?.code === 'ETIMEDOUT') throw CompError.toolTimeout('comp-worker', effectiveTimeout);
     if (run.error) throw new CompError('failure.comp-worker', `无法启动 comp-worker：${run.error.message}`);
     const mapped = mapProcessFailure(run.status, run.stderr, outPath);
@@ -222,47 +361,87 @@ export function runCompWorkerJobSync(job, { localityGroup, timeoutMs } = {}) {
 }
 
 function parseCliArgs(argv) {
-  const opts = { serve: false, job: null, out: null, locality: null };
+  const opts = { serve: false, job: null, out: null, locality: null, maxLineBytes: MAX_SERVE_LINE_BYTES };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--serve') opts.serve = true;
     else if (a === '--job' && argv[i + 1]) opts.job = argv[++i];
     else if (a === '--out' && argv[i + 1]) opts.out = argv[++i];
     else if (a === '--locality' && argv[i + 1]) opts.locality = argv[++i];
-    else throw bad(`未知参数或缺少取值：${a}`);
+    else if (a === '--max-line-bytes' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (!Number.isSafeInteger(n) || n < 64) throw bad(`--max-line-bytes 必须是 >= 64 的整数，给的是 ${n}`);
+      opts.maxLineBytes = n;
+    } else throw bad(`未知参数或缺少取值：${a}`);
   }
   return opts;
 }
 
-async function runServe(localityGroup) {
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const stop = () => { rl.close(); process.exit(0); };
-  process.on('SIGTERM', stop);
-  process.on('SIGINT', stop);
-  for await (const raw of rl) {
-    const line = raw.trim();
-    if (!line) continue;
+async function runServe(localityGroup, maxLineBytes = MAX_SERVE_LINE_BYTES) {
+  let stdoutBroken = false;
+  const exitClean = () => process.exit(0);
+  process.on('SIGTERM', exitClean);
+  process.on('SIGINT', exitClean);
+  process.stdout.on('error', (err) => {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') { stdoutBroken = true; process.exit(0); }
+  });
+  const reply = (obj) => {
+    if (stdoutBroken || process.stdout.destroyed) return;
+    try { process.stdout.write(`${JSON.stringify(obj)}\n`); } catch {}
+  };
+  const handleLine = (buf) => {
+    const line = buf.toString('utf8').trim();
+    if (!line) return;
     let req;
     try {
       req = JSON.parse(line);
       if (!req || typeof req !== 'object' || Array.isArray(req)) throw bad('请求必须是 JSON 对象');
     } catch (err) {
-      process.stdout.write(`${JSON.stringify({ id: null, ok: false, error: serializeError(bad(`无效 JSON 请求：${err.message}`)) })}\n`);
-      continue;
+      reply({ id: null, ok: false, error: serializeError(bad(`无效 JSON 请求：${err.message}`)) });
+      return;
     }
     const id = req.id ?? null;
     try {
       const result = executeCompJob(req.job, { localityGroup: req.localityGroup ?? localityGroup });
-      process.stdout.write(`${JSON.stringify({ id, ok: true, result })}\n`);
+      reply({ id, ok: true, result });
     } catch (err) {
-      process.stdout.write(`${JSON.stringify({ id, ok: false, error: serializeError(err) })}\n`);
+      reply({ id, ok: false, error: serializeError(err) });
+    }
+  };
+  let parts = [], bytes = 0, discarding = false;
+  for await (const raw of process.stdin) {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nl = chunk.indexOf(0x0a, offset);
+      const end = nl >= 0 ? nl : chunk.length;
+      const slice = chunk.subarray(offset, end);
+      if (!discarding) {
+        if (bytes + slice.length > maxLineBytes) { parts = []; bytes = 0; discarding = true; }
+        else if (slice.length > 0) { parts.push(slice); bytes += slice.length; }
+      }
+      if (nl >= 0) {
+        if (discarding) {
+          discarding = false;
+          reply({ id: null, ok: false, error: serializeError(bad(`请求单行超过最大字节限制 ${maxLineBytes}`)) });
+        } else {
+          const buf = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
+          parts = []; bytes = 0;
+          handleLine(buf);
+        }
+        offset = nl + 1;
+      } else {
+        offset = chunk.length;
+      }
     }
   }
+  if (discarding) reply({ id: null, ok: false, error: serializeError(bad(`请求单行超过最大字节限制 ${maxLineBytes}`)) });
+  else if (bytes > 0) handleLine(parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes));
 }
 
 async function runCli() {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (opts.serve) { await runServe(opts.locality); return; }
+  if (opts.serve) { await runServe(opts.locality, opts.maxLineBytes); return; }
   if (!opts.job) throw bad('用法：node beiming/comp/worker.mjs --job <manifest.json> --out <result.json> [--locality <group>] | --serve [--locality <group>]');
   try {
     let job;
@@ -282,8 +461,10 @@ async function runCli() {
 
 function isMainEntry() {
   if (!process.argv[1]) return false;
-  try { return realpathSync(process.argv[1]) === realpathSync(WORKER_PATH); }
-  catch { return resolve(process.argv[1]) === resolve(WORKER_PATH); }
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const real = realpathSync.native ?? realpathSync;
+  try { return norm(real(process.argv[1])) === norm(real(WORKER_PATH)); }
+  catch { return norm(resolve(process.argv[1])) === norm(resolve(WORKER_PATH)); }
 }
 
 if (isMainEntry()) {

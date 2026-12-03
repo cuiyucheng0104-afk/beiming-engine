@@ -147,6 +147,10 @@
       "meaning": "找不到执行当前操作所需的外部工具"
     },
     {
+      "code": "failure.comp-worker",
+      "meaning": "独立合成编码工作进程启动、通信或执行失败"
+    },
+    {
       "code": "failure.ffmpeg",
       "meaning": "FFmpeg 进程执行失败"
     },

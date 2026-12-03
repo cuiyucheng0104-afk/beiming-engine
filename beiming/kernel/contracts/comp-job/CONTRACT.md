@@ -80,7 +80,7 @@
 |---|---|---|---|
 | CJ1 | `deliveryTier` 为 `master` 时，`encoder.family` 必须在母版白名单内；非母版档位只收已登记编码族（含 `vpu-proxy`）。 | 按 `deliveryTier` 核对 `encoder.family` 所属集合 | `CJ1-master-vpu-proxy.json`、`CJ1-master-unknown-family.json` |
 | CJ2 | `deliveryTier` 为 `master` 且 `encoder.family` 为 `ffmpeg-cpu` 时，不得声明 `encoder.hwEncoder`。 | 检查该组合下 `encoder.hwEncoder` 未出现 | `CJ2-master-cpu-hwencoder.json` |
-| CJ3 | `inputs.frames` 必须覆盖 `inputs.film.shots` 的每个镜头；若镜头条目含 `artifacts`，其长度必须等于 `shot.out - shot.in`。 | 逐镜头比对 `inputs.frames[shot.id]` 与帧数 | `CJ3-frame-count-mismatch.json` |
+| CJ3 | `inputs.frames` 必须与 `inputs.film.shots` 的镜头集合一一对应（不得缺漏或含未声明额外键）；若镜头条目含 `artifacts`，其长度必须等于 `shot.out - shot.in`。 | 逐镜头比对 `inputs.frames` 键集合与帧数 | `CJ3-frame-count-mismatch.json`、`CJ3-extra-frame-shot.json` |
 | CJ4 | 任意 `ArtifactRef` 当 `uri` 为 `cas://sha256/<64hex>` 且同时含 `sha256` 字段时，两者摘要必须逐字符一致。 | 遍历全部 `ArtifactRef` 核对摘要一致 | `CJ4-cas-sha256-mismatch.json` |
 | CJ5 | `inputs.frames` 中每个镜头条目必须提供 `pattern` 或非空 `artifacts` 至少其一。 | 逐镜头核对存在 `pattern` 或非空 `artifacts` | `CJ5-shot-without-source.json` |
 

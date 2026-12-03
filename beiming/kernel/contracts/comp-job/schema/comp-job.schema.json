@@ -48,7 +48,8 @@
         },
         "name": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^(?!\\.\\.?$)[^/\\\\:\\u0000]*[^/\\\\:\\u0000. ]$"
         }
       }
     },
@@ -200,6 +201,9 @@
         },
         "frames": {
           "type": "object",
+          "propertyNames": {
+            "pattern": "^(?!\\.\\.?$)[^/\\\\:\\u0000]*[^/\\\\:\\u0000. ]$"
+          },
           "additionalProperties": {
             "$ref": "#/$defs/frameSeq"
           }

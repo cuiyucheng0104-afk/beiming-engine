@@ -20,6 +20,11 @@
     "why": "镜头 s01 共 2 帧，但 artifacts 只给了 1 帧"
   },
   {
+    "file": "CJ3-extra-frame-shot.json",
+    "violates": ["CJ3"],
+    "why": "inputs.frames 包含未在 film.shots 中声明的额外镜头键 s99"
+  },
+  {
     "file": "CJ4-cas-sha256-mismatch.json",
     "violates": ["CJ4"],
     "why": "ArtifactRef 的 cas://sha256 摘要与 sha256 字段不一致"

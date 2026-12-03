@@ -38,7 +38,9 @@ const checks = {
   CJ3: on((job) => {
     const issues = [];
     const frames = job.inputs?.frames ?? {};
+    const declared = new Set();
     for (const shot of job.inputs?.film?.shots ?? []) {
+      declared.add(shot.id);
       const seq = frames[shot.id];
       if (!seq) {
         issues.push(`inputs.frames 缺少镜头 ${shot.id}`);
@@ -50,6 +52,9 @@ const checks = {
           issues.push(`镜头 ${shot.id} 的 artifacts 长度是 ${seq.artifacts.length}，应为 ${expected}`);
         }
       }
+    }
+    for (const key of Object.keys(frames)) {
+      if (!declared.has(key)) issues.push(`inputs.frames 包含未在 film.shots 声明的额外镜头 ${key}`);
     }
     return issues;
   }),

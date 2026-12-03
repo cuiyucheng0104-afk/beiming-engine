@@ -1,8 +1,6 @@
 // API 交付链路与独立 comp-worker 解耦集成测试：
-// 1) 证明进入 comp 阶段启动独立 comp-worker 时，渲染期 GPU/帧源进程已显式停止（活跃数 === 0）；
-// 2) 证明交付六件套与直接 comp.deliver 逐位一致且通过 verifyDeliveryBundle / deliverSpec；
-// 3) 证明全缓存命中再交付时 L2 零帧源拉起且 comp-worker 仍隔离运行；
-// 4) 证明 work.cancel / AbortSignal 取消时正确终止 comp-worker 子进程树并注销托管 PID。
+// 纯逻辑测试（sourcePool.activeCount、buildCompJob、deliverBundle 围栏/亲和/预取消门禁）无 FFmpeg 依赖始终运行；
+// 真实交付与取消清理测试在缺少 FFmpeg 时按外部依赖跳过。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,14 +14,15 @@ import { listManagedPids, onManagedPidChange } from '../host/page/gpu.mjs';
 import { Scheduler } from '../jobs/index.mjs';
 import { eventsTable } from '../kernel/eval/index.mjs';
 import { deliverSpec } from '../observe/index.mjs';
-import { deliverBundle } from './pipeline.mjs';
-import { analyticAgxCube, threeImage } from './runtime.mjs';
+import { buildCompJob, deliverBundle, sourcePool } from './pipeline.mjs';
+import { analyticAgxCube, hasFfmpeg, threeImage } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { createWork } from './work.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const LOCK_MIN = JSON.parse(readFileSync(join(HERE, '../kernel/contracts/lock/examples/minimal.json'), 'utf8'));
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+const noFfmpeg = !hasFfmpeg() && '缺少可执行的 FFmpeg';
 const SIZE = [32, 16];
 const FRAMES = 4;
 
@@ -181,12 +180,65 @@ function setupFilmWorkspace(name) {
   return { store, id, film, lock, ws, scratchRoot };
 }
 
-test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物六件套与直接 comp.deliver 逐位一致，二轮缓存全命中零帧源拉起', async () => {
+test('纯逻辑门禁（无 FFmpeg 依赖）：sourcePool.activeCount、buildCompJob 与 deliverBundle 围栏/亲和/预取消拒收', async () => {
+  const pool = sourcePool({ library: {}, workspace: root });
+  assert.equal(pool.activeCount(), 0);
+  const stopRes = await pool.stop();
+  assert.equal(stopRes.complete, true);
+  assert.equal(pool.activeCount(), 0);
+
+  const { film, ws } = setupFilmWorkspace('pure_gates');
+  const exrDir = join(root, 'pure_gates', 'exr');
+  mkdirSync(exrDir, { recursive: true });
+  const records = Array.from({ length: FRAMES }, (_, i) => {
+    const exr = join(exrDir, `l${String(i).padStart(4, '0')}.exr`);
+    writeFileSync(exr, `dummy-exr-${i}\n`);
+    return { shot: 's01', frame: i, exr };
+  });
+  const lockFile = ws.resolve('film.lock');
+
+  const job = buildCompJob({ film, lock: lockFile, records, lutPath, outDir: join(root, 'pure_gates', 'out') });
+  assert.equal(job.format, 'comp-job/0.1');
+  assert.equal(job.inputs.frames.s01.artifacts.length, FRAMES);
+
+  const preAborted = new AbortController();
+  preAborted.abort('explicit-cancel');
+  await assert.rejects(
+    deliverBundle({ film, lock: lockFile, records, lutPath, outDir: join(root, 'pure-pre-aborted'), signal: preAborted.signal }),
+    (err) => err === 'explicit-cancel',
+  );
+  assert.equal(existsSync(join(root, 'pure-pre-aborted')), false);
+
+  await assert.rejects(
+    deliverBundle({
+      film, lock: lockFile, records, lutPath, outDir: join(root, 'pure-bad-vpu'),
+      deliveryTier: 'master', encoder: { family: 'vpu-proxy' }, async: true,
+    }),
+    (err) => err instanceof CompError && err.code === 'contract.proxy-profile-forbidden-for-master',
+  );
+  await assert.rejects(
+    deliverBundle({
+      film, lock: lockFile, records, lutPath, outDir: join(root, 'pure-bad-nvenc'),
+      deliveryTier: 'master', encoder: { family: 'nvenc-verified' }, async: true,
+    }),
+    (err) => err instanceof CompError && err.code === 'contract.unsupported-option',
+  );
+  await assert.rejects(
+    deliverBundle({
+      film, lock: lockFile, records, lutPath, outDir: join(root, 'pure-bad-locality'),
+      locality: { group: 'rack-a', hardAffinity: true, maxWanBytes: 1 }, localityGroup: 'rack-b', async: true,
+    }),
+    (err) => err instanceof CompError && err.code === 'contract.locality-wan-budget-exceeded',
+  );
+});
+
+test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物六件套与直接 comp.deliver 逐位一致，二轮缓存全命中零帧源拉起', { skip: noFfmpeg }, async () => {
   const { store, id, film, ws, scratchRoot } = setupFilmWorkspace('gpu_release');
   const tracker = { activeSources: 0, timeline: [], pools: [], scratchRoot };
   let activeAtCompStart = -1;
   let renderPoolActiveAtCompStart = -1;
   let compWorkerPid = null;
+  let compEffectiveEncoder = null;
   let capturedRecords = null;
 
   const work = createWork({
@@ -202,6 +254,7 @@ test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物�
       capturedRecords = opts.records;
       const res = await deliverBundle(opts);
       compWorkerPid = res.workerPid;
+      compEffectiveEncoder = res.effectiveEncoder;
       tracker.timeline.push(`comp:done:workerPid=${res.workerPid}:activeSources=${tracker.activeSources}`);
       return res;
     },
@@ -214,19 +267,14 @@ test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物�
   assert.equal(base.status, 'succeeded', JSON.stringify(outcome));
   assert.equal(outcome.ok, true, JSON.stringify(outcome));
 
-  // 核心断言：进入 comp-worker 时，活跃 GPU 帧源进程数为 0！
   assert.equal(activeAtCompStart, 0, `comp-worker 启动时活跃 GPU 帧源数必须为 0，实测 ${activeAtCompStart}，时序：${tracker.timeline.join(' -> ')}`);
   assert.equal(renderPoolActiveAtCompStart, 0, 'render 帧源池在进入 comp 前必须已完全停止');
   assert.equal(tracker.activeSources, 0, 'deliver 结束后活跃帧源数必须为 0');
   assert.ok(Number.isInteger(compWorkerPid) && compWorkerPid !== process.pid, `comp 必须在独立子进程运行：${compWorkerPid}`);
-
-  // 确认步骤顺序保持 render -> comp -> l2 -> l3 -> l4 -> l5 -> report 不变
+  assert.equal(compEffectiveEncoder?.codec, 'libx264');
   assert.deepEqual(job.steps.map((s) => s.name), ['render', 'comp', 'l2', 'l3', 'l4', 'l5', 'report']);
-
-  // 确认 sourceRenders 汇总了 render（4 帧）+ L2 探针（6 帧）= 10 次
   assert.deepEqual(outcome.sourceRenders, { s01: 10 }, 'L2 临时帧源池的渲染计数必须正确并入 sourceRenders');
 
-  // 确认交付六件套通过 verifyDeliveryBundle 与 deliverSpec，且与直接 compDeliver 逐位一致
   const bundleDir = join(store.filmDir(id), 'deliver', jobId, 'bundle');
   assert.equal(Object.keys(verifyDeliveryBundle(bundleDir).files).length, 6);
   const spec = await deliverSpec(join(bundleDir, 'master.mp4'));
@@ -247,7 +295,7 @@ test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物�
     tier: 'final',
   });
   const bundleReport = JSON.parse(readFileSync(join(bundleDir, 'report.json'), 'utf8'));
-  assert.equal(bundleReport.files['master.mp4'].sha256, direct.files['master.mp4'].sha256, '独立 comp-worker 交付母版必须与直接 compDeliver 逐位一致');
+  assert.equal(bundleReport.files['master.mp4'].sha256, direct.files['master.mp4'].sha256);
 
   // 2) 第二次全缓存命中交付：render 与 L2 均零帧源启动，comp 仍在独立进程完成
   const poolsBeforeHot = tracker.pools.length;
@@ -257,7 +305,7 @@ test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物�
   const hotView = work.view(id, hotJobId);
   assert.equal(hotView.base.status, 'succeeded', JSON.stringify(hotView.outcome));
   assert.equal(hotView.outcome.ok, true);
-  assert.deepEqual(hotView.outcome.sourceRenders, {}, '全缓存命中再交付不得启动帧源');
+  assert.deepEqual(hotView.outcome.sourceRenders, {});
   const hotTimeline = tracker.timeline.slice(timelineBeforeHot);
   assert.equal(hotTimeline.some((e) => /^pool#\d+:start:/.test(e)), false, `全缓存命中不得拉起任何帧源：${hotTimeline.join(' -> ')}`);
   assert.equal(tracker.pools.length, poolsBeforeHot + 2);
@@ -265,7 +313,7 @@ test('deliver 作业：comp-worker 启动前活跃 GPU 帧源数为 0，产物�
   assert.equal(Object.keys(verifyDeliveryBundle(join(store.filmDir(id), 'deliver', hotJobId, 'bundle')).files).length, 6);
 });
 
-test('deliver 作业在 comp 阶段被取消时：正确终止独立 comp-worker 子进程树且注销托管 PID', async () => {
+test('deliver 作业在 comp 阶段被取消时：正确终止独立 comp-worker 子进程树且注销托管 PID', { skip: noFfmpeg }, async () => {
   const { store, id, scratchRoot } = setupFilmWorkspace('comp_cancel');
   const tracker = { activeSources: 0, timeline: [], pools: [], scratchRoot };
   let cancelTriggered = false;
@@ -309,43 +357,4 @@ test('deliver 作业在 comp 阶段被取消时：正确终止独立 comp-worker
   assert.ok(capturedPid && capturedPid !== process.pid);
   assert.equal(await waitPidDead(capturedPid, 4000), true, `被取消的 comp-worker 进程 ${capturedPid} 未退出`);
   assert.equal(listManagedPids().includes(capturedPid), false, '取消后必须从托管 PID 列表注销');
-
-  // 确定性验证：显式预取消的 signal 直接拦截 deliverBundle，且非法母版/跨亲和域配置返回精确错误码
-  const preAborted = new AbortController();
-  preAborted.abort('explicit-cancel');
-  await assert.rejects(
-    deliverBundle({
-      film: JSON.parse(readFileSync(join(store.filmDir(id), 'film.json'), 'utf8')),
-      lock: join(store.filmDir(id), 'film.lock'),
-      records: Array.from({ length: FRAMES }, (_, i) => ({
-        shot: 's01', frame: i, exr: join(store.filmDir(id), 'deliver', jobId, 'frames', 's01', 'exr', `l${String(i).padStart(4, '0')}.exr`),
-      })),
-      lutPath,
-      outDir: join(root, 'pre-aborted-out'),
-      signal: preAborted.signal,
-    }),
-    (err) => err === 'explicit-cancel',
-  );
-  assert.equal(existsSync(join(root, 'pre-aborted-out')), false);
-
-  const records = Array.from({ length: FRAMES }, (_, i) => ({
-    shot: 's01', frame: i, exr: join(store.filmDir(id), 'deliver', jobId, 'frames', 's01', 'exr', `l${String(i).padStart(4, '0')}.exr`),
-  }));
-  const filmObj = JSON.parse(readFileSync(join(store.filmDir(id), 'film.json'), 'utf8'));
-  const lockFile = join(store.filmDir(id), 'film.lock');
-
-  await assert.rejects(
-    deliverBundle({
-      film: filmObj, lock: lockFile, records, lutPath, outDir: join(root, 'bad-master-out'),
-      deliveryTier: 'master', encoder: { family: 'vpu-proxy' }, async: true,
-    }),
-    (err) => err instanceof CompError && err.code === 'contract.proxy-profile-forbidden-for-master',
-  );
-  await assert.rejects(
-    deliverBundle({
-      film: filmObj, lock: lockFile, records, lutPath, outDir: join(root, 'bad-locality-out'),
-      locality: { group: 'rack-a', hardAffinity: true, maxWanBytes: 1 }, localityGroup: 'rack-b', async: true,
-    }),
-    (err) => err instanceof CompError && err.code === 'contract.locality-wan-budget-exceeded',
-  );
 });
