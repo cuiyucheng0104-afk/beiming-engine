@@ -1,13 +1,14 @@
 {
   "format": "card/0.1",
   "id": "shading.craft-style-cad-cutaway-lines",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "shading",
   "title": "线稿剖面三级线宽与旋转网格抗闪烁",
-  "intent": "查阅三级线宽深度法线着色器、多样本旋转网格线稿抗闪烁与三维剖面斜线材质的工艺出处",
-  "visibleToAgent": false,
+  "intent": "在暖白工程方格纸上以三级恒定屏幕像素线宽、真实三维等距剖切外壳揭开、45度剖面斜线与单一高饱和气流通道强调色绘制涡扇核心工程线稿剖面短片，并提供纯像素三级线稿剖面滤镜",
+  "visibleToAgent": true,
   "livesIn": [
-    "data"
+    "data",
+    "comp"
   ],
   "impl": [
     {
@@ -15,35 +16,83 @@
       "entry": "cards/shading/craft-style-cad-cutaway-lines/evaluate.mjs",
       "shape": "evaluate",
       "hosts": [],
-      "selftest": "cards/c14-craft.test.mjs"
+      "selftest": "cards/shading/craft-style-cad-cutaway-lines/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-cad-cutaway-lines/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-cad-cutaway-lines/selftest.test.mjs"
     }
   ],
-  "params": {},
+  "params": {
+    "cutawayDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.2, 1.0],
+      "default": 0.85,
+      "coupling": "resolution"
+    },
+    "lineTierScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.6, 1.8],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "pathAccent": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e84a27",
+      "coupling": "view-transform"
+    },
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f6f3eb",
+      "coupling": "view-transform"
+    }
+  },
   "ports": {
-    "in": [],
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
     "out": [
       {
-        "name": "reference",
-        "type": "tracks.craftReference"
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
       }
     ],
     "order": {
       "before": [],
       "after": []
     },
-    "requires": []
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 一拍一无沸腾节奏输出三维涡扇外壳剖切揭开度、转子转角、核心气流推进与工程标注轨迹 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 涡扇工程线稿剖面渲染与 object.process(rgba, [W, H]) 三级线宽工程方格剖面滤镜"
+    ]
   },
   "conditions": {
     "appliesWhen": [
-      "查阅工艺手册中的技术说明"
+      "硬核硬件原理拆解、航空发动机与精密机械工程线稿剖面图解"
     ],
     "notWhen": [
-      "需要执行该技术时"
+      "需要写实金属高光反射、暗棚景深虚化或手绘沸腾线条的画面"
     ]
   },
   "calibration": "probe-gray-chart",
   "verify": {
-    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "selftest": "验证卡契约、纯同构源码、24 fps 确定性转子与剖切进度、乱序不变性、参数敏感性与三级线宽像素变换",
     "predicates": []
   },
   "provenance": {
@@ -52,11 +101,11 @@
   },
   "status": [
     {
-      "level": "read",
+      "level": "reproduced",
       "host": "node",
-      "source": "craft-manual",
-      "gpu": "none",
-      "date": "2026-12-02"
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-03"
     }
   ],
   "exams": [

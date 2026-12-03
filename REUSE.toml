@@ -172,3 +172,16 @@ path = "beiming/bench/seeds/ccore-concepts/**"
 precedence = "closest"
 SPDX-FileCopyrightText = ["2026 CCORE", "2026 北冥引擎 Beiming Engine"]
 SPDX-License-Identifier = "MIT"
+
+# ── 33 式同化风格可执行卡、共享原语库、成片渲染工具与纯代码展示海报（自有原创，MIT）──
+[[annotations]]
+path = [
+  "site/data/posters/bm-*.jpg",
+  "site/data/assimilated-styles.json",
+  "beiming/cards/_style-lib/**",
+  "tools/styles-33/**",
+  "beiming/cards/*/craft-style-*/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 北冥引擎 Beiming Engine"
+SPDX-License-Identifier = "MIT"

@@ -1,13 +1,14 @@
 {
   "format": "card/0.1",
   "id": "post.craft-style-direct-film-etch",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "post",
-  "title": "胶片直刻定幅崩边笔刷与乳剂光晕",
-  "intent": "查阅屏幕像素定幅针刻崩边笔刷与双层乳剂光晕片门微抖合成的工艺出处",
-  "visibleToAgent": false,
+  "title": "暗室刻影胶片直刻钢针排线与苯胺染液",
+  "intent": "纯代码生成 35mm 暖黑乳剂胶片、两侧齿孔、15fps 一拍二手刻白热钢针轮廓与双角排线、透明苯胺染液晕染短片，同时提供胶片针刻与双层乳剂光晕像素滤镜",
+  "visibleToAgent": true,
   "livesIn": [
-    "data"
+    "data",
+    "comp"
   ],
   "impl": [
     {
@@ -15,35 +16,98 @@
       "entry": "cards/post/craft-style-direct-film-etch/evaluate.mjs",
       "shape": "evaluate",
       "hosts": [],
-      "selftest": "cards/c14-craft.test.mjs"
+      "selftest": "cards/post/craft-style-direct-film-etch/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-direct-film-etch/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-direct-film-etch/selftest.test.mjs"
     }
   ],
-  "params": {},
+  "params": {
+    "boilFps": {
+      "type": "integer",
+      "unit": "Hz",
+      "range": [6, 24],
+      "default": 15,
+      "coupling": "fps"
+    },
+    "etchJitterPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0.5, 4.0],
+      "default": 1.8,
+      "coupling": "resolution"
+    },
+    "bloomIntensity": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.1, 1.5],
+      "default": 0.85,
+      "coupling": "none"
+    },
+    "dyeAmber": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f2a528",
+      "coupling": "view-transform"
+    },
+    "dyeMagenta": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e03b7a",
+      "coupling": "view-transform"
+    },
+    "dyeCyan": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2cc9c4",
+      "coupling": "view-transform"
+    }
+  },
   "ports": {
-    "in": [],
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
     "out": [
       {
-        "name": "reference",
-        "type": "tracks.craftReference"
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
       }
     ],
     "order": {
       "before": [],
       "after": []
     },
-    "requires": []
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 驱动 15 张每秒一拍二手刻沸腾、飞鸟振翅、几何烟花与声波刻纹节拍 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 100% 纯代码 35mm 钢针直刻短片与 object.process(rgba, [W, H]) 乳剂针刻排线与光晕滤镜",
+      "所有亮面均由钢针排线与透明苯胺染液叠加构成，保留深暖黑乳剂底与片门微抖"
+    ]
   },
   "conditions": {
     "appliesWhen": [
-      "查阅工艺手册中的技术说明"
+      "手工独立动画短片、胶片直刻实验影像、音乐声波视觉化与微光诗意转场"
     ],
     "notWhen": [
-      "需要执行该技术时"
+      "需要干净光滑数码渐变、哑光白纸底或无抖动商业图标的画面"
     ]
   },
   "calibration": "probe-gray-chart",
   "verify": {
-    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、15fps 手刻沸腾步进、暗乳剂基底亮度以及参数响应",
     "predicates": []
   },
   "provenance": {
@@ -52,11 +116,11 @@
   },
   "status": [
     {
-      "level": "read",
+      "level": "reproduced",
       "host": "node",
-      "source": "craft-manual",
-      "gpu": "none",
-      "date": "2026-12-02"
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-03"
     }
   ],
   "exams": [
