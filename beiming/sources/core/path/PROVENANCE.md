@@ -36,7 +36,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/pixel_filter.rs` | Apache-2.0 | 像素滤波的三个滤波函数与建重要性采样表（`filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`），与它用的累积分布求值、反函数（对称的一支），逐行移植 | `scene/film.cpp`、`util/math_cdf.h`、`util/math_cdf.cpp`（都是 Apache-2.0） |
 | `src/packed_normal.rs` | Apache-2.0 | 法线的存储精度：`packed_normal` 的编码与解码、处理器上的 SIMD 版解码、烘进物体变换时法线码的变化，逐行移植（照搬 Cycles 内部存法线的精度，不是渲染算法） | `util/types_normal.h:26-95`、`scene/mesh.cpp:552-585`（都是 Apache-2.0） |
 | `src/scene.rs` | MIT 与 Apache-2.0 | 物体扩展表 `GpuObjectExt` 的四个字段名与物体标志的位（着色器里那一份在 CPU 上的镜像） | `kernel/types.h`（Apache-2.0） |
-| `src/cycles_transform.rs` | Apache-2.0 | 运动模糊里两个关键帧之间的变换：把矩阵拆成旋转（四元数）、平移、缩放与切变，旋转球面插值、其余线性插值，再合成矩阵（`transform_to_quat`、`transform_decompose` 生效的那一支、`transform_motion_decompose`、`transform_negative_scale`、`quat_interpolate` 的 CPU 那一支、`transform_compose`、`transform_motion_array_interpolate`），逐行移植 | `util/transform.cpp:23-195`、`util/transform.h:438-445`、`:467-490`、`:586-660`（都是 Apache-2.0） |
+| `src/cycles_transform.rs` | Apache-2.0 | 运动模糊里两个关键帧之间的变换：把矩阵拆成旋转（四元数）、平移、缩放与切变，旋转球面插值、其余线性插值，再合成矩阵（`transform_to_quat`、`transform_decompose` 生效的那一支、`transform_motion_decompose`、`transform_negative_scale`、`quat_interpolate` 的 CPU 那一支、`transform_compose`、`transform_motion_array_interpolate`），逐行移植；同一份代码用一个宏生成两份，32 位浮点照原文（颜色样本的快门用），双精度一份给 motion 层（`double`；只有这一份把 `quat_interpolate` 改走线性插值的门槛从 0.9995 换成 1 − 1e-12，小转角照样球面插值） | `util/transform.cpp:23-195`、`util/transform.h:438-445`、`:467-490`、`:586-660`（都是 Apache-2.0） |
 
 许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
 
@@ -382,7 +382,7 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 
 上游的离线渲染没有运动模糊。北冥加的一版不动内核的着色器与两种加速结构，全在宿主一侧（做法、口径与出处见 [README.md](README.md)「读场景包」的「运动模糊」一条）：
 
-- `src/cycles_transform.rs`（新文件，Apache-2.0）：照 Cycles 逐行移植的变换分解后插值。
+- `src/cycles_transform.rs`（新文件，Apache-2.0）：照 Cycles 逐行移植的变换分解后插值；宏生成 32 位与双精度两份，双精度那份给 motion 层，小转角也走球面插值。
 - `src/pack.rs` 的 `build_at`：快门窗口里一个时刻的场景，实例与相机的矩阵取每帧状态表相邻两行的插值。
 - `src/gpu.rs` 的 `Gpu::render_shutter`、`ShutterStep`：输出缓冲跨几份场景接着累加，样本号连着编。`Gpu::render` 是它不带快门的情形，调度的次序与写进缓冲的字节和改之前相同。
 - `src/main.rs`：`render-pack` 的 `--shutter-angle`、`--shutter-samples`（常驻进程的请求里是 `shutterAngle`、`shutterSamples`），`finish` 把一份场景的准备与全局参数收成一个闭包，每个时刻各做一遍。
