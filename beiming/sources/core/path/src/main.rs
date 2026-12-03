@@ -28,26 +28,36 @@
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
-//!   core-render serve [--presets DIR]      # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
+//!   core-render serve [--presets DIR] [--pack-only]   # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
 //!                         北冥：无 op 的行是游戏作业；场景包示例（各答一行，id 原样交回）：
 //!                         {"id":1,"op":"pack-info","pack":"dir","frames":[0,1]} → {id,ok,info:[…]}
 //!                         {"id":2,"op":"render-pack","pack":"dir","frame":1,"seed":7,"out":"a.png","denoiseDevice":"cuda"} → {id,ok,stats}
 //!                         选项与命令行共用，字段用小驼峰；失败答 {id,ok:false,error} 后继续。
+//!                         --pack-only：纯数据模式（场景包只读模式），只答 check-wgsl、pack-info、render-pack；游戏作业与别的 op
+//!                         一律答 {id,ok:false,error:{code:"contract.pack-only-violation",…}}，进程不退出。握手行带 pack_only 与
+//!                         script_runtime；没有编特性 script-runtime 的构建（--no-default-features）恒为纯数据模式，没有脚本引擎
 //!   core-render setup <bundle.js>          # setup cost in the embedded runtime
 //!   core-render info [--limits]            # print adapter info (北冥：--limits 打适配器与设备的上限、特性全文的 JSON)
 //!   core-render as-size --blas N,N,… [--instances K]   # 北冥：问驱动这些三角形数的 BLAS 与 K 个实例的 TLAS 各占多少字节（不建）
+//!
+//! 北冥：render、setup 与 serve 的游戏作业要内嵌脚本运行时（特性 script-runtime，默认开着）。没有这个特性的构建是纯数据构建
+//! （--no-default-features）：只认场景包，render、setup 在 stderr 报 contract.pack-only-violation 并以退出码 4 结束。
 
+#[cfg(feature = "script-runtime")]
 use beiming_core_path::script::ScriptHost;
 use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare_once, scene};
 
 use anyhow::{anyhow, Context, Result};
 use glam::Vec3;
+#[cfg(feature = "script-runtime")]
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 struct Job {
+    /// 北冥：纯数据构建里只有场景包渲染（`render_pack`），`finish` 不读 `game`，这一格编进去也没人读。
+    #[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
     game: GameJob,
     out: PathBuf,
     spp: Option<u32>,
@@ -60,7 +70,9 @@ struct Job {
     /// Viewpoint instead of the game camera's: {position, target, fov?}.
     camera: Option<serde_json::Value>,
     /// Render preset / image size / scene time (animated materials, rain) instead of the game's.
+    /// 北冥：`time` 只有脚本那一路（`render`）读，纯数据构建里没人读。
     preset: Option<String>,
+    #[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
     time: Option<f32>,
     size: (Option<u32>, Option<u32>),
     hdr: Option<PathBuf>,
@@ -110,6 +122,8 @@ impl CyclesFilm {
 }
 
 /// The game state to render: a bundle's scene for a room, at its initial state or a room's committed state.
+/// 北冥：纯数据构建里只有 `assets` 被读到（场景包渲染拿它当资产根），其余几格留给脚本运行时。
+#[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
 struct GameJob {
     /// The game: a bundle (game + runtime in one script), or with `runtime` the game's ES module.
     bundle: PathBuf,
@@ -124,6 +138,7 @@ struct GameJob {
 }
 
 impl GameJob {
+    #[cfg(feature = "script-runtime")]
     fn from_json(v: &serde_json::Value) -> Result<GameJob> {
         Ok(GameJob {
             bundle: PathBuf::from(v["game"].as_str().context("job: game bundle path required")?),
@@ -138,11 +153,14 @@ impl GameJob {
 }
 
 /// Game runtimes of a warm `serve`: one per bundle version / room / seed, set up once, then only given new states.
+/// 北冥：要脚本运行时，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 #[derive(Default)]
 struct Hosts {
     hosts: HashMap<String, (ScriptHost, serde_json::Value)>,
 }
 
+#[cfg(feature = "script-runtime")]
 impl Hosts {
     /// The runtime with the job's scene: setup on first use, then the job's state (or the initial one) applied.
     fn scene(&mut self, job: &GameJob) -> Result<(&ScriptHost, f64)> {
@@ -173,16 +191,39 @@ impl Hosts {
 }
 
 /// Files the scene reads that are not under the asset root yet (a render node fetches them and retries).
+/// 北冥：只有游戏作业（脚本运行时）会缺文件，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 #[derive(Debug)]
 struct MissingFiles(Vec<String>);
 
+#[cfg(feature = "script-runtime")]
 impl std::fmt::Display for MissingFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "missing files under the asset root: {}", self.0.join(", "))
     }
 }
 
+#[cfg(feature = "script-runtime")]
 impl std::error::Error for MissingFiles {}
+
+/// 北冥：纯数据模式（`--pack-only`，或没有编特性 script-runtime）收到要脚本运行时的请求：`contract.pack-only-violation` 的错误
+/// （`serve` 里随应答交回、进程继续；命令行上打 stderr 一行信封、退出码照前缀是 4）。
+fn pack_only_violation(at: &str, message: impl Into<String>) -> pack::PackError {
+    pack::PackError { code: pack::PACK_ONLY_VIOLATION, at: at.into(), message: message.into() }
+}
+
+/// 北冥：命令行上要脚本运行时的子命令（render、setup）在纯数据模式下被拒：stderr 一行错误信封，以退出码 4 结束。
+/// 信息照实说原因：命令行带了 `--pack-only`（构建里有脚本运行时），还是这个构建本来就没有编特性 script-runtime。
+fn pack_only_cli(cmd: &str) -> ! {
+    let message = if cfg!(feature = "script-runtime") {
+        format!("core-render {cmd} 在 --pack-only 纯数据模式下不执行脚本：只认场景包（pack-info、render-pack、serve --pack-only）")
+    } else {
+        format!("core-render {cmd} 要内嵌脚本运行时，这个构建是纯数据构建（没有编特性 script-runtime）：只认场景包（pack-info、render-pack、serve --pack-only）")
+    };
+    let pe = pack_only_violation(cmd, message);
+    eprintln!("{}", pe.json());
+    std::process::exit(pack::exit_code(pe.code));
+}
 
 /// `--camera {position, target, fov?}` (fov in degrees, vertical).
 fn override_camera(c: &mut scene::CameraData, v: &serde_json::Value) -> Result<()> {
@@ -215,6 +256,12 @@ fn main() -> Result<()> {
             }
             println!("{}", serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt, "device_type": format!("{:?}", g.adapter_info.device_type), "driver": g.adapter_info.driver }));
         }
+        // 北冥：--pack-only（纯数据模式）下命令行的 render 同样拒绝脚本；没有编特性 script-runtime 的构建恒为纯数据模式。
+        #[cfg(feature = "script-runtime")]
+        "render" if args.iter().any(|a| a == "--pack-only") => pack_only_cli("render"),
+        #[cfg(not(feature = "script-runtime"))]
+        "render" => pack_only_cli("render"),
+        #[cfg(feature = "script-runtime")]
         "render" => {
             let (max_bounces, max_glossy_bounces) = parse_bounce_flags(&args).unwrap_or_else(|e| exit_pack_error(&e));
             let t0 = Instant::now();
@@ -282,6 +329,11 @@ fn main() -> Result<()> {
             let (_, ev) = post::exposure_scale(&px, &exp, &pre.post);
             println!("{{\"ev100\":{ev}}}");
         }
+        #[cfg(feature = "script-runtime")]
+        "setup" if args.iter().any(|a| a == "--pack-only") => pack_only_cli("setup"),
+        #[cfg(not(feature = "script-runtime"))]
+        "setup" => pack_only_cli("setup"),
+        #[cfg(feature = "script-runtime")]
         "setup" => {
             // Setup cost of a game bundle in the embedded runtime (as on a render node).
             let t0 = Instant::now();
@@ -311,13 +363,18 @@ fn main() -> Result<()> {
             // RGB linear radiance, nits), live? (not supported: the offline core has no real-time renderer)}; one result line
             // each: {id, ok, stats} or
             // {id, ok: false, error, missing?: [files to put under the asset root before retrying]}.
+            // 北冥：--pack-only（纯数据模式）只答 check-wgsl、pack-info、render-pack；游戏作业与别的 op 答 contract.pack-only-violation
+            // 后继续，不碰脚本运行时。没有编特性 script-runtime 的构建恒为纯数据模式（关不掉）。握手行：
+            // {ready, adapter, init_ms, pack_only, script_runtime}。
             let t0 = Instant::now();
+            let pack_only = !cfg!(feature = "script-runtime") || args.iter().any(|a| a == "--pack-only");
             // pack-info 和场景包校验只用 CPU；取不到设备的错随渲染请求交回。
             let g = gpu::Gpu::new();
             let mut init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(feature = "script-runtime")]
             let mut hosts = Hosts::default();
             let device = || g.as_ref().map_err(|e| anyhow!("{e:#}"));
-            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms }));
+            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms, "pack_only": pack_only, "script_runtime": cfg!(feature = "script-runtime") }));
             for line in std::io::stdin().lock().lines() {
                 let line = line?;
                 if line.trim().is_empty() {
@@ -330,8 +387,31 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
+                // 北冥：纯数据模式的守卫。无 op 的行是游戏作业（要脚本运行时）；op 不是三个场景包作业的也不放行。都在解析作业之前
+                // 拒掉，game_request 与脚本运行时根本不会被调用；进程不退出，接着答后面的行。
+                if pack_only && !matches!(v.get("op").and_then(|op| op.as_str()), Some("check-wgsl") | Some("pack-info") | Some("render-pack")) {
+                    let mut reply = pack_only_violation(
+                        "serve",
+                        if v.get("op").is_none() {
+                            "core-render serve 运行在 --pack-only 纯数据模式，禁止执行脚本/game 请求".to_string()
+                        } else {
+                            format!("core-render serve 运行在 --pack-only 纯数据模式，禁止执行脚本/game 请求；不认识的作业 op：{}", v["op"])
+                        },
+                    )
+                    .json();
+                    reply["ok"] = false.into();
+                    reply["id"] = v["id"].clone();
+                    println!("{reply}");
+                    continue;
+                }
                 let result = match v.get("op") {
-                    None => device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)),
+                    None => {
+                        // （纯数据构建里 pack_only 恒为真，上面已经拒掉，到不了这里。）
+                        #[cfg(feature = "script-runtime")]
+                        { device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)) }
+                        #[cfg(not(feature = "script-runtime"))]
+                        { Err(anyhow!("unreachable: 没有特性 script-runtime 的 serve 恒为 --pack-only")) }
+                    }
                     Some(op) => (|| match op.as_str() {
                         Some("check-wgsl") => check_wgsl_request(&v, device()?),
                         Some("pack-info") => {
@@ -355,6 +435,7 @@ fn main() -> Result<()> {
                             Some(pe) => pe.json(),
                             None => serde_json::json!({ "error": format!("{e:#}") }),
                         };
+                        #[cfg(feature = "script-runtime")]
                         if v.get("op").is_none() {
                             reply["missing"] = serde_json::json!(e.downcast_ref::<MissingFiles>().map(|m| &m.0));
                         }
@@ -381,7 +462,7 @@ fn main() -> Result<()> {
         "fncheck-host" => fncheck_host(args.get(2).map(String::as_str).unwrap_or(""))?,
         "denoise" => denoise_files(&flag)?,
         _ => {
-            eprintln!("usage: core-render render <bundle.js> -o out.png [--assets DIR] [--state f.json] [--camera JSON] [--spp N] | pack-info <pack dir> | render-pack <pack dir> -o out.png | serve | setup | info | fncheck-host <id>");
+            eprintln!("usage: core-render render <bundle.js> -o out.png [--assets DIR] [--state f.json] [--camera JSON] [--spp N] | pack-info <pack dir> | render-pack <pack dir> -o out.png | serve [--pack-only] | setup | info | fncheck-host <id>");
             eprintln!("render / render-pack: [--max-bounces N] [--max-glossy-bounces N]. maxGlossyBounces values 0 and 1 both stop after the first glossy hit.");
             std::process::exit(2);
         }
@@ -404,6 +485,8 @@ fn check_wgsl_request(v: &serde_json::Value, gpu: &gpu::Gpu) -> Result<serde_jso
     Ok(serde_json::json!({ "compile_ms": compile_ms, "hwrt": hwrt }))
 }
 
+/// 游戏作业（serve 里无 op 的行）：要脚本运行时，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
     let game = GameJob::from_json(v)?;
     let job = Job {
@@ -541,6 +624,8 @@ fn parse_bounce_flags(argv: &[String]) -> Result<(Option<u32>, Option<u32>), pac
 
 /// 北冥：从 JSON 请求中读取可选的非负整数（`u32`）字段；缺失或 `null` 返回 `Ok(None)`，
 /// 负数、小数、字符串、布尔值或超出 `u32` 范围时返回 `BAD_ARGUMENT` 错误，与 `render-pack` 命令行口径一致。
+/// 北冥：只有游戏作业（脚本运行时）读它，纯数据构建里没人读。
+#[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
 fn parse_opt_u32_field(v: &serde_json::Value, key: &str) -> Result<Option<u32>> {
     match v.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
@@ -919,6 +1004,8 @@ fn write_signals(prefix: &Path, diffuse: &[f32], specular: &[f32], emission: &[f
     Ok(())
 }
 
+/// 脚本 bundle 的渲染（场景由脚本运行时建起来）：要特性 script-runtime，纯数据构建不编（场景包那一路是 `render_pack`）。
+#[cfg(feature = "script-runtime")]
 fn render(g: &gpu::Gpu, job: &Job, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
     let t_total = Instant::now();
     let mut timings: Vec<(String, f64)> = vec![("gpu_init_ms".into(), init_ms)];

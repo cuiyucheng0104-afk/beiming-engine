@@ -1980,9 +1980,9 @@ impl Gpu {
                     // 北冥：节点图编出来的代码编不过是编译器的错，不许丢掉节点图接着渲
                     assert!(k.graph_functions.is_empty(), "材质节点图编出的内核编不过：{e}");
                     let msg = format!("this scene's material, volume or geometry functions do not compile, so it is drawn without them: {e}");
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), feature = "script-runtime"))]
                     crate::script::engine_log("error", &msg);
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(not(all(not(target_arch = "wasm32"), feature = "script-runtime")))]
                     eprintln!("{msg}");
                     kernel_wgsl(&self.source, &v)
                 });
@@ -3623,6 +3623,8 @@ mod tests {
     /// 不透明度全是 1（背景对相机可见）。（没有显卡时跳过。）
     /// 北冥：BLAS 跨帧复用。同一个 `Gpu` 上同一个场景再传一次：BLAS 全部复用、一个不建，画面逐位相同；挪动一块之后
     /// 它所在的分组换了键、重建，画面与新开一个 `Gpu`（什么都没缓存）渲的逐位相同。（没有显卡或没有硬件求交时跳过。）
+    /// 北冥：要脚本运行时，纯数据构建（没有特性 script-runtime）不编这个测试。
+    #[cfg(feature = "script-runtime")]
     #[test]
     fn blases_are_reused_across_uploads() {
         const GAME: &str = r#"
@@ -3674,6 +3676,8 @@ mod tests {
         assert_eq!(moved.0, shot(&fresh().unwrap()).0, "与新开一个 Gpu 渲的逐位相同");
     }
 
+    // 北冥：下面三个测试都经脚本运行时装场景，纯数据构建（没有特性 script-runtime）不编。
+    #[cfg(feature = "script-runtime")]
     const LIGHTGROUPS_GAME: &str = r#"
             const tri = (id, p) => __engine.geometry(id, new Float32Array(p), new Float32Array([0,0,1, 0,0,1, 0,0,1]), new Float32Array([0,0, 1,0, 0,1]), new Uint32Array([0,1,2]));
             globalThis.__threert = {
@@ -3695,6 +3699,7 @@ mod tests {
             };
         "#;
 
+    #[cfg(feature = "script-runtime")]
     #[test]
     fn sample_batches_reuse_readback_and_preserve_color() {
         let g = match Gpu::new_with(GpuOptions::default()) {
@@ -3742,6 +3747,7 @@ mod tests {
         std::fs::write(file, bytes).unwrap();
     }
 
+    #[cfg(feature = "script-runtime")]
     #[test]
     fn requested_lightgroups_leave_the_picture_alone() {
         let g = match Gpu::new_with(GpuOptions::default()) {
@@ -4907,6 +4913,7 @@ mod tests {
     }
 
     /// 北冥：支持 TIMESTAMP_QUERY 的真机 GPU 上，颜色追踪输出有限且 > 0 的硬件 `gpu_trace_ms`，同时保留 `trace_ms`。
+    #[cfg(feature = "script-runtime")]
     #[test]
     fn gpu_trace_ms_reports_positive_hardware_timestamp_on_gpu() {
         let g = match Gpu::new_with(GpuOptions::default()) {
