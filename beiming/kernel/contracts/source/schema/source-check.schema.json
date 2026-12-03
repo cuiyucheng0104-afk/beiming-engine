@@ -126,7 +126,7 @@
         "additionalProperties": false,
         "properties": {
           "call": { "enum": ["render", "query"] },
-          "arg": { "enum": ["f", "want", "opts.samples", "opts.scale", "opts.shutter.angleDeg", "opts.shutter.samples"] },
+          "arg": { "enum": ["f", "want", "opts.samples", "opts.scale", "opts.shutter.angleDeg", "opts.shutter.samples", "opts.shutter.position"] },
           "status": { "enum": ["ok", "error"] },
           "code": { "$ref": "../errors/errors.schema.json#/properties/codes/items/properties/code" }
         },

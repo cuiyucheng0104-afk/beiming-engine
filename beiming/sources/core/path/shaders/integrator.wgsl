@@ -298,6 +298,8 @@ fn aux_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
         aux.normal = vec3<f32>(dot(sd.N, P.cam_right.xyz), dot(sd.N, P.cam_up.xyz), -dot(sd.N, P.cam_fwd.xyz));
         // 北冥：命中点与物体号交给宿主求 motion（输出通道契约 5.6：相邻一帧的位置在宿主一侧按场景包的状态表求）
         aux.hit = vec4<f32>(sd.P, f32(sd.object) + 1.0);
+        // 北冥：变形网格的 motion 还要知道命中的是哪个三角形（宿主按它在另一时刻的顶点取点）
+        aux.prim = hit.tri;
     }
     film_write_aux(aux);
 }

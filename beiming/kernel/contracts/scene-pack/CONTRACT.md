@@ -50,6 +50,7 @@
 | 每帧状态表 | 一张 32 位浮点的二进制表，第一维是帧。 |
 | 列 | 每帧状态表最后一维里有名字的一段，宽度是 1 个或 16 个数。 |
 | 动态网格 | 每一帧都重建的网格，例如粒子面片。 |
+| 变形网格 | 拓扑不变、顶点逐帧变的网格，写在网格的 `deform` 表里，见 5.13。 |
 | 导出器 | 写出场景包的程序。 |
 | 读入方 | 读场景包来渲染的程序。 |
 | 包哈希 | 由包里全部文件的路径和内容算出的一个字符串，算法见 5.7。 |
@@ -67,6 +68,7 @@
 | 几何文件，`.glb` | 1 | 静态网格，见 5.3 |
 | 实例表，`.u32` | 1 | 见 3.4 |
 | 每帧状态表，`.f32` | 3 或 4 | 见 3.8 |
+| 变形表，`.f32` | 0 个或更多 | 逐帧变形的网格每个一张，见 3.3 `deform`、5.13 |
 | 等距环境贴图，`.f32` | 0 或 1 | 见 3.6 `world.env` |
 | 动态网格的文件 | 0 个或更多 | 见 3.9 |
 
@@ -104,6 +106,7 @@
 | `name` | 字符串 | 无 | 是 | 不空 | 网格名，等于几何文件里那个网格的名字 |
 | `tris` | 整数 | 个 | 是 | ≥ 1 | 三角形数 |
 | `attrs` | 数组 | 无 | 是 | `position`、`cornerNormal`，不重复；两个都要有由 SP11 管 | 这个网格带哪些顶点属性，见 5.3 |
+| `deform` | `Table`（见 3.8） | 无 | 否 | `fields` 正好是 `["position", "cornerNormal"]`；形状由 SP8 管 | 这个网格逐帧变形：每一帧每个顶点的位置与每角法线，见 5.13。不出现表示不变形 |
 
 ### 3.4 `instances` 和实例表
 
@@ -302,13 +305,14 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | `shape` | 数组 | 无 | 是 | 2 个或 3 个整数，每个 ≥ 0；取值由 SP8 管 | 各维的大小，第一维是帧 |
 | `fields` | 数组 | 无 | 是 | 至少 1 项，不重复 | 最后一维里依次排着哪些列 |
 
-三张表的形状：
+各张表的形状：
 
 | 表 | `shape` | 第 k 帧里的一行说的是 |
 |---|---|---|
 | `instances` | `[count, 实例数, 列宽]` | 实例表的一行 |
 | `camera` | `[count, 列宽]` | 相机 |
 | `lights` | `[count, 灯数, 列宽]` | `lights` 里的一盏灯 |
+| 网格的 `deform`（3.3） | `[count, 顶点数, 列宽]` | 几何文件里这个网格的一个顶点；顶点数是它的 `POSITION` 有几项 |
 
 列的登记表：
 
@@ -319,6 +323,8 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | `focusDist` | 1 | 米 | `camera` | > 0 | 对焦距离 |
 | `fstop` | 1 | 无 | `camera` | > 0 | 光圈值 |
 | `watts` | 1 | 瓦 | `lights` | ≥ 0 | 这一帧的功率，口径见 5.5 |
+| `position` | 3 | 米 | 网格的 `deform` | | 这一帧这个顶点的位置，网格自己的坐标 |
+| `cornerNormal` | 3 | 无 | 网格的 `deform` | 长度是 1 | 这一帧这个顶点的每角法线，网格自己的坐标 |
 
 ### 3.9 `dynamic[]`
 
@@ -422,14 +428,14 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 
 | 编号 | 条文 | 怎么查 | 反例文件 |
 |---|---|---|---|
-| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.4 的 `instances.file`、3.6 的 `world.env.file`（出现时）、3.8 的 `frames` 里出现的每张表的 `file`。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
+| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.3 的每个网格的 `deform.file`（出现时）、3.4 的 `instances.file`、3.6 的 `world.env.file`（出现时）、3.8 的 `frames` 里出现的每张表的 `file`。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
 | SP2 | `units` 必须正好是 `{ "meter": 1, "up": "Y", "hand": "right" }`，导出器不得换算功率。 | `pack.units` 的三个键逐个比；`exportLights` 每一项的 `packWatts` 必须等于 `sourceWatts`，没有容差 | `SP2-z-up.json` |
 | SP3 | 矩阵左上 3×3 的行列式不等于 0 的每一帧：实例表第四列是 1 的实例行列式必须为负，第四列是 0 的实例行列式必须为正；行列式等于 0 的那一帧不判。 | `tables.frameInstances` 每一项：照 5.4 算行列式，小于 0 时 `tables.instances[row]` 的第四个数必须是 1，大于 0 时必须是 0，等于 0 时这一项不判。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP3-mirror-not-flagged.json`、`SP3-flag-without-mirror.json` |
 | SP4 | 每帧状态必须只从表里读，同一个帧号读到的那一行必须逐位相同，与读的次序和次数无关。 | `reads` 里 `table` 和 `frame` 都相同的项，`digest` 必须逐位相同。`reads` 是测试工具自己读表文件得到的（3.11、5.8），所以这里判的是包：同一个帧号的那一行不论怎么读都是同一段字节。读入方照不照做这里不判，见第 6 节 | `SP4-row-drifts.json` |
 | SP5 | 导出器写出的场景包清单里，图案节点的 `node` 必须是 3.5 节点登记表里的词。 | 只看场景包清单：每个 `pattern[].node` 必须在登记表里。`loads` 至少有 1 项的核对记录不判这一条，归 SP17 | `SP5-unknown-node-dropped.json`、`SP5-unknown-node-empty-loads.json` |
 | SP6 | 包哈希必须只由包里各文件的路径和内容决定：同一个包读入再写出，包哈希必须逐位相同，锁文件里记的包哈希必须等于它。 | `roundTrip.after` 必须等于 `roundTrip.before`；`roundTrip.locked` 出现时必须等于 `roundTrip.before` | `SP6-hash-changes-on-rewrite.json` |
 | SP7 | 读入方对实例表第四列是 1 的实例必须把由顶点绕序算出的几何法线取反，对第四列是 0 的实例不得取反。 | `normalProbes` 每一项：`tables.instances[row]` 的第四个数是 1 时 `used` 和 `raw` 的点积必须小于 0，是 0 时必须大于 0。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP7-mirror-normal-not-flipped.json` |
-| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.4、3.8 逐张表比 `shape`；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4，`world.env` 出现时其文件的 `bytes` 必须等于 `size[0] × size[1] × 3 × 4`；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json` |
+| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表与网格的 `deform` 的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，`deform` 的第二维等于几何文件里这个网格的顶点数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.3、3.4、3.8 逐张表比 `shape`（`deform` 的第二维要读几何文件，场景包清单里没有顶点数，判定函数不比，由读入方读几何文件时对）；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4，`world.env` 出现时其文件的 `bytes` 必须等于 `size[0] × size[1] × 3 × 4`；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json` |
 | SP9 | 实例表每一行的网格下标必须小于网格数，材质下标必须小于材质数，实体编号必须不小于 1，第四列必须是 0 或 1。 | `tables.instances` 每一行的四个数，依次和 `geometry.meshes` 的项数、`materials` 的项数、1、`{0, 1}` 比 | `SP9-material-index-out-of-range.json`、`SP9-flag-not-0-or-1.json` |
 | SP10 | 实例表里的实体编号和叶子实体的名字必须一一对应：编号相同的行实体名必须相同，编号不同的行实体名必须不同。 | 把 `tables.instances` 第 i 行的第三个数和 `instances.names[i]` 配成对，同一个编号只能配一个名字，同一个名字只能配一个编号；只配两个数组都有的下标，行数对不上归 SP8 | `SP10-two-ids-one-name.json` |
 | SP11 | 每个网格的 `attrs` 必须同时有 `position` 和 `cornerNormal`。 | `geometry.meshes` 每一项的 `attrs` 里这两个词都要出现 | `SP11-mesh-without-corner-normal.json` |
@@ -532,6 +538,13 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 - 物体坐标是着色点在它所属实例的物体空间里的位置：用这一帧这个实例的矩阵的逆变换。
 - 凹凸要的屏幕空间偏导照 Cycles：用每个像素在着色点处的足迹宽度沿几何法线的两个切向量取。
 
+### 5.13 变形网格
+
+- 网格带 `deform` 表就是逐帧变形：拓扑不变（三角形、下标、材质照几何文件，不随帧变），变的是顶点。第 k 帧第 i 行是几何文件里这个网格第 i 个顶点（`POSITION` 的第 i 项）在 `{ frame: k, sub: 0 }` 这一时刻的位置与每角法线，网格自己的坐标；读入方画第 k 帧用这一行，不用几何文件里的位置与法线（几何文件里那一份只用它的下标）。
+- 摆放照旧：实例的矩阵作用在这一帧变形之后的顶点上（5.1、5.4）。几个实例共用一个变形的网格时，它们一起变形。
+- 变形是导出时求好的值（SP1：几何文件里没有蒙皮、动画、变形目标）：骨骼、形状键、修改器这些由导出器在每一帧求成顶点，读入方不算。
+- 和 `dynamic[]` 不是一回事：`dynamic[]` 是每一帧都重建、拓扑会变的网格（例如粒子面片），写法还待定（第 6 节）；拓扑不变的变形写在网格的 `deform` 里。
+
 ## 6. 待定
 
 | 项 | 现在怎么写 | 等什么 |
@@ -597,3 +610,4 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 2026-12-02 | 3.5 `closure` 枚举加 `subsurface_scattering`、`translucent`；参数登记表加 `subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`；`graph.outputs` 加对应 5 项次表面输出；5.12 写明次表面散射、薄壁透光与独立闭包的夹取与求值口径；结构定义同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐 Cycles Principled 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley / Thin-Wall）与独立 Subsurface Scattering / Translucent 闭包；加可选字段与新枚举值不算破坏，旧场景包读法不变 |
 | 2026-12-03 | 3.5 补齐 `emission` 与 `transparent` 参数登记，新增 `closure: "graph"` 闭包组合树；参数登记表加 `strength`；`graph.outputs` 加 `strength`、`surface` 并放开 `surface` 的 `emissionColor`、`emissionStrength`；5.12 补齐自发光、透明穿透、加法/混合闭包与透明底穿透背景的求值口径；结构定义与例子（`emission.json`、`transparent.json`、`closure-graph.json`）同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐独立自发光与透明 BSDF、表面节点图自发光输出及 `add_closure`/`mix_closure` 任意闭包组合树；照契约写法约定第 6 节，新增可选字段与枚举值不算破坏，旧场景包读法不变 |
 | 2026-12-03 | 3.1、3.6 新增可选 `world.env` 等距柱状环境贴图（`file`、`size`、`strength` 及 Y 向上右手系投影口径）；SP1 `fileRefs` 与 SP8 字节数校验纳入 `world.env.file`；结构定义与例子（`world-env.json`、`check-world-env.json`）同步扩展。不变量数目与格式标识不变，版本不升 | 支持连线/程序化或 HDRI 世界光离线烘焙为等距柱状线性 `.f32` 环境贴图并复用背景重要性采样；照契约写法约定第 6 节，新增可选字段不算破坏，旧场景包与现有正反例完全兼容 |
+| 2026-12-04 | 2、3.1、3.3 新增网格的可选字段 `deform`（逐帧变形：每一帧每个顶点的位置与每角法线），3.8 列登记表加 `position`、`cornerNormal` 与「各张表的形状」一行，新增 5.13；SP1 的「怎么查」把 `deform.file` 算进引用，SP8 的条文与「怎么查」把 `deform` 的形状算进去；结构定义与例子（`deform.json`、`check-deform.json`）、反例 `SP8-deform-wrong-count.json` 同步。不变量数目与格式标识不变，版本不升 | 网格逐帧变形（骨骼、形状键）要进场景包，运动模糊与 motion 层要跟着三角形的顶点走；拓扑不变的变形与 `dynamic[]`（拓扑会变、写法待定）分开写。照契约写法约定第 6 节，加可选字段不算破坏，不带 `deform` 的包读法不变 |

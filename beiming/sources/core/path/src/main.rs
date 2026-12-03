@@ -897,14 +897,15 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
 /// 与各分灯组）。带 --light-paths 时另出八个光路通道 `<通道名>.f32`（RGB，照输出通道契约 5.11：直接光、间接光是光的累加和除以同类表面颜色的
 /// 累加和），三类表面颜色（样本均值，不是登记的通道）写进 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，文件名记在通道声明的
 /// `ext."core.surfaceColors"` 里。返回给 stdout 统计的一段：每个通道的文件、形状 [高, 宽, 分量数]、分量名与类型。
-fn write_passes(dir: &Path, frame: &gpu::Frame, params: &gpu::Params, motion: Option<&beiming_core_path::motion::Step>, lightgroups: &[String]) -> Result<serde_json::Value> {
+fn write_passes(dir: &Path, frame: &gpu::Frame, params: &gpu::Params, motion: Option<&beiming_core_path::motion::Step>, deform_tris: Option<&pack::DeformTris>, lightgroups: &[String]) -> Result<serde_json::Value> {
     let aux = frame.aux.as_ref().ok_or_else(|| anyhow!("要出层，渲染却没有带辅助层"))?;
     std::fs::create_dir_all(dir)?;
     let (h, w) = (frame.height as usize, frame.width as usize);
     let denoise_normal: Vec<f32> = camera_normals(frame, params).iter().flat_map(|n| [n.x, n.y, n.z]).collect();
     let color: Vec<f32> = frame.color.iter().zip(&frame.alpha).flat_map(|(c, a)| [c[0], c[1], c[2], *a]).collect();
     let flat = |v: &[[f32; 3]]| v.iter().flatten().copied().collect::<Vec<f32>>();
-    let motion = beiming_core_path::motion::layer(motion, &aux.hit, frame.width, frame.height).map_err(|e| anyhow!(e))?;
+    let locate = |o: u32, t: u32| deform_tris.and_then(|d| d.locate(o, t));
+    let motion = beiming_core_path::motion::layer(motion, &aux.hit, &aux.prim, frame.width, frame.height, &locate).map_err(|e| anyhow!(e))?;
     let f32s: [(&str, &str, &[&str], Vec<f32>); 7] = [
         ("color", "color.f32", &["R", "G", "B", "A"], color),
         ("depth", "depth.f32", &["Z"], aux.depth.clone()),
@@ -1111,6 +1112,8 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
     }
     let (mut prep, params) = ready(g, &mut sc, job, &mut timings)?;
+    // 北冥：变形网格的 motion 要从辅助样本命中的三角形找回网格里的三角形：照准备好的这一份场景记下
+    let deform_tris = job.motion.as_ref().filter(|m| !m.deform.is_empty()).map(|m| pack::DeformTris::new(&m.deform.values().map(|d| d.row).collect(), &sc, &prep));
     let spp = job.spp.unwrap_or(preset.native.spp);
     // 运动模糊：第 i 段（共 steps 段）的时刻在窗口里的位置是 (i + 相位) ÷ steps，渲第 ⌊i·spp ÷ steps⌋ 到 ⌊(i + 1)·spp ÷ steps⌋ 个样本
     let steps = shutter.as_ref().map(|sh| sh.steps.unwrap_or(spp).clamp(1, spp.max(1)));
@@ -1139,7 +1142,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     let frame = g.render_uploaded(&mut up, sc.width, sc.height, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
     drop(up);
     let passes = match &job.passes {
-        Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), &job.lightgroups)?),
+        Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), deform_tris.as_ref(), &job.lightgroups)?),
         None => None,
     };
     if let Some(prefix) = &job.signals {

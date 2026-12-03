@@ -135,6 +135,9 @@ test('S15-2 open/manifest/render/query/close：sRGB 线性化、meta/0.1 (camera
     await assert.rejects(() => s1.render(0, {}, ['depth']), code('contract.unsupported-output'));
     await assert.rejects(() => s1.render(0, { samples: 4 }, ['color']), code('contract.unsupported-option'));
     await assert.rejects(() => s1.render(0, { shutter: { angleDeg: 0, samples: 3 } }, ['color']), code('contract.shutter-conflict'));
+    // 快门位置不是三个词之一、以帧起点为中心的快门渲第 0 帧（窗口伸到镜头之前，时间键契约 5.5、T4）：usage.bad-argument
+    await assert.rejects(() => s1.render(1, { shutter: { angleDeg: 180, samples: 2, position: 'middle' } }, ['color']), code('usage.bad-argument'));
+    await assert.rejects(() => s1.render(0, { shutter: { angleDeg: 180, samples: 2, position: 'center' } }, ['color']), code('usage.bad-argument'));
 
     // 场景查询必须报 contract.unsupported-query
     await assert.rejects(() => s1.query(0, { kind: 'bbox3d', of: ['hero'] }), code('contract.unsupported-query'));

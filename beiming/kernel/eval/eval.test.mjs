@@ -34,6 +34,20 @@ test('子帧采样落在 [0, 快门角 ÷ 360) 里，中点在窗口中点', () 
   assert.throws(() => shutterSubs(180, 0), RangeError);
 });
 
+test('快门位置（时间键契约 5.5）：窗口整体往前挪半个、一个窗口长度，采样照 T14 的运算次序排；start 与不写逐位相同', () => {
+  assert.deepEqual(shutterSubs(180, 2, 'center'), [-0.125, 0.125]);
+  assert.deepEqual(shutterSubs(180, 2, 'end'), [-0.375, -0.125]);
+  assert.deepEqual(shutterSubs(0, 1, 'end'), [0]);
+  for (const [angle, n] of [[180, 8], [360, 16], [90, 3], [137.5, 7]]) {
+    const w = angle / 360;
+    assert.deepEqual(shutterSubs(angle, n, 'start'), shutterSubs(angle, n));
+    // T14：第 i 个是窗口起点加 (i + 0.5) ÷ N × w，按这个运算次序没有容差
+    assert.deepEqual(shutterSubs(angle, n, 'center'), Array.from({ length: n }, (_, i) => -w / 2 + ((i + 0.5) / n) * w));
+    assert.deepEqual(shutterSubs(angle, n, 'end'), Array.from({ length: n }, (_, i) => -w + ((i + 0.5) / n) * w));
+  }
+  assert.throws(() => shutterSubs(180, 2, 'middle'), RangeError);
+});
+
 test('快门角为 0 且子帧采样数大于 1 时抛 contract.shutter-conflict', () => {
   for (const samples of [2, 4, 8]) {
     assert.throws(() => shutterSubs(0, samples), { name: 'RangeError', code: 'contract.shutter-conflict' });

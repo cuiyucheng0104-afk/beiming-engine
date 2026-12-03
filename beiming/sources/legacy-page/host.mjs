@@ -272,6 +272,9 @@ export async function open(input, env, { driver = pageDriver, signal, stopTimeou
       const subN = opts.shutter?.samples ?? lockedSamples ?? shot.shutter?.samples ?? (angleDeg === 0 ? 1 : CAPS.motionBlur.samples);
       if (!Number.isInteger(subN) || subN < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${subN}`);
       if (angleDeg === 0 && subN > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${subN}`);
+      // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start
+      const position = opts.shutter?.position ?? shot.shutter?.position ?? 'start';
+      if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${position}`);
       const pixelSamples = opts.samples ?? preset.samples ?? CAPS[env.tier].samples;
       if (!Number.isInteger(pixelSamples) || pixelSamples < 1) throw bad(`每像素采样数必须是不小于 1 的整数，给的是 ${pixelSamples}`);
       if (opts.scale !== undefined && !(opts.scale > 0 && opts.scale <= 1)) throw bad(`scale 必须在 (0, 1]，给的是 ${opts.scale}`);
@@ -280,7 +283,9 @@ export async function open(input, env, { driver = pageDriver, signal, stopTimeou
       if (opts.scale !== undefined && opts.scale !== scale) throw new SourceError('contract.unsupported-option', `这个会话按 scale ${scale} 开的页面，要的是 ${opts.scale}`, '换档位或缩放就重新 open');
 
       const frame = shot.in + f;
-      const subs = shutterSubs(angleDeg, subN);
+      // 子帧相位相对这一帧的起点，负的落在上一帧；镜头第一帧的窗口伸到镜头之前时报错（时间键契约 5.5、T4），不挪回镜头之内
+      const subs = shutterSubs(angleDeg, subN, position);
+      if (f === 0 && subs.some((s) => s < 0)) throw bad(`快门位置是 ${position} 时第 0 帧的快门窗口伸到镜头之前`);
       // 可选精确时刻（给基线的非整数帧采样点复核用）：只能落在本帧区间 [frame/fps, (frame+1)/fps) 内，且只取一个子帧
       const exact = opts.timeSec;
       if (exact !== undefined) {

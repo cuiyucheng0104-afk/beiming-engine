@@ -43,7 +43,7 @@ export const caps = (version) => ({
     ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, { type: 'f32', note: LIGHT_PATH_NOTE[n] }])),
   },
   sceneQuery: ['bbox3d', 'belowGround'],
-  // 原生运动模糊：生效的快门交给内核（render-pack 的 shutterAngle、shutterSamples，快门从帧起点打开），见 README.md「运动模糊」
+  // 原生运动模糊：生效的快门交给内核（render-pack 的 shutterAngle、shutterSamples、shutterPosition），见 README.md「运动模糊」
   motionBlur: { mode: 'native', auxAt: 'sub0' },
   determinism: 'hash-same-machine',
   // 颜色层是不降噪的样本均值，所以两档都不写 denoise

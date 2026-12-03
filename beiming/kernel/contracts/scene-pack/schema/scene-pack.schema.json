@@ -31,7 +31,11 @@
             "properties": {
               "name": { "type": "string", "minLength": 1 },
               "tris": { "type": "integer", "minimum": 1 },
-              "attrs": { "type": "array", "uniqueItems": true, "items": { "enum": ["position", "cornerNormal"] } }
+              "attrs": { "type": "array", "uniqueItems": true, "items": { "enum": ["position", "cornerNormal"] } },
+              "deform": {
+                "$ref": "#/$defs/table",
+                "properties": { "fields": { "const": ["position", "cornerNormal"] } }
+              }
             }
           }
         }

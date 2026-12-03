@@ -3,7 +3,7 @@
 # 标准输入每行一条 JSON 请求，原来的标准输出每行一条 JSON 应答；Blender 自己往标准输出打的字改道到标准错误。
 # 口径：
 #   长度是米。对外交出的坐标一律右手系 Y 向上：Blender 里的 (x, y, z) 换成 (x, z, -y)。
-#   时间是整数的镜头局部帧号，Blender 的帧号就是它；快门从帧起点打开（motion_blur_position = START）。
+#   时间是整数的镜头局部帧号，Blender 的帧号就是它；快门位置照这次渲染生效的（时间键契约 5.5，缺省从帧起点打开 START）。
 #   颜色层是场景线性光（Rec.709 原色），32 位浮点 EXR 直读，不过显示变换；颜色预乘 A。
 #   镜头没设背景（scene.world 是空的）或者背景对相机不可见时，什么都没打到的样本 A 和 R、G、B 都是 0；背景对相机可见时 A 是 1。
 #   深度、编号、法线三层和元数据量的都是这一帧 sub = 0：关运动模糊、关景深、1 采样、取像素中心，另渲一遍。
@@ -565,7 +565,7 @@ def apply_cards(scene, loaded, frame, tracks):
     samples = {(int(s['t']), 0.0): {k: v for k, v in s.items() if k != 't'} for s in tracks}
     loaded.state(frame, 0.0, samples)
     if scene.render.engine != 'CYCLES' or scene.render.motion_blur_position != 'START':
-        raise Fail(None, '卡在第 %d 帧把渲染器或快门位置改成了 %s / %s；这个帧源只用 Cycles 且快门从帧起点打开' % (
+        raise Fail(None, '卡在第 %d 帧把渲染器或快门位置改成了 %s / %s；这个帧源只用 Cycles 且快门从帧起点打开（帧源只在出颜色那一遍按这次渲染换）' % (
             frame, scene.render.engine, scene.render.motion_blur_position))
     scene.frame_set(frame, subframe=0.0)
 
@@ -710,7 +710,17 @@ def op_render(job):
     r.use_motion_blur = plan['angleDeg'] > 0
     if r.use_motion_blur:
         r.motion_blur_shutter = plan['angleDeg'] / 360.0
-    color = pick(timed(scene, 'color', plan['size'], ()), 'Combined.R', 'Combined.G', 'Combined.B', 'Combined.A')
+    # 快门位置照这次渲染生效的（时间键契约 5.5：Blender 默认以帧为中心，这里不写就是从帧起点打开）；只在出颜色这一遍里换，
+    # 出完换回：卡（blender.cycles）在两次渲染之间核对快门还在帧起点
+    # （和现在的一样就不写：写一次属性会让 Blender 把场景标成改过）
+    position, want = r.motion_blur_position, {'start': 'START', 'center': 'CENTER', 'end': 'END'}[plan.get('position', 'start')]
+    if want != position:
+        r.motion_blur_position = want
+    try:
+        color = pick(timed(scene, 'color', plan['size'], ()), 'Combined.R', 'Combined.G', 'Combined.B', 'Combined.A')
+    finally:
+        if r.motion_blur_position != position:
+            r.motion_blur_position = position
     t2 = clock()
     if plan['denoise']:
         # 实际的降噪设备，写进元数据的 source.denoise：显卡跑得了 OIDN 就放在显卡上，否则在 CPU 上

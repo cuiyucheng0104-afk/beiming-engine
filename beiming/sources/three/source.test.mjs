@@ -36,6 +36,11 @@ test('生效的快门：这次调用给了用它的，没给用镜头条目的�
   assert.equal(plan({}, ['color'], { shutter: { angleDeg: 180 } }, 'final', { shutterSamples: 3 }).shutterSamples, 3);
   assert.equal(plan({ shutter: { angleDeg: 90, samples: 2 } }, ['color'], SHOT, 'final', { shutterSamples: 3 }).shutterSamples, 2);
   assert.throws(() => plan({ shutter: { angleDeg: 0, samples: 2 } }, ['color', 'meta']), code('contract.shutter-conflict'));
+  // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start；以帧起点为中心、在帧起点关上的窗口照 T14 往前挪，负的相位落在上一帧
+  assert.deepEqual([own.position, plan({ shutter: { angleDeg: 180, samples: 2, position: 'center' } }, ['color']).subs], ['start', [-0.125, 0.125]]);
+  assert.deepEqual(plan({}, ['color'], { shutter: { angleDeg: 180, samples: 2, position: 'end' } }).subs, [-0.375, -0.125]);
+  assert.equal(plan({ shutter: { angleDeg: 90, samples: 2 } }, ['color'], { shutter: { angleDeg: 180, position: 'end' } }).position, 'end', '这次调用没写位置时照镜头条目的');
+  assert.throws(() => plan({ shutter: { angleDeg: 90, samples: 2, position: 'middle' } }, ['color']), code('usage.bad-argument'));
 });
 
 test('没要颜色层就不出像素；辅助层只在要了的时候出', () => {

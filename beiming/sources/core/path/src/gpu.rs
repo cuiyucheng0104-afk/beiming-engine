@@ -153,7 +153,7 @@ pub struct KernelFilm {
 }
 
 /// 北冥：输出缓冲 film 固定部分各通道的位置（film.wgsl 里同名，库测试逐个比数值）：颜色与样本数、降噪用的反照率
-/// 与法线、上游降噪用的两个方差量、上游 `--signals` 的两组、辅助样本的三格。第 9 格预留。
+/// 与法线、上游降噪用的两个方差量、上游 `--signals` 的两组、辅助样本的四格。
 pub const FILM_COMBINED: u32 = 0;
 pub const FILM_DENOISE_ALBEDO: u32 = 1;
 pub const FILM_DENOISE_NORMAL: u32 = 2;
@@ -164,6 +164,8 @@ pub const FILM_AUX_DATA: u32 = 6;
 pub const FILM_AUX_NORMAL: u32 = 7;
 /// 辅助样本的命中点（世界坐标）与物体表下标加 1（没打到：0），宿主拿它求 motion（输出通道契约 5.6）。
 pub const FILM_AUX_HIT: u32 = 8;
+/// 北冥：辅助样本命中的三角形（内核的全局号）拆成低 16 位、高 16 位两个浮点数值（没打到：0），宿主拿它求变形网格的 motion。
+pub const FILM_AUX_PRIM: u32 = 9;
 /// 输出缓冲里每个像素固定部分的长度（vec4 个数）：灯组排在它后面。内核不写死这个数，从 `KernelFilm` 读。
 pub const FILM_FIXED: u32 = 10;
 /// 每个像素的步长向上取到这个数的倍数（4 个 vec4 是 64 字节）。量出来的：苹果显卡上步长 10、11 比步长 12、16 的
@@ -652,6 +654,22 @@ pub struct Accel {
     /// The TLAS index of the first procedural object's instance (after the model instances; each has its own AABB
     /// BLAS, which its TLAS instance keeps).
     pub proc_base: usize,
+}
+
+/// 北冥：一个实例共用的网格的 BLAS 各段：（首个三角形在池里的下标，三角形数，是否不透明）：不透明的一段在前，镂空的在后，空的不要。
+fn mesh_parts(m: &crate::scene::InstMesh) -> Vec<(u32, u32, bool)> {
+    [(m.first, m.opaque, true), (m.first + m.opaque, m.count - m.opaque, false)].into_iter().filter(|p| p.1 > 0).collect()
+}
+
+/// 北冥：一段三角形（不带下标、顶点挨着排）的 BLAS 尺寸描述。
+fn blas_size(vertex_count: u32, opaque: bool) -> wgpu::BlasTriangleGeometrySizeDescriptor {
+    wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count,
+        index_format: None,
+        index_count: None,
+        flags: if opaque { wgpu::AccelerationStructureGeometryFlags::OPAQUE } else { wgpu::AccelerationStructureGeometryFlags::empty() },
+    }
 }
 
 /// A TLAS instance transform: the world matrix's first three rows.
@@ -1204,16 +1222,22 @@ impl ShutterCopy {
         ShutterCopy { tri_verts: std::mem::take(&mut prep.tri_verts), attrs: std::mem::take(&mut scene.attrs), nodes: std::mem::take(&mut prep.nodes), rest }
     }
 
-    /// 快门的下一步除了实例在哪之外，和这一份是不是一样：三大块逐字节相同，摘要相同。
-    fn matches(&self, scene: &Scene, prep: &crate::Prepared) -> bool {
+    /// 快门的下一步除了实例在哪、变形网格的三角形之外，和这一份是不是一样：变形网格那一段三角形（池的开头，
+    /// `scene::deforming_pool`；没有变形网格时是空的）之外三大块逐字节相同、摘要相同时，返回那一段（内核的全局号），否则 None。
+    fn differs_only_in(&self, scene: &Scene, prep: &crate::Prepared) -> Option<std::ops::Range<usize>> {
         use rayon::prelude::*;
         fn same(a: &[u8], b: &[u8]) -> bool {
             a.len() == b.len() && a.par_chunks(1 << 20).zip(b.par_chunks(1 << 20)).all(|(x, y)| x == y)
         }
-        same(bytemuck::cast_slice(&self.tri_verts), bytemuck::cast_slice(&prep.tri_verts))
-            && same(bytemuck::cast_slice(&self.attrs), bytemuck::cast_slice(&scene.attrs))
+        let first: usize = prep.groups.iter().sum();
+        let r = first..first + crate::scene::deforming_pool(&scene.meshes);
+        // 一个三角形占 `unit` 字节；两边一样长才切，切出来的两截各比
+        let but = |a: &[u8], b: &[u8], unit: usize| a.len() == b.len() && r.end * unit <= a.len() && same(&a[..r.start * unit], &b[..r.start * unit]) && same(&a[r.end * unit..], &b[r.end * unit..]);
+        (but(bytemuck::cast_slice(&self.tri_verts), bytemuck::cast_slice(&prep.tri_verts), 3 * std::mem::size_of::<[f32; 4]>())
+            && but(bytemuck::cast_slice(&self.attrs), bytemuck::cast_slice(&scene.attrs), std::mem::size_of::<crate::scene::GpuTriAttr>())
             && same(bytemuck::cast_slice(&self.nodes), bytemuck::cast_slice(&prep.nodes))
-            && self.rest == rest_key(scene, prep)
+            && self.rest == rest_key(scene, prep))
+        .then_some(r)
     }
 }
 
@@ -1882,6 +1906,8 @@ pub struct AuxLayers {
     pub coverage: Vec<f32>,
     /// 辅助样本的命中点（世界坐标）与物体表下标加 1；没打到：全 0（`FILM_AUX_HIT` 的原值）。motion 由它在宿主一侧求。
     pub hit: Vec<[f32; 4]>,
+    /// 北冥：辅助样本命中的三角形（内核的全局号，`FILM_AUX_PRIM` 两半合起来）；没打到：0。变形网格的 motion 用它。
+    pub prim: Vec<u32>,
 }
 
 impl Gpu {
@@ -2331,7 +2357,7 @@ impl Gpu {
             // Instanced meshes: one opaque model-space BLAS each, a TLAS instance per placement (custom data
             // INSTANCE_BIT | record; shadow casters mask 1).
             // Per mesh: (first triangle, count, opaque) geometries: the opaque part, then the cutout part (any-hit).
-            let mesh_parts: Vec<Vec<(u32, u32, bool)>> = scene.meshes.iter().map(|m| [(m.first, m.opaque, true), (m.first + m.opaque, m.count - m.opaque, false)].into_iter().filter(|p| p.1 > 0).collect()).collect();
+            let mesh_parts: Vec<Vec<(u32, u32, bool)>> = scene.meshes.iter().map(mesh_parts).collect();
             // 北冥：BLAS 跨帧复用。每个 BLAS 的键：分组号（网格记 GROUPS）、建法（快建还是快追）、各段的三角形数与是否不透明、
             // 各段顶点的字节。静止的件（场景包里每个网格都在模型空间，动的只是实例矩阵）下一帧键不变，直接用上一次建好的；
             // 动了的分组、换了姿态的网格键变了，照常新建
@@ -2357,21 +2383,7 @@ impl Gpu {
                 mesh_parts.par_iter().zip(scene.meshes.par_iter()).map(|(ps, m)| key_of(GROUPS, m.deforms, &ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>())).collect()
             };
             timings.push(("blas_key_ms".into(), tk.elapsed().as_secs_f64() * 1000.0));
-            let mesh_sizes: Vec<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>> = mesh_parts
-                .iter()
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .map(|&(_, count, opaque)| wgpu::BlasTriangleGeometrySizeDescriptor {
-                            vertex_format: wgpu::VertexFormat::Float32x3,
-                            vertex_count: count * 3,
-                            index_format: None,
-                            index_count: None,
-                            flags: if opaque { wgpu::AccelerationStructureGeometryFlags::OPAQUE } else { wgpu::AccelerationStructureGeometryFlags::empty() },
-                        })
-                        .collect()
-                })
-                .collect();
+            let mesh_sizes: Vec<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>> = mesh_parts.iter().map(|parts| parts.iter().map(|&(_, count, opaque)| blas_size(count * 3, opaque)).collect()).collect();
             // Dynamic groups (4..8) are rebuilt whenever something in them moves: built fast rather than traced fast
             // (the C slice's ~100 k moving triangles: rebuild 4.14 -> 3.1 ms a frame, trace unchanged). Deforming meshes
             // (shared poses) are rebuilt every new pose: built fast too. 北冥：其余（静止的）建完就压缩（`ALLOW_COMPACTION`）
@@ -2814,35 +2826,77 @@ impl Gpu {
         }
     }
 
-    /// 北冥：快门的下一步只动了实例（与 `up` 留的副本 `ShutterCopy` 比，别的都相同）：在 `up` 上原位改，不整份重传。重写实例记录
-    /// 与物体表两张表，TLAS 换上这一刻各实例与程序几何的变换和掩码、在显卡上重建并等建完；三角形、属性、BLAS、别的表与贴图都不碰。
-    /// 副本相同，两张表与 TLAS 的长度就相同。`up` 没留副本、这一步动了实例之外的东西（三角形挪了、内核变体不同……）时不动 `up`，
-    /// 返回 false，调用方整份重传。
+    /// 北冥：快门的下一步只动了实例与变形网格的三角形（与 `up` 留的副本 `ShutterCopy` 比，别的都相同）：在 `up` 上原位改，不整份
+    /// 重传。重写实例记录与物体表两张表；变形网格那一段三角形的顶点与属性原样重写，它们的 BLAS 每一步新建（快建）、换进用它们的
+    /// TLAS 实例；TLAS 换上这一刻各实例与程序几何的变换和掩码，与新的 BLAS 一起在显卡上建并等建完。别的三角形、属性、静止的 BLAS、
+    /// 别的表与贴图都不碰。副本相同，两张表与 TLAS 的长度、池里各网格的位置就相同。`up` 没留副本、这一步动了这些之外的东西（静止的
+    /// 三角形挪了、内核变体不同……）时不动 `up`，返回 false，调用方整份重传。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn update_shutter_step(&self, up: &mut Uploaded, step: &ShutterStep) -> Result<bool> {
         let sc = &step.scene;
         let Some(copy) = up.shutter.as_ref() else { return Ok(false) };
         let kernel = Kernel::new(sc, step.prep.groups);
-        if (kernel.features, kernel.hash) != (up.kernel.features, up.kernel.hash) || !copy.matches(sc, &step.prep) {
+        if (kernel.features, kernel.hash) != (up.kernel.features, up.kernel.hash) {
             return Ok(false);
         }
+        let Some(deformed) = copy.differs_only_in(sc, &step.prep) else { return Ok(false) };
         let records: Vec<crate::scene::GpuInstance> = sc.gpu_instances.iter().chain(&sc.proc_records).copied().collect();
         for (table, bytes) in [(Table::Instances, bytemuck::cast_slice::<_, u8>(&records)), (Table::Objects, bytemuck::cast_slice(&sc.objects))] {
             if !bytes.is_empty() {
                 up.heap.write(&self.queue, table, 0, bytes);
             }
         }
+        if !deformed.is_empty() {
+            self.queue.write_buffer(&up.verts, (deformed.start * 3 * std::mem::size_of::<[f32; 4]>()) as u64, bytemuck::cast_slice(&step.prep.tri_verts[deformed.start * 3..deformed.end * 3]));
+            let attrs = &sc.attrs[deformed.clone()];
+            if up.kernel.compact_attrs() {
+                let c: Vec<crate::scene::GpuTriAttrCompact> = attrs.iter().map(crate::scene::GpuTriAttrCompact::from).collect();
+                self.queue.write_buffer(&up.attrs, (deformed.start * std::mem::size_of::<crate::scene::GpuTriAttrCompact>()) as u64, bytemuck::cast_slice(&c));
+            } else {
+                self.queue.write_buffer(&up.attrs, (deformed.start * std::mem::size_of::<crate::scene::GpuTriAttr>()) as u64, bytemuck::cast_slice(attrs));
+            }
+        }
         if let Some(a) = up.accel.as_mut() {
+            // 变形网格的 BLAS：照 `upload` 的分段，从刚写进去的顶点新建（静止的那些在缓存里、TLAS 实例照旧指着）
+            let pool_first: usize = step.prep.groups.iter().sum();
+            let made: std::collections::HashMap<u32, (wgpu::Blas, Vec<wgpu::BlasTriangleGeometrySizeDescriptor>, Vec<u32>)> = sc
+                .meshes
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.deforms)
+                .map(|(j, m)| {
+                    let parts = mesh_parts(m);
+                    let sizes: Vec<_> = parts.iter().map(|&(_, count, opaque)| blas_size(count * 3, opaque)).collect();
+                    let firsts = parts.iter().map(|&(first, _, _)| (pool_first as u32 + first) * 3).collect();
+                    let desc = wgpu::CreateBlasDescriptor { label: Some("blas"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD, update_mode: wgpu::AccelerationStructureUpdateMode::Build };
+                    (j as u32, (self.device.create_blas(&desc, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes.clone() }), sizes, firsts))
+                })
+                .collect();
             let (inst_base, proc_base) = (a.inst_base, a.proc_base);
-            let moved = sc.instances.iter().enumerate().map(|(k, i)| (inst_base + k, i.world, instance_mask(i.cast_shadow, i.hidden)));
-            for (slot, world, mask) in moved.chain(sc.procs.iter().enumerate().map(|(j, p)| (proc_base + j, p.world, instance_mask(p.cast_shadow, p.hidden)))) {
-                if let Some(Some(t)) = a.tlas.get_mut_single(slot) {
-                    t.transform = tlas_rows(world);
-                    t.mask = mask;
+            for (k, i) in sc.instances.iter().enumerate() {
+                if let Some(Some(t)) = a.tlas.get_mut_single(inst_base + k) {
+                    t.transform = tlas_rows(i.world);
+                    t.mask = instance_mask(i.cast_shadow, i.hidden);
+                    if let Some((blas, _, _)) = made.get(&i.mesh) {
+                        t.set_blas(blas);
+                    }
                 }
             }
+            for (j, p) in sc.procs.iter().enumerate() {
+                if let Some(Some(t)) = a.tlas.get_mut_single(proc_base + j) {
+                    t.transform = tlas_rows(p.world);
+                    t.mask = instance_mask(p.cast_shadow, p.hidden);
+                }
+            }
+            let entries: Vec<wgpu::BlasBuildEntry> = made
+                .values()
+                .map(|(blas, sizes, firsts)| wgpu::BlasBuildEntry {
+                    blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(sizes.iter().zip(firsts).map(|(size, &first_vertex)| wgpu::BlasTriangleGeometry { size, vertex_buffer: &up.verts, first_vertex, vertex_stride: BLAS_VERTEX_STRIDE, index_buffer: None, first_index: None, transform_buffer: None, transform_buffer_offset: None }).collect()),
+                })
+                .collect();
             let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&a.tlas]);
+            enc.build_acceleration_structures(entries.iter(), [&a.tlas]);
             self.queue.submit([enc.finish()]);
         }
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -3110,7 +3164,7 @@ impl Gpu {
         let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, light_paths: None, samples: spp };
         let lp_first = base.film.film_lightpath_first;
         let mut light_paths = (lp_first != 0).then(|| LightPathLayers { layers: std::array::from_fn(|_| Vec::with_capacity(n)), colors: std::array::from_fn(|_| Vec::with_capacity(n)) });
-        let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n), hit: Vec::with_capacity(n) });
+        let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n), hit: Vec::with_capacity(n), prim: Vec::with_capacity(n) });
         for p in floats.chunks_exact(stride) {
             let c = p[FILM_COMBINED as usize * 4 + 3].max(1.0);
             let at = |slot: u32, k: usize| Some(p[slot as usize * 4 + k]).filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -3144,6 +3198,7 @@ impl Gpu {
                 l.normal.push([at(FILM_AUX_NORMAL, 0), at(FILM_AUX_NORMAL, 1), at(FILM_AUX_NORMAL, 2)]);
                 l.coverage.push(at(FILM_DENOISE_NORMAL, 3) / c);
                 l.hit.push([at(FILM_AUX_HIT, 0), at(FILM_AUX_HIT, 1), at(FILM_AUX_HIT, 2), at(FILM_AUX_HIT, 3)]);
+                l.prim.push(at(FILM_AUX_PRIM, 0) as u32 | (at(FILM_AUX_PRIM, 1) as u32) << 16);
             }
         }
         frame.aux = layers;

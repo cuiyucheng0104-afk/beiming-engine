@@ -343,6 +343,9 @@ pub struct World {
     /// 北冥：关闭发光三角形灯光采样（`emission_sampling = NONE`）时，`Kind::Instanced` 的自发光材质不再强制摊平，
     /// 保留模型空间实例记录供 `texture_coordinate` / `tangent` 正常取逆变换。
     pub keep_emissive_instanced: bool,
+    /// 北冥：逐帧变形的几何（场景包网格的 `deform` 表）：`Kind::Instanced` 用它时网格标成 `InstMesh::deforms`（池里排在最前、
+    /// BLAS 快建，快门里各步只重建它们）。
+    pub deforming_geometry: std::collections::HashSet<u32>,
 }
 
 impl Default for World {
@@ -365,6 +368,7 @@ impl Default for World {
             changes: Changes { structural: true, ..Default::default() },
             mirror_flag_by_caller: false,
             keep_emissive_instanced: false,
+            deforming_geometry: Default::default(),
         }
     }
 }

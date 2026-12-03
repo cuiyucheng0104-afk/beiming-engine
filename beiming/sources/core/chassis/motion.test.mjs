@@ -1,5 +1,5 @@
 // 内核出的 motion 层（core-render render-pack --passes，输出通道契约 5.6）和解析值对拍：scenepack.mjs 的
-// movingPack 写出已知运动的包（板平移、板旋转、相机移动），测试照场景规格自己求交、照两帧的矩阵自己投影，算出每个像素的
+// movingPack 写出已知运动的包（板平移、板旋转、相机移动、板的网格逐帧变形），测试照场景规格自己求交、照两帧的矩阵自己投影，算出每个像素的
 // motion（快门角为 0：第 F + 1 帧的屏幕位置减第 F 帧的，最后一帧向后差分；开着快门：快门关上那一刻的减打开那一刻的，除以快门角 ÷ 360，
 // 两个时刻照时间键契约 5.5 的快门位置），和层里读出来的比。物体内部（离板边至少 MARGIN 米）的像素两个分量都要在 TOL 像素以内。
 // 只有一帧的包 motion 全 0 在 passes.test.mjs 里查。
@@ -85,8 +85,14 @@ function analytic(spec, f, g, forward) {
   return out;
 }
 
+// 板的网格逐帧变形（变形表，场景包契约 5.13）：第 k 帧顶点照 SHEAR(k) 斜切、拉伸、翘起，各项随 k 线性变，相邻两帧之间顶点线性插值
+// 正好是 SHEAR(t)。解析值把它当成实例矩阵 board(k) × SHEAR(k) 的不变形的板（`seen`）；内核那边矩阵与顶点分开走
+const SHEAR = k => [1, 0, 0.05 * k, 0, 0.15 * k, 1 + 0.1 * k, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const seen = spec => (spec.deform ? { ...spec, board: k => mul(spec.board(k), spec.deform(k)) } : spec);
+
 const CASES = {
   '板平移（含沿视线方向）': { board: k => translate(0.04 * k, -0.03 * k, -0.15 * k), camera: () => translate(0, 0, 3) },
+  '板的网格逐帧变形，板也平移': { board: k => translate(0.03 * k, 0, -0.1 * k), deform: SHEAR, camera: () => translate(0, 0, 3) },
   '板旋转': { board: k => mul(rotateY(0.2 * k), rotateX(0.1 * k)), camera: () => translate(0, 0, 3) },
   '相机移动并转动': { board: () => IDENTITY, camera: k => mul(translate(0.08 * k, 0.05 * k, 3 - 0.2 * k), rotateY(0.03 * k)) },
 };
@@ -112,6 +118,7 @@ const SHUTTER_CASES = {
   '板平移（含沿视线方向）': CASES['板平移（含沿视线方向）'],
   '板绕定轴转': { board: k => rotateY(0.3 * k), camera: () => translate(0, 0, 3) },
   '相机移动并转动': { board: () => IDENTITY, camera: k => mul(translate(0.08 * k, 0.05 * k, 3 - 0.2 * k), rotateY(0.1 * k)) },
+  '板的网格逐帧变形，板也平移': CASES['板的网格逐帧变形，板也平移'],
 };
 
 for (const mode of ['sw', 'default']) {
@@ -124,13 +131,13 @@ for (const mode of ['sw', 'default']) {
       for (const [deg, position] of [[180, 'start'], [180, 'center'], [360, 'end']]) {
         const got = render(t, bin, dir, 1, mode, ['--shutter-angle', String(deg), '--shutter-position', position]);
         if (!got) return;
-        const want = analyticShutter(spec, 1, deg / 360, position);
+        const want = analyticShutter(seen(spec), 1, deg / 360, position);
         const r = compare(got, want);
         t.diagnostic(`快门 ${deg} 度 ${position}：比了 ${r.n} 个像素，动了的 ${r.moved} 个，最大差 ${r.max.toExponential(3)} 像素`);
         assert.ok(r.n > W * H * 0.5 && r.moved > 1000, `比的像素太少：${r.n}，动了的 ${r.moved}`);
         assert.ok(r.max <= TOL, `快门 ${deg} 度 ${position} 最大差 ${r.max} 像素，超过 ${TOL}`);
         // 负对照：窗口放到另一个位置（以帧为中心的拿从帧起点打开的算，别的拿以帧为中心的算）必须对不上
-        const wrong = compare(got, analyticShutter(spec, 1, deg / 360, position === 'center' ? 'start' : 'center'));
+        const wrong = compare(got, analyticShutter(seen(spec), 1, deg / 360, position === 'center' ? 'start' : 'center'));
         t.diagnostic(`  窗口放错位置时最大差 ${wrong.max.toExponential(3)} 像素`);
         assert.ok(wrong.max > 10 * TOL, `窗口放错位置的负对照居然也对得上：${wrong.max}`);
       }
@@ -146,13 +153,15 @@ for (const mode of ['sw', 'default']) {
         const forward = f + 1 < COUNT;
         const got = render(t, bin, dir, f, mode);
         if (!got) return;
-        const want = analytic(spec, f, forward ? f + 1 : f - 1, forward);
+        const want = analytic(seen(spec), f, forward ? f + 1 : f - 1, forward);
         const r = compare(got, want);
         t.diagnostic(`第 ${f} 帧（${forward ? '往后' : '最后一帧，往前'}）：比了 ${r.n} 个像素，动了的 ${r.moved} 个，最大差 ${r.max.toExponential(3)} 像素，逐位相同 ${r.same} 个`);
         assert.ok(r.n > W * H * 0.5 && r.moved > 1000, `比的像素太少：${r.n}，动了的 ${r.moved}`);
         assert.ok(r.max <= TOL, `第 ${f} 帧最大差 ${r.max} 像素，超过 ${TOL}`);
         // 负对照：方向反过来（例如照搬 Cycles Vector 的后两个分量不取负）必须对不上
         assert.ok(compare(got, want, true).max > 0.01, '方向取反的负对照居然也对得上');
+        // 负对照：变形的板只跟着实例矩阵走（另一帧还是这一帧的形状）必须对不上
+        if (spec.deform) assert.ok(compare(got, analytic({ ...spec, deform: undefined, board: k => mul(spec.board(k), spec.deform(f)) }, f, forward ? f + 1 : f - 1, forward)).max > 10 * TOL, '只跟着矩阵走的负对照居然也对得上');
       }
     });
   }
