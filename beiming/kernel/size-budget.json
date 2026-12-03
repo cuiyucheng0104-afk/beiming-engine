@@ -20,7 +20,8 @@
     },
     "beiming/comp": {
       "baselineLines": 3208,
-      "maxLines": 4100
+      "maxLines": 4400,
+      "reason": "新增独立合成编码工作进程（beiming/comp/worker.mjs）与双轨编码围栏/亲和门禁（beiming/comp/profiles.mjs），包含安全单段路径校验、无静默回退硬件编码门禁、跨平台进程树清理、ArtifactRef 零拷贝与流式限长 JSON-lines 常驻服务"
     },
     "beiming/crew": {
       "baselineLines": 58,

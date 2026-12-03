@@ -1,0 +1,37 @@
+[
+  {
+    "file": "CJ1-master-vpu-proxy.json",
+    "violates": ["CJ1"],
+    "why": "母版交付使用了代理编码族 vpu-proxy"
+  },
+  {
+    "file": "CJ1-master-unknown-family.json",
+    "violates": ["CJ1"],
+    "why": "母版交付使用了未列入白名单的编码族 custom-hw"
+  },
+  {
+    "file": "CJ2-master-cpu-hwencoder.json",
+    "violates": ["CJ2"],
+    "why": "母版 ffmpeg-cpu 指定了硬件编码器 h264_nvenc"
+  },
+  {
+    "file": "CJ3-frame-count-mismatch.json",
+    "violates": ["CJ3"],
+    "why": "镜头 s01 共 2 帧，但 artifacts 只给了 1 帧"
+  },
+  {
+    "file": "CJ3-extra-frame-shot.json",
+    "violates": ["CJ3"],
+    "why": "inputs.frames 包含未在 film.shots 中声明的额外镜头键 s99"
+  },
+  {
+    "file": "CJ4-cas-sha256-mismatch.json",
+    "violates": ["CJ4"],
+    "why": "ArtifactRef 的 cas://sha256 摘要与 sha256 字段不一致"
+  },
+  {
+    "file": "CJ5-shot-without-source.json",
+    "violates": ["CJ5"],
+    "why": "镜头 s01 既无 pattern 也无 artifacts"
+  }
+]
