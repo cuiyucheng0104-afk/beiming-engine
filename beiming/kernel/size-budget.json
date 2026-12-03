@@ -67,8 +67,8 @@
     },
     "beiming/sources/blender": {
       "baselineLines": 5833,
-      "maxLines": 9500,
-      "reason": "材质节点图新增高光等级/各向异性/径向切线、Principled 透射/薄壁/IOR 与次表面、独立自发光/透明闭包及任意多闭包组合图导出与拒收测试"
+      "maxLines": 10200,
+      "reason": "材质节点图扩展（高光各向异性/透射/次表面/自发光与透明多闭包、16 停点色带与凹凸法线链）及程序化/HDRI 世界环境烘焙与对拍测试，预留节点扫参裕量"
     },
     "beiming/sources/core": {
       "baselineLines": 33586,
