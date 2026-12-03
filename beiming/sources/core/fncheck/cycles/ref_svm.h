@@ -72,6 +72,40 @@ static void ref_differential_from_compact(const float *i, float *o)
   put3(o + 3, d.dy);
 }
 
+/* 紧凑微分传输：kernel/util/differential.h 的 differential_transfer_compact */
+static float ref_differential_transfer_compact(const float *i)
+{
+  return differential_transfer_compact(i[0], zero_float3(), i[1], i[2]);
+}
+
+/* 二次弹射微分展宽：kernel/closure/bsdf.h 的 bsdf_widen_dD（配 scene/integrator.cpp:270 的 widen_scale） */
+static float ref_bsdf_widen_dD(const float *i)
+{
+  ThreadKernelGlobalsCPU *g = reinterpret_cast<ThreadKernelGlobalsCPU *>(kg_storage);
+  const float fg_inv = i[2];
+  g->data.integrator.differential_widen_scale = (fg_inv > 0.0f) ? fminf(1.0f, 1.0f / fg_inv) : 0.0f;
+  return bsdf_widen_dD(kg, i[0], i[1]);
+}
+
+/* 闭包粗糙度平方：kernel/closure/bsdf.h 的 bsdf_get_specular_roughness_squared */
+static float ref_bsdf_specular_roughness_squared(const float *i)
+{
+  const int mode = int(i[0]);
+  MicrofacetBsdf bsdf = {};
+  if (mode == 0) {
+    bsdf.type = CLOSURE_BSDF_TRANSPARENT_ID;
+  }
+  else if (mode == 1) {
+    bsdf.type = CLOSURE_BSDF_DIFFUSE_ID;
+  }
+  else {
+    bsdf.type = CLOSURE_BSDF_MICROFACET_GGX_ID;
+    bsdf.alpha_x = i[1];
+    bsdf.alpha_y = i[2];
+  }
+  return bsdf_get_specular_roughness_squared(reinterpret_cast<const ShaderClosure *>(&bsdf));
+}
+
 /* 坐标节点的凹凸偏移：svm_node_tex_coord_derivative 的 NODE_TEXCO_OBJECT，不经物体变换（OBJECT_NONE）。shading_position 的
  * dx 是 dPdu·du.dx + dPdv·dv.dx：dPdu、dPdv 取输入的 dx、dy，du、dv 取单位，得到的就是输入的 dx、dy。 */
 static float3 ref_texco_object(const float *i, const NodeBumpOffset bump_offset)
@@ -143,6 +177,45 @@ static float3 ref_ramp(const float *i)
   return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE);
 }
 
+/* 多色标色带（2..16 色标，LINEAR / RGB）：i[0]=fac，i[1]=实际色标数 count（2..16），
+ * i[2 + 4*s .. 2 + 4*s + 3] = (r, g, b, position)。表照 Blender BKE_colorband_evaluate 只读前 count 个色标，
+ * 查表调 Cycles 真函数 rgb_ramp_lookup（插值、不外推）。 */
+static float3 ref_ramp16(const float *i)
+{
+  const int count = clamp(int(i[1]), 2, 16);
+  float pos[16];
+  float3 col[16];
+  for (int s = 0; s < count; s++) {
+    col[s] = get3(i + 2 + 4 * s);
+    pos[s] = i[2 + 4 * s + 3];
+  }
+  packed_float3 table[RAMP_TABLE_SIZE];
+  for (int k = 0; k < RAMP_TABLE_SIZE; k++) {
+    const float x = float(k) / float(RAMP_TABLE_SIZE - 1);
+    float3 c;
+    if (x <= pos[0]) {
+      c = col[0];
+    }
+    else {
+      int a = 0;
+      for (; a < count; a++) {
+        if (pos[a] > x) {
+          break;
+        }
+      }
+      if (a == count) {
+        c = col[count - 1];
+      }
+      else {
+        const float fac = (x - pos[a]) / (pos[a - 1] - pos[a]);
+        c = (1.0f - fac) * col[a] + fac * col[a - 1];
+      }
+    }
+    table[k] = c;
+  }
+  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE);
+}
+
 /* 相机数据的 View Distance：worldtocamera 取「平移到 t = i[3..5]、照 i[6..8] 的欧拉角转 R」的相机矩阵的逆，即 [Rᵀ | −Rᵀ·t]
  * （transform_inverse 要宿主一侧的库，刚体变换的逆直接写） */
 static float ref_camera_distance(const float *i)
@@ -169,23 +242,26 @@ static float ref_camera_distance(const float *i)
   return stack[0];
 }
 
-/* 凹凸：svm_node_set_bump 的真函数。Normal 不接（取 sd->N），没有存下的凹凸状态（dP 由 sd->dP 沿 sd->Ng 展开），
- * 三个高度在栈的第 0、1、2 格，结果写到第 3 到 5 格 */
-static float3 ref_bump(const float *i, const bool invert)
+/* 凹凸：svm_node_set_bump 的真函数。linked_normal 为假时 Normal 不接（取 sd->N），为真时从栈第 6..8 格读取显式 Normal 输入
+ * （且 sd->N 填与输入法线不同的哨兵值，验证串联法线完全经 normal_offset 读入）。 */
+static float3 ref_bump(const float *i, const bool invert, const bool linked_normal = false)
 {
   ShaderData sd = {};
-  sd.N = get3(i);
+  sd.N = linked_normal ? make_float3(0.0f, 0.0f, 1.0f) : get3(i);
   sd.Ng = get3(i + 3);
   sd.dP = i[6];
   float stack[SVM_STACK_SIZE] = {};
   stack[0] = i[7];
   stack[1] = i[8];
   stack[2] = i[9];
+  if (linked_normal) {
+    stack_store_float3(stack, 6, get3(i));
+  }
   SVMNodeSetBump node = {};
   node.strength = svm_const(i[10]);
   node.scale = svm_const(i[11]);
   node.bump_filter_width = i[12];
-  node.normal_offset = SVM_STACK_INVALID;
+  node.normal_offset = linked_normal ? 6 : SVM_STACK_INVALID;
   node.invert = invert;
   node.use_object_space = 0;
   node.center_offset = 0;
@@ -462,6 +538,9 @@ static const Entry svm_table[] = {
     {"svm_geometry_normal", 3, 3, [](const float *i, float *o) { ShaderData sd = {}; sd.N = get3(i); float stack[SVM_STACK_SIZE] = {}; SVMNodeGeometry node = {}; node.geom_type = NODE_GEOM_N; node.out_offset = 0; svm_node_geometry<float3>(kg, &sd, stack, node); put3(o, stack_load_float3(stack, 0)); }},
     {"svm_convert_color_to_float", 3, 1, [](const float *i, float *o) { o[0] = linear_rgb_to_gray(kg, get3(i)); }},
     {"differential_from_compact", 4, 6, ref_differential_from_compact},
+    {"differential_transfer_compact", 3, 1, [](const float *i, float *o) { o[0] = ref_differential_transfer_compact(i); }},
+    {"bsdf_widen_dD", 3, 1, [](const float *i, float *o) { o[0] = ref_bsdf_widen_dD(i); }},
+    {"bsdf_specular_roughness_squared", 3, 1, [](const float *i, float *o) { o[0] = ref_bsdf_specular_roughness_squared(i); }},
     {"svm_texco_bump_offset_dx", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DX)); }},
     {"svm_texco_bump_offset_dy", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DY)); }},
     {"svm_mapping_point", 12, 3, [](const float *i, float *o) { put3(o, svm_mapping(NODE_MAPPING_TYPE_POINT, get3(i), get3(i + 3), get3(i + 6), get3(i + 9))); }},
@@ -469,11 +548,13 @@ static const Entry svm_table[] = {
     {"svm_node_tex_noise_fbm_3d_raw", 8, 1, [](const float *i, float *o) { o[0] = ref_noise_fbm_3d(i, false); }},
     {"svm_node_tex_noise_fbm_3d_distorted", 8, 1, [](const float *i, float *o) { o[0] = ref_noise_fbm_3d(i, true); }},
     {"svm_rgb_ramp_linear2", 9, 3, [](const float *i, float *o) { put3(o, ref_ramp(i)); }},
+    {"svm_rgb_ramp_linear16", 66, 3, [](const float *i, float *o) { put3(o, ref_ramp16(i)); }},
     {"svm_vector_math_multiply", 6, 3, [](const float *i, float *o) { put3(o, ref_vector_math_vector(NODE_VECTOR_MATH_MULTIPLY, i)); }},
     {"svm_vector_math_length", 6, 1, [](const float *i, float *o) { o[0] = ref_vector_math_value(NODE_VECTOR_MATH_LENGTH, i); }},
     {"svm_camera_view_distance", 9, 1, [](const float *i, float *o) { o[0] = ref_camera_distance(i); }},
     {"svm_node_set_bump", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, false)); }},
     {"svm_node_set_bump_inverted", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, true)); }},
+    {"svm_node_set_bump_linked_normal", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, false, true)); }},
     {"svm_node_tangent_radial_x", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_X)); }},
     {"svm_node_tangent_radial_y", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Y)); }},
     {"svm_node_tangent_radial_z", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Z)); }},

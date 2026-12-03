@@ -121,7 +121,7 @@ INPUTS = {
     'noise_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness',
                       'Lacunarity': 'lacunarity', 'Distortion': 'distortion'},
     'texture_coordinate': {},
-    'bump': {'Strength': 'strength', 'Distance': 'distance', 'Filter Width': 'filterWidth', 'Height': 'height'},
+    'bump': {'Strength': 'strength', 'Distance': 'distance', 'Filter Width': 'filterWidth', 'Height': 'height', 'Normal': 'normal'},
     'camera': {},
     'rgb_ramp': {'Fac': 'fac'},
     'vector_math': {'Vector': 'a', 'Vector_001': 'b'},
@@ -165,7 +165,7 @@ OUTPUTS = {
     'principled_bsdf': {'BSDF': 'bsdf'},
 }
 OPTIONS = {
-    'math': {'operation': lambda n: n.operation, 'clamp': lambda n: n.use_clamp},
+    'math': {'operation': lambda n: 'fraction' if n.operation == 'FRACT' else n.operation, 'clamp': lambda n: n.use_clamp},
     'map_range': {'dataType': lambda n: n.data_type, 'interpolation': lambda n: n.interpolation_type, 'clamp': lambda n: n.clamp},
     'mix': {'blend': lambda n: n.blend_type, 'clamp': lambda n: n.use_clamp},
     'mix_float': {'clampFactor': lambda n: n.clamp_factor},
@@ -956,7 +956,30 @@ def option_value(value, spec, bad):
         return int(value)
     if 'elements' in spec:
         elements = list(value)
-        if len(elements) != spec['elements']:
-            bad(f'色标有 {len(elements)} 个，只支持 {spec["elements"]} 个')
-        return [{'position': float(e.position), 'color': [float(c) for c in e.color][:3]} for e in elements]
+        el_spec = spec['elements']
+        lo, hi = (int(el_spec[0]), int(el_spec[1])) if isinstance(el_spec, list) else (int(el_spec), int(el_spec))
+        if not lo <= len(elements) <= hi:
+            bad(f'色标有 {len(elements)} 个，只支持 {lo} 到 {hi} 个')
+        out, prev_pos = [], 0.0
+        for idx, e in enumerate(elements):
+            pos = float(e.position)
+            try:
+                pos32 = _f32(pos)
+            except OverflowError:
+                bad(f'色标[{idx}] 位置超出单精度有限范围')
+            if not math.isfinite(pos32) or pos < 0.0 or pos > 1.0 or pos < prev_pos:
+                bad(f'色标[{idx}] 位置 {pos} 非法或未按非降序排列')
+            col = [float(c) for c in e.color][:3]
+            if len(col) != 3:
+                bad(f'色标[{idx}] 颜色须为 3 分量')
+            for ch in col:
+                try:
+                    c32 = _f32(ch)
+                except OverflowError:
+                    bad(f'色标[{idx}] 颜色超出单精度有限范围')
+                if not math.isfinite(c32):
+                    bad(f'色标[{idx}] 颜色含非有限数')
+            prev_pos = pos
+            out.append({'position': pos, 'color': col})
+        return out
     bad('能力表的写法不认识')

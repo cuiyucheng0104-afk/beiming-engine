@@ -300,6 +300,89 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
     return r;
 }
 
+// 北冥：Cycles kernel/closure/bsdf.h:29-41 bsdf_get_specular_roughness_squared。
+// 透明闭包为奇异（0），微表面为 alpha_x * alpha_y，漫反射/半透等其余 BSDF 为 1。
+fn closure_specular_roughness_squared(c: Closure) -> f32 {
+    @if(n2_closures) {
+        if (c.kind == CLOSURE_BSDF_TRANSPARENT) { return 0.0; }
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX || c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS
+            || c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+            return c.alpha_x * c.alpha_y;
+        }
+        return 1.0;
+    }
+    @if(!n2_closures) {
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) { return c.alpha_x * c.alpha_y; }
+        return 1.0;
+    }
+}
+
+// 北冥：对齐 Cycles kernel/integrator/surface_shader.h:271-316 _surface_shader_bsdf_eval_mis，
+// 在同一次多瓣 MIS 求值中累加 Σ(pdf·sample_weight·r²) 并返回加权平均粗糙度平方 sum_r2 / sum_pdf。
+// 保留冻结签名 surface_shader_bsdf_eval_mis / surface_shader_bsdf_sample_closure 零改动。
+@if(!n2_closures) fn bsdf_eval_mis_bump_one_r2(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec3<f32> {
+    var r = vec3<f32>(0.0, c.sample_weight, 0.0);
+    let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, c.kind == CLOSURE_BSDF_DIFFUSE);
+    if (bump_shadowing == 0.0) { return r; }
+    let ce = bsdf_eval(c, wi, wo);
+    if (ce.pdf != 0.0) {
+        bsdf_eval_accum(e, c.kind, ce.eval * bump_shadowing * c.weight);
+        let w = ce.pdf * c.sample_weight;
+        r.x = w;
+        r.z = w * closure_specular_roughness_squared(c);
+    }
+    return r;
+}
+
+@if(!n2_closures) fn surface_shader_bsdf_eval_mis_r2(sd: ShadingPoint, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32, sum_r2_in: f32, avg_r2_out: ptr<function, f32>) -> f32 {
+    var sum = vec3<f32>(sum_pdf_in, sum_sample_weight_in, sum_r2_in);
+    if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_r2(sd.closure[0], sd.N, sd.wi, wo, e); }
+    if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_r2(sd.closure[1], sd.N, sd.wi, wo, e); }
+    if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_r2(sd.closure[2], sd.N, sd.wi, wo, e); }
+    if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_r2(sd.closure[3], sd.N, sd.wi, wo, e); }
+    *avg_r2_out = select(0.0, sum.z / sum.x, sum.x > 0.0);
+    return select(0.0, sum.x / sum.y, sum.y > 0.0);
+}
+
+@if(!n2_closures) fn surface_shader_bsdf_sample_closure_r2(sd: ShadingPoint, k: u32, rand: vec3<f32>, avg_r2_out: ptr<function, f32>) -> BsdfSample {
+    *avg_r2_out = 0.0;
+    var c: Closure;
+    switch (k) {
+        case 0u: { c = sd.closure[0]; }
+        case 1u: { c = sd.closure[1]; }
+        case 2u: { c = sd.closure[2]; }
+        default: { c = sd.closure[3]; }
+    }
+    if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy(sd); }
+    var bs = BsdfSample();
+    var m = bsdf_sample(c, sd.Ng, sd.wi, rand);
+    if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
+        m.eval *= bump_shadowing_term(sd.N, c.N, m.wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+    }
+    bs.wo = m.wo;
+    bs.label = m.label;
+    if (m.pdf != 0.0) {
+        var e = BsdfEval();
+        bsdf_eval_accum(&e, c.kind, m.eval * c.weight);
+        var pdf = m.pdf;
+        let r2 = closure_specular_roughness_squared(c);
+        if (sd.num_closure > 1u) {
+            let w0 = m.pdf * c.sample_weight;
+            pdf = surface_shader_bsdf_eval_mis_r2(sd, m.wo, k, &e, w0, c.sample_weight, w0 * r2, avg_r2_out);
+        } else {
+            *avg_r2_out = r2;
+        }
+        e.pdf = pdf;
+        bs.eval = e;
+        bs.pdf = pdf;
+        bs.weight = e.sum / pdf;
+        bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+        bs.eta = 1.0;
+    }
+    state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+    return bs;
+}
+
 // 北冥：N2a/N2b 透射/玻璃/折射/薄壁/半透闭包求值与 MIS 入口按几何法线 Ng 严格核对反射（dot(Ng, wo) > 0）
 // 与透射（dot(Ng, wo) < 0）侧，与采样端 bsdf_sample 判据保持一致，防止 N != Ng 时混入错侧直接光。
 @if(n2_closures) fn closure_is_bssrdf(kind: u32) -> bool {
@@ -832,6 +915,98 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
             var pdf = m.pdf;
             if ((*sd).num_closure > 1u) {
                 pdf = surface_shader_bsdf_eval_mis_p(sd, m.wo, k, &e, m.pdf * c.sample_weight, c.sample_weight);
+            }
+            e.pdf = pdf;
+            bs.eval = e;
+            bs.pdf = pdf;
+            bs.weight = e.sum / pdf;
+            bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), closure_is_diffuse_like(c.kind));
+            bs.eta = select(1.0, c.ior, (m.label & LABEL_TRANSMIT) != 0);
+        }
+        state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), closure_is_diffuse_like(c.kind));
+        return bs;
+    }
+
+    fn bsdf_eval_mis_bump_one_n2_r2(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec3<f32> {
+        var r = vec3<f32>(0.0, c.sample_weight, 0.0);
+        if (closure_is_bssrdf(c.kind) || c.kind == CLOSURE_BSDF_TRANSPARENT) { return r; }
+        if (!closure_ng_side_ok(c, Ng, wo)) { return r; }
+        let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, closure_is_diffuse_like(c.kind));
+        if (bump_shadowing == 0.0) { return r; }
+        let ce = bsdf_eval(c, wi, wo);
+        if (ce.pdf != 0.0) {
+            bsdf_eval_accum_c(e, c, wo, ce.eval * bump_shadowing * c.weight);
+            let w = ce.pdf * c.sample_weight;
+            r.x = w;
+            r.z = w * closure_specular_roughness_squared(c);
+        }
+        return r;
+    }
+
+    fn surface_shader_bsdf_eval_mis_p_r2(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32, sum_r2_in: f32, avg_r2_out: ptr<function, f32>) -> f32 {
+        let nc = (*sd).num_closure;
+        let Ns = (*sd).N;
+        let Ng = (*sd).Ng;
+        let wi = (*sd).wi;
+        var sum = vec3<f32>(sum_pdf_in, sum_sample_weight_in, sum_r2_in);
+        if (skip != 0u && 0u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[0], Ns, Ng, wi, wo, e); }
+        if (skip != 1u && 1u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[1], Ns, Ng, wi, wo, e); }
+        if (skip != 2u && 2u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[2], Ns, Ng, wi, wo, e); }
+        if (skip != 3u && 3u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[3], Ns, Ng, wi, wo, e); }
+        if (skip != 4u && 4u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[4], Ns, Ng, wi, wo, e); }
+        if (skip != 5u && 5u < nc) { sum += bsdf_eval_mis_bump_one_n2_r2((*sd).closure[5], Ns, Ng, wi, wo, e); }
+        *avg_r2_out = select(0.0, sum.z / sum.x, sum.x > 0.0);
+        return select(0.0, sum.x / sum.y, sum.y > 0.0);
+    }
+
+    fn surface_shader_bsdf_sample_closure_p_r2(sd: ptr<function, ShadingPoint>, k: u32, rand: vec3<f32>, avg_r2_out: ptr<function, f32>) -> BsdfSample {
+        *avg_r2_out = 0.0;
+        var c: Closure;
+        switch (k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            case 3u: { c = (*sd).closure[3]; }
+            case 4u: { c = (*sd).closure[4]; }
+            default: { c = (*sd).closure[5]; }
+        }
+        if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy_p(sd); }
+        if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
+            var bs_tr = BsdfSample();
+            let nc = (*sd).num_closure;
+            let sw0 = select(0.0, (*sd).closure[0].sample_weight, nc > 0u);
+            let sw1 = select(0.0, (*sd).closure[1].sample_weight, nc > 1u);
+            let sw2 = select(0.0, (*sd).closure[2].sample_weight, nc > 2u);
+            let sw3 = select(0.0, (*sd).closure[3].sample_weight, nc > 3u);
+            let sw4 = select(0.0, (*sd).closure[4].sample_weight, nc > 4u);
+            let sw5 = select(0.0, (*sd).closure[5].sample_weight, nc > 5u);
+            let sum_sw = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
+            bs_tr.wo = -(*sd).wi;
+            bs_tr.label = LABEL_TRANSMIT | LABEL_TRANSPARENT;
+            bs_tr.pdf = select(0.0, c.sample_weight / sum_sw, sum_sw > 0.0);
+            bs_tr.weight = closure_transparent_pick_weight(c.weight, c.sample_weight, sum_sw);
+            bs_tr.sampled_roughness = vec2<f32>(0.0);
+            bs_tr.eta = 1.0;
+            state.legacy.split_frac = vec3<f32>(1.0);
+            return bs_tr;
+        }
+        var bs = BsdfSample();
+        var m = bsdf_sample(c, (*sd).Ng, (*sd).wi, rand);
+        if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
+            m.eval *= bump_shadowing_term((*sd).N, c.N, m.wo, false, closure_is_diffuse_like(c.kind));
+        }
+        bs.wo = m.wo;
+        bs.label = m.label;
+        if (m.pdf != 0.0) {
+            var e = BsdfEval();
+            bsdf_eval_accum_c(&e, c, m.wo, m.eval * c.weight);
+            var pdf = m.pdf;
+            let r2 = closure_specular_roughness_squared(c);
+            if ((*sd).num_closure > 1u) {
+                let w0 = m.pdf * c.sample_weight;
+                pdf = surface_shader_bsdf_eval_mis_p_r2(sd, m.wo, k, &e, w0, c.sample_weight, w0 * r2, avg_r2_out);
+            } else {
+                *avg_r2_out = r2;
             }
             e.pdf = pdf;
             bs.eval = e;
