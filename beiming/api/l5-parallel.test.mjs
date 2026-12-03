@@ -38,14 +38,24 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-// 草稿渲染跑到终态再往下：render?wait=30 最多等 30 秒，忙机器上可能还在排队或运行，接着按任务长轮询直到停下，不按墙钟判失败
+// 草稿渲染跑到终态再往下：render?wait=30 最多等 30 秒，忙机器上可能还在排队或运行，接着按任务长轮询直到停下；
+// 只有作业卡死（回归）才会碰到 90 秒总上限，届时交回最后状态，由调用处的断言报出作业号与状态
 async function renderDraftToEnd(api, filmId, wsToken) {
   const headers = { authorization: `Bearer ${wsToken}`, 'content-type': 'application/json' };
+  const until = performance.now() + 90_000;
   let env = await (await fetch(`${api.url}/v1/films/${filmId}/render?wait=30`, { method: 'POST', headers, body: JSON.stringify({ tier: 'draft' }) })).json();
-  while (env.ok && ['queued', 'running'].includes(env.data?.status)) {
-    env = await (await fetch(`${api.url}/v1/jobs/${env.data.job}?wait=30`, { headers })).json();
+  for (let left = until - performance.now(); env.ok && ['queued', 'running'].includes(env.data?.status) && left > 0; left = until - performance.now()) {
+    env = await (await fetch(`${api.url}/v1/jobs/${env.data.job}?wait=${Math.min(30, Math.ceil(left / 1000))}`, { headers })).json();
   }
   return env;
+}
+const renderStuck = (env) => `草稿渲染没有跑完：作业 ${env.data?.job} 停在 ${env.data?.status}`;
+
+// 等某张票真的结算；只有评审器漏了结算（回归）才会等满 20 秒，届时放行并交回 false，由断言如实报出
+async function settledOrMissing(settled) {
+  let timer;
+  const missing = new Promise((r) => { timer = setTimeout(() => r(false), 20_000); });
+  try { return await Promise.race([settled.then(() => true), missing]); } finally { clearTimeout(timer); }
 }
 
 test('L5-PAR-1: concurrency 参数校验与 BEIMING_REVIEW_CONCURRENCY 环境变量解析', () => {
@@ -111,8 +121,8 @@ function stallGuard(onStall) {
 test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，乱序放行仍严格按 slotIndex 保序，全部跑完且逐票结算一致（9 票，不看墙钟）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bm-l5-par-2-'));
   const ledgerPath = join(dir, 'external-ledger.jsonl');
-  // 闸门桩服务，不用计时器：在途凑满闸宽（本轮并发数）才放行，每次放行在途里槽位最大的一张；票都到齐后依次放完。
-  // 放行只看槽位，放行顺序因此确定且乱序；评审器凑不满闸宽时闸门不放行，由卡住保护改为全部放行并如实报出
+  // 闸门桩服务，不用计时器：在途凑满闸宽（本轮并发数）才放行，一次把在途的这批按槽位倒序全部放行；票都到齐后放完余下的。
+  // 放行只看槽位，放行顺序因此确定且乱序，滑动窗口与整批派票都适用；评审器凑不满闸宽时闸门不放行，由卡住保护改为全部放行并如实报出
   let gate = null;
   const openGate = (width) => {
     const held = [];
@@ -126,11 +136,9 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
         g.pump();
       },
       pump() {
-        while (held.length > 0 && (g.stalled || held.length >= width || g.arrived.length >= PAR_SLOTS.length)) {
-          held.sort((a, b) => PAR_SLOTS.indexOf(a.tag) - PAR_SLOTS.indexOf(b.tag));
-          const { tag, respond } = held.pop();
-          g.released.push(tag);
-          respond();
+        if (held.length > 0 && (g.stalled || held.length >= width || g.arrived.length >= PAR_SLOTS.length)) {
+          held.sort((a, b) => PAR_SLOTS.indexOf(b.tag) - PAR_SLOTS.indexOf(a.tag));
+          for (const { tag, respond } of held.splice(0)) { g.released.push(tag); respond(); }
         }
         g.guard.touch(held.length > 0);
       },
@@ -150,11 +158,17 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
     });
   });
   await new Promise((r) => mockVision.listen(0, '127.0.0.1', r));
-  // 客户端一侧数同时在跑的请求：评审器若越过并发上限，会在任何响应回来之前就多发，这里一定数得到
+  // 客户端一侧数同时在跑的请求：评审器若越过并发上限，会在任何响应回来之前就多发，这里一定数得到。
+  // 另记首轮发出的请求数：第一次发请求时排一个 setImmediate，它触发前（同一轮事件循环里）发出的都算首轮，
+  // 派票之间若插了计时器等待（节流、退避），首批就凑不齐，与机器快慢无关
   const realFetch = globalThis.fetch;
   let clientInFlight = 0;
   let clientMax = 0;
+  let round = null;
   globalThis.fetch = async (...args) => {
+    const r = round;
+    if (r && !r.started) { r.started = true; setImmediate(() => { r.closed = true; }); }
+    if (r && !r.closed) r.calls++;
     clientInFlight++;
     clientMax = Math.max(clientMax, clientInFlight);
     try { return await realFetch(...args); } finally { clientInFlight--; }
@@ -164,6 +178,7 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
     const runReview = async (concurrency, path) => {
       gate = openGate(concurrency);
       clientMax = 0;
+      round = { started: false, closed: false, calls: 0 };
       const reviewer = createOpenAiVisionReviewer({
         endpoint: `http://127.0.0.1:${mockVision.address().port}/v1`,
         apiKey: 'test-key',
@@ -173,7 +188,7 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
       });
       try {
         const res = await reviewer.review({ brief: '并发与保序测试', images: [], film: FILM, filmId: FILM.id });
-        return { res, gate, clientMax };
+        return { res, gate, clientMax, firstRound: round.calls };
       } finally { gate.guard.stop(); }
     };
     const order = (r) => r.res.ballots.map((b) => `${b.perspective}:${b.voteIndex}`);
@@ -188,6 +203,7 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
     assert.equal(serial.gate.stalled, false, '串行基线卡住了');
     assert.deepEqual(serial.gate.duplicates, [], '同一张票不得重复发出');
     assert.equal(serial.clientMax, 1, 'concurrency: 1 不应并发');
+    assert.equal(serial.firstRound, 1);
     assert.equal(serial.gate.maxHeld, 1);
     assert.deepEqual(serial.gate.released, PAR_SLOTS);
     assert.deepEqual(order(serial), PAR_SLOTS);
@@ -198,9 +214,10 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
     assert.deepEqual(par.gate.duplicates, [], '同一张票不得重复发出');
     assert.deepEqual([...par.gate.arrived].sort((a, b) => PAR_SLOTS.indexOf(a) - PAR_SLOTS.indexOf(b)), PAR_SLOTS, '9 张票各发一次');
     assert.equal(par.clientMax, 3, `同时在跑应恰好到 3 张且从不超过 3 张，实际最多 ${par.clientMax} 张`);
+    assert.equal(par.firstRound, 3, `首批 3 张应在同一轮事件循环里连续发出、派票之间不等计时器，实际首轮 ${par.firstRound} 张`);
     assert.equal(par.gate.maxHeld, 3);
-    // 每次放行槽位最大的一张：第 2 票最先放行，第 1、0 票留到最后
-    assert.deepEqual(par.gate.released, [...PAR_SLOTS.slice(2), PAR_SLOTS[1], PAR_SLOTS[0]]);
+    // 每凑满 3 张就按槽位倒序整批放行：第 2 票最先放行，第 0 票排在本批最后
+    assert.deepEqual(par.gate.released, [2, 1, 0, 5, 4, 3, 8, 7, 6].map((i) => PAR_SLOTS[i]));
     assert.equal(par.res.ballots.length, 9);
     assert.equal(par.res.invalidBallots.length, 0);
     assert.equal(par.res.executedBallots, 9);
@@ -580,7 +597,7 @@ test('L5-PAR-5 [R1-阻断#1]: 默认 POST /review（concurrency=1）3 票预算 
 
     const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
-    assert.equal(renderEnv.data.status, 'succeeded');
+    assert.equal(renderEnv.data.status, 'succeeded', renderStuck(renderEnv));
 
     const reviewEnv = await (await fetch(`${api.url}/v1/films/${filmId}/review`, {
       method: 'POST',
@@ -665,6 +682,7 @@ test('L5-PAR-6 [R1-阻断#2]: concurrency=3 + 预算 31,104 不因在途临时�
 
     const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
+    assert.equal(renderEnv.data.status, 'succeeded', renderStuck(renderEnv));
 
     const reviewEnv = await (await fetch(`${api.url}/v1/films/${filmId}/review`, {
       method: 'POST',
@@ -721,6 +739,7 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
     let seq = 0;
     let ballot2Checks = 0;
     let markBallot1Settled;
+    let ballot1SettleMissing = false;
     const ballot1Settled = new Promise((r) => { markBallot1Settled = r; });
     const res = await reviewer.review({
       brief: '异步 budgetCheck 过期拒绝重检',
@@ -732,7 +751,7 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
           ballot2Checks++;
           if (ballot2Checks === 1) {
             // 模拟异步预算服务在第 2 票（index=1）结算前读到满额，等它真的结算释放后（按结算事件同步，不靠计时）再把过期拒绝交回
-            await ballot1Settled;
+            if (!(await settledOrMissing(ballot1Settled))) ballot1SettleMissing = true;
             return { ok: false, reason: 'budget.tokens' };
           }
         }
@@ -745,6 +764,7 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
       },
     });
 
+    assert.equal(ballot1SettleMissing, false, '第 2 票（index=1）一直没有结算');
     assert.equal(ballot2Checks, 2, '过期拒绝被 settledSeq 识别后必须自动重检第 3 票');
     assert.equal(res.ballots.length, 3);
     assert.equal(res.stoppedReason, undefined);
@@ -941,6 +961,7 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
     const active = new Map();
     let seq = 0;
     let markBallot1Settled;
+    let ballot1SettleMissing = false;
     const ballot1Settled = new Promise((r) => { markBallot1Settled = r; });
     const res = await reviewer.review({
       brief: 'R2 丙1 异步无 settle 过期授权重检',
@@ -952,7 +973,7 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
           ballot2ObservedSpent.push(spentTokens);
           if (ballot2ObservedSpent.length === 1) {
             // 第 3 票在 spentTokens=120 且第 2 票在途时开始检查，等第 2 票真的结算完成（spentTokens=240，按结算事件同步，不靠计时）后才返回无 settle 的 true
-            await ballot1Settled;
+            if (!(await settledOrMissing(ballot1Settled))) ballot1SettleMissing = true;
             return true;
           }
           return spentTokens + 120 <= 240;
@@ -967,6 +988,7 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
       },
     });
 
+    assert.equal(ballot1SettleMissing, false, '第 2 票（index=1）一直没有结算');
     assert.deepEqual(ballot2ObservedSpent, [120, 240], '过期无 settle 授权必须被 settledSeq 拦截并以最新 spentTokens=240 重检');
     assert.equal(upstreamCalls, 2, '第 3 票重检被拒后严禁发出第 3 次上游调用');
     assert.equal(res.ballots.length, 2);
@@ -1044,7 +1066,7 @@ test('L5-PAR-10 [R2-丙2]: 调度抛出冻结 Error 时通过真实 POST /review
 
     const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
-    assert.equal(renderEnv.data.status, 'succeeded');
+    assert.equal(renderEnv.data.status, 'succeeded', renderStuck(renderEnv));
 
     const reviewEnv = await (await fetch(`${api.url}/v1/films/${filmId}/review`, {
       method: 'POST',
