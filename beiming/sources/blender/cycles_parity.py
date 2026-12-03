@@ -627,6 +627,7 @@ def _reflect_bump_stage(scene, mirror_roughness, blur_glossy, name, metallic=1.0
     """45° 镜面/光泽金属或混合电介质反射凹凸方块：验证二次弹射光线微分（glossyIndirect）"""
     next(n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND').inputs['Strength'].default_value = 0.0
     scene.cycles.blur_glossy = blur_glossy
+    scene.cycles.sample_clamp_indirect = 0.0
     scene.camera.location = (0.0, -4.6, 0.0)
     lamp = scene.objects['lamp']
     # 灯位于镜面 x + y = 0 前侧（x + y = -1.7 < 0），以斜入射照亮目标方块 +X 凹凸面，最大化凹凸明暗对比
@@ -665,6 +666,11 @@ def _reflect_bump_stage(scene, mirror_roughness, blur_glossy, name, metallic=1.0
 def case_mirror_bump(scene):
     """二次奇异镜面反射看凹凸表面（blur_glossy = 0，glossyIndirect 对拍）"""
     _reflect_bump_stage(scene, mirror_roughness=0.0, blur_glossy=0.0, name='mirror_bump')
+
+
+def case_glossy_bump_fg0(scene):
+    """二次光泽反射（roughness = 0.25，blur_glossy = 0.0）看凹凸表面：回归默认关滤光泽路径并与 filter_glossy=1 对比"""
+    _reflect_bump_stage(scene, mirror_roughness=0.25, blur_glossy=0.0, name='glossy_bump_fg0')
 
 
 def case_glossy_bump_fg(scene):
@@ -763,6 +769,7 @@ NEGATIVES = {
     'bevel_bump': {'dropBevel': _neg_bump_drop_normal, 'bevelOnly': _neg_bevel_only},
     'bump_chain': {'dropFirst': _neg_bump_drop_normal},
     'mirror_bump': {'flatTarget': _neg_flat_target_bump},
+    'glossy_bump_fg0': {'flatTarget': _neg_flat_target_bump},
     'glossy_bump_fg': {'flatTarget': _neg_flat_target_bump},
     'dielectric_bump_fg': {'flatTarget': _neg_flat_target_bump},
 }
@@ -912,6 +919,12 @@ def run_case(name, config):
             'finite': bool(np.isfinite(zk_gdir[zmask]).all()),
             'zeroFrac': round(float((zk_gdir[zmask].max(axis=-1) <= 1e-6).mean()), 5),
         }
+    if name == 'glossy_bump_fg0':
+        fg1_out = out / 'fg1'
+        fg1_out.mkdir(parents=True, exist_ok=True)
+        _, _, _, _, fg1_gind, fg1_id = core(config, out / 'pack', fg1_out, filter_glossy=1.0)
+        fmask = mask & inner(fg1_id == 1)
+        result['vsFg1CoreMeanAbs'] = round(float(np.abs(k_gind[fmask] - fg1_gind[fmask]).mean()), 5)
     if name in NEGATIVES:
         negatives = {}
         for neg_name, mutate in NEGATIVES[name].items():

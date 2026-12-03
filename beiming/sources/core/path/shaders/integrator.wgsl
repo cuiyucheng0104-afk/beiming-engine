@@ -1162,8 +1162,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             sss_exit = true;
             sss_exit_width = width;
-            if (!has(F_TEX) && !has(F_FUNC)) {
-                // 对齐 Cycles kernel/integrator/subsurface.h:90-91：次表面进入处传递 dP 并清零 dD
+            if (!has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0) {
+                // 对齐 Cycles kernel/integrator/subsurface.h:90-91：次表面进入处传递 dP 并清零 dD（与二次展宽共用启用条件）
                 ray.cone_w = width;
                 ray.cone_a = 0.0;
             }
@@ -1329,7 +1329,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
         ray.cone_w = width;
-        if (!has(F_TEX) && !has(F_FUNC) && sd.closure[0].kind != CLOSURE_LEGACY) {
+        if (!has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0 && sd.closure[0].kind != CLOSURE_LEGACY) {
             ray.cone_a = ray_bounce_widen_dD(ray.cone_a, bs_avg_r2, P.integrator.filter_glossy);
         } else {
             ray.cone_a += 2.0 * bs.sampled_roughness.x * bs.sampled_roughness.x;

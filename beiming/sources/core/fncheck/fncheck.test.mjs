@@ -2356,9 +2356,13 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
 test('积分器与闭包多瓣 MIS 二次微分展宽口径一致，且 svm_rgb_ramp_linear16 对 NaN/越界 fac 产生确定有限输出', async (t) => {
   const integ = await readFile(`${CORE}/path/shaders/integrator.wgsl`, 'utf8');
   const clos = await readFile(`${CORE}/path/shaders/closure.wgsl`, 'utf8');
+  const svm = await readFile(`${CORE}/shaders/svm.wgsl`, 'utf8');
   assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, avg_r2: f32, filter_glossy_inv: f32\) -> f32/);
   assert.match(integ, /let scale = min\(1\.0, 1\.0 \/ filter_glossy_inv\);\s*return max\(prev_dD, scale \* sqrt\(avg_r2\)\);/);
-  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);/);
+  // 采样（_r2）、次表面入口与二次展宽严格共用 !has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0
+  assert.equal((integ.match(/!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0/g) ?? []).length, 3);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0 && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);/);
+  assert.match(svm, /let bits = bitcast<u32>\(fac\);\s*let non_fin = \(bits & 0x7f800000u\) == 0x7f800000u;/);
   assert.match(clos, /fn closure_specular_roughness_squared\(c: Closure\) -> f32/);
   assert.match(clos, /fn surface_shader_bsdf_eval_mis_r2\(/);
   assert.match(clos, /fn surface_shader_bsdf_eval_mis_p_r2\(/);

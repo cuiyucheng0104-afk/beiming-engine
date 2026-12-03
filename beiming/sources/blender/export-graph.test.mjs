@@ -274,8 +274,8 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   const GLOSSY_DIRECT = 0.015;
   const NEG_SPEC = { n1_spec_hi: 'spec05', n1_spec_lo: 'spec05', n1_spec_link: 'spec05' };
   const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'], n1_tan_degen_yz: ['rot25', 'iso'], n1_tan_degen_yz_sx10: ['rot25', 'iso'] };
-  const REFLECT_BUMP = new Set(['mirror_bump', 'glossy_bump_fg', 'dielectric_bump_fg']);
-  const SKIP_NORMAL_MIRROR = new Set(['mirror_bump', 'glossy_bump_fg']);
+  const REFLECT_BUMP = new Set(['mirror_bump', 'glossy_bump_fg0', 'glossy_bump_fg', 'dielectric_bump_fg']);
+  const SKIP_NORMAL_MIRROR = new Set(['mirror_bump', 'glossy_bump_fg0', 'glossy_bump_fg']);
   const maxMeanDiff = (ch) => Math.max(...ch.cycles.map((v, idx) => Math.abs(v - ch.core[idx])));
   for (const row of results) {
     const isDegen = row.case === 'n1_tan_degen_yz' || row.case === 'n1_tan_degen_yz_sx10';
@@ -330,6 +330,13 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
       assert.ok(maxMeanDiff(row.glossyIndirect) < 0.01, `mirror_bump 反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
       assert.ok(row.negatives.flatTarget.glossyIndirect.meanAbs > 0.08, `mirror_bump 去掉目标凹凸负对照应显著偏离：${row.negatives.flatTarget.glossyIndirect.meanAbs}`);
     }
+    if (row.case === 'glossy_bump_fg0') {
+      assert.ok(row.glossyDirect.meanAbs < 0.005, `glossy_bump_fg0 直接光泽差 ${row.glossyDirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.glossyIndirect) < 0.035, `glossy_bump_fg0 默认关滤光泽反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
+      assert.ok(maxMeanDiff(row.negatives.flatTarget.glossyIndirect) > 0.05,
+        `glossy_bump_fg0 去掉目标凹凸均值差应显著偏离：${maxMeanDiff(row.negatives.flatTarget.glossyIndirect)}`);
+      assert.ok(row.vsFg1CoreMeanAbs > 0.05, `glossy_bump_fg0（filter_glossy=0）与 filter_glossy=1 应有明确区分：${row.vsFg1CoreMeanAbs}`);
+    }
     if (row.case === 'glossy_bump_fg') {
       assert.ok(row.glossyDirect.meanAbs < 0.005, `glossy_bump_fg 直接光泽差 ${row.glossyDirect.meanAbs}`);
       assert.ok(row.glossyIndirect.meanAbs < 0.09, `glossy_bump_fg 粗糙反射凹凸差 ${row.glossyIndirect.meanAbs}`);
@@ -372,7 +379,7 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   }
   assert.deepEqual(results.map((x) => x.case).sort(), [
     'a1', 'a2', 'b', 'b0', 'bc', 'bevel_bump', 'bump_chain', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'dielectric_bump_fg', 'e', 'f', 'g',
-    'glossy_bump_fg', 'h', 'i', 'j', 'k', 'l', 'm', 'mirror_bump',
+    'glossy_bump_fg', 'glossy_bump_fg0', 'h', 'i', 'j', 'k', 'l', 'm', 'mirror_bump',
     'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_degen_yz', 'n1_tan_degen_yz_sx10', 'n1_tan_uv', 'n1_tan_x',
     'ramp4', 'ramp8',
   ]);

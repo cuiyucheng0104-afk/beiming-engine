@@ -741,7 +741,7 @@ fn ramp_linear16_at(
 }
 
 // ColorRamp 节点的 Color 输出（2..16 色标，LINEAR / RGB）：照 Cycles kernel/svm/ramp.h rgb_ramp_lookup（插值、不外推）。
-// fac > 0.0 分支把 NaN 与负值统一确定地夹到 0，防止跨厂商显卡因 min/max(NaN, 0) 未定义产出 NaN。
+// 首次浮点比较前先按 IEEE-754 位型归一化非有限值（NaN / -Inf → 0，+Inf → 1），在 WGSL 有限数学假设下跨 Metal/Vulkan/DX12 确定有限。
 fn svm_rgb_ramp_linear16(
   fac: f32,
   s0: vec4f, s1: vec4f, s2: vec4f, s3: vec4f,
@@ -749,7 +749,10 @@ fn svm_rgb_ramp_linear16(
   s8: vec4f, s9: vec4f, s10: vec4f, s11: vec4f,
   s12: vec4f, s13: vec4f, s14: vec4f, s15: vec4f,
 ) -> vec3f {
-  let f = select(0.0, min(fac, 1.0), fac > 0.0) * f32(RAMP_TABLE_SIZE - 1);
+  let bits = bitcast<u32>(fac);
+  let non_fin = (bits & 0x7f800000u) == 0x7f800000u;
+  let safe_fac = select(fac, select(0.0, 1.0, bits == 0x7f800000u), non_fin);
+  let f = min(max(safe_fac, 0.0), 1.0) * f32(RAMP_TABLE_SIZE - 1);
   let i = ramp_table_index(f);
   let t = f - f32(i);
   var result = ramp_linear16_at(i, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15);
