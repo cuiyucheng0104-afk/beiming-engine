@@ -1290,10 +1290,11 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   const g = only(obj(t.gates, `${at}/gates`), ['blind', 'speed', 'packParity', 'hiddenLevel5'], `${at}/gates`);
   const blind = only(
     obj(g.blind, `${at}/gates/blind`),
-    ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove', 'negativeCalibrationCaught', 'negativeCalibrationTotal', 'dynamicClipsCount', 'dynamicClipsPassed'],
+    ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove', 'negativeCalibrationCaught', 'negativeCalibrationTotal', 'dynamicClipsCount', 'dynamicClipsPassed', 'preregBeforeViewing'],
     `${at}/gates/blind`,
   );
   if (typeof blind.passed !== 'boolean') bad(`${at}/gates/blind/passed 必须是布尔值`);
+  if (typeof blind.preregBeforeViewing !== 'boolean') bad(`${at}/gates/blind/preregBeforeViewing 必须是布尔值`);
   const effectiveSampleSize = count(blind.effectiveSampleSize, `${at}/gates/blind/effectiveSampleSize`);
   if (effectiveSampleSize < 1 || effectiveSampleSize > TAKEOVER_THRESHOLDS.blindMaxEffectivePairs) bad(`${at}/gates/blind/effectiveSampleSize 超出范围`, RangeError);
   const kCritFailAtOrAbove = count(blind.kCritFailAtOrAbove, `${at}/gates/blind/kCritFailAtOrAbove`);
@@ -1311,14 +1312,14 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   if (!(tail(kCritFailAtOrAbove) <= TAKEOVER_THRESHOLDS.blindAlpha && tail(kCritFailAtOrAbove - 1) > TAKEOVER_THRESHOLDS.blindAlpha)) {
     bad(`${at}/gates/blind/kCritFailAtOrAbove 与精确二项拒绝线不符`, RangeError);
   }
-  if (blind.passed && (
-    effectiveSampleSize < TAKEOVER_THRESHOLDS.blindMinEffectivePairs
-    || correctCount >= kCritFailAtOrAbove
-    || negativeCalibrationTotal < TAKEOVER_THRESHOLDS.blindMinNegCalPairs
-    || negativeCalibrationCaught !== negativeCalibrationTotal
-    || dynamicClipsCount < 3
-    || !blind.dynamicClipsPassed
-  )) {
+  const expectedBlindPassed = blind.preregBeforeViewing
+    && effectiveSampleSize >= TAKEOVER_THRESHOLDS.blindMinEffectivePairs
+    && correctCount < kCritFailAtOrAbove
+    && negativeCalibrationTotal >= TAKEOVER_THRESHOLDS.blindMinNegCalPairs
+    && negativeCalibrationCaught === negativeCalibrationTotal
+    && dynamicClipsCount >= 3
+    && blind.dynamicClipsPassed;
+  if (blind.passed !== expectedBlindPassed) {
     bad(`${at}/gates/blind/passed 与盲选读数矛盾`, RangeError);
   }
 
@@ -1417,6 +1418,7 @@ function readHardSurfaceTakeover(raw, asOf, at) {
         negativeCalibrationTotal,
         dynamicClipsCount,
         dynamicClipsPassed: blind.dynamicClipsPassed,
+        preregBeforeViewing: blind.preregBeforeViewing,
       },
       speed: {
         passed: speed.passed,
@@ -2070,7 +2072,6 @@ function jsonFilesIn(dir, what, skipDirs = DEFAULT_SKIP_DIRS, readOpts = { scanR
 }
 
 function assertNoOutputCollision(dir, names, protectedInputs) {
-  if (!Array.isArray(protectedInputs) || !protectedInputs.length) return;
   const resolvedDir = (() => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } })();
   const norm = (p) => (process.platform === 'win32' || process.platform === 'darwin' ? path.resolve(p).toLowerCase() : path.resolve(p));
   for (const name of [...names, 'history.json.lock']) {
@@ -2078,6 +2079,10 @@ function assertNoOutputCollision(dir, names, protectedInputs) {
     const candNorm = norm(candidate);
     let candStat = null;
     try { candStat = fs.lstatSync(candidate); } catch { /* 目标尚未落盘 */ }
+    if (candStat?.isSymbolicLink()) {
+      throw wrong('看板输出目标或锁文件不能为符号链接');
+    }
+    if (!Array.isArray(protectedInputs) || !protectedInputs.length) continue;
     for (const item of protectedInputs) {
       const samePath = candNorm === norm(item.realPath);
       const sameInode = candStat !== null && candStat.dev === item.dev && candStat.ino === item.ino && item.ino !== 0;
@@ -2088,7 +2093,8 @@ function assertNoOutputCollision(dir, names, protectedInputs) {
   }
 }
 
-function readTakeoverRecordFile(rawPath) {
+export function readTakeoverRecordFile(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw wrong('--takeover-record 不能为空路径');
   const target = cliPath(rawPath, '接管记录');
   let realParent;
   try { realParent = fs.realpathSync(path.dirname(target)); } catch (e) {
@@ -2113,13 +2119,22 @@ function readTakeoverRecordFile(rawPath) {
   let raw;
   try {
     st = fs.fstatSync(fd);
-    if (!st.isFile()) throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
+    if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
+      throw wrong(`接管记录 ${shownPath(target)} 在打开前后发生变化或不是普通文件`);
+    }
     raw = fs.readFileSync(fd, 'utf8');
   } finally {
     fs.closeSync(fd);
   }
   const realPath = fs.realpathSync(candidate);
   cliPath(realPath, '接管记录');
+  let postStat;
+  try { postStat = fs.lstatSync(realPath); } catch (e) {
+    throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`);
+  }
+  if (postStat.isSymbolicLink() || !postStat.isFile() || postStat.dev !== st.dev || postStat.ino !== st.ino) {
+    throw wrong(`接管记录 ${shownPath(target)} 真实路径与已打开文件不一致`);
+  }
   let data;
   try { data = JSON.parse(raw); } catch { throw wrong(`接管记录 ${shownPath(target)} 不是合法的 JSON`); }
   if (hasDuplicateJsonKeys(raw)) throw wrong(`接管记录 ${shownPath(target)} 含有重复的 JSON 键`);
@@ -2367,7 +2382,16 @@ const BUILD = {
       }
     }
     const protectedInputs = [];
-    if (opts['takeover-record']) {
+    if (opts['takeover-record'] !== undefined) {
+      if (typeof opts['takeover-record'] !== 'string' || !opts['takeover-record'].trim()) {
+        throw wrong('--takeover-record 不能为空路径');
+      }
+      if (opts['takeover-expected-digest'] !== undefined && !String(opts['takeover-expected-digest']).trim()) {
+        throw wrong('--takeover-expected-digest 不能为空');
+      }
+      if (opts['takeover-expected-commit'] !== undefined && !String(opts['takeover-expected-commit']).trim()) {
+        throw wrong('--takeover-expected-commit 不能为空');
+      }
       const { raw, data, realPath, dev, ino } = readTakeoverRecordFile(opts['takeover-record']);
       protectedInputs.push({ realPath, dev, ino });
       const { overflow, leaks } = inspectRawJsonLeaks(raw);

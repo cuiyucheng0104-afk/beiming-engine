@@ -515,6 +515,8 @@ export function toPublicTakeoverSummary(raw, options = {}) {
         negativeCalibrationTotal: verified.evidence.blind.negativeCalibrationTotal,
         dynamicClipsCount: verified.evidence.blind.dynamicClipsCount,
         dynamicClipsPassed: verified.evidence.blind.dynamicClipsPassed,
+        preregBeforeViewing: parseIsoTimestamp(verified.evidence.blind.preregisteredAt, 'preregisteredAt').epochNs
+          < parseIsoTimestamp(verified.evidence.blind.firstViewedAt, 'firstViewedAt').epochNs,
       },
       speed: {
         passed: verified.gates.speed.passed,

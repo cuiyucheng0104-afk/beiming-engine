@@ -1251,4 +1251,39 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     assert.equal(combined.includes(approvedRecord.recordDigest.slice(7)), false);
     assert.equal(combined.includes(approvedRecord.coreCommit), false);
   }
+
+  // 空 --takeover-record="" 必拒收且绝不移除已有看板的接管面板
+  for (const emptyArgs of [['--takeover-record='], ['--takeover-record', '']]) {
+    const rEmpty = runBoard(['--as-of', '2028-02-01', '--out-dir', outOk, ...emptyArgs]);
+    assert.equal(rEmpty.status, 2);
+    assert.equal(fs.readFileSync(path.join(outOk, 'board.json'), 'utf8'), writtenBoardRaw);
+  }
+
+  // history.json.lock 软链指向接管记录时取锁前拒收并保留原始记录
+  const lockSymDir = path.join(dir, 'lock-sym-out');
+  fs.mkdirSync(lockSymDir, { recursive: true });
+  fs.symlinkSync(recFile, path.join(lockSymDir, 'history.json.lock'));
+  const rLockSym = runBoard([
+    '--as-of', '2028-02-01', '--out-dir', lockSymDir, '--takeover-record', recFile,
+    '--takeover-expected-digest', approvedRecord.recordDigest, '--takeover-expected-commit', approvedRecord.coreCommit,
+  ]);
+  assert.equal(rLockSym.status, 2);
+  assert.equal(fs.readFileSync(recFile, 'utf8'), originalRecBytes);
+
+  // 双向自检：四道门（含 blind）任一门读数全过却手改 passed=false，连同 approved/routing 一起修改也必拒收
+  const blindFlipBoard = JSON.parse(JSON.stringify(board));
+  blindFlipBoard.hardSurfaceTakeover.gates.blind.passed = false;
+  blindFlipBoard.hardSurfaceTakeover.approved = false;
+  blindFlipBoard.hardSurfaceTakeover.routing = {
+    defaultSource: 'blender',
+    takeoverActive: false,
+    parallelComparisonActive: false,
+    comparisonDaysRemaining: 0,
+    legacyRole: 'primary',
+  };
+  assert.throws(() => renderBoardHtml(blindFlipBoard, {
+    takeoverRecord: approvedRecord,
+    takeoverExpectedDigest: approvedRecord.recordDigest,
+    takeoverExpectedCommit: approvedRecord.coreCommit,
+  }), /矛盾/);
 });

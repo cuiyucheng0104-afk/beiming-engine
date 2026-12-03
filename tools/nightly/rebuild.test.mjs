@@ -1588,3 +1588,150 @@ test('rebuild-21 R2 回归：packParity 看板防覆盖、发布失败顶层与�
   assert.equal(rawMd.includes(dataPath), false, 'report.md 不得泄露 /data/... 路径');
   assert.equal(rawMd.includes(optPath), false, 'report.md 不得泄露 /opt/... 路径');
 });
+
+test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记录拒收，传可信记录与双钉值无损更新', async (t) => {
+  const { createHash } = await import('node:crypto');
+  const { evaluateTakeoverGate, toPublicTakeoverSummary } = await import(
+    pathToFileURL(path.join(REPO, 'beiming/bench/takeover.mjs')).href
+  );
+  const dir = makeTempDir(t);
+
+  const canon = (v) => (Array.isArray(v)
+    ? `[${v.map(canon).join(',')}]`
+    : (v === null || typeof v !== 'object'
+        ? JSON.stringify(v)
+        : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`));
+  const sha = (v) => `sha256:${createHash('sha256').update(canon(v)).digest('hex')}`;
+  const hA = `sha256:${'a'.repeat(64)}`;
+  const hB = `sha256:${'b'.repeat(64)}`;
+  const commit = 'acde123';
+  const prereg = {
+    preregCommit: 'a0fac13',
+    preregCommittedAt: '2024-01-01T01:00:00Z',
+    pairManifestDigest: hB,
+    preregisteredAt: '2024-01-01T09:00:00+08:00',
+    effectiveSampleSize: 30,
+    kCritFailAtOrAbove: 20,
+    negativeCalibrationTotal: 2,
+    dynamicClipsCount: 3,
+  };
+  const chNames = ['color', 'diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect',
+    'transmissionDirect', 'transmissionIndirect', 'emission', 'environment', 'lightgroup:key', 'lightgroup:fill', 'lightgroup:rim'];
+  const refProfile = () => ({
+    hdrFlipRatio: 1.25,
+    energyRatioMin: 0.95,
+    energyRatioMax: 1.05,
+    lumaP01Diff: 0.01,
+    lumaP50Diff: 0.01,
+    lumaP99Diff: 0.01,
+    channelsChecked: chNames.length,
+    failedChannels: 0,
+    blackChannelMismatches: 0,
+    channels: chNames.map((name) => (name === 'emission'
+      ? { name, refBlack: true, coreBlack: true, energyRatio: null, hdrFlipRatio: null }
+      : (name === 'color'
+          ? { name, refBlack: false, coreBlack: false, energyRatio: 1, floorMean: 0.04, hdrFlipValue: 0.045, hdrFlipRatio: 1.125 }
+          : { name, refBlack: false, coreBlack: false, energyRatio: 1, hdrFlipRatio: 1.2 }))),
+  });
+  const packSpec = { requiredScenes: ['scene-a', 'scene-b'], minFramesPerScene: 2 };
+  const hiddenSpec = {
+    scenes: ['hidden-1', 'hidden-2', 'hidden-3'].map((sceneId) => ({ sceneId, lightgroups: ['key', 'fill', 'rim'] })),
+  };
+  const runBase = {
+    sceneId: 'hard-surface-heavy', frame: 70, width: 1920, height: 1080, spp: 256,
+    platform: 'linux', backend: 'vulkan', device: 'RTX 5090', hash: hA, steadySecPerFrame: 1.2, packSecPerFrame: 2.0, coreCommit: commit,
+  };
+  const record = evaluateTakeoverGate({
+    decidedAt: '2028-02-01T12:00:00Z',
+    coreCommit: commit,
+    blindPrereg: prereg,
+    expectedPreregDigest: sha(prereg),
+    packParitySpec: packSpec,
+    expectedPackParitySpecDigest: sha(packSpec),
+    hiddenSpec,
+    expectedHiddenSpecDigest: sha(hiddenSpec),
+    blind: { ...prereg, preregDigest: sha(prereg), firstViewedAt: '2024-01-02T00:00:00Z', correctCount: 16, negativeCalibrationCaught: 2, dynamicClipsPassed: true },
+    speed: {
+      width: 1920, height: 1080, spp: 256, steadySecPerFrame: 1.2, packSecPerFrame: 2.0, twoRunBitExact: true, run1Hash: hA, run2Hash: hA,
+      run1: { ...runBase, runId: 'r1', statsDigest: hA, startedAt: '2024-01-01T00:00:00Z', finishedAt: '2024-01-01T00:00:10Z' },
+      run2: { ...runBase, runId: 'r2', statsDigest: hB, startedAt: '2024-01-01T00:00:10Z', finishedAt: '2024-01-01T00:00:20Z' },
+    },
+    packParity: {
+      coreCommit: commit,
+      scenes: [
+        { id: 'scene-a', frameCount: 2, mismatchCount: 0, enginePackHash: hA, referencePackHash: hB, maxChannelDiff: 0.0002 },
+        { id: 'scene-b', frameCount: 2, mismatchCount: 0, enginePackHash: `sha256:${'c'.repeat(64)}`, referencePackHash: `sha256:${'d'.repeat(64)}`, maxChannelDiff: 0.0003 },
+      ],
+    },
+    hiddenLevel5: {
+      coreCommit: commit,
+      scenes: ['hidden-1', 'hidden-2', 'hidden-3'].map((sceneId) => ({
+        sceneId, physical: refProfile(), production: refProfile(), renderNegativeCaught: true, lightNegativeCaught: true,
+      })),
+    },
+  });
+  const recFile = path.join(dir, 'takeover.json');
+  fs.writeFileSync(recFile, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  const boardDir = path.join(dir, 'board');
+  const boardCli = path.join(REPO, 'beiming/bench/board.mjs');
+  const rBuild = spawnSync(process.execPath, [
+    boardCli, 'build', '--as-of', '2028-02-01', '--out-dir', boardDir, '--takeover-record', recFile,
+    '--takeover-expected-digest', record.recordDigest, '--takeover-expected-commit', record.coreCommit,
+  ], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rBuild.status, 0, rBuild.stderr);
+  const origBoardRaw = fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8');
+
+  const mockPublishedWork = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1) 同日夜跑未传接管记录 -> exit 2 拒收，原看板保留
+  const noRec = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-no-rec'),
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2028-02-01',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: mockPublishedWork,
+  });
+  assert.equal(noRec.exitCode, 2);
+  assert.equal(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'), origBoardRaw);
+
+  // 2) 同日夜跑传入可信记录与双钉值 -> 原地更新可控栏且无损保留接管面板
+  const withRec = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-with-rec'),
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2028-02-01',
+    backend: 'mac-metal',
+    includePublished: true,
+    takeoverRecord: record,
+    takeoverExpectedDigest: record.recordDigest,
+    takeoverExpectedCommit: record.coreCommit,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: mockPublishedWork,
+  });
+  assert.equal(withRec.ok, true, JSON.stringify(withRec.error));
+  assert.equal(withRec.boardPublish.mode, 'in-place-merge');
+  const expectedSummary = toPublicTakeoverSummary(record, {
+    asOf: '2028-02-01',
+    expectedDigest: record.recordDigest,
+    expectedCommit: record.coreCommit,
+  });
+  const afterBoard = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  assert.deepEqual(afterBoard.hardSurfaceTakeover, expectedSummary);
+  assert.equal(afterBoard.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.match(fs.readFileSync(path.join(boardDir, 'index.html'), 'utf8'), /已过门（默认走 core）/);
+
+  // 3) CLI 入口解析 --takeover-record + 双钉值，孤立钉值退出 2
+  const rOrphanCli = spawnSync(process.execPath, [
+    path.join(REPO, 'tools/nightly/rebuild.mjs'), '--takeover-expected-digest', record.recordDigest,
+  ], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rOrphanCli.status, 2);
+});
