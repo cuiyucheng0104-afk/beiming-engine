@@ -289,13 +289,30 @@ for f in (0, 5, 2, 0):
         if c.data_path == 'pose.bones["upper"].rotation_quaternion':
             assert len({p.value for p in pts}) == 1
 
-# PoseBone 拒绝 hide_render / hide_viewport，也拒绝重复声明
+# PoseBone 拒绝 hide_render / hide_viewport，也拒绝重复声明或跨字典混写旋转表示
 with check.assertRaises(ValueError):
     rt._channels({'pose_bones': {upper: {'hide_render': True}}})
 with check.assertRaises(ValueError):
     rt._channels({'objects': {upper: {'hide_viewport': True}}})
 with check.assertRaises(ValueError):
     rt._channels({'objects': {upper: {'location': (0, 0, 0)}}, 'pose_bones': {upper: {'location': (0, 0, 0)}}})
+with check.assertRaises(ValueError):
+    rt._channels({
+        'objects': {upper: {'rotation_euler': (0.1, 0.2, 0.3)}},
+        'pose_bones': {upper: {'rotation_quaternion': (1.0, 0.0, 0.0, 0.0)}},
+    })
+# 即使两个独立包装对象指向同一骨架的同一根骨骼，跨字典混写旋转表示或重复通道也必须拒收
+upper_alias = PoseBone(arm, 'upper')
+with check.assertRaises(ValueError):
+    rt._channels({
+        'objects': {upper: {'rotation_euler': (0.1, 0.2, 0.3)}},
+        'pose_bones': {upper_alias: {'rotation_quaternion': (1.0, 0.0, 0.0, 0.0)}},
+    })
+with check.assertRaises(ValueError):
+    rt._channels({
+        'objects': {upper: {'scale': (1.0, 1.0, 1.0)}},
+        'pose_bones': {upper_alias: {'scale': (1.0, 1.0, 1.0)}},
+    })
 # PoseBone 直接放在 objects 中且只带变换属性也允许
 ch = rt._channels({'objects': {upper: {'rotation_euler': (0.1, 0.2, 0.3)}}})
 assert ch[upper, 'rotation_euler'] == (0.1, 0.2, 0.3)
@@ -379,7 +396,7 @@ assert limb.type == 'MESH' and rig.type == 'ARMATURE'
 assert rig.name == 'hero.armature.Rig'
 assert set(rig.pose.bones.keys()) == {'lower', 'upper'}
 
-# 同时放一个刚体方块和带形态键的物体验证 _is_deforming 与快路径
+# 同时放一个刚体方块、带形态键的物体、带 Geometry Nodes 修改器的物体、毛发 CURVES 和零顶点网格
 bpy.ops.mesh.primitive_cube_add(size=0.4, location=(1.0, 0.0, 0.2))
 cube = bpy.context.object
 cube.name = 'static_box'
@@ -387,14 +404,75 @@ bpy.ops.mesh.primitive_cube_add(size=0.2, location=(2.0, 0.0, 0.2))
 sk_obj = bpy.context.object
 sk_obj.name = 'morph_box'
 sk_obj.shape_key_add(name='Basis')
+bpy.ops.mesh.primitive_cube_add(size=0.2, location=(3.0, 0.0, 0.2))
+gn_obj = bpy.context.object
+gn_obj.name = 'gn_box'
+gn_obj.modifiers.new('GN', 'NODES')
+hair_data = bpy.data.hair_curves.new('Hair')
+hair_obj = bpy.data.objects.new('hair_curves', hair_data)
+scene.collection.objects.link(hair_obj)
+empty_mesh_data = bpy.data.meshes.new('EmptyMesh')
+empty_mesh_obj = bpy.data.objects.new('empty_mesh', empty_mesh_data)
+scene.collection.objects.link(empty_mesh_obj)
+
 assert worker._is_deforming(limb) is True
 assert worker._is_deforming(sk_obj) is True
+assert worker._is_deforming(gn_obj) is True
 assert worker._is_deforming(cube) is False
 
-# 验证 load_rigged 助手同样返回 parts 与 armatures
+# 验证 foreach_get 抛错时仍必然调用 to_mesh_clear()
+cleared = []
+class _BadVerts:
+    def __len__(self): return 3
+    def foreach_get(self, attr, buf): raise RuntimeError('injected foreach_get failure')
+class _FakeEv:
+    type = 'MESH'
+    def to_mesh(self): return type('M', (), {'vertices': _BadVerts()})()
+    def to_mesh_clear(self): cleared.append(True)
+try:
+    worker._evaluated_local_points(_FakeEv())
+    raise AssertionError('expected RuntimeError')
+except RuntimeError as exc:
+    assert 'injected' in str(exc)
+assert cleared == [True], cleared
+
+# 验证 load_rigged 助手同样返回 parts 与 armatures，且带 glTF_not_exported.body 集合的资产不会被误删
 rigged_bundle = assets.load_rigged(glb_path, 'glb', 'copy', scene)
 assert list(rigged_bundle['parts'].keys()) == ['Limb']
 assert list(rigged_bundle['armatures'].keys()) == ['Rig']
+
+# 验证多场景 GLB 中名为 glTF_not_exported.body 的场景集合里的合法网格不会被误删
+bpy.ops.wm.read_factory_settings(use_empty=True)
+s_main = bpy.context.scene
+s_main.name = 'MainScene'
+bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0.0, 0.0, 0.2))
+bpy.context.object.name = 'MainPart'
+s_extra = bpy.data.scenes.new('glTF_not_exported.body')
+extra_mesh = bpy.data.meshes.new('BodyMesh')
+extra_mesh.from_pydata([(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.5, 0.0)], [], [(0, 1, 2)])
+extra_obj = bpy.data.objects.new('BodyPart', extra_mesh)
+s_extra.collection.objects.link(extra_obj)
+multi_glb = os.path.join(out_dir, 'multi_scene.glb')
+bpy.ops.export_scene.gltf(filepath=multi_glb, export_format='GLB', use_active_scene=False)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+multi_loaded = assets.load(multi_glb, 'glb', 'keep', bpy.context.scene)
+assert sorted(multi_loaded.keys()) == ['BodyPart', 'MainPart'], list(multi_loaded.keys())
+
+# 重新载入刚保存的 GLB 进行 world_boxes 实测（含 CURVES、零顶点网格、show_viewport=False/show_render=True 渲染态蒙皮对照）
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+loaded = assets.load(glb_path, 'glb', 'hero', scene)
+limb = loaded['Limb']
+rig = loaded.armatures['Rig']
+bpy.ops.mesh.primitive_cube_add(size=0.4, location=(1.0, 0.0, 0.2))
+cube = bpy.context.object
+cube.name = 'static_box'
+hair_data = bpy.data.hair_curves.new('Hair')
+hair_obj = bpy.data.objects.new('hair_curves', hair_data)
+scene.collection.objects.link(hair_obj)
+empty_mesh_data = bpy.data.meshes.new('EmptyMesh')
+empty_mesh_obj = bpy.data.objects.new('empty_mesh', empty_mesh_data)
+scene.collection.objects.link(empty_mesh_obj)
 
 # 3. 给导入骨架写 0° → 90° 关键帧并实测 world_boxes 逐帧形变（同时校验无临时网格泄漏）
 upper = rig.pose.bones['upper']
@@ -408,10 +486,107 @@ for f in range(-1, 9):
 entities = [
     {'name': 'hero.Limb', '_objects': [limb.name]},
     {'name': 'static_box', '_objects': [cube.name]},
+    {'name': 'static_plus_empty', '_objects': [cube.name, empty_mesh_obj.name]},
+    {'name': 'hair', '_objects': [hair_obj.name]},
 ]
 meshes_before = len(bpy.data.meshes)
 boxes = worker.world_boxes(scene, entities, 8)
 assert len(bpy.data.meshes) == meshes_before, (meshes_before, len(bpy.data.meshes))
+# 零顶点网格不能把原点 (0,0,0) 拉进同实体的刚体包围盒
+assert boxes['static_plus_empty'] == boxes['static_box']
+assert len(boxes['hair']) == 10 and all(b is not None and len(b) == 6 for b in boxes['hair'])
+
+# 4. 对照测试：Armature 修改器 show_viewport=False, show_render=True 仍必须按渲染态产出相同形变包围盒并还原 show_viewport
+arm_mod = next(m for m in limb.modifiers if m.type == 'ARMATURE')
+arm_mod.show_viewport = False
+arm_mod.show_render = True
+assert worker._is_deforming(limb) is True
+boxes_render_only = worker.world_boxes(scene, [{'name': 'hero.Limb', '_objects': [limb.name]}], 8)
+assert arm_mod.show_viewport is False and arm_mod.show_render is True
+assert boxes_render_only['hero.Limb'] == boxes['hero.Limb']
+
+# 反对照：show_viewport=True, show_render=False 渲染期未启用蒙皮，包围盒保持静止并还原原开关
+arm_mod.show_viewport = True
+arm_mod.show_render = False
+assert worker._is_deforming(limb) is False
+boxes_vp_only = worker.world_boxes(scene, [{'name': 'hero.Limb', '_objects': [limb.name]}], 8)
+assert arm_mod.show_viewport is True and arm_mod.show_render is False
+assert boxes_vp_only['hero.Limb'][8] == boxes_vp_only['hero.Limb'][1]
+arm_mod.show_render = True
+
+# 5. 两个 Armature 共享同一分槽 Action、同名骨骼且旋转模式不同（XYZ Euler vs QUATERNION），验证写键与跨帧 query_pose 完整恢复
+runtime = load_mod('runtime')
+rig_b_loaded = assets.load(glb_path, 'glb', 'twin', scene)
+limb_b = rig_b_loaded['Limb']
+rig_b = rig_b_loaded.armatures['Rig']
+pb_a = rig.pose.bones['upper']
+pb_b = rig_b.pose.bones['upper']
+# 让两个 Armature 故意共享同一分槽 Action
+shared_action = rig.animation_data.action
+rig_b.animation_data_create()
+rig_b.animation_data.action = shared_action
+if getattr(shared_action, 'is_action_layered', False):
+    slot_b = shared_action.slots.new(id_type='OBJECT', name='twin_slot')
+    rig_b.animation_data.action_slot = slot_b
+assert shared_action.users >= 2
+
+# 确认跨字典混写 matrix + rotation_euler 在真实 Blender 下也拒收
+try:
+    runtime._channels({
+        'objects': {pb_a: {'rotation_euler': (0.0, 0.0, 0.0)}},
+        'pose_bones': {pb_a: {'matrix': [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}},
+    })
+    raise AssertionError('expected ValueError for mixed matrix and rotation_euler')
+except ValueError:
+    pass
+
+def dual_state(f):
+    u = max(0.0, min(1.0, f / 7.0))
+    theta = u * (math.pi / 2.0)
+    return {
+        'pose_bones': {
+            pb_a: {'rotation_euler': (-theta, 0.0, 0.0)},
+            pb_b: {'rotation_quaternion': (math.cos(theta / 2.0), -math.sin(theta / 2.0), 0.0, 0.0)},
+        },
+    }
+
+dual_kernel = runtime.StateKernel(dual_state)
+dual_kernel.write(scene, 2)
+assert rig.animation_data.action is not rig_b.animation_data.action
+assert pb_a.rotation_mode == 'XYZ' and pb_b.rotation_mode == 'QUATERNION'
+
+def _tip_ymin(obj):
+    deps = bpy.context.evaluated_depsgraph_get()
+    ev = obj.evaluated_get(deps)
+    pts = worker._evaluated_local_points(ev)
+    lo, _hi = worker._world_minmax(pts, ev.matrix_world)
+    return float(lo[1])
+
+y_a_f2 = _tip_ymin(limb)
+y_b_f2 = _tip_ymin(limb_b)
+assert abs(y_a_f2 - y_b_f2) < 1e-4, (y_a_f2, y_b_f2)
+
+with dual_kernel.query_pose(scene, 7):
+    y_a_f7 = _tip_ymin(limb)
+    y_b_f7 = _tip_ymin(limb_b)
+    assert y_a_f7 < -0.2 and y_b_f7 < -0.2, (y_a_f7, y_b_f7)
+    assert abs(y_a_f7 - y_b_f7) < 1e-4, (y_a_f7, y_b_f7)
+
+# 退出 query_pose 后必须完整恢复原帧 (2) 姿态、各自旋转模式及 [1, 2, 3] F-Curve
+assert scene.frame_current == 2
+assert pb_a.rotation_mode == 'XYZ' and pb_b.rotation_mode == 'QUATERNION'
+assert abs(_tip_ymin(limb) - y_a_f2) < 1e-4
+assert abs(_tip_ymin(limb_b) - y_b_f2) < 1e-4
+for owner, bone, prop, expected_n in (
+    (rig, pb_a, 'rotation_euler', 3),
+    (rig_b, pb_b, 'rotation_quaternion', 4),
+):
+    curves = [c for g in runtime._curve_groups(owner.animation_data) for c in g if c.data_path == bone.path_from_id(prop)]
+    assert len(curves) == expected_n, (owner.name, len(curves))
+    for c in curves:
+        assert [p.co.x for p in c.keyframe_points] == [1.0, 2.0, 3.0]
+        assert all(p.interpolation == 'LINEAR' for p in c.keyframe_points)
+
 with open(os.path.join(out_dir, 'boxes.json'), 'w', encoding='utf-8') as fp:
     json.dump(boxes, fp)
 `,

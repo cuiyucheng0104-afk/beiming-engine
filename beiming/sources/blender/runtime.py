@@ -201,7 +201,13 @@ def _is_pose_bone(target):
             (rna is None and type(target).__name__ == 'PoseBone'))
 
 
-def _expand_transform(target, props, out, allow_visibility):
+def _target_key(target):
+    if hasattr(target, 'id_data') and hasattr(target, 'path_from_id'):
+        return (target.id_data, target.path_from_id('location'))
+    return target
+
+
+def _expand_transform(target, props, out, seen_channels, rot_kind, allow_visibility):
     allowed = (_TRANSFORM | _VISIBILITY | {'matrix'}) if allow_visibility else (_TRANSFORM | {'matrix'})
     _fields(props, allowed)
     if 'matrix' in props:
@@ -216,25 +222,32 @@ def _expand_transform(target, props, out, allow_visibility):
                  'location': loc, 'rotation_quaternion': rot, 'scale': scale}
     if 'rotation_quaternion' in props and 'rotation_euler' in props:
         raise ValueError('旋转只能使用一种表示')
+    tkey = _target_key(target)
     for p, v in props.items():
         if p in _VISIBILITY:
             if type(v) is not bool:
                 raise ValueError(f'{p} 要布尔值')
         else:
             v = _vec(v, 4 if p == 'rotation_quaternion' else 3)
-        if (target, p) in out:
+        if p in ('rotation_euler', 'rotation_quaternion'):
+            prev = rot_kind.get(tkey)
+            if prev is not None and prev != p:
+                raise ValueError('旋转只能使用一种表示')
+            rot_kind[tkey] = p
+        if (tkey, p) in seen_channels:
             raise ValueError(f'重复声明通道 {p}')
+        seen_channels.add((tkey, p))
         out[target, p] = v
 
 
 def _channels(row):
     """展开一个完整的局部姿态快照；先复制数值，再接触场景。"""
     _fields(row, {'objects', 'pose_bones', 'sockets'})
-    out = {}
+    out, seen_channels, rot_kind = {}, set(), {}
     for obj, props in _dict(row.get('objects', {}), 'objects').items():
-        _expand_transform(obj, props, out, allow_visibility=not _is_pose_bone(obj))
+        _expand_transform(obj, props, out, seen_channels, rot_kind, allow_visibility=not _is_pose_bone(obj))
     for bone, props in _dict(row.get('pose_bones', {}), 'pose_bones').items():
-        _expand_transform(bone, props, out, allow_visibility=False)
+        _expand_transform(bone, props, out, seen_channels, rot_kind, allow_visibility=False)
     for key, v in _dict(row.get('sockets', {}), 'sockets').items():
         if not isinstance(key, tuple) or len(key) != 3 or not isinstance(key[2], str):
             raise ValueError('sockets 键要 (node, index, expected_type)')

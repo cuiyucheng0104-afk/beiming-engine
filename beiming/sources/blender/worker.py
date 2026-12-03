@@ -250,67 +250,99 @@ def op_open(job):
 
 _DEFORM_MODIFIERS = frozenset({
     'ARMATURE', 'MESH_DEFORM', 'LATTICE', 'CURVE', 'SURFACE_DEFORM',
-    'SIMPLE_DEFORM', 'WAVE', 'CAST', 'DISPLACE',
+    'SIMPLE_DEFORM', 'WAVE', 'CAST', 'DISPLACE', 'NODES',
 })
+# Blender 5.2.3 的 Object.to_mesh() 仅支持以下对象类型；新式毛发 CURVES 必须走 bound_box 路径。
+_TO_MESH_TYPES = frozenset({'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'})
 
 
 def _is_deforming(obj):
-    """检测物体是否带有形变修改器或形态键：这类物体的局部顶点会随帧变化。"""
-    return any(m.type in _DEFORM_MODIFIERS for m in getattr(obj, 'modifiers', ())) or bool(
-        getattr(getattr(obj, 'data', None), 'shape_keys', None)
-    )
+    """检测物体是否带有渲染期生效的形变修改器或形态键：这类物体的局部顶点会随帧变化。"""
+    return any(
+        m.type in _DEFORM_MODIFIERS and getattr(m, 'show_render', True)
+        for m in getattr(obj, 'modifiers', ())
+    ) or bool(getattr(getattr(obj, 'data', None), 'shape_keys', None))
 
 
 def _evaluated_local_points(ev):
-    """读取已求值物体的局部顶点坐标；带网格求值时严格释放临时网格。"""
-    mesh = ev.to_mesh() if ev.type in ('MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES') else None
-    if mesh is not None:
+    """读取已求值物体的局部顶点坐标；带网格求值时严格释放临时网格；零顶点网格返回 None。"""
+    if ev.type in _TO_MESH_TYPES:
+        mesh = ev.to_mesh()
+        if mesh is None:
+            return None
         try:
-            if len(mesh.vertices):
-                co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
-                mesh.vertices.foreach_get('co', co)
-                return co.reshape(-1, 3)
+            if not len(mesh.vertices):
+                return None
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get('co', co)
+            return co.reshape(-1, 3)
         finally:
             ev.to_mesh_clear()
     return np.array([list(v) for v in ev.bound_box], dtype=np.float64)
 
 
+def _world_minmax(pts, matrix_world):
+    if pts is None or not len(pts):
+        return None
+    m = np.array(matrix_world, dtype=np.float64)
+    world = (pts @ m[:3, :3].T + m[:3, 3]) @ AXIS.T
+    return world.min(axis=0), world.max(axis=0)
+
+
 def world_boxes(scene, entities, frames):
     """每个实体在第 −1 到第 frames 帧（含两头：tracks 要算 f − 1 和 f + 1）的世界包围盒 [x0, y0, z0, x1, y1, z1]，米，北冥坐标。
-    交给求值核当 inputs.bbox。刚性物体的局部顶点在装载完时取一次，逐帧只换世界矩阵；形变物体逐帧取求值后的网格顶点。"""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    local = {}
-    deforming = set()
+    交给求值核当 inputs.bbox。刚性物体的局部顶点在装载完时取一次，逐帧只换世界矩阵；形变物体按渲染态逐帧取求值后的网格顶点。"""
+    names = []
+    seen = set()
     for e in entities:
         for name in e['_objects']:
-            if name in local or name in deforming:
-                continue
+            if name not in seen:
+                seen.add(name)
+                names.append(name)
+    saved_modifiers = []
+    for name in names:
+        obj = scene.objects[name]
+        for m in getattr(obj, 'modifiers', ()):
+            if m.show_viewport != m.show_render:
+                saved_modifiers.append((m, m.show_viewport))
+                m.show_viewport = m.show_render
+    try:
+        if saved_modifiers:
+            bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        local = {}
+        deforming = set()
+        for name in names:
             obj = scene.objects[name]
             if _is_deforming(obj):
                 deforming.add(name)
             else:
                 local[name] = _evaluated_local_points(obj.evaluated_get(depsgraph))
-    out = {e['name']: [] for e in entities}
-    for t in range(-1, frames + 1):
-        scene.frame_set(t, subframe=0.0)
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        world = {}
-        for name, pts in local.items():
-            m = np.array(scene.objects[name].evaluated_get(depsgraph).matrix_world, dtype=np.float64)
-            world[name] = (pts @ m[:3, :3].T + m[:3, 3]) @ AXIS.T
-        for name in deforming:
-            ev = scene.objects[name].evaluated_get(depsgraph)
-            pts = _evaluated_local_points(ev)
-            m = np.array(ev.matrix_world, dtype=np.float64)
-            world[name] = (pts @ m[:3, :3].T + m[:3, 3]) @ AXIS.T
-        for e in entities:
-            if e['_objects']:
-                pts = np.concatenate([world[n] for n in e['_objects']])
-                out[e['name']].append(pts.min(axis=0).tolist() + pts.max(axis=0).tolist())
-            else:
-                out[e['name']].append(None)
-    scene.frame_set(0, subframe=0.0)
-    return out
+        out = {e['name']: [] for e in entities}
+        for t in range(-1, frames + 1):
+            scene.frame_set(t, subframe=0.0)
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            world = {}
+            for name, pts in local.items():
+                world[name] = _world_minmax(pts, scene.objects[name].evaluated_get(depsgraph).matrix_world)
+            for name in deforming:
+                ev = scene.objects[name].evaluated_get(depsgraph)
+                world[name] = _world_minmax(_evaluated_local_points(ev), ev.matrix_world)
+            for e in entities:
+                boxes = [world[n] for n in e['_objects'] if world[n] is not None]
+                if boxes:
+                    lo = np.minimum.reduce([b[0] for b in boxes])
+                    hi = np.maximum.reduce([b[1] for b in boxes])
+                    out[e['name']].append(lo.tolist() + hi.tolist())
+                else:
+                    out[e['name']].append(None)
+        return out
+    finally:
+        for m, was in saved_modifiers:
+            m.show_viewport = was
+        scene.frame_set(0, subframe=0.0)
+        if saved_modifiers:
+            bpy.context.view_layer.update()
 
 
 def measure(scene, size):

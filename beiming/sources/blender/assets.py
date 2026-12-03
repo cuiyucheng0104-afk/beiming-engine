@@ -257,7 +257,7 @@ def _imported(path, kind, scene):
     """用 Blender 自带的导入器或追加，交回新进场景的物体"""
     before = set(bpy.data.objects)
     if kind == 'glb':
-        bpy.ops.import_scene.gltf(filepath=path)
+        bpy.ops.import_scene.gltf(filepath=path, disable_bone_shape=True)
     elif kind == 'stl':
         bpy.ops.wm.stl_import(filepath=path)
     else:
@@ -273,7 +273,8 @@ def _imported(path, kind, scene):
 
 
 class LoadedParts(dict):
-    """载入资产交回的零件映射（只含可渲物体），附加 .armatures 暴露骨架映射 { 骨架名: Armature 物体 }。"""
+    """载入资产交回的零件映射（只含可渲物体），附加 .armatures 暴露骨架映射 { 骨架名: Armature 物体 }。
+    注意：dict.copy() 返回普通 dict，不复制 .armatures；需同时保留骨架映射请直接持有本对象或调 load_rigged()。"""
 
     def __init__(self, parts=(), armatures=None):
         super().__init__(parts)
@@ -289,11 +290,6 @@ def _unique_name(raw, used, fallback):
     return name
 
 
-def _is_gltf_helper(obj):
-    colls = getattr(obj, 'users_collection', ())
-    return bool(colls) and all(c.name == 'glTF_not_exported' or c.name.startswith('glTF_not_exported.') for c in colls)
-
-
 def load(path, kind, alias, scene):
     """载入一个资产，交回 { 零件名: 物体 }（附 .armatures = { 骨架名: Armature 物体 }）。
     零件名只有字母、数字、下划线；零件的物体改名叫 <别名>.<零件名>，骨架改名叫 <别名>.armature.<骨架名>。"""
@@ -301,7 +297,7 @@ def load(path, kind, alias, scene):
         return LoadedParts(_kit(path, alias, scene))
     imported = _imported(path, kind, scene)
     parts = {}
-    for obj in sorted((o for o in imported if o.type in RENDERABLE and not _is_gltf_helper(o)), key=lambda o: o.name.encode('utf-8')):
+    for obj in sorted((o for o in imported if o.type in RENDERABLE), key=lambda o: o.name.encode('utf-8')):
         name = _unique_name(obj.name, parts, 'part')
         obj.name = '%s.%s' % (alias, name)
         parts[name] = obj
