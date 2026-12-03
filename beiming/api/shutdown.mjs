@@ -546,13 +546,13 @@ export function installServerShutdown({
     }
     onDone();
   };
+  // 看门狗只管主线程到不了收尾（同步死锁）；主线程一进收尾就先停它，再做汇总、写回执等同步工作，否则这段工作（慢盘写回执）一超过 200ms 滞后窗就被以退出码 1 抢杀
   const forceExitWithGap = (code, gap) => {
     if (finalized) return;
     finalized = true;
     clearTimeout(mainTimer);
-    try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
-    // 主线程已进入有界终结收尾，先停看门狗防止看门狗与 realExit(code) 竞态以退出码 1 抢杀
     watchdog.stop();
+    try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
     killOwnChildrenFast(() => realExit(code), { allowPosixFallback: gap === 'interrupted-force-exit' });
   };
   const finalizeClose = (code, closeRes) => {
@@ -560,6 +560,7 @@ export function installServerShutdown({
     if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { forceExitWithGap(code, 'shutdown-timeout'); return; }
     finalized = true;
     clearTimeout(mainTimer);
+    watchdog.stop();
     const complete = Boolean(closeRes?.complete), costGap = closeRes?.costGap ?? (complete ? null : 'cleanup-failed');
     const summary = closeRes?.usage ?? readSummary({ complete, costGap });
     const trulyComplete = Boolean(complete && summary?.complete !== false && !summary?.costGap);
@@ -571,7 +572,6 @@ export function installServerShutdown({
         writeUsageReceipt(body, { file: receiptFile });
       }
     } catch {}
-    watchdog.stop();
     const expired = activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs;
     if (!trulyComplete || expired) {
       killOwnChildrenFast(() => (expired ? realExit(code) : exitFlushed(code)));
