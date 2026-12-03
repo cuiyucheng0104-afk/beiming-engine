@@ -1,5 +1,5 @@
 // 帧源接口契约的判定函数：每条不变量一个，照 CONTRACT.md 第 4 节「怎么查」一栏写。
-// F4、F10、F15、F28、F29、F30 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
+// F4、F10、F15、F28、F29、F30、F31 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
 // 记录里没出现的段不判；实体清单、场景查询、镜头输入这些不带 format 的内嵌值不归这些条文管，一律返回空数组。
 
 const FULL_IDS = ['blender', 'three', 'core'];
@@ -27,9 +27,14 @@ const declared = (caps, name) => {
 };
 const allDeclared = (caps, want) => want.every((n) => declared(caps, n));
 const EXT_ID_RE = /^ext\.[a-z0-9][a-z0-9-]*$/;
+const EXECUTOR_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const isExt = (caps) => typeof caps?.id === 'string' && caps.id.startsWith('ext.');
 const isValidExtId = (caps) => typeof caps?.id === 'string' && EXT_ID_RE.test(caps.id);
 const isExtRange = (caps) => isValidExtId(caps) && caps?.granularity === 'range';
+/** 合规档是 limited 的 ext.<名字>：3.5 整条免掉的那一档 */
+const isExtLimited = (caps) => isExt(caps) && caps.conformance === 'limited';
+/** 合规档是 full 的 ext.<名字>：按帧交，和内建帧源一样查 */
+const isExtFull = (caps) => isExt(caps) && caps.conformance === 'full';
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 const at = (r) => `第 ${r.shotFrame} 帧的 render`;
 const failedWith = (x, code) => x.status === 'error' && x.code === code;
@@ -166,11 +171,12 @@ const onRecord = (fn) => (obj) => (obj?.format === 'source-check/0.1' ? fn(obj) 
 /** 单独的能力声明，或核对记录里的 caps；别的对象是 null */
 const capsOf = (obj) => (obj?.format === 'caps/0.1' ? obj : obj?.format === 'source-check/0.1' ? obj.caps : null);
 
-// ext.<名字> 按 3.5 整条免掉；randomAccess 一半两种对象都判，digest 一半只有核对记录有。
+// 合规档 limited 的 ext.<名字> 按 3.5 整条免掉；声明 range 的归 F30（它强制 limited），不重复报。
+// 合规档 full 的 ext.<名字> 和内建帧源一样查：randomAccess 一半两种对象都判，digest 一半只有核对记录有。
 // 容差档的几句现在是对帧源的要求，记录里没有判它们要用的量，这里只查 randomAccess（见 5.4）
 const F4 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExt(caps)) return [];
+  if (!caps || isExtRange(caps) || isExtLimited(caps)) return [];
   const out = caps.randomAccess === true ? [] : [`能力声明的 randomAccess 是 ${caps.randomAccess}`];
   if (caps.determinism !== 'hash-same-machine') return out;
   const byFrame = new Map();
@@ -179,22 +185,26 @@ const F4 = (obj) => {
   return out;
 };
 
+// 内建帧源的档是定的；ext.<名字> 按帧交时两档都可以，整段范围出帧的必须是 limited（F30）
 const F10 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExtRange(caps)) return [];
+  if (!caps || isExt(caps)) return [];
   const want = FULL_IDS.includes(caps.id) ? 'full' : 'limited';
   return caps.conformance === want ? [] : [`帧源 ${caps.id} 的合规档是 ${caps.conformance}，应该是 ${want}`];
 };
 
+// 合规档 limited 的 ext.<名字> 不交每帧元数据；声明 range 的归 F30（它也要求 false）
 const F28 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExtRange(caps)) return [];
-  return isExt(caps) && caps.outputs.meta !== false ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，ext.<名字> 必须是 false`] : [];
+  if (!caps || isExtRange(caps) || !isExtLimited(caps)) return [];
+  return caps.outputs?.meta !== false ? [`帧源 ${caps.id} 的合规档是 limited，outputs.meta 是 ${caps.outputs?.meta}，limited 档的 ext.<名字> 必须是 false`] : [];
 };
 
+// 不是 ext.<名字> 的，和合规档 full 的 ext.<名字>，必须交每帧元数据；声明 range 的归 F30
 const F29 = (obj) => {
   const caps = capsOf(obj);
-  return caps && !isExt(caps) && caps.outputs.meta !== true ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，不是 ext.<名字> 的必须是 true`] : [];
+  if (!caps || isExtRange(caps) || isExtLimited(caps)) return [];
+  return caps.outputs?.meta !== true ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs?.meta}，合规档 full 的帧源必须是 true`] : [];
 };
 
 const F30 = (obj) => {
@@ -220,6 +230,15 @@ const F30 = (obj) => {
     out.push(`F30：帧源 ${caps.id} 声明 granularity 为 range，outputs.meta 是 ${caps.outputs?.meta}，必须是 false`);
   }
   return out;
+};
+
+// 合规档 full 的 ext.<名字> 必须带执行器摘要（3.4 executorDigest）：帧缓存拿它区分不同执行器出的帧；声明 range 的归 F30
+const F31 = (obj) => {
+  const caps = capsOf(obj);
+  if (!caps || isExtRange(caps) || !isExtFull(caps)) return [];
+  return typeof caps.executorDigest === 'string' && EXECUTOR_DIGEST_RE.test(caps.executorDigest)
+    ? []
+    : [`帧源 ${caps.id} 的合规档是 full，executorDigest 是 ${caps.executorDigest === undefined ? '没写' : JSON.stringify(caps.executorDigest)}，必须是 sha256: 加 64 位小写十六进制`];
 };
 
 // 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。登记表里没有的帧源不查
@@ -273,4 +292,5 @@ export const checks = {
   F28,
   F29,
   F30,
+  F31,
 };

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "source/caps.schema.json",
   "title": "能力声明 Caps",
-  "description": "只管结构。id 和 conformance 的搭配由 F10 管、落没落在帧源登记表之内由 F15 管、granularity 与 id/conformance/randomAccess/outputs.meta 的搭配由 F30 管，所以这里不收紧。",
+  "description": "只管结构。id 和 conformance 的搭配由 F10 管、落没落在帧源登记表之内由 F15 管、granularity 与 id/conformance/randomAccess/outputs.meta 的搭配由 F30 管、合规档 full 的 ext.<名字> 要不要带 executorDigest 由 F31 管，所以这里不收紧。",
   "type": "object",
   "required": ["format", "id", "version", "language", "hosts", "conformance", "outputs", "sceneQuery", "motionBlur", "determinism", "draft", "final", "granularity", "randomAccess", "modes", "cost"],
   "additionalProperties": false,
@@ -75,6 +75,11 @@
     },
     "granularity": { "enum": ["frame", "range"] },
     "randomAccess": { "type": "boolean" },
+    "executorDigest": {
+      "description": "执行器摘要，写法照通用口径「哈希」。合规档 full 的 ext.<名字> 必填（F31）；别的帧源可以不出现，出现时也必须是这个写法。",
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
     "modes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["cards-data", "build-script", "native-code"] } },
     "cost": {
       "type": "object",
