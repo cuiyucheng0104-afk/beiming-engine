@@ -1019,9 +1019,9 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
             }
         }
 
-        // 2. 全段透过率；已达上限或纯吸收介质仅衰减、不散射
+        // 2. 全段透过率；已达上限或纯吸收介质仅衰减、不散射（对齐 Cycles shade_volume.h:1738）
         let tr = volume_color_transmittance(coeff.sigma_t, seg_t);
-        let terminate = (state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u;
+        let terminate = (state.flag & (PATH_RAY_TERMINATE_AFTER_TRANSPARENT | PATH_RAY_TERMINATE_ON_NEXT_SURFACE)) != 0u;
         if (terminate || all(coeff.sigma_s <= vec3<f32>(0.0))) {
             state.throughput *= tr;
             if (all(state.throughput <= vec3<f32>(0.0))) { return VOL_EVENT_TERMINATED; }

@@ -2007,4 +2007,51 @@ FUNCTIONS.push(
       return lo < hi ? '正半空间有效' : '全段位于背面';
     },
   }),
+  // 自发光、透明、混合闭包权重与多闭包透明瓣精确采样权重（全定义域无病态，零 skip/exempt）
+  entry('svm_closure_emission_weight', [['color', 'vec3f'], ['strength', 'f32'], ['mix_weight', 'f32']], 3, 0, {
+    file: APACHE,
+    gen: next => {
+      const u = next();
+      const mix_weight = u < 0.1 ? 0 : u < 0.2 ? linU(next, [-1, -1e-4]) : linU(next, [1e-4, 2]);
+      const strength = next() < 0.25 ? linU(next, [-3, -1e-4]) : next() < 0.1 ? 0 : logU(next, [1e-3, 50]);
+      const color = [0, 1, 2].map(() => (next() < 0.2 ? linU(next, [-1, -1e-4]) : linU(next, [0, 2])));
+      return { color, strength, mix_weight };
+    },
+    branch: i => (i[4] <= 0 ? 'mix<=0归零' : i[3] <= 0 ? 'strength<=0截断' : '正自发光'),
+  }),
+  entry('svm_closure_transparent_weight', [['color', 'vec3f'], ['mix_weight', 'f32']], 3, 0, {
+    file: APACHE,
+    gen: next => {
+      const u = next();
+      if (u < 0.1) return { color: v3(next, 0, 2), mix_weight: 0 };
+      if (u < 0.2) return { color: v3(next, 0, 1), mix_weight: logU(next, [1e-9, 1e-6]) };
+      if (u < 0.3) return { color: [-0.5, -0.2, -0.1], mix_weight: linU(next, [0.1, 1]) };
+      return { color: v3(next, 1e-2, 2.5), mix_weight: linU(next, [1e-2, 2]) };
+    },
+    branch: i => {
+      const w = [0, 1, 2].map(k => Math.max(i[k], 0) * Math.max(i[3], 0));
+      const avg = (w[0] + w[1] + w[2]) / 3;
+      return i[3] <= 0 ? 'mix<=0归零' : avg < 1e-5 ? '低于cutoff归零' : avg > 1 ? '超1叠加不截断' : '常规透明';
+    },
+  }),
+  entry('svm_mix_closure_weights', [['fac', 'f32'], ['w', 'f32']], 2, 0, {
+    file: APACHE,
+    gen: next => {
+      const u = next();
+      const fac = u < 0.1 ? 0 : u < 0.2 ? 1 : u < 0.35 ? linU(next, [-2, -1e-4]) : u < 0.5 ? linU(next, [1 + 1e-4, 3]) : linU(next, [0, 1]);
+      return { fac, w: linU(next, [0, 3]) };
+    },
+    branch: i => (i[0] <= 0 ? 'fac<=0全左支' : i[0] >= 1 ? 'fac>=1全右支' : '中间插值'),
+  }),
+  entry('closure_transparent_pick_weight', [['c_weight', 'vec3f'], ['c_sw', 'f32'], ['sum_sw', 'f32']], 3, 0, {
+    file: APACHE,
+    gen: next => {
+      const u = next();
+      const c_weight = v3(next, 1e-3, 2);
+      const c_sw = u < 0.08 ? 0 : logU(next, [1e-3, 4]);
+      const extra = next() < 0.2 ? 0 : logU(next, [1e-3, 6]);
+      return { c_weight, c_sw, sum_sw: c_sw + extra };
+    },
+    branch: i => (i[3] <= 0 ? '零权重' : i[4] === i[3] ? '单透明闭包' : '多闭包选透明'),
+  }),
 );

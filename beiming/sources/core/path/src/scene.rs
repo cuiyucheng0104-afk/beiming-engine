@@ -480,6 +480,10 @@ pub const MATERIAL_FLAG_CLASS_MASK: u32 = 0xf << 8;
 /// 北冥：次表面散射算法（第 12 到 13 位：0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）。
 pub const MATERIAL_FLAG_SSS_METHOD_SHIFT: u32 = 12;
 pub const MATERIAL_FLAG_SSS_METHOD_MASK: u32 = 0x3 << 12;
+/// 北冥：材质含透明闭包（独立透明或闭包组合图含透明/薄壁，供阴影射线快速判定）。
+pub const MATERIAL_FLAG_HAS_TRANSPARENT: u32 = 1 << 14;
+/// 北冥：材质含自发光（表面自发光参数/节点图、独立自发光或闭包组合图自发光，供宿主判定）。
+pub const MATERIAL_FLAG_HAS_EMISSION: u32 = 1 << 15;
 pub const MATERIAL_SSS_RANDOM_WALK: u32 = 0;
 pub const MATERIAL_SSS_BURLEY: u32 = 1;
 pub const MATERIAL_SSS_RANDOM_WALK_SKIN: u32 = 2;
@@ -495,6 +499,8 @@ pub const MATERIAL_CLASS_REFRACTION: u32 = 5;
 pub const MATERIAL_CLASS_SUBSURFACE: u32 = 6;
 /// 北冥：纯体积材质大类（无表面闭包，只有 `volume_index` 指向 `Table::CyclesVolumes`）。
 pub const MATERIAL_CLASS_VOLUME_ONLY: u32 = 7;
+/// 北冥：多闭包组合节点图大类（`add_closure` / `mix_closure` 等任意闭包树）。
+pub const MATERIAL_CLASS_CLOSURE_GRAPH: u32 = 8;
 /// 北冥：无均质体积哨兵值（与 `pathtrace.wgsl` `VOLUME_NONE` 相同）。
 pub const VOLUME_NONE: u32 = u32::MAX;
 
@@ -680,6 +686,10 @@ pub struct Scene {
     /// 北冥：材质的节点图（材质记录的下标，`nodegraph::compile` 出的函数体）。内核按它编出自己的一份（gpu.rs `Kernel::new`）；
     /// 空的时候内核与没有节点图这回事时逐字相同。只有场景包读入器（pack.rs `build`）填。
     pub graphs: Vec<(u32, String)>,
+    /// 北冥：多闭包组合节点图（材质下标，闭包求值函数体），拼入 `shader.wgsl` 的 `closure-graph-` 标记。
+    pub closure_graphs: Vec<(u32, String)>,
+    /// 北冥：透明/闭包组合图的精简阴影求值函数（材质下标，零二次光线阴影函数体），拼入 `shader.wgsl` 的 `shadow-graph-dispatch` 标记。
+    pub shadow_graphs: Vec<(u32, String)>,
     /// 北冥：用了物体坐标的节点图落在哪些带非单位变换的实例上（说明文字，写材质与实例）。物体坐标靠实例记录的逆变换，
     /// 软件求交把实例摊平成世界空间的三角形、没有实例记录，这时渲染前就报错（pack.rs `check_traversal`）。只有场景包读入器填。
     pub object_space: Vec<String>,
@@ -1502,7 +1512,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 let g = w.geometries.get(geometry).ok_or_else(|| anyhow!("object {}: unknown geometry {geometry}", n.name))?;
                 let material = mats.first().ok_or_else(|| anyhow!("object {}: an instanced mesh needs a material", n.name))?;
                 let mat = *retained.materials.get(material).ok_or_else(|| anyhow!("object {}: unknown material {material}", n.name))?;
-                let class = material_class(&materials[mat as usize]);
+                let class = material_class_with(&materials[mat as usize], w.keep_emissive_instanced);
                 let vc = colored(g, &mut std::iter::once(material));
                 let mirrored = !w.mirror_flag_by_caller && placed.iter().any(|(wm, hidden)| !hidden && wm.determinant() < 0.0);
                 if instancing && class < 2 && !mirrored {
@@ -2040,6 +2050,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         object_ext: vec![],
         patterns: vec![],
         graphs: vec![],
+        closure_graphs: vec![],
+        shadow_graphs: vec![],
         object_space: vec![],
         tinted,
         retained,
@@ -2186,7 +2198,11 @@ fn pool_emitters(classed: &[Vec<(usize, u32)>; 3], emitting: &std::collections::
 /// material functions; emissive, where the light list does not follow the mesh: one that deforms, an instanced
 /// object's copies. Elsewhere `mesh_class`).
 pub fn material_class(g: &GpuMaterial) -> u32 {
-    let flat = g.layer[0] > 0.0 || g.tex1[3] != 0 || g.emissive[..3].iter().any(|e| *e > 0.0);
+    material_class_with(g, false)
+}
+
+pub fn material_class_with(g: &GpuMaterial, keep_emissive_instanced: bool) -> u32 {
+    let flat = g.layer[0] > 0.0 || g.tex1[3] != 0 || (!keep_emissive_instanced && g.emissive[..3].iter().any(|e| *e > 0.0));
     if flat {
         2
     } else if g.uv2[3] > 0.0 {

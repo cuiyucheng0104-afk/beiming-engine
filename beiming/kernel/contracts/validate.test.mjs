@@ -235,6 +235,69 @@ test('场景包均质体积材质与世界体积：正例通过、非法取值�
   }
 });
 
+test('场景包自发光、透明闭包与闭包组合树：正例通过、非法字段与缺失必填项被拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/graph.json', import.meta.url), 'utf8');
+  for (const mutate of [
+    (p) => {
+      p.materials[0].graph.outputs.emissionColor = { node: 'r', output: 'value' };
+      p.materials[0].graph.outputs.emissionStrength = { node: 'r', output: 'value' };
+    },
+    (p) => {
+      p.materials[0] = {
+        name: 'emit', closure: 'emission', params: { color: [1, 0.5, 0.2], strength: 4 },
+        graph: { nodes: p.materials[0].graph.nodes, outputs: { color: { node: 'r', output: 'value' }, strength: { node: 'r', output: 'value' } } },
+      };
+    },
+    (p) => {
+      p.materials[0] = {
+        name: 'tr', closure: 'transparent', params: { color: [0.8, 0.9, 1] },
+        graph: { nodes: p.materials[0].graph.nodes, outputs: { color: { node: 'r', output: 'value' } } },
+      };
+    },
+    (p) => {
+      p.materials[0] = {
+        name: 'cg', closure: 'graph', params: {},
+        graph: {
+          nodes: [
+            { id: 'e', type: 'emission', inputs: { color: [1, 1, 1], strength: 2 } },
+            { id: 't', type: 'transparent_bsdf', inputs: { color: [0.5, 0.5, 0.5] } },
+            { id: 'a', type: 'add_closure', inputs: { shader1: { node: 'e', output: 'emission' }, shader2: { node: 't', output: 'bsdf' } } },
+          ],
+          outputs: { surface: { node: 'a', output: 'shader' } },
+        },
+      };
+    },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.deepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+  for (const mutate of [
+    (p) => { p.materials[0].params.strength = 2; },
+    (p) => { p.materials[0].graph.outputs.strength = { node: 'r', output: 'value' }; },
+    (p) => { p.materials[0].graph.outputs.surface = { node: 'r', output: 'value' }; },
+    (p) => { p.materials[0] = { name: 'e', closure: 'emission', params: { color: [1, 1, 1] } }; },
+    (p) => { p.materials[0] = { name: 'e', closure: 'emission', params: { color: [1, 1, 1], strength: -1 } }; },
+    (p) => { p.materials[0] = { name: 'e', closure: 'emission', params: { color: [1, 1, 1], strength: 1, roughness: 0.5 } }; },
+    (p) => { p.materials[0] = { name: 'e', closure: 'emission', params: { color: [1, 1, 1], strength: 1 }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 'e', closure: 'emission', params: { color: [1, 1, 1], strength: 1 }, graph: { nodes: p.materials[0].graph.nodes, outputs: { baseColor: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'transparent', params: {} }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'transparent', params: { color: [1, 1, 1], strength: 1 } }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'transparent', params: { color: [1, 1, 1] }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'transparent', params: { color: [1, 1, 1] }, graph: { nodes: p.materials[0].graph.nodes, outputs: { normal: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'graph', params: {} }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'graph', params: { roughness: 0.5 }, graph: { nodes: p.materials[0].graph.nodes, outputs: { surface: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'graph', params: {}, graph: { nodes: p.materials[0].graph.nodes, outputs: { baseColor: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'graph', params: {}, graph: { nodes: p.materials[0].graph.nodes, outputs: { surface: { node: 'r', output: 'value' }, roughness: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'graph', params: {}, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }], graph: { nodes: p.materials[0].graph.nodes, outputs: { surface: { node: 'r', output: 'value' } } } }; },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+});
+
 test('锁文件的算子链：空数组是结构非法', async () => {
   const { readFile } = await import('node:fs/promises');
   const lock = JSON.parse(await readFile(new URL('./lock/examples/view-chain.json', import.meta.url), 'utf8'));

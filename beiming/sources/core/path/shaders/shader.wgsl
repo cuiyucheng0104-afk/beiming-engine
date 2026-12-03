@@ -557,6 +557,26 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
     c.N = inputs.N;
     @if(n2_closures) {
         let mat_class = (inputs.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT;
+        if (has(F_CLOSURE_GRAPH) && mat_class == MATERIAL_CLASS_EMISSION) {
+            (*sd).emission = max(inputs.emission, vec3<f32>(0.0));
+            (*sd).num_closure = 0u;
+            return;
+        }
+        if (has(F_CLOSURE_GRAPH) && mat_class == MATERIAL_CLASS_TRANSPARENT) {
+            (*sd).emission = vec3<f32>(0.0);
+            let tw = svm_closure_transparent_weight(inputs.base_color, 1.0);
+            let sw = closure_sample_weight(tw);
+            if (sw > 0.0) {
+                c = Closure();
+                c.kind = CLOSURE_BSDF_TRANSPARENT;
+                c.weight = tw;
+                c.sample_weight = sw;
+                c.N = (*sd).N;
+                closure_store(sd, 0u, c);
+                (*sd).num_closure = 1u;
+            }
+            return;
+        }
         if (mat_class == MATERIAL_CLASS_GLASS) {
             let wi = (*sd).wi;
             let valid_reflection_N = maybe_ensure_valid_specular_reflection((*sd).Ng, wi, inputs.N);
@@ -897,6 +917,23 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
     (*sd).num_closure = n;
 }
 
+// 北冥：多闭包组合图（closure: "graph"）分发器与代码拼接点（仅在 n2_closures 变体编入；闭包追加辅助函数按需由宿主拼入）。
+@if(n2_closures) {
+    // @closure-graph-functions-begin
+    // @closure-graph-functions-end
+
+    fn shader_setup_closures_graph(sd: ptr<function, ShadingPoint>, h: Hit, width: f32, flags: u32) {
+        (*sd).emission = vec3<f32>(0.0);
+        (*sd).num_closure = 0u;
+        if (is_proc(h)) { return; }
+        var a = attrs[h.tri];
+        if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
+        let mi = bitcast<u32>(a.uv.w);
+        // @closure-graph-dispatch-begin
+        // @closure-graph-dispatch-end
+    }
+}
+
 // 只算透明度的一档求值：命中点放过多少光（每个通道 0 到 1；0 是挡住）。不许发任何光线，不许调图案节点。
 // 求交函数和阴影透射里只许调这一档，不许调上面的全量求值：这门着色器语言不许调用图里有环，而全量求值以后会回头
 // 发光线（倒角、遮蔽）。`t`：命中点到光线起点的距离（贴图取级用）。
@@ -909,18 +946,29 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
     return g.share * g.tint;
 }
 
-// 北冥：N2a 光滑薄壁玻璃阴影透射衰减（仅在 n2_closures 变体存在）。
-// 非薄壁或粗糙薄壁直接返回 0（不透明阻挡，实体玻璃亦不穿透）；光滑薄壁返回 bsdf_thin_glass_fresnel 的透射权重，并回写命中面几何法线（已翻向 -d）。
-@if(n2_closures) fn shader_eval_thin_shadow(h: Hit, o: vec3<f32>, d: vec3<f32>, out_ng: ptr<function, vec3<f32>>) -> vec3<f32> {
+// 北冥：统一 Cycles 透明与光滑薄壁玻璃阴影求值入口（仅在 n2_closures 变体编入，复用单份着色点与几何法线，零二次光线）。
+@if(n2_closures) fn shader_eval_shadow_cycles(h: Hit, o: vec3<f32>, d: vec3<f32>, out_ng: ptr<function, vec3<f32>>) -> vec3<f32> {
     if (is_proc(h)) { return vec3<f32>(0.0); }
     var a = attrs[h.tri];
     if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
-    let m = material_at(bitcast<u32>(a.uv.w));
+    let mi = bitcast<u32>(a.uv.w);
+    let m = material_at(mi);
     let thin_mask = MATERIAL_FLAG_CYCLES_TRANSMISSION | MATERIAL_FLAG_THIN_WALLED;
-    if ((m.flags & thin_mask) != thin_mask) { return vec3<f32>(0.0); }
+    let is_thin = (m.flags & thin_mask) == thin_mask;
+    let is_tr = has(F_CLOSURE_GRAPH) && ((m.flags & MATERIAL_FLAG_HAS_TRANSPARENT) != 0u);
+    if (!is_thin && !is_tr) { return vec3<f32>(0.0); }
     var sd_s = ShadingPoint();
     shader_setup_from_hit(&sd_s, o, d, h);
     (*out_ng) = sd_s.Ng;
+    if (is_tr) {
+        // @shadow-graph-dispatch-begin
+        // @shadow-graph-dispatch-end
+        let mat_class = (m.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT;
+        if (mat_class == MATERIAL_CLASS_TRANSPARENT) {
+            return svm_closure_transparent_weight(m.base_color.rgb, 1.0);
+        }
+        return vec3<f32>(0.0);
+    }
     let inp = shader_eval_inputs(&sd_s, o, d, h, 0.0);
     if (inp.coat_weight > 0.0 || inp.diffuse_roughness > 0.0 || inp.alpha < 1.0) { return vec3<f32>(0.0); }
     if (!(inp.transmission_weight > 1e-5)) { return vec3<f32>(0.0); }

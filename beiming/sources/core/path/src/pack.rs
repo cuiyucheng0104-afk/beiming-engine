@@ -118,6 +118,28 @@ fn non_negative(v: &Value, at: &str) -> R<f64> {
     let x = number(v, at)?;
     if x >= 0.0 { Ok(x) } else { Err(bad(at, format!("不能小于 0，现在是 {x}"))) }
 }
+fn check_f32_finite(x: f64, at: &str) -> R<()> {
+    if (x as f32).is_finite() {
+        Ok(())
+    } else {
+        Err(fail(UNSUPPORTED, at, format!("数值 {x} 超过内核单精度有限范围")))
+    }
+}
+fn check_rgb_f32_finite(c: [f64; 3], at: &str) -> R<()> {
+    for (i, &x) in c.iter().enumerate() {
+        check_f32_finite(x, &idx(at, i))?;
+    }
+    Ok(())
+}
+fn check_rgb_mul_f32_finite(c: [f64; 3], s: f64, at: &str, desc: &str) -> R<()> {
+    for (i, &x) in c.iter().enumerate() {
+        let p = (x as f32) * (s as f32);
+        if !p.is_finite() {
+            return Err(fail(UNSUPPORTED, &idx(at, i), format!("{desc}的单精度乘积超出有限范围（{x} × {s}）")));
+        }
+    }
+    Ok(())
+}
 /// 高光等级上限：着色器按 `2.0 * specular_ior_level` 算电介质 F0 倍数，必须留在 f32 有限范围内。
 const SPECULAR_IOR_LEVEL_MAX: f64 = 1e38;
 fn specular_ior_level(v: &Value, at: &str) -> R<f64> {
@@ -240,6 +262,9 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 pub enum Closure {
     #[default]
     Surface,
+    Emission,
+    Transparent,
+    Graph,
     Glass,
     Refraction,
     SubsurfaceScattering,
@@ -319,6 +344,7 @@ pub struct Params {
     pub thin_wall: Option<bool>,
     pub specular_tint: Option<[f64; 3]>,
     pub color: Option<[f64; 3]>,
+    pub strength: Option<f64>,
     pub distribution: Option<String>,
     pub subsurface_weight: Option<f64>,
     pub subsurface_radius: Option<[f64; 3]>,
@@ -395,6 +421,23 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
                     g.flags |= scene::MATERIAL_FLAG_THIN_WALLED;
                 }
             }
+            if material_has_emission(m) {
+                g.flags |= scene::MATERIAL_FLAG_HAS_EMISSION;
+            }
+        }
+        Closure::Emission => {
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_EMISSION << scene::MATERIAL_FLAG_CLASS_SHIFT);
+            if material_has_emission(m) {
+                g.flags |= scene::MATERIAL_FLAG_HAS_EMISSION;
+            }
+        }
+        Closure::Transparent => {
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_TRANSPARENT << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_HAS_TRANSPARENT;
+        }
+        Closure::Graph => {
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_CLOSURE_GRAPH << scene::MATERIAL_FLAG_CLASS_SHIFT);
         }
         Closure::Glass => {
             g.layer[1] = (m.params.ior.unwrap_or(1.5) as f32).max(1e-5);
@@ -442,12 +485,47 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
     }
 }
 
+fn graph_nodes_may_emit(g: &crate::nodegraph::Graph) -> bool {
+    g.nodes.iter().any(|n| match n.kind.as_str() {
+        "emission" => !matches!(n.inputs.get("strength"), Some(crate::nodegraph::Input::Float(s)) if *s <= 0.0),
+        "principled_bsdf" => !matches!(n.inputs.get("emissionStrength"), Some(crate::nodegraph::Input::Float(s)) if *s <= 0.0),
+        _ => false,
+    })
+}
+
+/// 单个场景包材质是否可能产生表面自发光（静态参数、图案节点、值节点图或闭包组合图）。
+pub fn material_has_emission(m: &Material) -> bool {
+    match m.closure {
+        Closure::Surface => {
+            m.params.emission_strength.is_some_and(|s| s > 0.0)
+                || m.pattern.iter().any(|n| matches!(n, Node::Mix { set, .. } if set.emission_strength.is_some_and(|s| s > 0.0)))
+                || m.graph.as_ref().is_some_and(|g| {
+                    g.outputs.contains_key("emissionStrength")
+                        || (g.outputs.contains_key("emissionColor") && m.params.emission_strength.is_some_and(|s| s > 0.0))
+                })
+        }
+        Closure::Emission => {
+            m.params.strength.is_some_and(|s| s > 0.0)
+                || m.graph.as_ref().is_some_and(|g| {
+                    g.outputs.contains_key("strength")
+                        || (g.outputs.contains_key("color") && m.params.strength.is_some_and(|s| s > 0.0))
+                })
+        }
+        Closure::Graph => m.graph.as_ref().is_some_and(|g| {
+            crate::nodegraph::compile_closure_graph(g, &m.name, "materials")
+                .map(|c| c.has_emission)
+                .unwrap_or_else(|_| graph_nodes_may_emit(g))
+        }),
+        _ => false,
+    }
+}
+
 /// 发光面要不要做直接光采样。场景包材质有自发光时不做：照 Cycles 材质的 emission_sampling = NONE，不进灯的列表，只在相机射线或
 /// 材质采样的射线打中时计入（STRUCTURES.md 第 62 条）。没有时照旧采样：对相机可见的矩形灯是发光面片（scene.rs 的 `card_material`），
 /// 靠它在灯的列表里照亮，这样的包和加自发光之前逐位相同。
 // shortcut: 材质自发光与对相机可见的矩形灯同在一个包里时，灯面片也不采样（无偏，只是噪声大），要两样都对时把灯的列表按材质拆开
 pub fn samples_emission(p: &Pack) -> bool {
-    !p.materials.iter().any(|m| m.params.emission_strength.is_some_and(|s| s > 0.0))
+    !p.materials.iter().any(material_has_emission)
 }
 
 /// 一个图案节点（节点登记表的四种）。读入时校验，`pattern_table` 编成内核的图案节点表。
@@ -918,7 +996,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     only(o, at, &[
         "baseColor", "metallic", "roughness", "emissionColor", "emissionStrength",
         "specularIorLevel", "anisotropic", "anisotropicRotation",
-        "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution",
+        "ior", "transmissionWeight", "thinWall", "specularTint", "color", "strength", "distribution",
         "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
     ])?;
     if min_one && o.is_empty() {
@@ -928,7 +1006,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     if min_one {
         if let Some(k) = [
             "specularIorLevel", "anisotropic", "anisotropicRotation",
-            "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution",
+            "ior", "transmissionWeight", "thinWall", "specularTint", "color", "strength", "distribution",
             "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
         ].into_iter().find(|k| o.contains_key(*k)) {
             return Err(fail(UNSUPPORTED, &join(at, k), format!("图案节点 mix 混不了 {k}，内核不求值这一项")));
@@ -958,7 +1036,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
             }
         }
     };
-    Ok(Params {
+    let out = Params {
         base_color: o.get("baseColor").map(|c| rgb(c, &join(at, "baseColor"), true)).transpose()?,
         metallic: o.get("metallic").map(|x| unit(x, &join(at, "metallic"))).transpose()?,
         roughness: o.get("roughness").map(|x| unit(x, &join(at, "roughness"))).transpose()?,
@@ -972,6 +1050,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         thin_wall: o.get("thinWall").map(|x| boolean(x, &join(at, "thinWall"))).transpose()?,
         specular_tint: o.get("specularTint").map(|c| rgb(c, &join(at, "specularTint"), false)).transpose()?,
         color: o.get("color").map(|c| rgb(c, &join(at, "color"), false)).transpose()?,
+        strength: o.get("strength").map(|x| non_negative(x, &join(at, "strength"))).transpose()?,
         distribution,
         subsurface_weight: o.get("subsurfaceWeight").map(|x| unit(x, &join(at, "subsurfaceWeight"))).transpose()?,
         subsurface_radius: o.get("subsurfaceRadius").map(|c| rgb(c, &join(at, "subsurfaceRadius"), false)).transpose()?,
@@ -979,7 +1058,24 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         subsurface_ior: o.get("subsurfaceIor").map(|x| ior_val(x, &join(at, "subsurfaceIor"))).transpose()?,
         subsurface_anisotropy: o.get("subsurfaceAnisotropy").map(|x| signed_unit(x, &join(at, "subsurfaceAnisotropy"))).transpose()?,
         subsurface_method,
-    })
+    };
+    if let Some(c) = out.emission_color { check_rgb_f32_finite(c, &join(at, "emissionColor"))?; }
+    if let Some(s) = out.emission_strength { check_f32_finite(s, &join(at, "emissionStrength"))?; }
+    if let Some(c) = out.specular_tint { check_rgb_f32_finite(c, &join(at, "specularTint"))?; }
+    if let Some(c) = out.color { check_rgb_f32_finite(c, &join(at, "color"))?; }
+    if let Some(s) = out.strength { check_f32_finite(s, &join(at, "strength"))?; }
+    if let Some(c) = out.subsurface_radius { check_rgb_f32_finite(c, &join(at, "subsurfaceRadius"))?; }
+    if let Some(s) = out.subsurface_scale { check_f32_finite(s, &join(at, "subsurfaceScale"))?; }
+    if out.emission_color.is_some() || out.emission_strength.is_some() {
+        check_rgb_mul_f32_finite(out.emission_color.unwrap_or([1.0; 3]), out.emission_strength.unwrap_or(0.0), &join(at, "emissionColor"), "自发光色与强度")?;
+    }
+    if let (Some(c), Some(s)) = (out.color, out.strength) {
+        check_rgb_mul_f32_finite(c, s, &join(at, "color"), "自发光色与强度")?;
+    }
+    if out.subsurface_radius.is_some() || out.subsurface_scale.is_some() {
+        check_rgb_mul_f32_finite(out.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]), out.subsurface_scale.unwrap_or(0.005), &join(at, "subsurfaceRadius"), "次表面半径与缩放")?;
+    }
+    Ok(out)
 }
 
 fn value_name(v: &Value, at: &str) -> R<String> {
@@ -1050,6 +1146,13 @@ fn parse_volume(v: &Value, at: &str) -> R<Volume> {
         Some(x) => rgb(x, &join(at, "emissionColor"), false)?,
         None => [1.0; 3],
     };
+    check_rgb_f32_finite(color, &join(at, "color"))?;
+    check_f32_finite(density, &join(at, "density"))?;
+    check_rgb_mul_f32_finite(color, density, &join(at, "color"), "体积颜色与密度")?;
+    check_rgb_f32_finite(absorption_color, &join(at, "absorptionColor"))?;
+    check_f32_finite(emission_strength, &join(at, "emissionStrength"))?;
+    check_rgb_f32_finite(emission_color, &join(at, "emissionColor"))?;
+    check_rgb_mul_f32_finite(emission_color, emission_strength, &join(at, "emissionColor"), "体积自发光色与强度")?;
     Ok(Volume { kind, color, density, anisotropy, absorption_color, emission_strength, emission_color })
 }
 
@@ -1058,8 +1161,8 @@ fn material(v: &Value, at: &str) -> R<Material> {
     only(o, at, &["name", "closure", "params", "pattern", "graph", "volume"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let closure_str = string(need(o, at, "closure")?, &join(at, "closure"))?;
-    if !["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent", "volume_only"].contains(&closure_str) {
-        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction、subsurface_scattering、translucent、volume_only")));
+    if !["surface", "toon", "emission", "transparent", "graph", "glass", "refraction", "subsurface_scattering", "translucent", "volume_only"].contains(&closure_str) {
+        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、graph、glass、refraction、subsurface_scattering、translucent、volume_only")));
     }
     let p = params(need(o, at, "params")?, &join(at, "params"), false)?;
     let pat_at = join(at, "params");
@@ -1073,13 +1176,60 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 return Err(bad(&pat_at, "volume_only 闭包的 params 必须为空对象 {}"));
             }
         }
+        "graph" => {
+            if p != Params::default() {
+                return Err(bad(&pat_at, "graph 闭包的 params 必须为空对象 {}"));
+            }
+        }
+        "emission" => {
+            for (k, has) in [("color", p.color.is_some()), ("strength", p.strength.is_some())] {
+                if !has {
+                    return Err(bad(&join(&pat_at, k), "缺必填字段（emission 闭包 color 与 strength 必填）"));
+                }
+            }
+            for (k, has) in [
+                ("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some()),
+                ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
+                ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
+                ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
+                ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("distribution", p.distribution.is_some()),
+                ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
+                ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
+                ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
+            ] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 emission 闭包，不收 {k} 参数")));
+                }
+            }
+        }
+        "transparent" => {
+            if p.color.is_none() {
+                return Err(bad(&join(&pat_at, "color"), "缺必填字段（transparent 闭包 color 必填）"));
+            }
+            for (k, has) in [
+                ("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some()),
+                ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
+                ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
+                ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
+                ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("strength", p.strength.is_some()), ("distribution", p.distribution.is_some()),
+                ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
+                ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
+                ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
+            ] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 transparent 闭包，不收 {k} 参数")));
+                }
+            }
+        }
         "surface" => {
             for (k, has) in [("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some())] {
                 if !has {
                     return Err(bad(&join(&pat_at, k), "缺必填字段（surface 闭包三个参数都必填）"));
                 }
             }
-            for (k, has) in [("color", p.color.is_some()), ("distribution", p.distribution.is_some())] {
+            for (k, has) in [("color", p.color.is_some()), ("strength", p.strength.is_some()), ("distribution", p.distribution.is_some())] {
                 if has {
                     return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 surface 闭包，不收 {k} 参数")));
                 }
@@ -1099,7 +1249,7 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
                 ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
                 ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("transmissionWeight", p.transmission_weight.is_some()),
-                ("thinWall", p.thin_wall.is_some()), ("specularTint", p.specular_tint.is_some()),
+                ("thinWall", p.thin_wall.is_some()), ("specularTint", p.specular_tint.is_some()), ("strength", p.strength.is_some()),
                 ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
                 ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
                 ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
@@ -1119,7 +1269,7 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
                 ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
                 ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
-                ("specularTint", p.specular_tint.is_some()), ("distribution", p.distribution.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("strength", p.strength.is_some()), ("distribution", p.distribution.is_some()),
                 ("subsurfaceWeight", p.subsurface_weight.is_some()),
             ] {
                 if has {
@@ -1137,7 +1287,7 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
                 ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
                 ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
-                ("specularTint", p.specular_tint.is_some()), ("distribution", p.distribution.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("strength", p.strength.is_some()), ("distribution", p.distribution.is_some()),
                 ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
                 ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
                 ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
@@ -1187,6 +1337,9 @@ fn material(v: &Value, at: &str) -> R<Material> {
     }
     let closure = match closure_str {
         "surface" => Closure::Surface,
+        "emission" => Closure::Emission,
+        "transparent" => Closure::Transparent,
+        "graph" => Closure::Graph,
         "glass" => Closure::Glass,
         "refraction" => Closure::Refraction,
         "subsurface_scattering" => Closure::SubsurfaceScattering,
@@ -1201,13 +1354,35 @@ fn material(v: &Value, at: &str) -> R<Material> {
         Some(_) if closure == Closure::VolumeOnly => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 是 volume_only 闭包，不支持节点图 graph"))),
         Some(_) if !pattern.is_empty() => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 同时带图案节点与节点图，内核只求值其中一样"))),
         Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
+        None if closure == Closure::Graph => return Err(bad(&join(at, "graph"), format!("材质 {name} 是 graph 闭包，必须提供 graph"))),
         None => None,
     };
     if let Some(g) = &graph {
         match closure {
             Closure::Surface => {
-                if g.outputs.contains_key("color") {
-                    return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), "outputs.color"), format!("材质 {name} 是 surface 闭包，颜色端口请用 baseColor 而非 color")));
+                for bad_out in ["color", "strength", "surface"] {
+                    if g.outputs.contains_key(bad_out) {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{bad_out}")), format!("材质 {name} 是 surface 闭包，不支持节点图输出 {bad_out}")));
+                    }
+                }
+            }
+            Closure::Emission => {
+                for k in g.outputs.keys() {
+                    if !matches!(k.as_str(), "color" | "strength") {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 emission 闭包，不支持节点图输出 {k}")));
+                    }
+                }
+            }
+            Closure::Transparent => {
+                for k in g.outputs.keys() {
+                    if k != "color" {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 transparent 闭包，不支持节点图输出 {k}")));
+                    }
+                }
+            }
+            Closure::Graph => {
+                if g.outputs.len() != 1 || !g.outputs.contains_key("surface") {
+                    return Err(bad(&join(&join(at, "graph"), "outputs"), format!("材质 {name} 是 graph 闭包，outputs 必须且仅能包含 surface")));
                 }
             }
             Closure::Glass | Closure::Refraction => {
@@ -1241,7 +1416,42 @@ fn material(v: &Value, at: &str) -> R<Material> {
         let where_ = if m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic")) { join(&join(at, "graph"), "outputs") } else { join(&join(at, "params"), "anisotropic") };
         return Err(fail(UNSUPPORTED, &where_, format!("材质 {} 各向异性，节点图却没接 tangent：内核不猜切线", m.name)));
     }
+    validate_material_graph(&m, &join(at, "graph"))?;
     Ok(m)
+}
+
+/// 校验并预编译单个材质的节点图，确保 `parse_manifest` / `pack::load` / `pack-info` 与 `pack::build` 使用同一套静态校验（含 6 槽上限与代码字节预算）。
+fn validate_material_graph(m: &Material, at: &str) -> R<()> {
+    let Some(g) = &m.graph else { return Ok(()) };
+    match m.closure {
+        Closure::Graph => {
+            crate::nodegraph::compile_closure_graph(g, &m.name, at)?;
+        }
+        Closure::Emission => {
+            let ctx = crate::nodegraph::ValueGraphContext {
+                is_emission: true,
+                static_emission_color: m.params.color.unwrap_or([1.0; 3]),
+                static_emission_strength: m.params.strength.unwrap_or(1.0),
+                ..Default::default()
+            };
+            crate::nodegraph::compile_value_graph(g, &m.name, at, ctx)?;
+        }
+        Closure::Transparent => {
+            crate::nodegraph::compile_value_graph(g, &m.name, at, crate::nodegraph::ValueGraphContext::default())?;
+            crate::nodegraph::compile_transparent_shadow_graph(g, &m.name, at)?;
+        }
+        _ => {
+            let ctx = crate::nodegraph::ValueGraphContext {
+                is_emission: false,
+                static_radius: m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]),
+                static_scale: m.params.subsurface_scale.unwrap_or(0.005),
+                static_emission_color: m.params.emission_color.unwrap_or([1.0; 3]),
+                static_emission_strength: m.params.emission_strength.unwrap_or(0.0),
+            };
+            crate::nodegraph::compile_value_graph(g, &m.name, at, ctx)?;
+        }
+    }
+    Ok(())
 }
 
 fn pattern_node(v: &Value, at: &str) -> R<Node> {
@@ -1919,6 +2129,8 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
     let mut w = world::World::default();
     // 镜像件的镜像位由 `build` 写进物体扩展表，镜像件与原件共用网格（STRUCTURES 第 56 条）
     w.mirror_flag_by_caller = true;
+    // 关闭发光面灯光采样（emission_sampling = NONE）时，自发光网格保持实例化以保留实例矩阵供物体坐标/切线求值
+    w.keep_emissive_instanced = !samples_emission(p);
     for (i, g) in kernel_geometry(p, k).into_iter().enumerate() {
         w.set_geometry(1 + i as u32, g)?;
     }
@@ -1930,6 +2142,27 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
                 m.params.roughness.unwrap_or(0.5) as f32,
                 m.params.emission_color.unwrap_or([1.0; 3]).map(|x| x as f32),
                 m.params.emission_strength.unwrap_or(0.0) as f32,
+            ),
+            Closure::Emission => (
+                [0.0; 3],
+                0.0,
+                1.0,
+                m.params.color.unwrap_or([1.0; 3]).map(|x| x as f32),
+                m.params.strength.unwrap_or(1.0) as f32,
+            ),
+            Closure::Transparent => (
+                m.params.color.unwrap_or([1.0; 3]).map(|x| x as f32),
+                0.0,
+                1.0,
+                [1.0; 3],
+                0.0,
+            ),
+            Closure::Graph => (
+                [0.0; 3],
+                0.0,
+                1.0,
+                [1.0; 3],
+                0.0,
             ),
             Closure::Glass | Closure::Refraction => (
                 m.params.color.unwrap_or([1.0; 3]).map(|x| x as f32),
@@ -2074,15 +2307,66 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         sc.cycles_volumes.push(gpu_cycles_volume(wvol));
         sc.world_volume = vol_idx;
     }
-    // 节点图：每个带节点图的材质编成一段函数体，连同材质记录的下标交给内核（gpu.rs `Kernel::new`）
+    // 节点图：值节点图进 sc.graphs，闭包组合图进 sc.closure_graphs，含透明阴影的进 sc.shadow_graphs
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
         let at = format!("materials[{i}].graph");
-        let sss_r = m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]);
-        let sss_s = m.params.subsurface_scale.unwrap_or(0.005);
-        let body = crate::nodegraph::compile_with_sss(g, &m.name, &at, sss_r, sss_s)?;
-        if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
-            sc.graphs.push((slot, body));
+        match m.closure {
+            Closure::Graph => {
+                let cg = crate::nodegraph::compile_closure_graph(g, &m.name, &at)?;
+                if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+                    let gm = &mut sc.materials[slot as usize];
+                    if cg.has_emission {
+                        gm.flags |= scene::MATERIAL_FLAG_HAS_EMISSION;
+                    }
+                    if cg.has_transparent {
+                        gm.flags |= scene::MATERIAL_FLAG_HAS_TRANSPARENT;
+                    }
+                    if cg.has_cycles_transmission {
+                        gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION;
+                    }
+                    if cg.has_anisotropic {
+                        gm.flags |= scene::MATERIAL_FLAG_ANISOTROPIC;
+                    }
+                    sc.closure_graphs.push((slot, cg.closure_body));
+                    if let Some(sh) = cg.shadow_body {
+                        sc.shadow_graphs.push((slot, sh));
+                    }
+                }
+            }
+            Closure::Emission => {
+                let ctx = crate::nodegraph::ValueGraphContext {
+                    is_emission: true,
+                    static_emission_color: m.params.color.unwrap_or([1.0; 3]),
+                    static_emission_strength: m.params.strength.unwrap_or(1.0),
+                    ..Default::default()
+                };
+                let body = crate::nodegraph::compile_value_graph(g, &m.name, &at, ctx)?;
+                if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+                    sc.graphs.push((slot, body));
+                }
+            }
+            Closure::Transparent => {
+                let body = crate::nodegraph::compile_value_graph(g, &m.name, &at, crate::nodegraph::ValueGraphContext::default())?;
+                let sh = crate::nodegraph::compile_transparent_shadow_graph(g, &m.name, &at)?;
+                if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+                    sc.graphs.push((slot, body));
+                    sc.shadow_graphs.push((slot, sh));
+                }
+            }
+            _ => {
+                let ctx = crate::nodegraph::ValueGraphContext {
+                    is_emission: false,
+                    static_radius: m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]),
+                    static_scale: m.params.subsurface_scale.unwrap_or(0.005),
+                    static_emission_color: m.params.emission_color.unwrap_or([1.0; 3]),
+                    static_emission_strength: m.params.emission_strength.unwrap_or(0.0),
+                };
+                let body = crate::nodegraph::compile_value_graph(g, &m.name, &at, ctx)?;
+                if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+                    sc.graphs.push((slot, body));
+                }
+            }
         }
     }
     let aspect = size.0 as f64 / size.1.max(1) as f64;
@@ -2772,10 +3056,14 @@ mod tests {
         let k = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
         assert!(k.graph_functions.contains("fn node_graph_texco_object(") && k.graph_functions.contains("svm_node_tex_noise_fbm_3d("));
 
+        // 自发光场景（emission_sampling = NONE）下，带非单位变换的发光实例保持实例化（保留逆变换供切线/物体坐标求值）
         let mut glowing = graphed.clone();
         glowing.materials[0].params.emission_strength = Some(1.0);
-        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
-        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+        let glowing_sc = build(&glowing, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(!glowing_sc.sample_emission);
+        assert!(!glowing_sc.instances.is_empty(), "非单位变换自发光实例应保持实例化而非摊平");
+        check_traversal(&glowing_sc, true).unwrap();
+        assert_eq!(check_traversal(&glowing_sc, false).unwrap_err().code, UNSUPPORTED);
 
         let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
             Ok(g) => g,
@@ -2930,9 +3218,11 @@ mod tests {
         build(&glowing, 0, (64, 32), None, &presets(), None).unwrap();
         let mut glowing = object_noise([0.0; 3]);
         glowing.materials[0].params.emission_strength = Some(1.0);
-        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
-        let e = e.downcast_ref::<PackError>().unwrap();
-        assert!(e.code == UNSUPPORTED && e.message.contains("摊平"), "{}", e.message);
+        let glowing_sc = build(&glowing, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(!glowing_sc.sample_emission && !glowing_sc.instances.is_empty());
+        assert_eq!(glowing_sc.object_space.len(), 2, "带物体坐标的非单位阵自发光实例应保持实例化并受软件求交拦截");
+        check_traversal(&glowing_sc, true).unwrap();
+        assert_eq!(check_traversal(&glowing_sc, false).unwrap_err().code, UNSUPPORTED);
 
         let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
             Ok(g) => g,
@@ -4822,6 +5112,513 @@ mod tests {
                 assert!(rel < 0.03, "矩形面光均质体积单散射 MIS 闭合失败[{ch}]：实测={:.5} 理论={:.5} 相对误差={:.2}%", avg[ch], ref_rgb[ch], rel * 100.0);
             }
         }
+    }
+
+    #[test]
+    fn closure_graph_emission_transparent_manifest_and_build() {
+        // 1. 独立 emission 与 surface 自发光节点图均关闭 emission_sampling，且保持发光网格实例化
+        let mut v_emit = manifest();
+        v_emit["materials"][0] = json!({
+            "name": "emit_const", "closure": "emission",
+            "params": { "color": [1.0, 0.5, 0.25], "strength": 4.0 }
+        });
+        let p_emit = parse_manifest(&v_emit).unwrap();
+        assert!(!samples_emission(&p_emit));
+
+        let mut v_surf_emit = manifest();
+        v_surf_emit["materials"][0] = json!({
+            "name": "surf_emit_g", "closure": "surface",
+            "params": { "baseColor": [0.2, 0.2, 0.2], "metallic": 0, "roughness": 0.5 },
+            "graph": {
+                "nodes": [
+                    { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                    { "id": "n", "type": "noise_texture", "noiseType": "fbm", "dimensions": "3d", "normalize": true,
+                      "inputs": { "vector": { "node": "co", "output": "object" }, "scale": 3.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                    { "id": "r", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                      "elements": [{ "position": 0.2, "color": [1.0, 0.2, 0.1] }, { "position": 0.8, "color": [0.1, 0.4, 1.0] }],
+                      "inputs": { "fac": { "node": "n", "output": "fac" } } }
+                ],
+                "outputs": {
+                    "emissionColor": { "node": "r", "output": "color" },
+                    "emissionStrength": { "node": "n", "output": "fac" }
+                }
+            }
+        });
+        let p_surf_emit = parse_manifest(&v_surf_emit).unwrap();
+        assert!(!samples_emission(&p_surf_emit));
+        let mut pk_surf_emit = pack(0, false);
+        pk_surf_emit.materials[0] = p_surf_emit.materials[0].clone();
+        let built_surf_emit = build(&pk_surf_emit, 0, (32, 32), None, &presets(), None).unwrap();
+        assert!(!built_surf_emit.scene.sample_emission);
+        assert!(built_surf_emit.scene.graphs.iter().any(|(_, b)| b.contains("o.emission = svm_closure_emission_weight(")));
+
+        // 2. 独立 transparent 材质激活透明标志与透明阴影，不关闭 emission_sampling
+        let mut v_trans = manifest();
+        v_trans["materials"][0] = json!({
+            "name": "trans_tint", "closure": "transparent",
+            "params": { "color": [0.7, 0.85, 0.95] }
+        });
+        let p_trans = parse_manifest(&v_trans).unwrap();
+        assert!(samples_emission(&p_trans));
+
+        // 3. 闭包组合图：构建完整场景包并验证内核特性位、keep_emissive_instanced、透明阴影与 transparent_max_bounce
+        let mut pk = pack(0, false);
+        pk.materials[0].name = "combo".into();
+        pk.materials[0].closure = Closure::Graph;
+        pk.materials[0].params = Params::default();
+        pk.materials[0].pattern.clear();
+        let pb_inputs = |c: [f64; 3], r: f64| json!({
+            "baseColor": c, "metallic": 0.0, "roughness": r, "ior": 1.5,
+            "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+            "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 0.0,
+            "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+        });
+        pk.materials[0].graph = Some(crate::nodegraph::Graph::parse(&json!({
+            "nodes": [
+                { "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false, "inputs": pb_inputs([0.5, 0.5, 0.5], 0.5) },
+                { "id": "e", "type": "emission", "inputs": { "color": [1.0, 0.4, 0.2], "strength": 2.0 } },
+                { "id": "t", "type": "transparent_bsdf", "inputs": { "color": [0.8, 0.9, 1.0] } },
+                { "id": "add", "type": "add_closure", "inputs": { "shader1": { "node": "p", "output": "bsdf" }, "shader2": { "node": "e", "output": "emission" } } },
+                { "id": "mix", "type": "mix_closure", "inputs": { "fac": 0.4, "shader1": { "node": "add", "output": "shader" }, "shader2": { "node": "t", "output": "bsdf" } } }
+            ],
+            "outputs": { "surface": { "node": "mix", "output": "shader" } }
+        }), "materials[0].graph").unwrap());
+        let ov = json!({ "native": { "maxTransparentBounces": 4 } });
+        let built = build(&pk, 0, (32, 32), None, &presets(), Some(&ov)).unwrap();
+        assert!(!built.scene.sample_emission, "含自发光的闭包组合图应统一关闭发光面采样");
+        assert!(!built.scene.instances.is_empty(), "带自发光实例应保持实例化而不摊平");
+        assert_eq!(built.scene.preset.native.max_transparent_bounces, 4);
+        assert_ne!(built.scene.materials[0].flags & scene::MATERIAL_FLAG_HAS_TRANSPARENT, 0);
+        assert_ne!(built.scene.materials[0].flags & scene::MATERIAL_FLAG_HAS_EMISSION, 0);
+        assert!(!built.scene.closure_graphs.is_empty());
+        assert!(!built.scene.shadow_graphs.is_empty());
+
+        // 4. 静态最坏 > 6 槽闭包组合图必须在加载构建阶段拒收（contract.unsupported-input）
+        let mut pk7 = pack(0, false);
+        pk7.materials[0].closure = Closure::Graph;
+        pk7.materials[0].params = Params::default();
+        pk7.materials[0].pattern.clear();
+        pk7.materials[0].graph = Some(crate::nodegraph::Graph::parse(&json!({
+            "nodes": [
+                { "id": "p1", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false, "inputs": pb_inputs([0.5, 0.5, 0.5], 0.3) },
+                { "id": "p2", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false, "inputs": pb_inputs([0.2, 0.6, 0.4], 0.4) },
+                { "id": "g1", "type": "glass_bsdf", "distribution": "multi_ggx", "inputs": { "color": [0.9, 0.9, 0.9], "roughness": 0.1, "ior": 1.5 } },
+                { "id": "r1", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [0.8, 0.9, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                { "id": "t1", "type": "transparent_bsdf", "inputs": { "color": [0.9, 0.9, 0.9] } },
+                { "id": "a1", "type": "add_closure", "inputs": { "shader1": { "node": "p1", "output": "bsdf" }, "shader2": { "node": "p2", "output": "bsdf" } } },
+                { "id": "a2", "type": "add_closure", "inputs": { "shader1": { "node": "a1", "output": "shader" }, "shader2": { "node": "g1", "output": "bsdf" } } },
+                { "id": "a3", "type": "add_closure", "inputs": { "shader1": { "node": "a2", "output": "shader" }, "shader2": { "node": "r1", "output": "bsdf" } } },
+                { "id": "a4", "type": "add_closure", "inputs": { "shader1": { "node": "a3", "output": "shader" }, "shader2": { "node": "t1", "output": "bsdf" } } }
+            ],
+            "outputs": { "surface": { "node": "a4", "output": "shader" } }
+        }), "materials[0].graph").unwrap());
+        let err = build(&pk7, 0, (32, 32), None, &presets(), None).err().expect("7 槽闭包图必须拒收");
+        assert_eq!(err.downcast_ref::<PackError>().expect("应为场景包契约错误").code, UNSUPPORTED);
+
+        // 5. 独立的 parse_manifest 与 pack::load 同样在加载阶段拒收 7 槽图与有限 f64 溢出 f32 的自发光参数
+        let mut v7 = manifest();
+        v7["materials"][0] = json!({
+            "name": "seven_slots", "closure": "graph", "params": {},
+            "graph": {
+                "nodes": [
+                    { "id": "p1", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false, "inputs": pb_inputs([0.5, 0.5, 0.5], 0.3) },
+                    { "id": "p2", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false, "inputs": pb_inputs([0.2, 0.6, 0.4], 0.4) },
+                    { "id": "g1", "type": "glass_bsdf", "distribution": "multi_ggx", "inputs": { "color": [0.9, 0.9, 0.9], "roughness": 0.1, "ior": 1.5 } },
+                    { "id": "r1", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [0.8, 0.9, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                    { "id": "t1", "type": "transparent_bsdf", "inputs": { "color": [0.9, 0.9, 0.9] } },
+                    { "id": "a1", "type": "add_closure", "inputs": { "shader1": { "node": "p1", "output": "bsdf" }, "shader2": { "node": "p2", "output": "bsdf" } } },
+                    { "id": "a2", "type": "add_closure", "inputs": { "shader1": { "node": "a1", "output": "shader" }, "shader2": { "node": "g1", "output": "bsdf" } } },
+                    { "id": "a3", "type": "add_closure", "inputs": { "shader1": { "node": "a2", "output": "shader" }, "shader2": { "node": "r1", "output": "bsdf" } } },
+                    { "id": "a4", "type": "add_closure", "inputs": { "shader1": { "node": "a3", "output": "shader" }, "shader2": { "node": "t1", "output": "bsdf" } } }
+                ],
+                "outputs": { "surface": { "node": "a4", "output": "shader" } }
+            }
+        });
+        assert_eq!(parse_manifest(&v7).unwrap_err().code, UNSUPPORTED);
+        let d7 = scratch("seven-slot-load");
+        std::fs::write(d7.join("pack.json"), serde_json::to_vec(&v7).unwrap()).unwrap();
+        assert_eq!(load(&d7).unwrap_err().code, UNSUPPORTED);
+        std::fs::remove_dir_all(&d7).unwrap();
+
+        // 独立 emission 静态 strength=1e39（仅图驱动 color）及静态 color*strength 乘积溢出 f32 均在加载阶段拒收
+        let mut v_em_inf = manifest();
+        v_em_inf["materials"][0] = json!({
+            "name": "em_inf", "closure": "emission",
+            "params": { "color": [1.0, 1.0, 1.0], "strength": 1e39 },
+            "graph": {
+                "nodes": [{ "id": "c", "type": "combine_xyz", "inputs": { "x": 1.0, "y": 0.5, "z": 0.25 } }],
+                "outputs": { "color": { "node": "c", "output": "vector" } }
+            }
+        });
+        assert_eq!(parse_manifest(&v_em_inf).unwrap_err().code, UNSUPPORTED);
+        let mut v_em_mul = manifest();
+        v_em_mul["materials"][0] = json!({
+            "name": "em_mul_inf", "closure": "emission",
+            "params": { "color": [1e30, 1.0, 1.0], "strength": 1e20 }
+        });
+        assert_eq!(parse_manifest(&v_em_mul).unwrap_err().code, UNSUPPORTED);
+        let mut v_surf_mul = manifest();
+        v_surf_mul["materials"][0]["params"]["emissionColor"] = json!([1e30, 1.0, 1.0]);
+        v_surf_mul["materials"][0]["params"]["emissionStrength"] = json!(1e20);
+        assert_eq!(parse_manifest(&v_surf_mul).unwrap_err().code, UNSUPPORTED);
+
+        // 6. 合法 6 槽薄壁（ior=1.5、roughness=0.01、trans=1、met=0 + 4 折射）在 parse_manifest / build 均放行；
+        //    闭包图内 emission 与 principled_bsdf 静态乘积溢出 f32 在 pack::load 阶段拒收
+        let mut v_thin6 = manifest();
+        v_thin6["materials"][0] = json!({
+            "name": "thin_six", "closure": "graph", "params": {},
+            "graph": {
+                "nodes": [
+                    { "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": true,
+                      "inputs": {
+                          "baseColor": [1.0, 1.0, 1.0], "metallic": 0.0, "roughness": 0.01, "ior": 1.5,
+                          "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                          "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 1.0,
+                          "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+                      } },
+                    { "id": "r0", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                    { "id": "r1", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                    { "id": "r2", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                    { "id": "r3", "type": "refraction_bsdf", "distribution": "ggx", "inputs": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.45 } },
+                    { "id": "a0", "type": "add_closure", "inputs": { "shader1": { "node": "p", "output": "bsdf" }, "shader2": { "node": "r0", "output": "bsdf" } } },
+                    { "id": "a1", "type": "add_closure", "inputs": { "shader1": { "node": "a0", "output": "shader" }, "shader2": { "node": "r1", "output": "bsdf" } } },
+                    { "id": "a2", "type": "add_closure", "inputs": { "shader1": { "node": "a1", "output": "shader" }, "shader2": { "node": "r2", "output": "bsdf" } } },
+                    { "id": "a3", "type": "add_closure", "inputs": { "shader1": { "node": "a2", "output": "shader" }, "shader2": { "node": "r3", "output": "bsdf" } } }
+                ],
+                "outputs": { "surface": { "node": "a3", "output": "shader" } }
+            }
+        });
+        let p_thin6 = parse_manifest(&v_thin6).unwrap();
+        let mut pk_thin6 = pack(0, false);
+        pk_thin6.materials[0] = p_thin6.materials[0].clone();
+        assert!(build(&pk_thin6, 0, (32, 32), None, &presets(), None).is_ok());
+
+        for (tag, mat_json) in [
+            ("cg-em-ovf", json!({
+                "name": "cg_em_ovf", "closure": "graph", "params": {},
+                "graph": {
+                    "nodes": [{ "id": "e", "type": "emission", "inputs": { "color": [1e30, 1.0, 1.0], "strength": 1e20 } }],
+                    "outputs": { "surface": { "node": "e", "output": "emission" } }
+                }
+            })),
+            ("cg-pb-ovf", json!({
+                "name": "cg_pb_ovf", "closure": "graph", "params": {},
+                "graph": {
+                    "nodes": [{
+                        "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false,
+                        "inputs": {
+                            "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5, "ior": 1.5,
+                            "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                            "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 0.0,
+                            "emissionColor": [1e30, 1.0, 1.0], "emissionStrength": 1e20
+                        }
+                    }],
+                    "outputs": { "surface": { "node": "p", "output": "bsdf" } }
+                }
+            })),
+        ] {
+            let mut v_bad = manifest();
+            v_bad["materials"][0] = mat_json;
+            let d = scratch(tag);
+            std::fs::write(d.join("pack.json"), serde_json::to_vec(&v_bad).unwrap()).unwrap();
+            assert_eq!(load(&d).unwrap_err().code, UNSUPPORTED, "{tag} 应在 pack::load 阶段拒收");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// 端到端真 GPU 回归验证：
+    /// 1. 闭包图内的薄壁 Principled（roughness=0.5、ior=1.0、transmissionWeight=1.0）有效透射粗糙度为 0：
+    ///    直射光可穿透照亮后方漫反射板，且镜面反射路径可透过薄壁看到后方发光板；
+    /// 2. 透明弹射触顶（maxTransparentBounces=1）进入有散射的均质体积时，体积段保留自发光与 Beer-Lambert 衰减、
+    ///    跳过直接光与间接相函数散射，透明底 Alpha 精确等于 1 - tr_plane * exp(-sigma_t * L)。
+    #[test]
+    fn closure_graph_thin_wall_ior1_and_transparent_budget_volume_e2e() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let make_quad = |w: f32, h: f32| {
+            let (hw, hh) = (w * 0.5, h * 0.5);
+            world::Geometry {
+                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0],
+                normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let make_box = |hx: f32, hy: f32, hz: f32| {
+            let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+                ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+                ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+                ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+                ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+                ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+                ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+            ];
+            let (mut pos, mut nrm, mut uvs, mut idx) = (vec![], vec![], vec![], vec![]);
+            for (n, vs) in faces {
+                let b = (pos.len() / 3) as u32;
+                for v in vs {
+                    pos.extend_from_slice(&v);
+                    nrm.extend_from_slice(&n);
+                    uvs.extend_from_slice(&[0.0, 0.0]);
+                }
+                idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
+            world::Geometry { positions: pos, normals: nrm, uvs, indices: idx, groups: vec![], colors: vec![] }
+        };
+        let empty_mat = |name: &str, color: [f32; 3], metal: f32, rough: f32, em: [f32; 3], em_s: f32| desc::Material {
+            name: name.into(), color, opacity: 1.0, metalness: metal, roughness: rough,
+            emissive: em, emissive_intensity: em_s,
+            map: None, normal_map: None, normal_scale: None, roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None,
+            specular_intensity: None, clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None,
+            ior: Some(1.5), double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+        };
+
+        // 场景 1：镜子（z=-1）正对相机（z=0），相机背后 z=2 处有薄壁（roughness=0.5、ior=1.0、trans=1.0），
+        // 再背后 z=4 处有高亮度漫反射白板被 z=1.5 处的点光照亮（薄壁介于灯与白板之间，同时挡在镜面反射看白板的路径上）
+        let run_thin_case = |ior: f64| -> f32 {
+            let mut w = world::World::default();
+            w.keep_emissive_instanced = true;
+            w.set_geometry(1, make_quad(6.0, 6.0)).unwrap();
+            // 1: 完美镜面；2: 闭包图薄壁；3: 后方纯白漫反射板
+            w.set_material(1, empty_mat("mirror", [1.0, 1.0, 1.0], 1.0, 0.0, [0.0; 3], 0.0));
+            w.set_material(2, empty_mat("thin_cg", [0.0; 3], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_material(3, empty_mat("wall", [0.9, 0.9, 0.9], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_object(1, "mirror".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::new(0.0, 0.0, -1.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "thin".into(), None, world::Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.0, 2.0), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::ONE).unwrap();
+            w.set_object(3, "wall".into(), None, world::Kind::Mesh { geometry: 1, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(3, Vec3::new(0.0, 0.0, 4.0), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::ONE).unwrap();
+            w.set_object(4, "lamp".into(), None, world::Kind::Light(desc::Light::Point {
+                color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 40.0, radius: 0.0, range: 0.0,
+                volumetric_scattering: 1.0, specular_scale: 1.0,
+            }), true, false).unwrap();
+            w.set_transform(4, Vec3::new(0.0, 0.0, 1.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0), Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 20.0, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "thin-cg-ior1".into(), preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 6, "maxTransparentBounces": 4, "energyCompensation": 1 } })),
+                width: 16, height: 16, time: 0.0, camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let cg_json = json!({
+                "nodes": [{
+                    "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": true,
+                    "inputs": {
+                        "baseColor": [1.0, 1.0, 1.0], "metallic": 0.0, "roughness": 0.5, "ior": ior,
+                        "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0],
+                        "anisotropic": 0.0, "anisotropicRotation": 0.0, "transmissionWeight": 1.0,
+                        "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0
+                    }
+                }],
+                "outputs": { "surface": { "node": "p", "output": "bsdf" } }
+            });
+            let cg = crate::nodegraph::compile_closure_graph(&crate::nodegraph::Graph::parse(&cg_json, "g").unwrap(), "thin_cg", "g").unwrap();
+            let slot = sc.retained.materials[&2];
+            let gm = &mut sc.materials[slot as usize];
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_CLOSURE_GRAPH << scene::MATERIAL_FLAG_CLASS_SHIFT);
+            if cg.has_transparent { gm.flags |= scene::MATERIAL_FLAG_HAS_TRANSPARENT; }
+            if cg.has_cycles_transmission { gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION; }
+            sc.closure_graphs.push((slot, cg.closure_body));
+            if let Some(sh) = cg.shadow_body { sc.shadow_graphs.push((slot, sh)); }
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            f.color.iter().map(|c| (c[0] + c[1] + c[2]) / 3.0).sum::<f32>() / f.color.len() as f32
+        };
+        let lum_ior1 = run_thin_case(1.0);
+        assert!(lum_ior1 > 0.5, "ior=1.0、roughness=0.5 闭包图薄壁应同时透过反射与直射光（实测均值={lum_ior1:.4}）");
+
+        // 场景 2（对齐 Cycles v5.2.3 shade_volume.h:1738 与 shade_surface.h:873）：
+        // 2a. 透明表面 + 均质散射自发光体积同体盒（tr=0.6、L=1.0、sigma_t=0.5、sigma_s=0.4、em=[0.12,0.24,0.06]）：
+        //     maxTransparentBounces=1 在进入体积后置 PATH_RAY_TERMINATE_ON_NEXT_SURFACE，体积段须精确仅保留自发光并跳过散射；
+        //     maxTransparentBounces=2 允许散射且穿透背面到达透明底（亮度显著升高且 Alpha 显著降低）；
+        // 2b. 独立透明面后接 volume_only 盒：maxTransparentBounces=1 须在 volume_only 前面终止（全黑，对齐 shade_surface.h:873）；
+        // 2c. 透明面入彩色世界散射体积（sigma_t=[0,0.5,0.5]、透明底）：maxTransparentBounces=1 在面后无限段跳过散射，
+        //     保留通道 0 透过率 0.6、产出透明底 Alpha ≈ 0.8，且亮度远低于 maxTransparentBounces=4。
+        let run_combined_box = |max_tb: u32, spp: u32| -> ([f64; 3], f64) {
+            let mut w = world::World::default();
+            w.keep_emissive_instanced = true;
+            w.set_geometry(1, make_box(3.0, 3.0, 0.5)).unwrap();
+            w.set_material(1, empty_mat("tr_vol", [0.6, 0.6, 0.6], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_object(1, "box".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::new(0.0, 0.0, -0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "lamp".into(), None, world::Kind::Light(desc::Light::Point {
+                color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 120.0, radius: 0.0, range: 0.0,
+                volumetric_scattering: 1.0, specular_scale: 1.0,
+            }), true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.5, -0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 1.5, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "tr-vol-box".into(), preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "maxVolumeBounces": 1, "maxTransparentBounces": max_tb, "energyCompensation": 1 } })),
+                width: 16, height: 16, time: 0.0, camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            sc.cycles_volumes.push(scene::GpuCyclesVolume {
+                sigma_t_g: [0.5, 0.5, 0.5, 0.0],
+                sigma_s_f: [0.4, 0.4, 0.4, 0.0],
+                emission_p: [0.12, 0.24, 0.06, 0.0],
+            });
+            sc.has_object_volumes = true;
+            let slot = sc.retained.materials[&1] as usize;
+            sc.materials[slot].volume_index = 0;
+            sc.materials[slot].flags = (sc.materials[slot].flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_TRANSPARENT << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_HAS_TRANSPARENT
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            prep.params.integrator.background_transparent = 1;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![]).unwrap();
+            let n = f.color.len() as f64;
+            let mut rgb = [0.0; 3];
+            let mut a = 0.0;
+            for i in 0..f.color.len() {
+                for ch in 0..3 { rgb[ch] += f.color[i][ch] as f64; }
+                a += f.alpha[i] as f64;
+            }
+            ([rgb[0] / n, rgb[1] / n, rgb[2] / n], a / n)
+        };
+        let (box_rgb1, box_a1) = run_combined_box(1, 8);
+        let (box_rgb2, box_a2) = run_combined_box(2, 32);
+        let exp_tr = (-0.5f64).exp();
+        let em_fac = 0.6 * (1.0 - exp_tr) / 0.5;
+        let exp_rgb = [0.12 * em_fac, 0.24 * em_fac, 0.06 * em_fac];
+        for ch in 0..3 {
+            assert!((box_rgb1[ch] - exp_rgb[ch]).abs() < 0.002, "透明+体积同体盒触顶段应仅留自发光[{ch}]：实测={:.5} 理论={:.5}", box_rgb1[ch], exp_rgb[ch]);
+        }
+        assert!((box_a1 - 1.0).abs() < 1e-4, "背面触顶终止时 Alpha 应为 1.0：实测={box_a1:.5}");
+        assert!(box_rgb2[0] > box_rgb1[0] * 10.0, "maxTransparentBounces=2 应出现体积散射直接光：{box_rgb2:?} vs {box_rgb1:?}");
+        assert!((box_a2 - (1.0 - 0.36 * exp_tr)).abs() < 0.04, "maxTransparentBounces=2 穿透双面透明底 Alpha 应对齐理论值：{box_a2:.4}");
+
+        // 2b. 独立透明面后接 volume_only 盒：maxTransparentBounces=0 与 1 均在纯体积边界面进栈前退出（全黑 + Alpha=1），=2 正常进出散射
+        let run_plane_plus_vol_only = |max_tb: u32, spp: u32| -> ([f64; 3], f64) {
+            let mut w = world::World::default();
+            w.keep_emissive_instanced = true;
+            w.set_geometry(1, make_quad(6.0, 6.0)).unwrap();
+            w.set_geometry(2, make_box(3.0, 3.0, 0.5)).unwrap();
+            w.set_material(1, empty_mat("trans", [0.6, 0.6, 0.6], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_material(2, empty_mat("vol_only", [0.0; 3], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_object(1, "plane".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::new(0.0, 0.0, 1.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "cloud".into(), None, world::Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.0, -0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(3, "lamp".into(), None, world::Kind::Light(desc::Light::Point {
+                color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 120.0, radius: 0.0, range: 0.0,
+                volumetric_scattering: 1.0, specular_scale: 1.0,
+            }), true, false).unwrap();
+            w.set_transform(3, Vec3::new(0.0, 0.5, -0.5), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(4, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 1.5, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(4, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "tr-plane-vol-only".into(), preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "maxVolumeBounces": 1, "maxTransparentBounces": max_tb, "energyCompensation": 1 } })),
+                width: 16, height: 16, time: 0.0, camera: Some(4),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let tr_slot = sc.retained.materials[&1] as usize;
+            sc.materials[tr_slot].flags = (sc.materials[tr_slot].flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_TRANSPARENT << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_HAS_TRANSPARENT;
+            sc.cycles_volumes.push(scene::GpuCyclesVolume {
+                sigma_t_g: [0.5, 0.5, 0.5, 0.0],
+                sigma_s_f: [0.4, 0.4, 0.4, 0.0],
+                emission_p: [0.12, 0.24, 0.06, 0.0],
+            });
+            sc.has_object_volumes = true;
+            let vol_slot = sc.retained.materials[&2] as usize;
+            sc.materials[vol_slot].volume_index = 0;
+            sc.materials[vol_slot].flags = (sc.materials[vol_slot].flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            prep.params.integrator.background_transparent = 1;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![]).unwrap();
+            let n = f.color.len() as f64;
+            let mut rgb = [0.0; 3];
+            let mut a = 0.0;
+            for i in 0..f.color.len() {
+                for ch in 0..3 { rgb[ch] += f.color[i][ch] as f64; }
+                a += f.alpha[i] as f64;
+            }
+            ([rgb[0] / n, rgb[1] / n, rgb[2] / n], a / n)
+        };
+        for tb in [0u32, 1u32] {
+            let (vo_rgb, vo_a) = run_plane_plus_vol_only(tb, 4);
+            assert!(vo_rgb.iter().all(|&c| c.abs() < 1e-6), "透明面后接 volume_only 盒在 maxTransparentBounces={tb} 应在进栈前终止全黑：{vo_rgb:?}");
+            assert!((vo_a - 1.0).abs() < 1e-5, "透明面后接 volume_only 盒在 maxTransparentBounces={tb} 终止 Alpha 应为 1：{vo_a:.5}");
+        }
+        let (vo_rgb2, vo_a2) = run_plane_plus_vol_only(2, 32);
+        assert!(vo_rgb2[0] > 3.0, "透明面后接 volume_only 盒在 maxTransparentBounces=2 应正常进入散射：{vo_rgb2:?}");
+        assert!((vo_a2 - (1.0 - 0.6 * exp_tr)).abs() < 0.04, "透明面后接 volume_only 盒在 maxTransparentBounces=2 透明底 Alpha 应对齐理论值：{vo_a2:.4}");
+
+        let run_world_vol = |max_tb: u32, spp: u32| -> ([f64; 3], f64) {
+            let mut w = world::World::default();
+            w.keep_emissive_instanced = true;
+            w.set_geometry(1, make_quad(6.0, 6.0)).unwrap();
+            w.set_material(1, empty_mat("trans", [0.6, 0.6, 0.6], 0.0, 1.0, [0.0; 3], 0.0));
+            w.set_object(1, "plane".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::new(0.0, 0.0, 2.9), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "lamp".into(), None, world::Kind::Light(desc::Light::Point {
+                color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 120.0, radius: 0.0, range: 0.0,
+                volumetric_scattering: 1.0, specular_scale: 1.0,
+            }), true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.5, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 1.5, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "tr-world-vol".into(), preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "maxVolumeBounces": 1, "maxTransparentBounces": max_tb, "energyCompensation": 1 } })),
+                width: 16, height: 16, time: 0.0, camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let tr_slot = sc.retained.materials[&1] as usize;
+            sc.materials[tr_slot].flags = (sc.materials[tr_slot].flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_TRANSPARENT << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_HAS_TRANSPARENT;
+            sc.cycles_volumes.push(scene::GpuCyclesVolume {
+                sigma_t_g: [0.0, 0.5, 0.5, 0.0],
+                sigma_s_f: [0.0, 0.5, 0.5, 0.0],
+                emission_p: [0.0; 4],
+            });
+            sc.world_volume = 0;
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            prep.params.integrator.background_transparent = 1;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![]).unwrap();
+            let n = f.color.len() as f64;
+            let mut rgb = [0.0; 3];
+            let mut a = 0.0;
+            for i in 0..f.color.len() {
+                for ch in 0..3 { rgb[ch] += f.color[i][ch] as f64; }
+                a += f.alpha[i] as f64;
+            }
+            ([rgb[0] / n, rgb[1] / n, rgb[2] / n], a / n)
+        };
+        let (wv_rgb1, wv_a1) = run_world_vol(1, 32);
+        let (wv_rgb4, _) = run_world_vol(4, 32);
+        assert!(wv_rgb4[1] > wv_rgb1[1] * 20.0, "透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：{wv_rgb1:?} vs {wv_rgb4:?}");
+        assert!((wv_a1 - 0.8).abs() < 0.02, "透明面后彩色世界体积触顶时透明底 Alpha 应保留无衰减通道透射率（理论 0.8）：实测={wv_a1:.4}");
     }
 
     #[test]

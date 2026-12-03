@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.14，2026-12-03）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.15，2026-12-03）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -720,6 +720,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 **相机看到的灯**
 
 67. 透明底（镜头没设背景，或场景包的 `world.visibleToCamera` 是 `false`）上，相机射线直接看到的可见矩形灯（场景包里 `visibleToCamera` 的矩形灯）不进任何一路输出：颜色、灯组、光路通道、`--signals` 的发光信号都不加它，只打到灯的样本颜色与不透明度都是 0（`integrator.wgsl` 在这种镜头里不调 `light.wgsl` 的 `bm_rect_camera`）。灯对相机射线照旧透明，灯后面的几何照常算、照常有不透明度；灯对场景的照明、材质采样的射线在反射里打到的灯都不受影响。有不透明背景时照 Cycles，直视的灯进颜色与各路。Cycles 在透明底上输出不透明度 0、颜色是灯面的辐亮度（Blender 5.2.3 实测：透明底、正对相机的矩形灯辐亮度 2，灯面像素 RGBA 是 2、2、2、0），按预乘叠加时是在底图上加光。这里照输出通道契约 5.2：透明底「只算几何」，什么都没打到的样本 `A` 与 `R`、`G`、`B` 都记 0、颜色预乘 `A`，交付的预乘图可以安全地转成直通透明度（不透明度 0 的像素颜色也是 0，不会在半覆盖的边上留下亮边）。以后要与 Cycles 对齐，先修订输出通道契约：把直视的灯作为单独的加光层交付，颜色层仍守预乘。守它的测试：`../chassis/physics.test.mjs` 里透明底直视灯的几条（颜色、不透明度、灯组、发光信号都是 0；灯后面的几何与没有这盏灯时一样；全幅没有不透明度 0 而颜色非 0 的像素）；对 Cycles 的实渲对照里这一格标成已知差异。
+68. **透明底穿透透明层逃逸背景的不透明度与前景累加自发光**（1.2.15 加，与 1.2.14 均质体积透明底口径统一）：透明底（`background_transparent != 0`）下，相机射线若经由透明闭包穿透（`has(F_CLOSURE_GRAPH) && state.transparent_bounce > 0`）或均质体积边界后逃逸至背景，照 Cycles v5.2.3 `kernel/integrator/shade_background.h:103-114` 保留沿途已累加的前景辐射 `L`（保证 `add_closure(emission, transparent_bsdf)` 等叠加材质在保留前景自发光的同时按透过率给出准确透明度），单样本不透明度记 `alpha = 1.0 - (throughput.x + throughput.y + throughput.z) / 3.0`（非有限通量记 0；单样本不提前夹取，使多闭包轮盘采样保持无偏，像素均值在宿主读回时统一夹取到 `[0, 1]`）。相机射线未穿透任何透明层或体积即直接打空背景时，仍按第 67 条清零 `L` 与 `alpha`。
 
 ## 编号登记表
 
@@ -735,7 +736,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 1 | `CLOSURE_LEGACY` | 已落地 | 上游顶替，闭包移植完后删（号不回收） |
 | 2 | `CLOSURE_BSDF_MICROFACET_GGX` | 已落地（F82 / 广义 Schlick / 常量菲涅耳，各向同性与各向异性） | 移植闭包 |
 | 3 | `CLOSURE_BSDF_DIFFUSE` | 已落地 | 移植闭包 |
-| 4 | `CLOSURE_BSDF_TRANSPARENT` | 已落地（1.2.12，光滑薄壁玻璃非相机射线透明穿透与阴影透传） | 移植闭包 |
+| 4 | `CLOSURE_BSDF_TRANSPARENT` | 已落地（1.2.12 光滑薄壁玻璃非相机射线透明穿透；1.2.15 独立透明闭包与多闭包组合图透明穿透、透明弹射上限及阴影透传） | 移植闭包 |
 | 5 | `CLOSURE_BSDF_MICROFACET_GGX_GLASS` | 已落地（1.2.12，Cycles 实体 GGX 玻璃反射+折射+多散射能量补偿） | 移植闭包 |
 | 6 | `CLOSURE_BSDF_MICROFACET_GGX_REFRACTION` | 已落地（1.2.12，Cycles GGX 纯折射） | 移植闭包 |
 | 7 | `CLOSURE_BSDF_THIN_GLASS_TRANSMISSION` | 已落地（1.2.12，OpenPBR 薄壁玻璃透射瓣） | 移植闭包 |
@@ -759,9 +760,11 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 5 | `MATERIAL_FLAG_SUBSURFACE` | 已落地（1.2.13） | 原理化 BSDF 或独立闭包启用次表面散射（读 slot 21–22，触发 `F_SUBSURFACE`） |
 | 6 | `MATERIAL_FLAG_VOLUME_ONLY` | 已落地（1.2.14） | 纯体积材质（无表面着色，命中后仅更新体积堆栈并穿透边界） |
 | 7 | `MATERIAL_FLAG_HAS_VOLUME` | 已落地（1.2.14） | 材质挂有均质体积槽位（读 slot 20.w `volume_index`，触发 `F_VOL_HOMO`） |
-| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13、1.2.14） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）、`MATERIAL_CLASS_VOLUME_ONLY`（7，1.2.14，纯体积材质）；8 到 15 空闲 |
+| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13、1.2.14、1.2.15） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1，1.2.15）、`MATERIAL_CLASS_TRANSPARENT`（2，1.2.15）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）、`MATERIAL_CLASS_VOLUME_ONLY`（7，1.2.14，纯体积材质）、`MATERIAL_CLASS_CLOSURE_GRAPH`（8，1.2.15，多闭包组合图 `closure: "graph"`）；9 到 15 空闲 |
 | 12 到 13 | `MATERIAL_FLAG_SSS_METHOD_SHIFT`、`MATERIAL_FLAG_SSS_METHOD_MASK` | 已落地（1.2.13） | 次表面散射方法：`MATERIAL_SSS_RANDOM_WALK`（0）、`MATERIAL_SSS_BURLEY`（1）、`MATERIAL_SSS_RANDOM_WALK_SKIN`（2） |
-| 14 到 31 | | 空闲 | |
+| 14 | `MATERIAL_FLAG_HAS_TRANSPARENT` | 已落地（1.2.15） | 材质含独立透明闭包、或闭包组合图含透明/薄壁阴影透传分支，供阴影求值快速判别并置 `KernelN2Ext.has_transparent_shadow` |
+| 15 | `MATERIAL_FLAG_HAS_EMISSION` | 已落地（1.2.15） | 材质含自发光（静态自发光、节点图驱动自发光、独立 `emission` 或含 `emission` 的闭包组合图），供场景包宿主统一关闭发光三角采样并保持实例矩阵不摊平 |
+| 16 到 31 | | 空闲 | |
 
 材质记录的预留格：第 22 格 `zw`（`reserved22`，2 float）与第 23 到 25 格（`reserved`，3 个 vec4 = 12 float），合计 14 float 空着。
 
@@ -812,7 +815,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
-| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示），余 `reserved0`、`reserved2..3` 空着 |
+| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示），余 `reserved2..3` 空着 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。
 
@@ -855,7 +858,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `pixel_filter` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染查像素滤波表。开了相机射线的像素内偏移经 `filter_table_read` 查全局参数的 `filter_table`；关着时偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `filter_table.use_filter_table` 决定 |
 | `light_passes` | 开关 | 已落地（1.2.8 加；1.2.11 起恢复一趟合流） | 输出通道：这次渲染请求了光路通道。开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块，相机首次命中处写三类表面颜色；第 0 次弹射份额不读 `bs.eval` 以保持三家显卡颜色逐位相同。关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定，见「输出通道」的「光路通道」；库测试 `the_light_passes_switch_is_only_the_light_paths` 守着 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
-| `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、薄壁透明穿透及次表面散射，关着时非此类场景着色器源码逐字不变 |
+| `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面；1.2.15 扩展至多闭包组合图） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、透明与薄壁穿透、次表面散射及多闭包组合图（闭包追加辅助函数仅在场景含闭包组合图时按需拼入），关着时非此类场景着色器源码逐字不变 |
 | `n2_vol_homo` | 开关 | 已落地（1.2.14 加） | 均质体积独立变体：仅 `FEAT & F_VOL_HOMO != 0` 时打开，启用 `CyclesVolume` 表读法、`PathState` 体积堆栈与计数、均质体积解析自发光/直接光 MIS/相函数散射及分段 RGB Beer-Lambert 阴影透射；关着时非均质体积场景着色器源码逐字不变、零额外寄存器与分支开销 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
@@ -864,7 +867,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的八位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，普通场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，普通场景编译期完全剔除；`F_VOL_HOMO`（第 3 位，1.2.14，进 `F_SOURCE` 开启 `n2_vol_homo`）：场景存在物体均质体积或世界均质体积时打开，与上游 `F_MEDIA` 物理隔离，无均质体积场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的九位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，普通场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，普通场景编译期完全剔除；`F_VOL_HOMO`（第 3 位，1.2.14，进 `F_SOURCE` 开启 `n2_vol_homo`）：场景存在物体均质体积或世界均质体积时打开，与上游 `F_MEDIA` 物理隔离，无均质体积场景编译期完全剔除；`F_CLOSURE_GRAPH`（第 4 位 = `16u`，1.2.15，进 `F_SOURCE` 开启 `n2_closures`）：场景存在独立 `emission` / `transparent` 材质、带透明标志材质或多闭包组合图 `closure: "graph"` 时打开，普通场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 

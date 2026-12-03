@@ -319,20 +319,20 @@ impl KernelFilterTable {
     }
 }
 
-/// 北冥：N2 一次性末尾追加扩展块（pathtrace.wgsl `KernelN2Ext`，2 个 vec4 = 32B，后续 N2b/N2c 复用本块不再改 `Params` 长度）。
+/// 北冥：扩展参数块（pathtrace.wgsl `KernelN2Ext`，2 个 vec4 = 32B，后续按预留格启用不再改 `Params` 长度）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct KernelN2Ext {
     /// 场景里是否有可产生透明阴影衰减的光滑薄壁玻璃（非 0 时阴影射线走透明穿透，0 时实体玻璃走快路径阻挡）。
     pub has_thin_shadow: u32,
-    /// 预留给 N2c 体积散射弹射上限。
+    /// 均质体积散射弹射上限。
     pub max_volume_bounce: u32,
-    /// 预留给 N2c 世界体积槽位（`0xffffffff` 表示无）。
+    /// 世界体积槽位（`0xffffffff` 表示无）。
     pub world_volume: u32,
-    /// 预留给 N2c 是否有物体体积。
+    /// 场景是否存在物体均质体积。
     pub has_object_volumes: u32,
-    /// 预留给后续透明阴影扩展。
-    pub reserved0: u32,
+    /// 场景是否存在透明闭包或含透明阴影的闭包组合图（非 0 时阴影射线走 Cycles 透明阴影穿透）。
+    pub has_transparent_shadow: u32,
     /// 均质体积场景相机近裁面距离（`f32::to_bits`，与 Cycles `camera_sample_perspective` 近平面起点对齐；无均质体积时为 0）。
     pub cam_near_bits: u32,
     pub reserved2: u32,
@@ -341,7 +341,7 @@ pub struct KernelN2Ext {
 
 impl Default for KernelN2Ext {
     fn default() -> Self {
-        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 }
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 }
     }
 }
 
@@ -742,10 +742,12 @@ fn splice(src: &str, marker: &str, code: &str) -> String {
     format!("{head}{code}{tail}")
 }
 
-/// 内核模板拼进一个场景自己的代码之后的源码：三种函数与材质节点图。
+/// 内核模板拼进一个场景自己的代码之后的源码：三种函数、材质值节点图与多闭包组合图/精简阴影图。
 fn kernel_source(template: &str, k: &Kernel) -> String {
     let src = splice(&splice(&splice(template, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
-    splice(&splice(&src, "node-graph-functions", &k.graph_functions), "node-graph-dispatch", &k.graph_dispatch)
+    let src = splice(&splice(&src, "node-graph-functions", &k.graph_functions), "node-graph-dispatch", &k.graph_dispatch);
+    let src = splice(&splice(&src, "closure-graph-functions", &k.closure_graph_functions), "closure-graph-dispatch", &k.closure_graph_dispatch);
+    splice(&src, "shadow-graph-dispatch", &k.shadow_graph_dispatch)
 }
 
 /// The kernel's source: its files as one WESL module, every device's and scene's variant in it under `@if`.
@@ -865,7 +867,7 @@ impl KernelVariant {
             ("pixel_filter", self.pixel_filter),
             ("sample_clamp", self.sample_clamp),
             ("light_passes", self.light_passes),
-            ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE)) != 0),
+            ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH)) != 0),
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
         ]
@@ -1365,7 +1367,7 @@ fn writes_field(code: &str, field: &str) -> bool {
 }
 
 /// What the path-tracing kernel is specialised on: the scene's feature mask and its material functions (WGSL).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Kernel {
     pub features: u32,
     pub functions: String,
@@ -1377,6 +1379,10 @@ pub struct Kernel {
     /// 函数前面带节点的数学（`SVM`）。场景里没有节点图时都是空的。
     pub graph_functions: String,
     pub graph_dispatch: String,
+    /// 北冥：多闭包组合图与精简阴影求值函数体及分发代码，拼进 shader.wgsl 的 `closure-graph-` 与 `shadow-graph-` 标记之间。
+    pub closure_graph_functions: String,
+    pub closure_graph_dispatch: String,
+    pub shadow_graph_dispatch: String,
     pub hash: u64,
 }
 
@@ -1465,28 +1471,72 @@ impl Kernel {
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
         let (mut graph_functions, mut graph_dispatch) = (String::new(), String::new());
-        if !scene.graphs.is_empty() {
+        let (mut closure_graph_functions, mut closure_graph_dispatch, mut shadow_graph_dispatch) = (String::new(), String::new(), String::new());
+        let has_any_graph = !scene.graphs.is_empty() || !scene.closure_graphs.is_empty() || !scene.shadow_graphs.is_empty();
+        if has_any_graph {
             let (functions, dispatch) = crate::nodegraph::kernel_code(&scene.graphs);
-            graph_functions = format!("{SVM}\n{functions}");
+            graph_functions = if functions.is_empty() {
+                format!("{SVM}\n{}", crate::nodegraph::kernel_helpers())
+            } else {
+                format!("{SVM}\n{functions}")
+            };
             graph_dispatch = dispatch;
             graph_functions.hash(&mut h);
             graph_dispatch.hash(&mut h);
         }
-        Kernel { features: features(scene, groups), functions, volume_functions, geometry_functions, graph_functions, graph_dispatch, hash: h.finish() }
+        if !scene.closure_graphs.is_empty() || !scene.shadow_graphs.is_empty() {
+            let (cf, cd) = crate::nodegraph::closure_kernel_code(&scene.closure_graphs);
+            let (sf, sd) = crate::nodegraph::shadow_kernel_code(&scene.shadow_graphs);
+            let mut body = String::new();
+            if !cf.is_empty() {
+                body.push_str(&cf);
+            }
+            if !sf.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&sf);
+            }
+            let helpers = crate::nodegraph::closure_graph_helpers_for(&body);
+            if !helpers.is_empty() {
+                closure_graph_functions.push_str(&helpers);
+                closure_graph_functions.push('\n');
+            }
+            closure_graph_functions.push_str(&body);
+            closure_graph_dispatch = cd;
+            shadow_graph_dispatch = sd;
+            closure_graph_functions.hash(&mut h);
+            closure_graph_dispatch.hash(&mut h);
+            shadow_graph_dispatch.hash(&mut h);
+        }
+        Kernel {
+            features: features(scene, groups),
+            functions,
+            volume_functions,
+            geometry_functions,
+            graph_functions,
+            graph_dispatch,
+            closure_graph_functions,
+            closure_graph_dispatch,
+            shadow_graph_dispatch,
+            hash: h.finish(),
+        }
     }
 }
 
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
-/// 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a）。同时进 `F_SOURCE` 开启 WESL `n2_closures` 变体位（`MAX_CLOSURE = 6u`）。
-/// 非 N2 场景不置此位，着色器源码与非 N2 基线逐字一致。
+/// 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁。同时进 `F_SOURCE` 开启 WESL `n2_closures` 变体位（`MAX_CLOSURE = 6u`）。
+/// 非此类场景不置此位，着色器源码与基线逐字一致。
 pub const F_TRANSMISSION: u32 = 1 << 1;
-/// 北冥：Cycles 次表面散射 / 半透漫射（N2b）。与 `F_TRANSMISSION` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
+/// 北冥：Cycles 次表面散射 / 半透漫射。与 `F_TRANSMISSION` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
 pub const F_SUBSURFACE: u32 = 1 << 2;
 /// 北冥：均质体积（世界体积与物体均质体积、体积堆栈、分段 Beer-Lambert 阴影、等角/距离 MIS）。
 /// 与旧 `F_MEDIA` 物理隔离；进入 `F_SOURCE` 开启 WESL `n2_vol_homo` 变体位，非均质体积场景源码逐字不变。
 pub const F_VOL_HOMO: u32 = 1 << 3;
+/// 北冥：Cycles 独立自发光 / 透明 / 多闭包组合图。与 `F_TRANSMISSION`、`F_SUBSURFACE` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
+pub const F_CLOSURE_GRAPH: u32 = 1 << 4;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1559,7 +1609,7 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
 /// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
-pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO;
+pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE_GRAPH;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1592,6 +1642,7 @@ impl Params {
         self.integrator.max_diffuse_bounce = native.max_diffuse_bounces;
         self.integrator.max_glossy_bounce = native.max_glossy_bounces;
         self.integrator.max_transmission_bounce = native.max_transmission_bounces;
+        self.integrator.transparent_max_bounce = native.max_transparent_bounces;
         self.n2.max_volume_bounce = native.max_volume_bounces;
         self.counts[3] = native.russian_roulette_depth;
         self.misc[0] = native.firefly_clamp(exposure);
@@ -1678,6 +1729,15 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
             || m.volume_index != crate::scene::VOLUME_NONE
     }) {
         f |= F_VOL_HOMO;
+    }
+    if ms.iter().any(|m| {
+        let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
+        (m.flags & crate::scene::MATERIAL_FLAG_HAS_TRANSPARENT) != 0
+            || class == crate::scene::MATERIAL_CLASS_EMISSION
+            || class == crate::scene::MATERIAL_CLASS_TRANSPARENT
+            || class == crate::scene::MATERIAL_CLASS_CLOSURE_GRAPH
+    }) {
+        f |= F_CLOSURE_GRAPH;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -3047,7 +3107,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_VOL_HOMO", F_VOL_HOMO), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_VOL_HOMO", F_VOL_HOMO), ("F_CLOSURE_GRAPH", F_CLOSURE_GRAPH), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -3104,7 +3164,7 @@ mod tests {
             "outputs": { "baseColor": { "node": "c", "output": "color" }, "normal": { "node": "mul", "output": "vector" } }
         });
         let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp)), (7, body(&crate::nodegraph::tests::layered())), (8, body(&crate::nodegraph::tests::anisotropic()))]);
-        let mut k = Kernel { features: F_ANISOTROPIC, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
+        let mut k = Kernel { features: F_ANISOTROPIC, ..Default::default() };
         let template = kernel_template();
         assert_eq!(kernel_source(&template, &k), template);
         k.graph_functions = format!("{SVM}\n{functions}");
@@ -3114,6 +3174,58 @@ mod tests {
         for hwrt in [false, true] {
             for features in [0, F_SOURCE | F_INST] {
                 codegen_valid(&kernel_wgsl(&src, &KernelVariant::new(hwrt, KernelSwitches::default(), features)));
+            }
+        }
+    }
+
+    /// 北冥：带闭包组合图（自发光 / 透明 / 闭包相加与混合 + 透明阴影图）的内核，拼好之后在有无光路通道与软硬光追下均过
+    /// naga 校验以及 SPIR-V（Vulkan）与 MSL（Metal）双后端代码生成。
+    #[test]
+    fn a_kernel_with_closure_graphs_is_valid() {
+        use crate::nodegraph::{closure_graph_helpers_for, closure_kernel_code, compile_closure_graph, compile_transparent_shadow_graph, shadow_kernel_code, Graph};
+        let combo = serde_json::json!({
+            "nodes": [
+                { "id": "p", "type": "principled_bsdf", "distribution": "multi_ggx", "thinWall": false,
+                  "inputs": { "baseColor": [0.7, 0.3, 0.2], "metallic": 0.2, "roughness": 0.4, "ior": 1.5,
+                              "specularIorLevel": 0.5, "specularTint": [1.0, 1.0, 1.0], "anisotropic": 0.0,
+                              "anisotropicRotation": 0.0, "transmissionWeight": 0.0,
+                              "emissionColor": [0.0, 0.0, 0.0], "emissionStrength": 0.0 } },
+                { "id": "e", "type": "emission", "inputs": { "color": [1.0, 0.6, 0.2], "strength": 3.0 } },
+                { "id": "t", "type": "transparent_bsdf", "inputs": { "color": [0.8, 0.9, 1.0] } },
+                { "id": "g", "type": "glass_bsdf", "distribution": "multi_ggx", "inputs": { "color": [0.9, 0.95, 1.0], "roughness": 0.15, "ior": 1.45 } },
+                { "id": "add1", "type": "add_closure", "inputs": { "shader1": { "node": "p", "output": "bsdf" }, "shader2": { "node": "e", "output": "emission" } } },
+                { "id": "mix1", "type": "mix_closure", "inputs": { "fac": 0.35, "shader1": { "node": "add1", "output": "shader" }, "shader2": { "node": "t", "output": "bsdf" } } },
+                { "id": "mix2", "type": "mix_closure", "inputs": { "fac": 0.25, "shader1": { "node": "mix1", "output": "shader" }, "shader2": { "node": "g", "output": "bsdf" } } }
+            ],
+            "outputs": { "surface": { "node": "mix2", "output": "shader" } }
+        });
+        let trans_only = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "n", "type": "noise_texture", "noiseType": "fbm", "dimensions": "3d", "normalize": true,
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "scale": 4.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "m", "type": "mix", "blend": "mix", "clamp": true,
+                  "inputs": { "fac": { "node": "n", "output": "fac" }, "color1": [0.2, 0.8, 0.4], "color2": [0.9, 0.3, 0.2] } }
+            ],
+            "outputs": { "color": { "node": "m", "output": "color" } }
+        });
+        let cg = compile_closure_graph(&Graph::parse(&combo, "g0").unwrap(), "m0", "g0").unwrap();
+        let sg = compile_transparent_shadow_graph(&Graph::parse(&trans_only, "g1").unwrap(), "m1", "g1").unwrap();
+        let (cfns, cdisp) = closure_kernel_code(&[(0, cg.closure_body)]);
+        let (sfns, sdisp) = shadow_kernel_code(&[(0, cg.shadow_body.expect("shadow_body")), (1, sg)]);
+        let helpers = closure_graph_helpers_for(&format!("{cfns}\n{sfns}"));
+        let mut k = Kernel { features: F_CLOSURE_GRAPH | F_TRANSMISSION, ..Default::default() };
+        k.graph_functions = format!("{SVM}\n{}", crate::nodegraph::kernel_helpers());
+        k.closure_graph_functions = format!("{helpers}\n{cfns}\n{sfns}");
+        k.closure_graph_dispatch = cdisp;
+        k.shadow_graph_dispatch = sdisp;
+        let src = kernel_source(&kernel_template(), &k);
+        assert!(src.contains("fn node_graph_closure_0(") && src.contains("fn node_graph_shadow_0(") && src.contains("fn node_graph_shadow_1("));
+        for hwrt in [false, true] {
+            for light_passes in [false, true] {
+                let mut v = KernelVariant::new(hwrt, KernelSwitches::default(), F_CLOSURE_GRAPH | F_TRANSMISSION);
+                v.light_passes = light_passes;
+                codegen_valid(&kernel_wgsl(&src, &v));
             }
         }
     }
@@ -3174,7 +3286,7 @@ mod tests {
         }
         let template = kernel_template();
         for hwrt in [false, true] {
-            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_VOL_HOMO, F_SOURCE] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_CLOSURE_GRAPH, F_VOL_HOMO, F_SOURCE] {
                 let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
                 let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
                 for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
@@ -3188,7 +3300,7 @@ mod tests {
                 assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval (features={features:#x})");
                 assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数 (features={features:#x})");
                 assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval (features={features:#x})");
-                if (features & (F_TRANSMISSION | F_SUBSURFACE)) != 0 {
+                if (features & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH)) != 0 {
                     assert!(on_code.contains("bsdf_eval_accum_c(&lp_e, lp_c, l, picked)"), "n2_closures+light_passes 首弹复算必须走 bsdf_eval_accum_c");
                     assert!(on_code.contains("surface_shader_bsdf_eval_mis_p(&sd, l, pick.closure, &lp_e"), "n2_closures+light_passes 首弹复算必须走 surface_shader_bsdf_eval_mis_p");
                     assert!(on_code.contains("lp_c = sd.closure[5];"), "n2_closures+light_passes switch 必须覆盖 6 个闭包槽");
@@ -3404,7 +3516,7 @@ mod tests {
             KernelSwitches { last_sun: true, ..Default::default() },
             KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true },
         ];
-        for feat in [F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_TRANSMISSION | F_VOL_HOMO, F_SUBSURFACE | F_VOL_HOMO, F_SOURCE] {
+        for feat in [F_TRANSMISSION, F_SUBSURFACE, F_CLOSURE_GRAPH, F_TRANSMISSION | F_SUBSURFACE, F_TRANSMISSION | F_CLOSURE_GRAPH, F_CLOSURE_GRAPH | F_VOL_HOMO, F_TRANSMISSION | F_VOL_HOMO, F_SUBSURFACE | F_VOL_HOMO, F_SOURCE] {
             for hwrt in [false, true] {
                 for &k in &switches {
                     let base = KernelVariant::new(hwrt, k, feat);
@@ -3975,7 +4087,7 @@ mod tests {
         });
         let body = |g: &serde_json::Value| compile(&Graph::parse(g, "g").unwrap(), "m", "g").unwrap();
         let (functions, dispatch) = kernel_code(&[(0, body(&crate::nodegraph::tests::grainy())), (1, body(&ramp)), (2, body(&crate::nodegraph::tests::layered()))]);
-        let k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: format!("{SVM}\n{functions}"), graph_dispatch: dispatch, hash: 0 };
+        let k = Kernel { graph_functions: format!("{SVM}\n{functions}"), graph_dispatch: dispatch, ..Default::default() };
         let graphed = kernel_source(&t, &k);
         assert!(!graphed.contains("min(i32("));
         assert_eq!(graphed.matches("= clamp(i32(").count(), 6 + 3);

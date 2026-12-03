@@ -462,6 +462,9 @@ pub struct NativePreset {
     /// 均质体积散射上限（Cycles 内核口径：界面值 `volume_bounces` 加 1；默认 1 对应 Cycles 默认单次散射）。
     #[serde(default = "default_max_volume_bounces")]
     pub max_volume_bounces: u32,
+    /// 透明穿透上限（Cycles 内核口径：直接等于界面 `transparent_max_bounces`，不加 1；默认 8）。
+    #[serde(default = "default_max_transparent_bounces")]
+    pub max_transparent_bounces: u32,
     pub denoise: bool,
     pub clamp_indirect: f32,
     pub russian_roulette_depth: u32,
@@ -479,6 +482,10 @@ fn unlimited() -> u32 {
 
 fn default_max_volume_bounces() -> u32 {
     1
+}
+
+fn default_max_transparent_bounces() -> u32 {
+    8
 }
 
 impl NativePreset {

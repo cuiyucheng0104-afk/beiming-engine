@@ -37,8 +37,8 @@
 //                         film_clamp_contribution。没有它时只有上游的亮度夹取
 //   light_passes          北冥：光路通道那一趟（gpu.rs `KernelVariant::light_passes`；请求了光路通道时颜色那一趟之后再跑）：
 //                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl），颜色、灯组等其余各格不写。没有它时内核里没有这几样
-//   n2_closures           北冥：场景含 Cycles 透射/玻璃/折射/薄壁或次表面散射（`FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0`）：将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，
-//                         非此类场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
+//   n2_closures           北冥：场景含 Cycles 透射/玻璃/折射/薄壁、次表面散射、或独立自发光/透明/闭包组合图（`FEAT & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0`）：
+//                         将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，非此类场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
 //   n2_vol_homo           北冥：场景含 Cycles 均质体积（`FEAT & F_VOL_HOMO != 0`）：启均质体积表、体积堆栈、Beer-Lambert 阴影与等角/距离 MIS，
 //                         与上游 ThreeRT 的 `F_MEDIA` 物理隔离，无均质体积场景逐字不变
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
@@ -113,6 +113,7 @@ const F_MASKED: u32 = 1u;
 const F_TRANSMISSION: u32 = 2u; // 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（同步开启 WESL n2_closures 变体位）
 const F_SUBSURFACE: u32 = 4u;   // 北冥：Cycles 次表面散射 / 半透漫射（与 F_TRANSMISSION 共同开启 WESL n2_closures 变体位）
 const F_VOL_HOMO: u32 = 8u;     // 北冥：Cycles 均质体积（同步开启 WESL n2_vol_homo 变体位，与上游 F_MEDIA 物理隔离）
+const F_CLOSURE_GRAPH: u32 = 16u; // 北冥：Cycles 独立自发光 / 透明 / 闭包组合图（与 F_TRANSMISSION、F_SUBSURFACE 共同开启 WESL n2_closures 变体位）
 const F_FOG: u32 = 64u;
 const F_VOLUME: u32 = 128u;
 const F_TEX: u32 = 256u;
@@ -186,13 +187,13 @@ struct KernelFilterTable {
     table: array<vec4<f32>, 256>,   // FILTER_TABLE_SIZE 个数，每个 vec4 装四个
 };
 
-// 北冥：N2 一次性末尾追加扩展块（2 个 vec4 = 32B，后续 N2b/N2c 复用本块不再改动 Params 长度）。
+// 北冥：扩展参数块（2 个 vec4 = 32B，后续按预留格启用不再改动 Params 长度）。
 struct KernelN2Ext {
     @align(16) has_thin_shadow: u32,
     max_volume_bounce: u32,
     world_volume: u32,
     has_object_volumes: u32,
-    reserved0: u32,
+    has_transparent_shadow: u32,
     cam_near_bits: u32,
     reserved2: u32,
     reserved3: u32,
@@ -292,6 +293,8 @@ const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8u;               // 第 8 到 11 位：�
 const MATERIAL_FLAG_CLASS_MASK: u32 = 0xfu << 8u;
 const MATERIAL_FLAG_SSS_METHOD_SHIFT: u32 = 12u;         // 第 12 到 13 位：次表面算法（0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）
 const MATERIAL_FLAG_SSS_METHOD_MASK: u32 = 0x3u << 12u;
+const MATERIAL_FLAG_HAS_TRANSPARENT: u32 = 1u << 14u;    // 北冥：材质含透明闭包（独立透明或闭包组合图含透明/薄壁，供阴影射线 O(1) 快速判定）
+const MATERIAL_FLAG_HAS_EMISSION: u32 = 1u << 15u;       // 北冥：材质含自发光（表面自发光参数/节点图、独立自发光或闭包组合图自发光，供宿主判定）
 const MATERIAL_SSS_RANDOM_WALK: u32 = 0u;
 const MATERIAL_SSS_BURLEY: u32 = 1u;
 const MATERIAL_SSS_RANDOM_WALK_SKIN: u32 = 2u;
@@ -303,6 +306,7 @@ const MATERIAL_CLASS_GLASS: u32 = 4u;                    // 北冥：独立 Glas
 const MATERIAL_CLASS_REFRACTION: u32 = 5u;               // 北冥：独立 Refraction BSDF
 const MATERIAL_CLASS_SUBSURFACE: u32 = 6u;               // 北冥：独立 Subsurface Scattering（薄壁位关闭）或 Translucent BSDF（薄壁位开启）
 const MATERIAL_CLASS_VOLUME_ONLY: u32 = 7u;              // 北冥：纯均质体积边界（无表面着色）
+const MATERIAL_CLASS_CLOSURE_GRAPH: u32 = 8u;            // 北冥：多闭包组合节点图（add_closure / mix_closure 等）
 const VOLUME_NONE: u32 = 0xffffffffu;                    // 无均质体积槽位
 const VOLUME_STACK_SIZE: u32 = 8u;                       // 体积堆栈深度（含末尾哨兵槽）
 const VOLUME_BOUNDS_MAX: u32 = 1024u;                    // 纯体积边界穿透次数硬上限（防异常几何死循环）

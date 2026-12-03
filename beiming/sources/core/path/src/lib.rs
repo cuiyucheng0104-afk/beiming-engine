@@ -728,6 +728,10 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
                 })),
                 world_volume: sc.world_volume,
                 has_object_volumes: u32::from(has_obj_vol),
+                has_transparent_shadow: u32::from(sc.materials.iter().any(|m| {
+                    let class = (m.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT;
+                    (m.flags & scene::MATERIAL_FLAG_HAS_TRANSPARENT) != 0 || class == scene::MATERIAL_CLASS_TRANSPARENT
+                })),
                 cam_near_bits: if has_homo_vol && cam.near.is_finite() && cam.near > 0.0 { cam.near.to_bits() } else { 0 },
                 ..Default::default()
             }

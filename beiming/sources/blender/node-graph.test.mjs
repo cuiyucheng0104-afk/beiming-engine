@@ -20,9 +20,11 @@ class Sockets(list):
 
 class Sock:
     def __init__(self, node, identifier, value=0.0, hide_value=False, type=None):
-        self.node, self.identifier, self.name, self.default_value = node, identifier, identifier, value
+        self.node, self.identifier, self.name = node, identifier, identifier
         self.links, self.enabled, self.hide_value = [], True, hide_value
         self.type = type or (('RGBA' if 'Color' in identifier else 'VECTOR') if isinstance(value, list) else 'VALUE')
+        if self.type != 'SHADER':
+            self.default_value = value
     @property
     def is_linked(self):
         return bool(self.links)
@@ -79,23 +81,32 @@ SPEC = {
                                   ('Specular Tint', 'RGBA'), 'Anisotropic', 'Anisotropic Rotation', 'Tangent',
                                   'Transmission Weight', 'Subsurface Weight', ('Subsurface Radius', 'VECTOR'),
                                   'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy',
-                                  ('Thin Wall', 'BOOLEAN'), 'Emission Color', 'Alpha'], [], dict(subsurface_method='RANDOM_WALK')),
-    'ShaderNodeBsdfGlass': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal', 'Thin Film Thickness', 'Thin Film IOR'], ['BSDF'], dict(distribution='MULTI_GGX')),
-    'ShaderNodeBsdfRefraction': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal'], ['BSDF'], dict(distribution='GGX')),
-    'ShaderNodeSubsurfaceScattering': ([('Color', 'RGBA'), 'Scale', ('Radius', 'VECTOR'), 'IOR', 'Roughness', 'Anisotropy', 'Normal'], ['BSSRDF'], dict(falloff='RANDOM_WALK')),
-    'ShaderNodeBsdfTranslucent': ([('Color', 'RGBA'), 'Normal'], ['BSDF'], {}),
+                                  ('Thin Wall', 'BOOLEAN'), 'Emission Color', 'Emission Strength', 'Alpha',
+                                  'Diffuse Roughness', 'Coat Weight', 'Sheen Weight', 'Thin Film Thickness'],
+                                 [('BSDF', 'SHADER')], dict(distribution='MULTI_GGX', subsurface_method='RANDOM_WALK')),
+    'ShaderNodeBsdfGlass': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal', 'Thin Film Thickness', 'Thin Film IOR'], [('BSDF', 'SHADER')], dict(distribution='MULTI_GGX')),
+    'ShaderNodeBsdfRefraction': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal'], [('BSDF', 'SHADER')], dict(distribution='GGX')),
+    'ShaderNodeSubsurfaceScattering': ([('Color', 'RGBA'), 'Scale', ('Radius', 'VECTOR'), 'IOR', 'Roughness', 'Anisotropy', 'Normal'], [('BSSRDF', 'SHADER')], dict(falloff='RANDOM_WALK')),
+    'ShaderNodeBsdfTranslucent': ([('Color', 'RGBA'), 'Normal'], [('BSDF', 'SHADER')], {}),
+    'ShaderNodeEmission': ([('Color', 'RGBA'), 'Strength'], [('Emission', 'SHADER')], {}),
+    'ShaderNodeBsdfTransparent': ([('Color', 'RGBA')], [('BSDF', 'SHADER')], {}),
+    'ShaderNodeAddShader': ([('Shader', 'SHADER'), ('Shader_001', 'SHADER')], [('Shader', 'SHADER')], {}),
+    'ShaderNodeMixShader': (['Fac', ('Shader', 'SHADER'), ('Shader_001', 'SHADER')], [('Shader', 'SHADER')], {}),
+    'ShaderNodeOutputMaterial': ([('Surface', 'SHADER'), ('Volume', 'SHADER')], [], dict(is_active_output=True, target='ALL')),
     'NodeReroute': (['Input'], ['Output'], {}),
     'NodeGroupInput': ([], [], {}),
     'NodeGroupOutput': ([], [], dict(is_active_output=True)),
     'ShaderNodeGroup': ([], [], dict(node_tree=None)),
 }
 OUT_TYPES = {'Fac': 'VALUE', 'Value': 'VALUE', 'Result': 'VALUE', 'AO': 'VALUE', 'View Distance': 'VALUE', 'View Z Depth': 'VALUE',
-             'Alpha': 'VALUE', 'Color': 'RGBA'}
+             'Alpha': 'VALUE', 'Color': 'RGBA', 'BSDF': 'SHADER', 'Emission': 'SHADER', 'Shader': 'SHADER'}
 VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Tangent', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
 PRINCIPLED_DEFAULTS = {'Specular IOR Level': 0.5, 'Anisotropic': 0.0, 'Anisotropic Rotation': 0.0,
                        'IOR': 1.5, 'Transmission Weight': 0.0, 'Specular Tint': [1.0, 1.0, 1.0, 1.0], 'Thin Wall': False,
                        'Subsurface Weight': 0.0, 'Subsurface Radius': [1.0, 0.2, 0.1], 'Subsurface Scale': 0.05,
-                       'Subsurface IOR': 1.4, 'Subsurface Anisotropy': 0.0}
+                       'Subsurface IOR': 1.4, 'Subsurface Anisotropy': 0.0,
+                       'Emission Strength': 0.0, 'Alpha': 1.0, 'Diffuse Roughness': 0.0,
+                       'Coat Weight': 0.0, 'Sheen Weight': 0.0, 'Thin Film Thickness': 0.0}
 
 class Node:
     count = 0
@@ -114,6 +125,11 @@ class Node:
                               for i in (ins or spec_in))
         if kind == 'ShaderNodeMapping':
             self.inputs['Scale'].default_value, self.inputs['Scale'].type = [1.0, 1.0, 1.0], 'VECTOR'
+        if kind == 'ShaderNodeBsdfGlass':
+            self.inputs['Thin Film Thickness'].default_value = 0.0
+            self.inputs['IOR'].default_value = 1.45
+        if kind == 'ShaderNodeBsdfRefraction':
+            self.inputs['IOR'].default_value = 1.45
         self.outputs = Sockets(Sock(self, ident(o), type=typed(o) or OUT_TYPES.get(ident(o), 'VECTOR')) for o in (outs or spec_out))
         for k, v in {**defaults, **options}.items():
             setattr(self, k, v)
@@ -137,6 +153,13 @@ def bsdf():
 def run(material, shader, caps=CAPS):
     try:
         graph, params, uses_object = ng.build_graph(material, shader, caps)
+        return {'graph': graph, 'params': params, 'object': uses_object}
+    except ng.GraphError as e:
+        return {'code': e.code, 'message': str(e)}
+
+def run_graph(material, surface_sock, caps=CAPS):
+    try:
+        graph, params, uses_object = ng.build_graph(material, surface_sock, caps, closure='graph')
         return {'graph': graph, 'params': params, 'object': uses_object}
     except ng.GraphError as e:
         return {'code': e.code, 'message': str(e)}
@@ -203,14 +226,24 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     r4 := run('layered', b4),
     b5 := bsdf(), setattr(b5.inputs['Anisotropic'], 'default_value', 0.8), tn := Node('ShaderNodeTangent', 'tan', axis='X'),
     link(tn, 'Tangent', b5, 'Tangent'), r5 := run('brushed', b5),
-    {**r, 'bevel': r2, 'mixes': r3, 'layered': r4, 'brushed': r5})[-1])()`);
+    p6 := bsdf(), em6 := Node('ShaderNodeEmission', 'em6'), tr6 := Node('ShaderNodeBsdfTransparent', 'tr6'),
+    gl6 := Node('ShaderNodeBsdfGlass', 'gl6'), rf6 := Node('ShaderNodeBsdfRefraction', 'rf6'),
+    add6 := Node('ShaderNodeAddShader', 'add6'), mx6a := Node('ShaderNodeMixShader', 'mx6a'), mx6b := Node('ShaderNodeMixShader', 'mx6b'),
+    mx6c := Node('ShaderNodeMixShader', 'mx6c'), out6 := Node('ShaderNodeOutputMaterial', 'out6'),
+    link(em6, 'Emission', add6, 'Shader'), link(tr6, 'BSDF', add6, 'Shader_001'),
+    link(gl6, 'BSDF', mx6a, 'Shader'), link(rf6, 'BSDF', mx6a, 'Shader_001'),
+    link(p6, 'BSDF', mx6b, 'Shader'), link(mx6a, 'Shader', mx6b, 'Shader_001'),
+    link(add6, 'Shader', mx6c, 'Shader'), link(mx6b, 'Shader', mx6c, 'Shader_001'),
+    link(mx6c, 'Shader', out6, 'Surface'),
+    r6 := {'graph': ng.build_graph('combo', out6.inputs['Surface'], CAPS, closure='graph')[0]},
+    {**r, 'bevel': r2, 'mixes': r3, 'layered': r4, 'brushed': r5, 'combo': r6})[-1])()`);
   const { graph } = r;
   assert.deepEqual(r.bevel.graph, { nodes: [{ id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } }],
     outputs: { normal: { node: 'bevel', output: 'normal' } } });
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
   assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
-  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type), ...r.layered.graph.nodes.map((n) => n.type), ...r.brushed.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
+  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type), ...r.layered.graph.nodes.map((n) => n.type), ...r.brushed.graph.nodes.map((n) => n.type), ...r.combo.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
   assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
   assert.equal(r.object, true);
@@ -491,7 +524,10 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
                         link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
     'noiseVector': lambda: (b := bsdf(), n := Node('ShaderNodeTexNoise', 'noise'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
     'aoInside': lambda: (b := bsdf(), n := Node('ShaderNodeAmbientOcclusion', 'ao', inside=True), link(n, 'AO', b, 'Roughness'), run('m', b))[-1],
-    'emission': lambda: (b := bsdf(), n := Node('ShaderNodeCameraData', 'cam'), link(n, 'View Distance', b, 'Emission Color'), run('m', b))[-1],
+    'sssInsideGraph': lambda: (out := Node('ShaderNodeOutputMaterial', 'out'), mx := Node('ShaderNodeMixShader', 'mx'), sss := Node('ShaderNodeSubsurfaceScattering', 'sss'),
+                               link(sss, 'BSSRDF', mx, 'Shader'), link(mx, 'Shader', out, 'Surface'),
+                               (lambda: (ng.build_graph('m', out.inputs['Surface'], CAPS, closure='graph'),)) if False else None,
+                               run_graph('m', out.inputs['Surface']))[-1],
     'alpha': lambda: (b := bsdf(), n := Node('ShaderNodeCameraData', 'cam'), link(n, 'View Distance', b, 'Alpha'), run('m', b))[-1],
     'otherObject': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co', object=object()), v := Node('ShaderNodeVectorMath', 'len', operation='LENGTH'),
                             link(c, 'Object', v, 'Vector'), link(v, 'Value', b, 'Roughness'), run('m', b))[-1],
@@ -538,7 +574,7 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     rampHsv: [unsupported, /colorMode hsv 登记为不支持/],
     noiseVector: [unsupported, /节点 noise：向量输入没接线/],
     aoInside: [unsupported, /inside true 不受支持/],
-    emission: [unsupported, /材质 m：emissionColor 不能接节点：自发光接节点时/],
+    sssInsideGraph: [unsupported, /节点 sss：subsurface_scattering 登记为不支持/],
     alpha: [unsupported, /Principled 的 Alpha 接了线/],
     otherObject: [unsupported, /物体坐标取了别的物体/],
     mutedLink: [unsupported, /连线无效或被静音/],
@@ -897,4 +933,116 @@ test('N2b：Principled 的 5 个次表面输出端口与独立 Subsurface Scatte
     color: { node: 'ramp', output: 'color' },
     normal: { node: 'bv', output: 'normal' },
   });
+});
+
+test('自发光、透明与多闭包组合图节点导出：悬空口省略、类型隔离、内部 Principled 校验与默认切线', { skip: NO_PY }, () => {
+  const r = python(`{
+    'surfaceEmOn': (lambda: (
+        b := bsdf(),
+        setattr(b.inputs['Emission Strength'], 'default_value', 2.0),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(ramp, 'Color', b, 'Emission Color'),
+        link(cam, 'View Distance', b, 'Emission Strength'),
+        run('p_em', b),
+    )[-1])(),
+    'surfaceEmGatedOff': (lambda: (
+        b := bsdf(),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(cam, 'View Distance', b, 'Emission Color'),
+        run('p_em_off', b),
+    )[-1])(),
+    'standaloneEmission': (lambda: (
+        em := Node('ShaderNodeEmission', 'em'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(ramp, 'Color', em, 'Color'),
+        link(cam, 'View Distance', em, 'Strength'),
+        ng.build_graph('em', em, CAPS, closure='emission'),
+    )[-1])(),
+    'standaloneTransparent': (lambda: (
+        tr := Node('ShaderNodeBsdfTransparent', 'tr'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        link(ramp, 'Color', tr, 'Color'),
+        ng.build_graph('tr', tr, CAPS, closure='transparent'),
+    )[-1])(),
+    'danglingAdd': (lambda: (
+        out := Node('ShaderNodeOutputMaterial', 'out'),
+        add := Node('ShaderNodeAddShader', 'add'),
+        em := Node('ShaderNodeEmission', 'em'),
+        link(em, 'Emission', add, 'Shader'),
+        link(add, 'Shader', out, 'Surface'),
+        run_graph('dangling', out.inputs['Surface']),
+    )[-1])(),
+    'innerPrincipledAnisoThin': (lambda: (
+        out := Node('ShaderNodeOutputMaterial', 'out'),
+        mx := Node('ShaderNodeMixShader', 'mx'),
+        p := bsdf(),
+        setattr(p.inputs['Anisotropic'], 'default_value', 0.6),
+        setattr(p.inputs['Transmission Weight'], 'default_value', 0.5),
+        setattr(p.inputs['Thin Wall'], 'default_value', True),
+        tr := Node('ShaderNodeBsdfTransparent', 'tr'),
+        link(p, 'BSDF', mx, 'Shader'),
+        link(tr, 'BSDF', mx, 'Shader_001'),
+        link(mx, 'Shader', out, 'Surface'),
+        run_graph('inner_p', out.inputs['Surface']),
+    )[-1])(),
+    'badClosureToValue': (lambda: (
+        b := bsdf(),
+        em := Node('ShaderNodeEmission', 'em'),
+        m := Node('ShaderNodeMath', 'm'),
+        link(em, 'Emission', m, 'Value'),
+        link(m, 'Value', b, 'Roughness'),
+        run('bad_c2v', b),
+    )[-1])(),
+    'badValueToClosure': (lambda: (
+        out := Node('ShaderNodeOutputMaterial', 'out'),
+        add := Node('ShaderNodeAddShader', 'add'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(cam, 'View Distance', add, 'Shader'),
+        link(add, 'Shader', out, 'Surface'),
+        run_graph('bad_v2c', out.inputs['Surface']),
+    )[-1])(),
+    'badInnerCoat': (lambda: (
+        out := Node('ShaderNodeOutputMaterial', 'out'),
+        add := Node('ShaderNodeAddShader', 'add'),
+        p := bsdf(),
+        setattr(p.inputs['Coat Weight'], 'default_value', 0.5),
+        link(p, 'BSDF', add, 'Shader'),
+        link(add, 'Shader', out, 'Surface'),
+        run_graph('bad_coat', out.inputs['Surface']),
+    )[-1])(),
+    'badInnerThinFilm': (lambda: (
+        out := Node('ShaderNodeOutputMaterial', 'out'),
+        add := Node('ShaderNodeAddShader', 'add'),
+        g := Node('ShaderNodeBsdfGlass', 'g'),
+        setattr(g.inputs['Thin Film Thickness'], 'default_value', 400.0),
+        link(g, 'BSDF', add, 'Shader'),
+        link(add, 'Shader', out, 'Surface'),
+        run_graph('bad_tf', out.inputs['Surface']),
+    )[-1])(),
+  }`);
+  assert.deepEqual(r.surfaceEmOn.graph.outputs, {
+    emissionColor: { node: 'ramp', output: 'color' },
+    emissionStrength: { node: 'cam', output: 'viewDistance' },
+  });
+  assert.equal(r.surfaceEmGatedOff.graph, null);
+  assert.deepEqual(r.standaloneEmission[0].outputs, {
+    color: { node: 'ramp', output: 'color' },
+    strength: { node: 'cam', output: 'viewDistance' },
+  });
+  assert.deepEqual(r.standaloneTransparent[0].outputs, {
+    color: { node: 'ramp', output: 'color' },
+  });
+  assert.deepEqual(r.danglingAdd.graph.outputs, { surface: { node: 'add', output: 'shader' } });
+  const addNode = r.danglingAdd.graph.nodes.find((n) => n.id === 'add');
+  assert.deepEqual(addNode.inputs, { shader1: { node: 'em', output: 'emission' } });
+  const innerP = r.innerPrincipledAnisoThin.graph.nodes.find((n) => n.type === 'principled_bsdf');
+  assert.equal(innerP.thinWall, true);
+  assert.equal(innerP.inputs.normal, undefined);
+  assert.deepEqual(innerP.inputs.tangent, { node: 'Default Tangent#tangent', output: 'tangent' });
+  assert.equal(r.innerPrincipledAnisoThin.object, true);
+  for (const k of ['badClosureToValue', 'badValueToClosure', 'badInnerCoat', 'badInnerThinFilm']) {
+    assert.equal(r[k].code, 'contract.unsupported-input', `${k}: ${JSON.stringify(r[k])}`);
+  }
 });

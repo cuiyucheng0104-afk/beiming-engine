@@ -240,7 +240,7 @@ fn bsdf_eval_accum(e: ptr<function, BsdfEval>, kind: u32, value: vec3<f32>) {
         (*e).diffuse += value;
     } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
         (*e).glossy += value;
-    } else if (has(F_TRANSMISSION) && c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+    } else if ((has(F_TRANSMISSION) || has(F_CLOSURE_GRAPH)) && c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
         if (dot(c.N, wo) > 0.0) { (*e).glossy += value; }
     }
     (*e).sum += value;
@@ -331,8 +331,8 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
 
 @if(n2_closures) fn bsdf_eval_mis_bump_one_n2(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec2<f32> {
     var r = vec2<f32>(0.0, c.sample_weight);
-    // Cycles _surface_shader_bsdf_eval_mis: BSSRDF 不做 BSDF 直接光求值，但计入 sum_sample_weight 保持多闭包 MIS 无偏
-    if (closure_is_bssrdf(c.kind)) { return r; }
+    // Cycles _surface_shader_bsdf_eval_mis: BSSRDF 与透明闭包不做 BSDF 直接光求值，但计入 sum_sample_weight 保持多闭包 MIS 无偏
+    if (closure_is_bssrdf(c.kind) || c.kind == CLOSURE_BSDF_TRANSPARENT) { return r; }
     if (!closure_ng_side_ok(c, Ng, wo)) { return r; }
     let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, closure_is_diffuse_like(c.kind));
     if (bump_shadowing == 0.0) { return r; }
@@ -800,6 +800,25 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
             default: { c = (*sd).closure[5]; }
         }
         if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy_p(sd); }
+        if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
+            var bs_tr = BsdfSample();
+            let nc = (*sd).num_closure;
+            let sw0 = select(0.0, (*sd).closure[0].sample_weight, nc > 0u);
+            let sw1 = select(0.0, (*sd).closure[1].sample_weight, nc > 1u);
+            let sw2 = select(0.0, (*sd).closure[2].sample_weight, nc > 2u);
+            let sw3 = select(0.0, (*sd).closure[3].sample_weight, nc > 3u);
+            let sw4 = select(0.0, (*sd).closure[4].sample_weight, nc > 4u);
+            let sw5 = select(0.0, (*sd).closure[5].sample_weight, nc > 5u);
+            let sum_sw = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
+            bs_tr.wo = -(*sd).wi;
+            bs_tr.label = LABEL_TRANSMIT | LABEL_TRANSPARENT;
+            bs_tr.pdf = select(0.0, c.sample_weight / sum_sw, sum_sw > 0.0);
+            bs_tr.weight = closure_transparent_pick_weight(c.weight, c.sample_weight, sum_sw);
+            bs_tr.sampled_roughness = vec2<f32>(0.0);
+            bs_tr.eta = 1.0;
+            state.legacy.split_frac = vec3<f32>(1.0);
+            return bs_tr;
+        }
         var bs = BsdfSample();
         var m = bsdf_sample(c, (*sd).Ng, (*sd).wi, rand);
         if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
