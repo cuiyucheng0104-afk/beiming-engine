@@ -3047,6 +3047,55 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets")
     }
 
+    /// 静止的 BLAS 建完就压缩（gpu.rs `upload`，要硬件求交，没有就跳过）：包里原件与镜像件共用的网格的 BLAS 压缩之后，渲出来的颜色、
+    /// 降噪特征与辅助层与不压缩的逐位相同，同一个 Gpu 再传一次（全部复用压缩过的）也相同
+    #[test]
+    fn compacted_blases_render_as_the_built_ones() {
+        // 原件与镜像件共用的网格换成一块 128×128 格、3 万多个三角形的起伏板
+        let mut p = pack(1, true);
+        let n = 128usize;
+        let at = |i: usize, j: usize| [i as f32 / n as f32 - 0.5, j as f32 / n as f32 - 0.5, 0.02 * ((i * 7 + j * 13) % 17) as f32 / 17.0];
+        let mut g = world::Geometry { positions: vec![], normals: vec![], uvs: vec![], indices: vec![], groups: vec![], colors: vec![] };
+        for i in 0..=n {
+            for j in 0..=n {
+                g.positions.extend_from_slice(&at(i, j));
+                g.normals.extend_from_slice(&[0.0, 0.0, 1.0]);
+                g.uvs.extend_from_slice(&[0.0, 0.0]);
+            }
+        }
+        let v = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+        for i in 0..n {
+            for j in 0..n {
+                g.indices.extend_from_slice(&[v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        p.geometry[0] = g;
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let mut timings = vec![];
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut timings).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let compacted = timings.iter().find(|t| t.0 == "blas_compacted").map_or(0.0, |t| t.1);
+            ((bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()), compacted)
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) if g.hwrt => g,
+            Ok(_) => return eprintln!("skipped: 没有硬件求交"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let (packed, compacted) = render(&g);
+        assert!(compacted > 0.0, "静止的网格 BLAS 要压缩");
+        assert!(packed.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let mut plain = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap();
+        plain.keep_blases = true;
+        let (built, none) = render(&plain);
+        assert_eq!(none, 0.0);
+        assert!(packed == built, "压缩过的 BLAS 渲出来与不压缩的不同");
+        assert!(render(&g).0 == built, "再传一次（复用压缩过的 BLAS）不同");
+    }
+
     /// 紧凑的三角形属性（gpu.rs `compact_attrs`）只省掉这样的内核不读的几格（要显卡，没有就跳过）：包里镜像实例、图案节点（倒角、
     /// 遮蔽要查同一个物体）、三种灯都有，没有贴图与材质函数，走紧凑的存法；把补进省掉那几格的 0 换成随三角形变的 NaN，渲出来的颜色、
     /// 降噪特征与辅助层逐位相同

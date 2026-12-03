@@ -81,6 +81,9 @@ pub struct Gpu {
     tri_blases: std::sync::Mutex<std::collections::HashMap<[u8; 32], wgpu::Blas>>,
     /// 北冥：整帧读回缓冲，解除映射后留给下一帧，容量不够时再换。
     readback: std::sync::Mutex<Option<wgpu::Buffer>>,
+    /// 北冥：测试用：静止的 BLAS 也不压缩（比对压缩前后画面的测试用）
+    #[cfg(test)]
+    pub(crate) keep_blases: bool,
 }
 
 /// Where the last upload's procedural blobs are on the GPU: a rebuild with the same geometries (`ProcLayout::key`)
@@ -423,6 +426,10 @@ const ACC_BINDING: u32 = 19;
 /// 北冥：三角形 BLAS 的顶点步长：BLAS 直接从内核的三角形顶点（`tri_verts`，每个顶点一行 vec4，第一行的 w 是三角形的标志位）建，
 /// 驱动按 32 位浮点三分量只读每行前 12 字节，不另存一份顶点。
 pub const BLAS_VERTEX_STRIDE: u64 = 16;
+
+/// 北冥：新建的三角形 BLAS 分批建、批批压缩，一批不超过这么多个三角形（一个网格超过就单独一批）：没压缩的原件与建的临时缓冲
+/// 只多出一批的量（668 万个三角形、181 个网格的场景，RTX 5090 上一批约 62 MB 原件加 14 MB 临时缓冲）。
+pub const BLAS_BATCH_TRIS: u64 = 1 << 20;
 
 /// What the kernel's bind group layouts follow: the device's traversal and binding layout, and whether group 1 has
 /// the loop guard's count (`guard_room`).
@@ -1878,7 +1885,7 @@ impl Gpu {
         let no_vis_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
         let no_vis = vis_bind_group(&device, &vis_layout, &no_vis_view, &no_vis_bufs, true);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&vis_layout)], immediate_size: 0 });
-        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default() })
+        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default(), #[cfg(test)] keep_blases: false })
     }
 
     /// 北冥：`core-render info --limits` 打的全文：适配器的信息、上限与特性，加上这台设备实际申请到的上限与特性
@@ -2208,7 +2215,7 @@ impl Gpu {
                 })
                 .collect();
             let pool_first = first;
-            let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (GROUPS + scene.instances.len() + scene.procs.len()) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+            let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("tlas"), max_instances: (GROUPS + scene.instances.len() + scene.procs.len()) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
             let sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor> = groups
                 .iter()
                 .map(|&(_, count, _, opaque)| wgpu::BlasTriangleGeometrySizeDescriptor {
@@ -2248,37 +2255,6 @@ impl Gpu {
                 mesh_parts.par_iter().zip(scene.meshes.par_iter()).map(|(ps, m)| key_of(GROUPS, m.deforms, &ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>())).collect()
             };
             timings.push(("blas_key_ms".into(), tk.elapsed().as_secs_f64() * 1000.0));
-            let mut cache = self.tri_blases.lock().unwrap();
-            let mut kept: std::collections::HashMap<[u8; 32], wgpu::Blas> = Default::default();
-            // (BLAS, 这一次要不要建)
-            let mut blas_for = |key: [u8; 32], make: &dyn Fn() -> wgpu::Blas| -> (wgpu::Blas, bool) {
-                if let Some(b) = kept.get(&key).or_else(|| cache.get(&key)).cloned() {
-                    kept.insert(key, b.clone());
-                    return (b, false);
-                }
-                let b = make();
-                kept.insert(key, b.clone());
-                (b, true)
-            };
-            let mut blases = vec![];
-            for (i, (first, count, mask, _)) in groups.iter().enumerate() {
-                if *count == 0 {
-                    continue;
-                }
-                // Dynamic groups (4..8) are rebuilt whenever something in them moves: built fast rather than traced fast
-                // (the C slice's ~100 k moving triangles: rebuild 4.14 -> 3.1 ms a frame, trace unchanged).
-                let flags = if i >= 4 { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
-                let (blas, fresh) = blas_for(group_keys[i].expect("a group with triangles has a key"), &|| {
-                    d.create_blas(
-                        &wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
-                        wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![sizes[i].clone()] },
-                    )
-                });
-                // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
-                let custom = if huge_scene { i as u32 } else { *first as u32 };
-                t[blases.len()] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, *mask));
-                blases.push((blas, i, *first, sizes[i].clone(), fresh));
-            }
             let mesh_sizes: Vec<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>> = mesh_parts
                 .iter()
                 .map(|parts| {
@@ -2294,45 +2270,139 @@ impl Gpu {
                         .collect()
                 })
                 .collect();
-            // Deforming meshes (shared poses) are rebuilt every new pose: built fast rather than traced fast, as the dynamic
-            // groups are.
-            let meshes: Vec<(wgpu::Blas, bool)> = mesh_sizes
-                .iter()
-                .zip(&scene.meshes)
-                .zip(&mesh_keys)
-                .map(|((s, m), key)| {
-                    let flags = if m.deforms { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
-                    blas_for(*key, &|| d.create_blas(&wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: s.clone() }))
-                })
-                .collect();
-            let fresh = blases.iter().filter(|b| b.4).count() + meshes.iter().filter(|m| m.1).count();
-            timings.push(("blas_built".into(), fresh as f64));
-            timings.push(("blas_reused".into(), (blases.len() + meshes.len() - fresh) as f64));
-            *cache = kept;
-            drop(cache);
-            // What the triangle BLASes hold (the driver's sizes; each instanced mesh once).
-            let group_parts = groups.iter().filter(|g| g.1 > 0).map(|&(first, count, _, opaque)| vec![((first * 3) as u32, (count * 3) as u32, opaque)]);
-            let mesh_vertex_parts = mesh_parts.iter().map(|ps| ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>());
+            // Dynamic groups (4..8) are rebuilt whenever something in them moves: built fast rather than traced fast
+            // (the C slice's ~100 k moving triangles: rebuild 4.14 -> 3.1 ms a frame, trace unchanged). Deforming meshes
+            // (shared poses) are rebuilt every new pose: built fast too. 北冥：其余（静止的）建完就压缩（`ALLOW_COMPACTION`）
+            #[cfg(not(test))]
+            let compaction = wgpu::AccelerationStructureFlags::ALLOW_COMPACTION;
+            #[cfg(test)]
+            let compaction = if self.keep_blases { wgpu::AccelerationStructureFlags::empty() } else { wgpu::AccelerationStructureFlags::ALLOW_COMPACTION };
+            let flags_of = |fast_build: bool| if fast_build { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE | compaction };
+            // 每个三角形 BLAS（非空的分组在前，网格在后）：（位置：分组号或 GROUPS + 网格号，键，建法，各段尺寸，各段首顶点，各段顶点数与是否不透明）
+            let mut wanted = vec![];
+            for (i, &(first, count, _, opaque)) in groups.iter().enumerate().filter(|g| g.1 .1 > 0) {
+                wanted.push((i, group_keys[i].expect("a group with triangles has a key"), flags_of(i >= 4), vec![sizes[i].clone()], vec![(first * 3) as u32], vec![((first * 3) as u32, (count * 3) as u32, opaque)]));
+            }
+            for (j, ((m, key), ps)) in scene.meshes.iter().zip(&mesh_keys).zip(&mesh_parts).enumerate() {
+                let parts: Vec<(u32, u32, bool)> = ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect();
+                wanted.push((GROUPS + j, *key, flags_of(m.deforms), mesh_sizes[j].clone(), parts.iter().map(|p| p.0).collect(), parts));
+            }
+            // What the triangle BLASes hold (the driver's sizes before compaction; each instanced mesh once), and what each
+            // takes to build. 北冥：显存账照这次建的写法问驱动（预建尺寸）
+            let sizes_of = accel_bytes(d, &b_verts, BLAS_VERTEX_STRIDE, &wanted.iter().map(|w| (w.5.clone(), w.2)).collect::<Vec<_>>(), (GROUPS + scene.instances.len() + scene.procs.len()) as u32);
             let mut blas_per_tri = 0.0;
-            let parts: Vec<Vec<(u32, u32, bool)>> = group_parts.chain(mesh_vertex_parts).collect();
-            // 北冥：显存账：BLAS、TLAS 与一次建完全部 BLAS 的临时缓冲，照这次建的写法问驱动（预建尺寸）
-            let fast_build = groups.iter().enumerate().filter(|g| g.1 .1 > 0).map(|(i, _)| i >= 4).chain(scene.meshes.iter().map(|m| m.deforms));
-            let blas_list: Vec<(Vec<(u32, u32, bool)>, bool)> = parts.iter().cloned().zip(fast_build).collect();
-            if let Some((blas, scratch, tlas)) = accel_bytes(d, &b_verts, BLAS_VERTEX_STRIDE, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len()) as u32) {
+            if let Some((each, tlas)) = &sizes_of {
+                let blas: u64 = each.iter().map(|e| e.0).sum();
+                let tris: u64 = wanted.iter().flat_map(|w| &w.5).map(|p| p.1 as u64 / 3).sum();
                 timings.push(("tri_blas_mb".into(), blas as f64 / (1 << 20) as f64));
-                let tris: u64 = parts.iter().flatten().map(|p| p.1 as u64 / 3).sum();
                 blas_per_tri = blas as f64 / tris.max(1) as f64;
                 timings.push(("blas_bytes".into(), blas as f64));
-                timings.push(("blas_scratch_bytes".into(), scratch as f64));
-                timings.push(("tlas_bytes".into(), tlas as f64));
+                timings.push(("tlas_bytes".into(), *tlas as f64));
             }
-            let base = blases.len();
+            // 北冥：要新建的分批建（每批不超过 `BLAS_BATCH_TRIS` 个三角形，一个网格超过就单独一批），静止的建完就压缩：驱动给出
+            // 压缩后的尺寸，再拷一份紧凑的、放掉原件（`compact_blas`）。压缩不成（这个后端不支持）的留着原件。一批压缩完再建下一批，
+            // 没压缩的原件与建的临时缓冲只多出一批的量。键相同的只建一个。
+            let mut cache = self.tri_blases.lock().unwrap();
+            let mut kept: std::collections::HashMap<[u8; 32], wgpu::Blas> = Default::default();
+            let mut slots: Vec<Option<wgpu::Blas>> = vec![None; GROUPS + scene.meshes.len()];
+            // 要新建的：（`wanted` 里的下标，要它的各个位置）
+            let mut jobs: Vec<(usize, Vec<usize>)> = vec![];
+            let mut job_of: std::collections::HashMap<[u8; 32], usize> = Default::default();
+            for (k, w) in wanted.iter().enumerate() {
+                if let Some(b) = kept.get(&w.1).or_else(|| cache.get(&w.1)).cloned() {
+                    kept.insert(w.1, b.clone());
+                    slots[w.0] = Some(b);
+                } else if let Some(&j) = job_of.get(&w.1) {
+                    jobs[j].1.push(w.0);
+                } else {
+                    job_of.insert(w.1, jobs.len());
+                    jobs.push((k, vec![w.0]));
+                }
+            }
+            timings.push(("blas_built".into(), jobs.len() as f64));
+            timings.push(("blas_reused".into(), (wanted.len() - jobs.len()) as f64));
+            let tris_of = |k: usize| wanted[k].5.iter().map(|p| p.1 as u64 / 3).sum::<u64>();
+            let (mut start, mut scratch_peak, mut compacted) = (0, 0u64, 0);
+            while start < jobs.len() {
+                let mut end = start + 1;
+                let mut tris = tris_of(jobs[start].0);
+                while end < jobs.len() && tris + tris_of(jobs[end].0) <= BLAS_BATCH_TRIS {
+                    tris += tris_of(jobs[end].0);
+                    end += 1;
+                }
+                let batch = &jobs[start..end];
+                if let Some((each, _)) = &sizes_of {
+                    scratch_peak = scratch_peak.max(batch.iter().map(|j| each[j.0].1).sum());
+                }
+                let made: Vec<wgpu::Blas> = batch
+                    .iter()
+                    .map(|j| d.create_blas(&wgpu::CreateBlasDescriptor { label: Some("blas"), flags: wanted[j.0].2, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: wanted[j.0].3.clone() }))
+                    .collect();
+                let entries: Vec<wgpu::BlasBuildEntry> = batch
+                    .iter()
+                    .zip(&made)
+                    .map(|(j, blas)| wgpu::BlasBuildEntry {
+                        blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(
+                            wanted[j.0]
+                                .3
+                                .iter()
+                                .zip(&wanted[j.0].4)
+                                .map(|(size, &first_vertex)| wgpu::BlasTriangleGeometry { size, vertex_buffer: &b_verts, first_vertex, vertex_stride: BLAS_VERTEX_STRIDE, index_buffer: None, first_index: None, transform_buffer: None, transform_buffer_offset: None })
+                                .collect(),
+                        ),
+                    })
+                    .collect();
+                let mut enc = d.create_command_encoder(&Default::default());
+                enc.build_acceleration_structures(entries.iter(), std::iter::empty::<&wgpu::Tlas>());
+                self.queue.submit([enc.finish()]);
+                drop(entries);
+                for (j, blas) in batch.iter().zip(&made) {
+                    if wanted[j.0].2.contains(wgpu::AccelerationStructureFlags::ALLOW_COMPACTION) {
+                        blas.prepare_compaction_async(|_| {});
+                    }
+                }
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                for (j, blas) in batch.iter().zip(made) {
+                    let blas = if blas.ready_for_compaction() {
+                        compacted += 1;
+                        self.queue.compact_blas(&blas)
+                    } else {
+                        blas
+                    };
+                    kept.insert(wanted[j.0].1, blas.clone());
+                    for &slot in &j.1 {
+                        slots[slot] = Some(blas.clone());
+                    }
+                }
+                start = end;
+            }
+            // 北冥：最后一批的压缩拷贝先做完，再建 TLAS（建 TLAS 要读各 BLAS 的包围盒）
+            if compacted > 0 {
+                self.queue.submit([]);
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            }
+            *cache = kept;
+            drop(cache);
+            timings.push(("blas_compacted".into(), compacted as f64));
+            timings.push(("blas_scratch_bytes".into(), scratch_peak as f64));
+            let blas_at = |slot: usize| slots[slot].as_ref().expect("every triangle BLAS made or reused");
+            let mut base = 0;
+            for (i, &(first, count, mask, _)) in groups.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
+                let custom = if huge_scene { i as u32 } else { first as u32 };
+                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask));
+                base += 1;
+            }
             for (k, inst) in scene.instances.iter().enumerate() {
                 let w = inst.world;
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[base + k] = Some(wgpu::TlasInstance::new(&meshes[inst.mesh as usize].0, xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
             }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
@@ -2369,54 +2439,20 @@ impl Gpu {
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
                 t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
             }
-            let entries: Vec<wgpu::BlasBuildEntry> = blases
+            let entries: Vec<wgpu::BlasBuildEntry> = proc_new
                 .iter()
-                .filter(|b| b.4)
-                .map(|(blas, _, first, size, _)| wgpu::BlasBuildEntry {
-                    blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size,
-                        vertex_buffer: &b_verts,
-                        first_vertex: (*first * 3) as u32,
-                        vertex_stride: BLAS_VERTEX_STRIDE,
-                        index_buffer: None,
-                        first_index: None,
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]),
-                })
-                .chain(meshes.iter().zip(&mesh_sizes).zip(&mesh_parts).filter(|((m, _), _)| m.1).map(|(((blas, _), sizes), parts)| wgpu::BlasBuildEntry {
-                    blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(
-                        sizes
-                            .iter()
-                            .zip(parts)
-                            .map(|(size, &(first, _, _))| wgpu::BlasTriangleGeometry {
-                                size,
-                                vertex_buffer: &b_verts,
-                                first_vertex: ((pool_first + first as usize) * 3) as u32,
-                                vertex_stride: BLAS_VERTEX_STRIDE,
-                                index_buffer: None,
-                                first_index: None,
-                                transform_buffer: None,
-                                transform_buffer_offset: None,
-                            })
-                            .collect(),
-                    ),
-                }))
-                .chain(proc_new.iter().map(|(k, boxes, size)| wgpu::BlasBuildEntry {
+                .map(|(k, boxes, size)| wgpu::BlasBuildEntry {
                     blas: &geo_blas[*k],
                     geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry { size, stride: 24, aabb_buffer: boxes, primitive_offset: 0 }]),
-                }))
+                })
                 .collect();
             let mut enc = d.create_command_encoder(&Default::default());
             enc.build_acceleration_structures(entries.iter(), [&t]);
             self.queue.submit([enc.finish()]);
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
             drop(entries);
-            // 北冥：分段计时要分开 TLAS 时（`time_tlas`），建完之后单独把 TLAS 再建一遍、量它；另一段取「从展开之后到建完」减去这一遍
-            // TLAS，里面有顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS（一个也不建时也有十几毫秒），所以叫 accel_minus_tlas_ms。
-            // 不在建的时候拆成两次提交：拆开之后苹果显卡上 BLAS 那一次就慢了约 60 毫秒，量的就不是平时的数了
+            // 北冥：分段计时要分开 TLAS 时（`time_tlas`），建完之后单独把 TLAS 再建一遍、量它；另一段取「从开始建到建完」减去这一遍
+            // TLAS，里面有键、BLAS 描述、分批的提交、压缩与等待，不只是建 BLAS（一个也不建时也有十几毫秒），所以叫 accel_minus_tlas_ms
             if self.time_tlas {
                 let all = tb.elapsed().as_secs_f64() * 1000.0;
                 let ttlas = Instant::now();
@@ -2430,6 +2466,12 @@ impl Gpu {
             }
             accel = Some(Accel { tlas: t, inst_base: base, proc_base, blas_per_tri });
             timings.push(("accel_build_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
+            // 北冥：显存账：加速结构实际分配的字节数（显存分配器有报告的后端才有：Vulkan；压缩后的 BLAS 名叫「blas (compacted)」）
+            if let Some(r) = d.generate_allocator_report() {
+                let named = |p: &dyn Fn(&str) -> bool| r.allocations.iter().filter(|a| p(&a.name)).map(|a| a.size).sum::<u64>() as f64;
+                timings.push(("blas_alloc_bytes".into(), named(&|n| n == "blas" || n == "blas (compacted)")));
+                timings.push(("tlas_alloc_bytes".into(), named(&|n| n == "tlas")));
+            }
         }
         // The uniform tables: four tables' sections again in uniform buffers (merged.rs `UNIFORM_TABLES`).
         let uniform = self.uniform_tables.then(|| {
@@ -2967,10 +3009,10 @@ fn defines_wgsl_fn(code: &str, name: &str) -> bool {
 }
 
 /// 北冥：照一次上传建加速结构的写法问驱动它们占多少字节（预建尺寸，只问不建）：`blases` 每项是一个三角形 BLAS（各段
-/// (首顶点, 顶点数, 不透明)，与是不是快建），顶点在 `verts` 里、步长 `stride`；`instances` 是 TLAS 的实例上限。返回（BLAS 字节数
-/// 之和，一次建完它们的临时缓冲之和（wgpu 把一次提交里各 BLAS 的临时缓冲排成一块），TLAS 字节数）。苹果显卡（Metal）与 Vulkan
-/// 有，别的后端 None。
-fn accel_bytes(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, bool)], instances: u32) -> Option<(u64, u64, u64)> {
+/// (首顶点, 顶点数, 不透明)，与建法），顶点在 `verts` 里、步长 `stride`；`instances` 是 TLAS 的实例上限。返回（每个 BLAS 的
+/// （字节数，建它要的临时缓冲），TLAS 字节数）；一次提交里各 BLAS 的临时缓冲 wgpu 排成一块（字节数是它们的和）。
+/// 苹果显卡（Metal）与 Vulkan 有，别的后端 None。
+fn accel_bytes(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, wgpu::AccelerationStructureFlags)], instances: u32) -> Option<(Vec<(u64, u64)>, u64)> {
     #[cfg(target_vendor = "apple")]
     {
         return accel_bytes_on::<wgpu::hal::api::Metal>(device, verts, stride, blases, instances);
@@ -2987,20 +3029,20 @@ fn accel_bytes(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn accel_bytes_on<A: wgpu::hal::Api>(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, bool)], instances: u32) -> Option<(u64, u64, u64)> {
+fn accel_bytes_on<A: wgpu::hal::Api>(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, wgpu::AccelerationStructureFlags)], instances: u32) -> Option<(Vec<(u64, u64)>, u64)> {
     use wgpu::hal::{self, Device as _};
     let d = unsafe { device.as_hal::<A>() }?;
     let b = unsafe { verts.as_hal::<A>() }?;
-    let (mut blas, mut scratch) = (0, 0);
-    for (parts, fast_build) in blases {
-        let tris = parts.iter().map(|&(first_vertex, vertex_count, opaque)| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex, vertex_count, vertex_stride: stride, indices: None, transform: None, flags: if opaque { hal::AccelerationStructureGeometryFlags::OPAQUE } else { hal::AccelerationStructureGeometryFlags::empty() } }).collect();
-        let flags = if *fast_build { hal::AccelerationStructureBuildFlags::PREFER_FAST_BUILD } else { hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE };
-        let s = unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries: &hal::AccelerationStructureEntries::Triangles(tris), flags }) };
-        blas += s.acceleration_structure_size;
-        scratch += s.build_scratch_size;
-    }
+    let each = blases
+        .iter()
+        .map(|(parts, flags)| {
+            let tris = parts.iter().map(|&(first_vertex, vertex_count, opaque)| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex, vertex_count, vertex_stride: stride, indices: None, transform: None, flags: if opaque { hal::AccelerationStructureGeometryFlags::OPAQUE } else { hal::AccelerationStructureGeometryFlags::empty() } }).collect();
+            let s = unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries: &hal::AccelerationStructureEntries::Triangles(tris), flags: *flags }) };
+            (s.acceleration_structure_size, s.build_scratch_size)
+        })
+        .collect();
     let t = unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries: &hal::AccelerationStructureEntries::Instances(hal::AccelerationStructureInstances { buffer: Some(&*b), offset: 0, count: instances }), flags: hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE }) };
-    Some((blas, scratch, t.acceleration_structure_size))
+    Some((each, t.acceleration_structure_size))
 }
 
 /// `Gpu::as_sizes` 在一种后端上：设备与缓冲不是这种后端的（`as_hal` 拿不到）时 None。
