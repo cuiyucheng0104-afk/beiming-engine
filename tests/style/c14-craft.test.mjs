@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import manifest from '../../beiming/cards/c14-craft-manifest.json' with { type: 'json' };
 import { loadCardLibrary } from '../../beiming/api/runtime.mjs';
-import { createCardRegistry, validateCard } from '../../beiming/cards/index.mjs';
+import { createCardRegistry, scanCardLeaks, validateCard } from '../../beiming/cards/index.mjs';
 
 const root = new URL('../../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
@@ -91,19 +91,25 @@ function walkFiles(dir) {
   return out;
 }
 
-test('导演与风格工艺补充只读占位卡全部通过契约校验并在总目双向登记', () => {
+test('导演手册补充只读占位卡与 33 张同化风格可执行卡全部通过契约校验并在总目双向登记', () => {
   const registry = createCardRegistry(Object.values(library).map(({ card }) => card));
+
+  const supplementHeading = '## 导演手册其他章节与模板补充卡';
+  const styleHeading = '## 同化风格可执行卡（33 张 · reproduced）';
+  const afterSupplements = guide.split(supplementHeading)[1];
+  assert.ok(afterSupplements, '总目缺少补充卡章节');
+  const [supplementSection, styleSection] = afterSupplements.split(styleHeading);
+  assert.ok(styleSection, '总目缺少同化风格可执行卡章节');
+
   const { ids, entries } = manifest.directingSupplements;
-  assert.equal(ids.length, 46);
+  assert.equal(ids.length, 13);
   assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(entries.map(({ id }) => id), ids);
 
-  const supplementSection = guide.split('## 导演手册其他章节与模板补充卡')[1];
-  assert.ok(supplementSection, '总目缺少补充卡章节');
-  const actualRows = supplementSection
+  const supplementRows = supplementSection
     .split('\n')
     .filter(line => line.startsWith('| ') && line.includes('/card.json)'));
-  assert.equal(actualRows.length, entries.length);
+  assert.equal(supplementRows.length, entries.length);
 
   for (const { id, baseline, sources } of entries) {
     assert.ok(library[id], `卡库缺少补充占位卡：${id}`);
@@ -116,8 +122,39 @@ test('导演与风格工艺补充只读占位卡全部通过契约校验并在�
     assert.equal(card.provenance.note, `${baseline} ${sources.join(' · ')}`);
     const expectedCell = '| ' + card.title + ' | [`' + id + '`](' + dir.slice('cards/'.length) + '/card.json) |';
     assert.ok(
-      actualRows.some(row => row.startsWith(expectedCell)),
+      supplementRows.some(row => row.startsWith(expectedCell)),
       `总目缺少或格式不匹配补充卡行：${expectedCell}`,
+    );
+  }
+
+  const upgraded = manifest.upgradedStyleCards;
+  assert.equal(upgraded.ids.length, 33);
+  assert.equal(new Set(upgraded.ids).size, upgraded.ids.length);
+  assert.deepEqual(upgraded.entries.map(({ id }) => id), upgraded.ids);
+
+  const styleRows = styleSection
+    .split('\n')
+    .filter(line => line.startsWith('| ') && line.includes('/card.json)'));
+  assert.equal(styleRows.length, upgraded.entries.length);
+
+  for (const { id, baseline, sources } of upgraded.entries) {
+    assert.ok(library[id], `卡库缺少同化风格可执行卡：${id}`);
+    const { card, files, dir } = library[id];
+    const validation = validateCard(card);
+    assert.ok(validation.ok, `${id} 未通过卡契约校验：${JSON.stringify(validation)}`);
+    assert.deepEqual(scanCardLeaks(files), [], `${id} 存在源码泄漏`);
+    assert.deepEqual(registry.getCard(id + '@1'), card);
+    assert.deepEqual(card.status.map(({ level }) => level), ['reproduced']);
+    assert.equal(card.visibleToAgent, true);
+    assert.deepEqual(card.livesIn, ['data', 'comp']);
+    for (const requiredFile of ['card.json', 'evaluate.mjs', 'comp.mjs', 'selftest.test.mjs']) {
+      assert.ok(Object.hasOwn(files, requiredFile), `${id} 缺少文件 ${requiredFile}`);
+    }
+    assert.equal(card.provenance.note, `${baseline} ${sources.join(' · ')}`);
+    const expectedCell = '| ' + card.title + ' | [`' + id + '`](' + dir.slice('cards/'.length) + '/card.json) |';
+    assert.ok(
+      styleRows.some(row => row.startsWith(expectedCell)),
+      `总目缺少或格式不匹配风格可执行卡行：${expectedCell}`,
     );
   }
 });
@@ -145,7 +182,6 @@ test('导演手册目录与画风锁定文件清零旧版占位标记且全部�
         checkedCardLinks++;
         const [, , kind, slug] = m;
         const cardRel = `beiming/cards/${kind}/${slug}/card.json`;
-        const id = `${kind}.${slug}`;
         const resolved = path.resolve(path.dirname(abs), m[0].slice(1, -1));
         if (!existsSync(resolved)) {
           brokenLinks.push(`${rel} -> ${cardRel}`);

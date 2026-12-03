@@ -3,7 +3,7 @@
 
 把 site/ 装配成可以直接发布的静态站，按 site/CONTRACT.md 第 5 节的七步执行：
 
-  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json + showcase-films.json + wonder-films.json，得到作品列表（98 部：1 / 66 / 7 / 24）
+  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json + assimilated-styles.json + showcase-films.json + wonder-films.json，得到作品列表（131 部：1 / 99 / 7 / 24）
   2. 复制 site/（不含 *.md、dev/、data/works-meta.json）到输出目录；作品区标记填进 <!-- @works -->；写 data/works.json
   3. 从 site/js/ 下每一个 .js 出发解析 import 图（静态、动态、new URL(…, import.meta.url)），
      只复制用到的 engine/、src/、three 与 three/addons 文件；缺文件就报错退出
@@ -80,8 +80,8 @@ GROUPS = [
      'desc': '原生 4K 纯三维风格化短片，多通道渲染、实拍运镜与实车混音由代码完成。',
      'durationRange': (10, 120)},
     {'key': 'styles', 'title': '北冥代码动画风格', 'layout': 'sheet',
-     'desc': '每部 18 到 20 秒。同一套代码骨架，换一组笔触与材质，就是另一种画风。',
-     'durationRange': (17.5, 20.5)},
+     'desc': '每部 10 到 20 秒，一种画风配一个独立脚本。',
+     'durationRange': (9.5, 25)},
     {'key': 'ppt-stories', 'title': 'PPT 故事介绍片', 'layout': 'strip',
      'desc': '2 到 4 分钟的品牌故事片。原画来自提案，分层、时间线、镜头与混音由代码完成。',
      'durationRange': (120, 240)},
@@ -90,7 +90,7 @@ GROUPS = [
      'durationRange': (19.5, 181)},
 ]
 # 站上多处文案写死了这些数字（DESIGN.md 第 7 节）；策展结果变了必须先改文案再改这里
-EXPECTED_COUNTS = {'webgl-3d': 1, 'styles': 66, 'ppt-stories': 7, 'ppt-keynote': 24}
+EXPECTED_COUNTS = {'webgl-3d': 1, 'styles': 99, 'ppt-stories': 7, 'ppt-keynote': 24}
 
 LEDE = '{all} 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。'
 NOTE = '注：部分作品以提案原画、AI 生成的画面或公有领域影像为素材，来源写在每部的案例卡里。历史作品播放 960 宽转码，WONDER 项目案例播放 720p 完整成片；历史作品的原始画质与素材包在 {release}，每部的归档源码与案例卡在 {cases}。'
@@ -323,6 +323,60 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
             '_previewSha': preview.get('sha256'),
         })
     log.check('整理作品数据')
+
+    # 同化风格纯代码短片（33 式，直接并入 styles 组，接续 67..99；托管于 Release styles-33-2026.12）
+    assimilated_path = site / 'data' / 'assimilated-styles.json'
+    assimilated_films = json.loads(assimilated_path.read_text(encoding='utf-8')) if assimilated_path.is_file() else []
+    lo_styles, hi_styles = next(g['durationRange'] for g in GROUPS if g['key'] == 'styles')
+    for film in assimilated_films:
+        counters['styles'] += 1
+        ident = film['id']
+        filename = film['filename']
+        tag = film.get('releaseTag', 'styles-33-2026.12')
+        label = f'assimilated-styles.json · {ident}'
+        title = (film.get('title') or '').strip()
+        style_name = (film.get('styleName') or '').strip()
+        blurb = (film.get('blurb') or '').strip()
+        family = film.get('family')
+        if not title or not style_name or not blurb:
+            log.error(f'{label} 缺 title / styleName / blurb')
+        check_text(f'{label} 片名', title, log)
+        check_text(f'{label} 画风名', style_name, log)
+        check_text(f'{label} 简介', blurb, log, limit=40)
+        for pattern, what in TITLE_RESIDUE:
+            if pattern.search(title):
+                log.error(f'{label} 片名里还有{what}残留：{title}')
+        if family not in family_keys:
+            log.error(f'{label} 的画风家族 {family!r} 不在 families 里')
+        poster_src = site / 'data' / 'posters' / f'{ident}.jpg'
+        if not poster_src.exists():
+            log.error(f'{ident} 缺少海报 {poster_src}')
+        duration = float(film['duration']) if isinstance(film.get('duration'), (int, float)) else None
+        if duration is None or not lo_styles <= duration <= hi_styles:
+            log.error(f'{ident} 时长 {duration} 不在 styles 范围 {lo_styles}–{hi_styles} 秒内')
+        doc_path = film.get('docPath', '')
+        card_path = film.get('cardPath', '')
+        works.append({
+            'id': ident,
+            'group': 'styles',
+            'family': family,
+            'n': counters['styles'],
+            'title': title,
+            'styleName': style_name,
+            'blurb': blurb,
+            'duration': round(duration, 3) if duration is not None else None,
+            'durationLabel': fmt_duration(duration),
+            'poster': f'media/posters/{ident}.jpg',
+            'preview': f'media/previews/{filename}' if previews_dir else f'{REPO}/releases/download/{tag}/{filename}',
+            'previewBytes': film['size'],
+            'previewStart': round(float(film.get('previewStart', 4.0)), 2),
+            'caseUrl': f'{REPO}/blob/main/{doc_path}' if doc_path else '',
+            'sourceUrl': f'{REPO}/tree/main/{card_path}' if card_path else '',
+            '_posterSrc': poster_src,
+            '_previewFile': filename,
+            '_previewSha': film['sha256'],
+        })
+    log.check('整理同化风格数据')
 
     # 原生 4K 三渲二短片样片（托管于对应 GitHub Release，案例实录与操作手册在 docs/cases/）
     showcase_path = site / 'data' / 'showcase-films.json'
@@ -610,7 +664,7 @@ def site_files(site: Path):
         rel = rel_posix(path, site)
         if rel.startswith('dev/') or path.suffix.lower() == '.md' or path.name == '.DS_Store':
             continue
-        if rel in {'data/works-meta.json', 'data/wonder-films.json', 'data/showcase-films.json'} or rel.startswith('data/posters/'):
+        if rel in {'data/works-meta.json', 'data/wonder-films.json', 'data/showcase-films.json', 'data/assimilated-styles.json'} or rel.startswith('data/posters/'):
             continue          # 策展源数据与海报覆盖只给构建器用；海报由第 6 步放进 media/posters/
         yield rel, path
 
