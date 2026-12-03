@@ -732,7 +732,7 @@ function normalizeGovernanceSnapshot(raw) {
 const GOVERNANCE_COMPLIANCE_RULES = CONTENT_RULES.filter((r) => r.id !== 'comp.fsl-boundary');
 // eslint-disable-next-line no-control-regex
 const GOVERNANCE_CTRL_RE = /[\u0000-\u001F\u007F]/;
-const LOOPBACK_URL_RE = /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?![a-z0-9.-])/i;
+const LOOPBACK_URL_RE = /https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?![a-z0-9.-])/i;
 
 function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks }) {
   const walk = (val) => {
@@ -1212,8 +1212,9 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
   }
   try {
     fs.mkdirSync(boardOutDir, { recursive: true });
+    fs.accessSync(boardOutDir, fs.constants.W_OK | fs.constants.X_OK);
   } catch (e) {
-    throw Object.assign(new Error(`无法创建看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+    throw Object.assign(new Error(`无法创建或写入看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
       code: 'usage.invalid-board-out',
       exitCode: 2,
     });
@@ -1515,6 +1516,14 @@ export async function runNightlyRebuild(options = {}) {
     }
     if (!dirStat.isDirectory()) {
       throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+    try {
+      fs.accessSync(resolved, fs.constants.W_OK | fs.constants.X_OK);
+    } catch (we) {
+      throw Object.assign(new Error(`看板输出目录不可写（${we?.code ?? we?.name ?? 'EACCES'}）`), {
         code: 'usage.invalid-board-out',
         exitCode: 2,
       });
