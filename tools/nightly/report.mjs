@@ -53,9 +53,20 @@ export function redactLocalPaths(value) {
 
 // 治理说明里的空格、标点和换行都可能属于路径，命中后整段隐去（同时识别反斜杠与正斜杠 UNC，保留 https:// 与斜杠分数）。
 const GOVERNANCE_PATH_RE = /^\s*[\\/]|file:\/\/|~[\\/]|\\\\|(?<![a-z\d+.-]:)\/\/(?=[^\s/])|(?<![a-z\d])[a-z]:[\\/]|(?<![a-z\d_./-])\/(?=[^\s/])/iu;
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_NON_WS_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_ANY_CTRL_RE = /[\u0000-\u001F\u007F]+/g;
+const stripFractions = (s) => s.replace(/(\d)[ \t]+\/(?=\d+(?:\s|[.,;!?，。；、）)]|$))/gu, '$1 ');
 export function redactGovernanceText(value) {
-  const withoutFractions = value.replace(/(\d)[ \t]+\/(?=\d+(?:\s|[.,;!?，。；、）)]|$))/gu, '$1 ');
-  return GOVERNANCE_PATH_RE.test(withoutFractions) ? '<路径已隐去>' : value;
+  const wsNorm = value.replace(/\p{Cf}/gu, '').replace(/[\t\r\n]+/g, ' ');
+  const stripped = wsNorm.replace(GOVERNANCE_NON_WS_CTRL_RE, '');
+  const ctrlAsSpace = value.replace(/\p{Cf}/gu, '').replace(GOVERNANCE_ANY_CTRL_RE, ' ');
+  if (GOVERNANCE_PATH_RE.test(stripFractions(ctrlAsSpace.normalize('NFKC')))
+    || GOVERNANCE_PATH_RE.test(stripFractions(stripped.normalize('NFKC')))) {
+    return '<路径已隐去>';
+  }
+  return stripped;
 }
 
 /** 在 JSON 输出边界递归脱敏报告对象中的全部字符串（避免浏览器错误、作品明细或阶段摘要带出任意本机绝对路径）。 */
@@ -513,7 +524,9 @@ export function buildBoardControllabilityPayload(options = {}) {
   const rawPolicy = published?.schedule?.policyMode ?? 'alternate-half-nightly';
   const policyMode = ['alternate-half-nightly', 'full-nightly'].includes(rawPolicy) ? rawPolicy : 'alternate-half-nightly';
   const coverageMode = published?.schedule?.coverageMode
-    ?? (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full'));
+    ?? (published == null
+      ? 'probe-only'
+      : (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full')));
 
   const probeOk = probe ? Boolean(probe.ok) : null;
   const pubHash = published?.hashStatus ?? 'not-run';
@@ -643,8 +656,9 @@ export function renderNightlyMarkdownReport(report) {
       lines.push(`| 上次实测耗时 | ${b.previousActualWallSec} 秒（来源：${b.previousReportSource ?? '历史记录'}） |`);
     }
     lines.push(`| 实测耗时 / 占比 | ${b.actualWallSec} 秒 / ${fmtPct(b.actualUtilizationRatio)} |`);
-    lines.push(`| 本晚覆盖集 | ${b.selectedWorks?.length ? b.selectedWorks.map((w) => `\`${w}\``).join('、') : '无'} |`);
-    lines.push(`| 次日待跑集 | ${b.nextDayWorks?.length ? b.nextDayWorks.map((w) => `\`${w}\``).join('、') : '无（本晚已全量覆盖）'} |`);
+    const isProbeOnly = report.boardControllability?.nightlyRebuild?.coverage?.mode === 'probe-only' || !report.published;
+    lines.push(`| 本晚覆盖集 | ${b.selectedWorks?.length ? b.selectedWorks.map((w) => `\`${w}\``).join('、') : (isProbeOnly ? '未跑已发布作品（仅探针）' : '无')} |`);
+    lines.push(`| 次日待跑集 | ${b.nextDayWorks?.length ? b.nextDayWorks.map((w) => `\`${w}\``).join('、') : (isProbeOnly ? '未跑已发布作品（仅探针）' : '无（本晚已全量覆盖）')} |`);
     lines.push('');
   }
 

@@ -38,7 +38,7 @@ export function escapeHtml(value) {
 export const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
 export const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
 export const NIGHTLY_POLICY_ENUM = new Set(['alternate-half-nightly', 'full-nightly']);
-export const NIGHTLY_COVERAGE_MODE_ENUM = new Set(['full', 'split-half', 'subset']);
+export const NIGHTLY_COVERAGE_MODE_ENUM = new Set(['full', 'split-half', 'subset', 'probe-only']);
 const WORK_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const NIGHTLY_ALLOWED_KEYS = new Set([
   'ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus',
@@ -85,12 +85,17 @@ export function sanitizeNightlyRebuildDetail(raw) {
   if (typeof mode !== 'string' || !NIGHTLY_COVERAGE_MODE_ENUM.has(mode)) return null;
   if (mode === 'split-half' && !splitHalfActive) return null;
   if (mode === 'full' && splitHalfActive) return null;
+  if (mode === 'probe-only' && (splitHalfActive || cov.totalWorks !== 0 || cov.coveredWorks.length !== 0 || nextDayWorks.length !== 0 || cov.passedWorks !== 0 || raw.toleranceStatus !== 'not-run')) return null;
   if (raw.ok === true) {
     if (deadlineTriggered || !withinBudget) return null;
-    if (cov.totalWorks < 1 || cov.coveredWorks.length < 1 || cov.passedWorks < cov.coveredWorks.length) return null;
-    if (raw.hashStatus !== 'pass' || (raw.toleranceStatus !== 'pass' && raw.toleranceStatus !== 'not-applicable')) return null;
-    if (mode === 'full' && (cov.coveredWorks.length !== cov.totalWorks || nextDayWorks.length !== 0)) return null;
-    if (mode === 'split-half' && cov.totalWorks > 1 && (nextDayWorks.length === 0 || cov.coveredWorks.length + nextDayWorks.length !== cov.totalWorks)) return null;
+    if (mode === 'probe-only') {
+      if (raw.hashStatus !== 'pass' || raw.toleranceStatus !== 'not-run') return null;
+    } else {
+      if (cov.totalWorks < 1 || cov.coveredWorks.length < 1 || cov.passedWorks < cov.coveredWorks.length) return null;
+      if (raw.hashStatus !== 'pass' || (raw.toleranceStatus !== 'pass' && raw.toleranceStatus !== 'not-applicable')) return null;
+      if (mode === 'full' && (cov.coveredWorks.length !== cov.totalWorks || nextDayWorks.length !== 0)) return null;
+      if (mode === 'split-half' && cov.totalWorks > 1 && (nextDayWorks.length === 0 || cov.coveredWorks.length + nextDayWorks.length !== cov.totalWorks)) return null;
+    }
   }
   return {
     ok: raw.ok,

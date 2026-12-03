@@ -44,11 +44,11 @@ const json = argv.includes('--json');
 export function findSignedUrls(root, { pathRe = null, now = Date.now() } = {}) {
   const { files } = listFiles(root);
   const out = [];
-  const URL_RE = /https?:\/\/[^\s"'<>`\\)\]]+/g;
+  const URL_RE = /https?:\/\/[^\s"'<>`\\)\]]+/gi;
   for (const rel of files) {
     if (pathRe && !pathRe.test(rel)) continue;
     const e = readEntry(root, rel);
-    if (e.text == null || !/https?:\/\//.test(e.text)) continue;
+    if (e.text == null || !/https?:\/\//i.test(e.text)) continue;
     const lineOf = lineIndex(e.text);
     URL_RE.lastIndex = 0;
     for (let m; (m = URL_RE.exec(e.text));) {

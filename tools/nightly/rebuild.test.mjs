@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_FRAMES,
   NIGHTLY_REBUILD_FORMAT,
+  parseGovernanceInputJson,
   parseRebuildArgs,
   prepareLockedProbeFilm,
   runNightlyRebuild,
@@ -1761,16 +1762,14 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
     assert.equal(fs.readFileSync(recPath, 'utf8'), origRecBytes, `${label} 原始接管记录必须逐字节保留`);
   }
 
-  // 3b) 运行中切换 --out 目录软链指向存放接管记录（名为 report.json）的目录时，看板发布与落盘前均复查 --out 并返回 exit 2、逐字节保留原记录
+  // 3b) 运行中将普通目录 --out 替换为指向存放接管记录（名为 report.json）目录的软链时，看板发布与落盘前均复查 --out 并返回 exit 2、逐字节保留原记录
   const swapBase = path.join(dir, 'midrun-out-swap');
-  const safeOutReal = path.join(swapBase, 'safe-out');
   const recHolderDir = path.join(swapBase, 'rec-holder');
-  fs.mkdirSync(safeOutReal, { recursive: true });
+  const swapOutLink = path.join(swapBase, 'active-out');
+  fs.mkdirSync(swapOutLink, { recursive: true });
   fs.mkdirSync(recHolderDir, { recursive: true });
   const swappedRecPath = path.join(recHolderDir, 'report.json');
   fs.writeFileSync(swappedRecPath, origRecBytes, 'utf8');
-  const swapOutLink = path.join(swapBase, 'active-out');
-  fs.symlinkSync(safeOutReal, swapOutLink);
   const swappedStat = fs.statSync(swappedRecPath);
   const baseSynth = makeSyntheticRenderer();
   let swappedOnce = false;
@@ -1789,29 +1788,27 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
     renderLocked: (...args) => {
       if (!swappedOnce) {
         swappedOnce = true;
-        fs.unlinkSync(swapOutLink);
+        fs.rmSync(swapOutLink, { recursive: true, force: true });
         fs.symlinkSync(recHolderDir, swapOutLink);
       }
       return baseSynth(...args);
     },
     renderPublishedWork: mockPublishedWork,
   });
-  assert.equal(swapRes.exitCode, 2, '运行中切换 --out 软链指向原记录目录必须退出 2');
+  assert.equal(swapRes.exitCode, 2, '运行中将 --out 替换为指向原记录目录的软链必须退出 2');
   assert.equal(swapRes.error.code, 'usage.invalid-takeover-record');
   assert.equal(fs.readFileSync(swappedRecPath, 'utf8'), origRecBytes, '原始接管记录必须逐字节保留');
 
-  // 3c) 省略 --board-out 时（含失败报告路径与 controllability.jsonl / .lock 碰撞）：运行中切换 --out 软链仍由落盘前与追加前复查拦截并退出 2、原记录逐字节保留
+  // 3c) 省略 --board-out 时（含失败报告路径与 controllability.jsonl / .lock 碰撞）：运行中替换 --out 为软链仍由落盘前与追加前复查拦截并退出 2、原记录逐字节保留
   for (const targetName of ['report.json', 'controllability.jsonl', 'controllability.jsonl.lock']) {
     const noBoardSwapBase = path.join(dir, `midrun-noboard-${targetName.replace(/\./g, '-')}`);
-    const nbSafe = path.join(noBoardSwapBase, 'safe-out');
     const nbHolder = path.join(noBoardSwapBase, 'rec-holder');
-    fs.mkdirSync(nbSafe, { recursive: true });
+    const nbOutLink = path.join(noBoardSwapBase, 'active-out');
+    fs.mkdirSync(nbOutLink, { recursive: true });
     fs.mkdirSync(nbHolder, { recursive: true });
     const nbRecPath = path.join(nbHolder, targetName);
     fs.writeFileSync(nbRecPath, origRecBytes, 'utf8');
     if (targetName.endsWith('.lock')) fs.utimesSync(nbRecPath, new Date(0), new Date(0));
-    const nbOutLink = path.join(noBoardSwapBase, 'active-out');
-    fs.symlinkSync(nbSafe, nbOutLink);
     const nbStat = fs.statSync(nbRecPath);
     let nbSwapped = false;
     const nbRes = await runNightlyRebuild({
@@ -1827,7 +1824,7 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
       renderLocked: (...args) => {
         if (!nbSwapped) {
           nbSwapped = true;
-          fs.unlinkSync(nbOutLink);
+          fs.rmSync(nbOutLink, { recursive: true, force: true });
           fs.symlinkSync(nbHolder, nbOutLink);
         }
         if (targetName === 'report.json') throw new Error('simulated-failure-before-report');
@@ -1839,13 +1836,11 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
     assert.equal(Buffer.compare(fs.readFileSync(nbRecPath), Buffer.from(origRecBytes, 'utf8')), 0, `${targetName} 原记录必须逐字节保留`);
   }
 
-  // 3d) 运行中删除 --out 软链并留下悬空目标（含带 --board-out 同日合并场景）：必须在发布看板前中止并返回 exit 2，原看板与原记录均逐字节保留
+  // 3d) 运行中将 --out 替换为悬空软链（含带 --board-out 同日合并场景）：必须在发布看板前中止并返回 exit 2，原看板与原记录均逐字节保留
   const danglingBase = path.join(dir, 'midrun-dangling-out');
-  const dSafe = path.join(danglingBase, 'safe-out');
   const dMissing = path.join(danglingBase, 'vanished-dir');
-  fs.mkdirSync(dSafe, { recursive: true });
   const dOutLink = path.join(danglingBase, 'active-out');
-  fs.symlinkSync(dSafe, dOutLink);
+  fs.mkdirSync(dOutLink, { recursive: true });
   const dRecStat = fs.statSync(recFile);
   const boardBeforeDangling = fs.readFileSync(path.join(boardDir, 'board.json'));
   const htmlBeforeDangling = fs.readFileSync(path.join(boardDir, 'index.html'));
@@ -1865,7 +1860,7 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
     renderLocked: (...args) => {
       if (!dSwapped) {
         dSwapped = true;
-        fs.unlinkSync(dOutLink);
+        fs.rmSync(dOutLink, { recursive: true, force: true });
         fs.symlinkSync(dMissing, dOutLink);
       }
       return baseSynth(...args);
@@ -2008,4 +2003,739 @@ test('真实 CLI --board-out --takeover-record 同日合并含硬表面接管面
     asOf: '2028-02-01', expectedDigest: record.recordDigest, expectedCommit: record.coreCommit,
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8')).hardSurfaceTakeover, expectedSummary);
+});
+
+test('治理管线接线：--governance / --governance-input 解析、自动采集、同日无损合并、看板导入与 fail-closed 拦截', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming/bench/board.mjs')).href);
+  const { buildGovernanceSnapshot } = await import(pathToFileURL(path.join(REPO, 'tools/nightly/governance.mjs')).href);
+  const dir = makeTempDir(t);
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. CLI 参数解析与 JSON 校验边界
+  const parsed = parseRebuildArgs(['--governance', '--governance-input', 'gov.json', '--date', '2026-12-07']);
+  assert.equal(parsed.collectGovernance, true);
+  assert.equal(parsed.governanceInputFile, path.resolve('gov.json'));
+  assert.throws(() => parseRebuildArgs(['--governance=true']), (e) => e.exitCode === 2);
+  assert.throws(() => parseRebuildArgs(['--governance-input']), (e) => e.exitCode === 2 && e.code === 'usage.missing-governance-input');
+  assert.throws(() => parseRebuildArgs(['--governance-input', 'a.json', '--governance-input', 'b.json']), (e) => e.exitCode === 2 && e.code === 'usage.duplicate-governance-input');
+  assert.throws(() => parseGovernanceInputJson(''), (e) => e.exitCode === 2);
+  assert.throws(() => parseGovernanceInputJson('{"\\uZZZZ":1}'), (e) => e.exitCode === 2 && e.code === 'usage.invalid-governance-input');
+  assert.throws(() => parseGovernanceInputJson('{"entries":[],"entries":[]}'), (e) => e.exitCode === 2 && e.code === 'usage.duplicate-governance-key');
+  assert.throws(() => parseGovernanceInputJson('[]'), (e) => e.exitCode === 2);
+  assert.throws(() => parseGovernanceInputJson('{"format":"nightly-governance/0.1"}'), (e) => e.exitCode === 2);
+  assert.throws(() => parseGovernanceInputJson('{"matcher":"align"}'), (e) => e.exitCode === 2);
+  assert.equal(parseGovernanceInputJson('{"windowDays":7}').windowDays, 7);
+
+  // 2. 自动采集（git 提交 + 同日看板 history.json，自动过滤未来日期）并无损合并入现有非独立看板
+  const boardDir = path.join(dir, 'full-board');
+  fs.mkdirSync(boardDir, { recursive: true });
+  const existingBoard = buildBoard({ asOf: '2026-12-07', packParity: { verifiedPacks: 3, ablatedSwitches: 20 } });
+  const historyWithFuture = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      asOf: `2026-12-${String(i + 1).padStart(2, '0')}`,
+      passed: 10,
+      passRateByLevel: {},
+    })),
+    { asOf: '2026-12-08', passed: 99, passRateByLevel: {} },
+  ];
+  const origHistText = `${JSON.stringify(historyWithFuture, null, 2)}\n`;
+  fs.writeFileSync(path.join(boardDir, 'board.json'), `${JSON.stringify(existingBoard, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(boardDir, 'history.json'), origHistText, 'utf8');
+  fs.writeFileSync(path.join(boardDir, 'index.html'), renderBoardHtml(existingBoard), 'utf8');
+
+  const gitCalls = [];
+  const outGovDir = path.join(dir, 'nightly-gov-merge');
+  const mergeRes = await runNightlyRebuild({
+    outDir: outGovDir,
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    backend: 'mac-metal',
+    includePublished: true,
+    collectGovernance: true,
+    governanceInput: {
+      entries: [{ id: 'chg-1', date: '2026-12-07', contract: 'source', kind: 'breaking' }],
+      dailyUsage: { dayType: 'regular-a', actual: { impl: 500, verify: 420, integrate: 120, buffer: 60 }, autoMetered: true },
+    },
+    readGitCommits: (opts) => {
+      gitCalls.push(opts);
+      return [
+        { sha: 'a1', subject: 'align docs' },
+        { sha: 'b2', subject: 'feat core' },
+      ];
+    },
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(mergeRes.ok, true, JSON.stringify(mergeRes.error));
+  assert.equal(gitCalls.length, 1);
+  assert.deepEqual(
+    { since: gitCalls[0].since, until: gitCalls[0].until, noMerges: gitCalls[0].noMerges },
+    { since: '2026-12-07T00:00:00Z', until: '2026-12-07T23:59:59Z', noMerges: true },
+  );
+  assert.equal(mergeRes.governance.format, 'nightly-governance/0.1');
+  assert.equal(mergeRes.governance.alignmentCommits.fanoutPaused, true);
+  assert.equal(mergeRes.governance.capability.observedDays, 7);
+  assert.equal(mergeRes.governance.capability.deltaPassed, 0, '未来日期 2026-12-08 不得混入当日能力窗口');
+  assert.equal(mergeRes.governance.capability.stalledWeek, true);
+  assert.deepEqual(mergeRes.boardControllability.governance.capability, mergeRes.governance.capability);
+  assert.match(fs.readFileSync(path.join(outGovDir, 'report.md'), 'utf8'), /治理与风控摘要[\s\S]*能力停滞，停止非能力事项/);
+  assert.equal(fs.readFileSync(path.join(boardDir, 'history.json'), 'utf8'), origHistText, '同日合并不得改写 history.json');
+  const mergedBoard = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  assert.equal(mergedBoard.integrationProgress.packParity.verifiedPacks, 3);
+  assert.equal(mergedBoard.fourIndicators.controllability.governance.capability.stalledWeek, true);
+  assert.equal(mergedBoard.fourIndicators.controllability.governance.alignmentCommits.fanoutPaused, true);
+  assert.match(fs.readFileSync(path.join(boardDir, 'index.html'), 'utf8'), /暂停扇出/);
+
+  // 确认不传治理重跑同日合并时，保留已合并的 governance 不被清空
+  const rerunNoGov = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-no-gov-rerun'),
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(rerunNoGov.ok, true, JSON.stringify(rerunNoGov.error));
+  assert.equal(Object.hasOwn(rerunNoGov, 'governance'), false);
+  const keptBoard = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  assert.equal(keptBoard.fourIndicators.controllability.governance.capability.stalledWeek, true);
+
+  // 确认 board.mjs --nightly-report 能直接导入含治理的 report.json 与 board-controllability.json
+  const boardCli = path.join(REPO, 'beiming', 'bench', 'board.mjs');
+  for (const name of ['report.json', 'board-controllability.json']) {
+    const outImport = path.join(dir, `board-import-${name.replace(/\W+/g, '-')}`);
+    const r = spawnSync(
+      process.execPath,
+      [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', outImport, '--nightly-report', path.join(outGovDir, name)],
+      { encoding: 'utf8', timeout: 30_000 },
+    );
+    assert.equal(r.status, 0, `${name} 导入看板失败：${r.stderr}`);
+    const imported = JSON.parse(fs.readFileSync(path.join(outImport, 'board.json'), 'utf8'));
+    assert.equal(imported.fourIndicators.controllability.governance.capability.stalledWeek, true);
+  }
+
+  // 3. 独立看板模式 + 显式 commits 优先（不调 git）；probe-only 带治理也会落盘 report.md 与 board-controllability.json
+  let gitInvoked = false;
+  const standaloneBoardDir = path.join(dir, 'standalone-gov-board');
+  const outStandaloneGov = path.join(dir, 'nightly-standalone-gov');
+  const standaloneRes = await runNightlyRebuild({
+    outDir: outStandaloneGov,
+    boardOutDir: standaloneBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    backend: 'mac-metal',
+    includePublished: true,
+    collectGovernance: true,
+    governanceInput: { commits: [{ sha: 'x1', subject: 'feat clean' }], historyRows: [] },
+    readGitCommits: () => { gitInvoked = true; return []; },
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(standaloneRes.ok, true, JSON.stringify(standaloneRes.error));
+  assert.equal(gitInvoked, false, '显式传入 commits 时不得再调 git');
+  assert.equal(standaloneRes.boardPublish.mode, 'standalone');
+  const standaloneBoard = JSON.parse(fs.readFileSync(path.join(standaloneBoardDir, 'board.json'), 'utf8'));
+  assert.equal(standaloneBoard.standaloneNightlyBoard, true);
+  assert.equal(standaloneBoard.fourIndicators.controllability.governance.alignmentCommits.totalCount, 1);
+
+  const outProbeGov = path.join(dir, 'nightly-probe-gov');
+  const probeGovRes = await runNightlyRebuild({
+    outDir: outProbeGov,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    governanceInput: { commits: [{ sha: 'p1', subject: 'feat probe' }] },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(probeGovRes.ok, true, JSON.stringify(probeGovRes.error));
+  assert.equal(probeGovRes.boardControllability.nightlyRebuild.coverage.mode, 'probe-only');
+  assert.equal(fs.existsSync(path.join(outProbeGov, 'report.md')), true);
+  assert.equal(fs.existsSync(path.join(outProbeGov, 'board-controllability.json')), true);
+  assert.match(fs.readFileSync(path.join(outProbeGov, 'report.md'), 'utf8'), /治理与风控摘要/);
+  // 仅探针模式的 report.json 与 board-controllability.json 都能被 board.mjs --nightly-report 无阻滞回读
+  for (const name of ['report.json', 'board-controllability.json']) {
+    const outProbeBoard = path.join(dir, `board-from-probe-${name.replace(/\W+/g, '-')}`);
+    const r = spawnSync(
+      process.execPath,
+      [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', outProbeBoard, '--nightly-report', path.join(outProbeGov, name)],
+      { encoding: 'utf8', timeout: 30_000 },
+    );
+    assert.equal(r.status, 0, `probe-only ${name} 导入看板失败：${r.stderr}`);
+    assert.match(fs.readFileSync(path.join(outProbeBoard, 'index.html'), 'utf8'), /仅探针（未跑已发布作品）/);
+  }
+
+  // 4. 跨日看板拒覆（下游失败）仍保持 report.governance 与 boardControllability.governance 严格一致，可被 board.mjs 导入
+  const outCrossRed = path.join(dir, 'nightly-gov-cross-red');
+  const crossRed = await runNightlyRebuild({
+    outDir: outCrossRed,
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-08',
+    backend: 'mac-metal',
+    includePublished: true,
+    governanceInput: { commits: [{ sha: 'c1', subject: 'feat ok' }] },
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(crossRed.ok, false);
+  assert.equal(crossRed.exitCode, 1);
+  assert.equal(crossRed.governance.alignmentCommits.totalCount, 1);
+  assert.equal(crossRed.boardControllability.governance.alignmentCommits.totalCount, 1);
+  const rCrossImport = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-08', '--out-dir', path.join(dir, 'board-from-cross-gov'), '--nightly-report', path.join(outCrossRed, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(rCrossImport.status, 0, `带治理的统一红灯报告应能导入看板：${rCrossImport.stderr}`);
+
+  // 5. Fail-closed 拦截：冲突输入 / 篡改快照 / 脱敏后 ID 撞车 / 损坏或符号链接 history.json -> exit 2 且绝不覆写既有报告；git 失败 -> exit 1 写红灯报告
+  const sentinelOut = path.join(dir, 'sentinel-out');
+  fs.mkdirSync(sentinelOut, { recursive: true });
+  const sentinelFile = path.join(sentinelOut, 'report.json');
+  fs.writeFileSync(sentinelFile, '{"sentinel":true}\n', 'utf8');
+
+  const validSnap = buildGovernanceSnapshot({ commits: [{ sha: 's1', subject: 'feat ok' }] });
+  const conflictRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: validSnap,
+    collectGovernance: true,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(conflictRes.exitCode, 2);
+  assert.equal(conflictRes.error.code, 'usage.conflicting-governance');
+
+  const pathIdSnap = buildGovernanceSnapshot({
+    entries: [
+      { id: 'id-1', date: '2026-12-07', contract: 'source', kind: 'breaking' },
+      { id: 'id-2', date: '2026-12-07', contract: 'source', kind: 'breaking' },
+    ],
+  });
+  pathIdSnap.breakingChanges.entries[0].id = ['', 'tmp', 'secret', 'a'].join('/');
+  pathIdSnap.breakingChanges.entries[1].id = ['', 'tmp', 'secret', 'b'].join('/');
+  const dupAfterRedact = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: pathIdSnap,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(dupAfterRedact.exitCode, 2);
+  assert.equal(dupAfterRedact.error.code, 'usage.invalid-governance-input');
+
+  const symBoardDir = path.join(dir, 'sym-board');
+  fs.mkdirSync(symBoardDir, { recursive: true });
+  const realHist = path.join(dir, 'real-history.json');
+  fs.writeFileSync(realHist, '[]\n', 'utf8');
+  fs.symlinkSync(realHist, path.join(symBoardDir, 'history.json'));
+  const symRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    boardOutDir: symBoardDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(symRes.exitCode, 2);
+  assert.equal(symRes.error.code, 'usage.invalid-governance-history');
+
+  const badHistDir = path.join(dir, 'bad-hist-board');
+  fs.mkdirSync(badHistDir, { recursive: true });
+  fs.writeFileSync(path.join(badHistDir, 'history.json'), JSON.stringify([{ asOf: '2026-12-07', passed: 'bad' }]), 'utf8');
+  const badHistRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    boardOutDir: badHistDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(badHistRes.exitCode, 2);
+  assert.equal(badHistRes.error.code, 'usage.invalid-governance-history');
+  assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n', 'exit 2 用法错误绝不得覆写既有 report.json');
+
+  const gitFailDir = path.join(dir, 'git-fail-out');
+  const gitFailRes = await runNightlyRebuild({
+    outDir: gitFailDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => { throw new Error('fatal: not a git repository'); },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(gitFailRes.ok, false);
+  assert.equal(gitFailRes.exitCode, 1);
+  assert.equal(gitFailRes.error.code, 'nightly.governance-git-failed');
+  assert.equal(fs.existsSync(path.join(gitFailDir, 'report.json')), true, 'git 采集运行失败应落盘红灯报告');
+
+  // 6. 真实 CLI：--help 与坏 --governance-input（重复键/目录）返回 exit 2
+  const helpCli = spawnSync(process.execPath, [REBUILD_CLI, '--help'], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(helpCli.status, 0);
+  assert.match(helpCli.stdout, /--governance-input/);
+
+  const dupGovFile = path.join(dir, 'dup-gov.json');
+  fs.writeFileSync(dupGovFile, '{"windowDays":7,"windowDays":3}\n', 'utf8');
+  const dupGovCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', sentinelOut, '--governance-input', dupGovFile, '--json'],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.equal(dupGovCli.status, 2);
+  assert.equal(JSON.parse(dupGovCli.stdout).error.code, 'usage.duplicate-governance-key');
+
+  const dirGovCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', sentinelOut, '--governance-input', dir, '--json'],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.equal(dirGovCli.status, 2);
+  assert.equal(JSON.parse(dirGovCli.stdout).error.code, 'usage.invalid-governance-input');
+
+  const realGovInput = path.join(dir, 'real-gov.json');
+  fs.writeFileSync(realGovInput, '{"windowDays":7}\n', 'utf8');
+  const symGovInput = path.join(dir, 'sym-gov.json');
+  fs.symlinkSync(realGovInput, symGovInput);
+  const symGovCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', sentinelOut, '--governance-input', symGovInput, '--json'],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.equal(symGovCli.status, 2);
+  assert.equal(JSON.parse(symGovCli.stdout).error.code, 'usage.invalid-governance-input');
+
+  // 7. R1 回归：公开泄露拦截（裸 SHA-256）、未声明 getter 零触发、outDir 符号链接禁覆写、双路径坏历史统一 exit 2、git undefined 禁假绿
+  const rawHash = 'a'.repeat(64);
+  const leakGovRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governanceInput: { entries: [{ id: 'chg-h', date: '2026-12-07', contract: 'source', kind: 'optional', fromVersion: rawHash }] },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(leakGovRes.exitCode, 2);
+  assert.equal(leakGovRes.error.code, 'usage.invalid-governance-input');
+
+  let extraGetterCalls = 0;
+  const snapWithExtra = structuredClone(validSnap);
+  Object.defineProperty(snapWithExtra, 'extraTrap', {
+    enumerable: true,
+    get() { extraGetterCalls += 1; return 'boom'; },
+  });
+  const extraTrapRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: snapWithExtra,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(extraTrapRes.exitCode, 2);
+  assert.equal(extraGetterCalls, 0, '未声明字段的 getter 绝不得被触发');
+
+  const symOutDir = path.join(dir, 'sym-out');
+  fs.mkdirSync(symOutDir, { recursive: true });
+  const victimFile = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victimFile, 'keep-me\n', 'utf8');
+  fs.symlinkSync(victimFile, path.join(symOutDir, 'report.md'));
+  const symOutRes = await runNightlyRebuild({
+    outDir: symOutDir,
+    date: '2026-12-07',
+    governanceInput: { commits: [] },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(symOutRes.exitCode, 2);
+  assert.equal(symOutRes.error.code, 'usage.invalid-out');
+  assert.equal(fs.readFileSync(victimFile, 'utf8'), 'keep-me\n', '符号链接指向的原文件绝不得被截断或覆写');
+
+  const badRateHistory = JSON.stringify([{ asOf: '2026-12-07', passed: 10, passRateByLevel: { 1: 'not-a-number' } }]);
+  for (const mode of ['merge', 'standalone']) {
+    const bDir = path.join(dir, `bad-rate-${mode}`);
+    fs.mkdirSync(bDir, { recursive: true });
+    if (mode === 'merge') {
+      fs.writeFileSync(path.join(bDir, 'board.json'), `${JSON.stringify(existingBoard, null, 2)}\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(bDir, 'history.json'), badRateHistory, 'utf8');
+    const r = await runNightlyRebuild({
+      outDir: sentinelOut,
+      boardOutDir: bDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      backend: 'mac-metal',
+      includePublished: true,
+      collectGovernance: true,
+      readGitCommits: () => [],
+      renderLocked: makeSyntheticRenderer(),
+      renderPublishedWork: okPublished,
+    });
+    assert.equal(r.exitCode, 2, `${mode} 路径对坏 history.json 必须统一返回 exit 2`);
+    assert.equal(r.error.code, 'usage.invalid-governance-history');
+  }
+
+  const undefCommitsRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    collectGovernance: true,
+    governanceInput: { commits: undefined },
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(undefCommitsRes.exitCode, 2);
+  assert.equal(undefCommitsRes.error.code, 'usage.invalid-governance-input');
+
+  const gitUndefDir = path.join(dir, 'git-undef-out');
+  const gitUndefRes = await runNightlyRebuild({
+    outDir: gitUndefDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => undefined,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(gitUndefRes.ok, false);
+  assert.equal(gitUndefRes.exitCode, 1);
+  assert.equal(gitUndefRes.error.code, 'nightly.governance-git-failed');
+
+  // 8. R2 回归：同日已有完整夜跑红灯时，--probe-only 绝不覆盖总态与同机哈希统计；成片墙明确标「仅探针」；全角路径 NFKC 脱敏与孤立代理码元拦截
+  const { buildFilmWall } = await import(pathToFileURL(path.join(REPO, 'beiming/bench/wall.mjs')).href);
+  const redFullNightly = {
+    ok: false,
+    date: '2026-12-07',
+    recordedAt: '2026-12-07T02:00:00Z',
+    reportPath: 'out/nightly-rebuild/report.json',
+    coverage: { mode: 'full', totalWorks: 3, coveredWorks: ['beiming-10s', 'chendu', 'du'], nextDayWorks: [], passedWorks: 2, splitHalfActive: false, policyMode: 'alternate-half-nightly' },
+    hashStatus: 'fail',
+    toleranceStatus: 'not-applicable',
+    wallMs: 5000,
+    budgetMaxWallSec: 7200,
+    budgetUtilizationRatio: 0.000694,
+    withinBudget: true,
+    deadlineTriggered: false,
+  };
+  for (const standalone of [false, true]) {
+    const redBoardDir = path.join(dir, `red-full-${standalone ? 'standalone' : 'merge'}`);
+    const sharedOutDir = path.join(dir, `shared-out-${standalone ? 'standalone' : 'merge'}`);
+    fs.mkdirSync(redBoardDir, { recursive: true });
+    fs.mkdirSync(sharedOutDir, { recursive: true });
+    const origPublishedReportRaw = `${JSON.stringify({
+      format: 'nightly-rebuild-report/0.1',
+      date: '2026-12-07',
+      ok: false,
+      published: { ok: false, works: [{ id: 'beiming-10s', ok: false, failedFrames: [12] }] },
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(sharedOutDir, 'report.json'), origPublishedReportRaw, 'utf8');
+    const baseRedBoard = buildBoard({
+      asOf: '2026-12-07',
+      rebuild: {
+        exact: { passed: 3, total: 4 },
+        tolerance: { passed: 2, total: 3 },
+        nightlyLegacy: { passed: 2, total: 3 },
+      },
+      nightlyRebuild: { ...redFullNightly, toleranceStatus: 'fail' },
+    });
+    const toSave = standalone ? { ...baseRedBoard, standaloneNightlyBoard: true } : baseRedBoard;
+    fs.writeFileSync(path.join(redBoardDir, 'board.json'), `${JSON.stringify(toSave, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(path.join(redBoardDir, 'history.json'), `${JSON.stringify(baseRedBoard.history, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(path.join(redBoardDir, 'index.html'), renderBoardHtml(toSave), 'utf8');
+
+    const probeOverRed = await runNightlyRebuild({
+      outDir: sharedOutDir,
+      boardOutDir: redBoardDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      governanceInput: { commits: [{ sha: 'g1', subject: 'feat ok' }] },
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(probeOverRed.ok, true, JSON.stringify(probeOverRed.error));
+    assert.equal(probeOverRed.boardPublish.preservedPublishedNightly, true);
+    assert.equal(fs.readFileSync(path.join(sharedOutDir, 'report.json'), 'utf8'), origPublishedReportRaw, '复用同一 --out 目录时原已发布作品 report.json 必须逐字节保留');
+    assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-report.json')), true, '探针报告应写入独立的 probe-report.json');
+    assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-report.md')), true, '探针 Markdown 报告应同批写入 probe-report.md');
+    assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-board-controllability.json')), true, '探针看板摘要应同批写入 probe-board-controllability.json');
+    const afterBoard = JSON.parse(fs.readFileSync(path.join(redBoardDir, 'board.json'), 'utf8'));
+    assert.deepEqual(afterBoard.fourIndicators.controllability.nightlyRebuild, baseRedBoard.fourIndicators.controllability.nightlyRebuild);
+    assert.deepEqual(afterBoard.fourIndicators.controllability.rebuild.exact, baseRedBoard.fourIndicators.controllability.rebuild.exact);
+    assert.deepEqual(afterBoard.fourIndicators.controllability.rebuild.tolerance, baseRedBoard.fourIndicators.controllability.rebuild.tolerance);
+    assert.equal(afterBoard.fourIndicators.controllability.governance.alignmentCommits.totalCount, 1);
+    const wallAfter = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: afterBoard });
+    assert.match(wallAfter.fourIndicators.controllability.display, /红灯/);
+
+    // 紧接去掉治理参数重跑 --probe-only 并触发红灯：三份探针文件（probe-report.json / .md / probe-board-controllability.json）必须同批刷新为红灯且原 report.json 仍逐字节保留
+    const probeRedAfterGreen = await runNightlyRebuild({
+      outDir: sharedOutDir,
+      boardOutDir: redBoardDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      writeMarkdown: false,
+      writeBoardExtra: false,
+      renderLocked: (_film, _lock, info) => ({
+        frames: [
+          { frame: 0, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(info.run === 1 ? 0.2 : 0.9) },
+          { frame: 1, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(0.2) },
+          { frame: 2, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(0.2) },
+        ],
+        deliverables: {},
+      }),
+    });
+    assert.equal(probeRedAfterGreen.ok, false);
+    assert.equal(fs.readFileSync(path.join(sharedOutDir, 'report.json'), 'utf8'), origPublishedReportRaw);
+    const probeJsonRed = JSON.parse(fs.readFileSync(path.join(sharedOutDir, 'probe-report.json'), 'utf8'));
+    const probeBcRed = JSON.parse(fs.readFileSync(path.join(sharedOutDir, 'probe-board-controllability.json'), 'utf8'));
+    const probeMdRed = fs.readFileSync(path.join(sharedOutDir, 'probe-report.md'), 'utf8');
+    assert.equal(probeJsonRed.ok, false);
+    assert.equal(probeBcRed.nightlyRebuild.ok, false);
+    assert.match(probeMdRed, /未通过|红灯|失败/);
+  }
+
+  // 同日早期失败的已发布作品夜跑（published-rebuild 与 full-pipeline 两种模式、无 published 字段且看板尚未落盘）：复用 --out 跑 --probe-only 不得覆盖原 report.json
+  for (const earlyMode of ['published-rebuild', 'full-pipeline']) {
+    const earlyFailOut = path.join(dir, `early-fail-${earlyMode}-out`);
+    fs.mkdirSync(earlyFailOut, { recursive: true });
+    const earlyFailRaw = `${JSON.stringify({
+      format: 'nightly-rebuild-report/0.1',
+      mode: earlyMode,
+      date: '2026-12-07',
+      ok: false,
+      exitCode: 3,
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(earlyFailOut, 'report.json'), earlyFailRaw, 'utf8');
+    const probeOverEarlyFail = await runNightlyRebuild({
+      outDir: earlyFailOut,
+      boardOutDir: path.join(dir, `fresh-board-${earlyMode}`),
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(probeOverEarlyFail.ok, true, JSON.stringify(probeOverEarlyFail.error));
+    assert.equal(fs.readFileSync(path.join(earlyFailOut, 'report.json'), 'utf8'), earlyFailRaw);
+    assert.equal(fs.existsSync(path.join(earlyFailOut, 'probe-report.json')), true);
+    assert.equal(fs.existsSync(path.join(earlyFailOut, 'probe-report.md')), true);
+    assert.equal(fs.existsSync(path.join(earlyFailOut, 'probe-board-controllability.json')), true);
+  }
+
+  // 成片墙展示纯探针绿灯时明确标注「仅探针」
+  const probeBoardObj = buildBoard({ asOf: '2026-12-07', nightlyRebuild: probeGovRes.boardControllability.nightlyRebuild });
+  const probeWall = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: probeBoardObj });
+  assert.match(probeWall.fourIndicators.controllability.display, /夜间重建 通过（仅探针）/);
+
+  // 全角路径 ／tmp／job、TAB 分隔绝对路径与全部 C0 控制字符（含 BEL/TAB/LF/CR）脱敏/规范化；内网/回环（含 TAB 与中文句号）/大写 HTTPS 签名链必退出 2
+  const fullWidthOut = path.join(dir, 'nightly-fullwidth-path');
+  const tabAbsPath = `read\t${['', 'srv', 'review', 'customer-assets'].join('/')}`;
+  const fullWidthRes = await runNightlyRebuild({
+    outDir: fullWidthOut,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    governanceInput: {
+      entries: [
+        { id: 'chg-fw', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '读取 ／tmp／job 失败' },
+        { id: 'chg-bel', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '正常\u0007\t\r\n变更说明' },
+        { id: 'chg-tab-path', date: '2026-12-07', contract: 'source', kind: 'optional', summary: tabAbsPath },
+      ],
+    },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(fullWidthRes.ok, true, JSON.stringify(fullWidthRes.error));
+  assert.equal(fullWidthRes.governance.breakingChanges.entries[0].summary, '<路径已隐去>');
+  assert.equal(fullWidthRes.governance.breakingChanges.entries[1].summary, '正常 变更说明');
+  assert.equal(fullWidthRes.governance.breakingChanges.entries[2].summary, '<路径已隐去>');
+  assert.equal(/[\u0000-\u001F\u007F]/.test(fullWidthRes.governance.breakingChanges.entries[1].summary), false);
+  assert.match(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /未跑已发布作品（仅探针）/);
+  assert.doesNotMatch(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /本晚已全量覆盖/);
+
+  // 仅用于计数的 git 提交标题包含 http://localhost:8080 时不得误拦截 --governance 正常更新
+  const commitWithUrlRes = await runNightlyRebuild({
+    outDir: path.join(dir, 'commit-localhost-out'),
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    collectGovernance: true,
+    readGitCommits: () => [{ sha: 'c1', subject: 'fix: local preview at http://localhost:8080' }],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(commitWithUrlRes.ok, true, JSON.stringify(commitWithUrlRes.error));
+  assert.equal(commitWithUrlRes.governance.alignmentCommits.totalCount, 1);
+  const rFwImport = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', path.join(dir, 'board-from-fw'), '--nightly-report', path.join(fullWidthOut, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(rFwImport.status, 0, `全角路径脱敏后报告应能导入看板：${rFwImport.stderr}`);
+
+  const intranetHttpUrl = `http://${['10', '20', '30', '40'].join('.')}:8080/internal`;
+  const loopbackHttpUrl = `http://${['127', '0', '0', '1'].join('.')}:9000/job`;
+  const upperSignedUrl = `HTTPS://example.com/obj?${'X-Amz-Signature'}=deadbeef123456`;
+  const tabSignedUrl = `HTTPS://example.com/obj?\t${'X-Amz-Signature'}=deadbeef123456`;
+  for (const leakSummary of [
+    `触发自 ${intranetHttpUrl}`,
+    `回调 ${loopbackHttpUrl}`,
+    '服务在 http://localhost:8080。',
+    'callback\thttp://localhost:8080。',
+    `下载自 ${upperSignedUrl}`,
+    `含制表符签名 ${tabSignedUrl}`,
+    `隐蔽 http://${['10', '20', '\u000730', '40'].join('.')}/api`,
+  ]) {
+    const leakRes = await runNightlyRebuild({
+      outDir: sentinelOut,
+      date: '2026-12-07',
+      includePublished: false,
+      governanceInput: {
+        entries: [{ id: 'chg-leak', date: '2026-12-07', contract: 'source', kind: 'optional', summary: leakSummary }],
+      },
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(leakRes.exitCode, 2, `应拦截泄露摘要：${leakSummary}`);
+    assert.equal(leakRes.error.code, 'usage.invalid-governance-input');
+  }
+
+  // signed-urls.mjs 独立 list 与 strip 演练对大写 HTTPS:// 签名链同样命中并可剥离
+  const signedToolRepo = path.join(dir, 'signed-urls-upper-repo');
+  fs.mkdirSync(signedToolRepo, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd: signedToolRepo });
+  const upperSampleFile = path.join(signedToolRepo, 'note.md');
+  fs.writeFileSync(upperSampleFile, `见 ${upperSignedUrl}\n`, 'utf8');
+  spawnSync('git', ['add', 'note.md'], { cwd: signedToolRepo });
+  const signedCli = path.join(REPO, 'tools/compliance/signed-urls.mjs');
+  const rSignedList = spawnSync(process.execPath, [signedCli, 'list', '--root', signedToolRepo, '--json'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rSignedList.status, 0, rSignedList.stderr);
+  const listEnv = JSON.parse(rSignedList.stdout);
+  assert.equal(listEnv.result.count, 1, 'signed-urls list 必须命中大写 HTTPS:// 签名链接');
+  const rSignedStrip = spawnSync(process.execPath, [signedCli, 'strip', '--path', 'note.md', '--root', signedToolRepo, '--json'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rSignedStrip.status, 0, rSignedStrip.stderr);
+  const stripEnv = JSON.parse(rSignedStrip.stdout);
+  assert.equal(stripEnv.result.written, false);
+  assert.equal(stripEnv.result.files.length, 1);
+  assert.equal(stripEnv.result.files[0].removed, 1, 'signed-urls strip 演练必须剥离大写 HTTPS:// 签名链接');
+
+  // --board-out 指向普通文件、已有只读目录、不可写父目录下尚不存在的目录、或其 index.html 为软链/目录时，均返回 exitCode 2（usage.invalid-board-out）并保留原 report.json
+  const boardAsFile = path.join(dir, 'board-is-file.txt');
+  fs.writeFileSync(boardAsFile, 'not-a-dir', 'utf8');
+  const fileBoardRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    boardOutDir: boardAsFile,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(fileBoardRes.exitCode, 2);
+  assert.equal(fileBoardRes.error.code, 'usage.invalid-board-out');
+  assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
+
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roParent = path.join(dir, 'ro-board-parent');
+    fs.mkdirSync(roParent, { mode: 0o555 });
+    t.after(() => { try { fs.chmodSync(roParent, 0o755); } catch {} });
+    for (const roTarget of [roParent, path.join(roParent, 'cannot-create-board')]) {
+      const roRes = await runNightlyRebuild({
+        outDir: sentinelOut,
+        boardOutDir: roTarget,
+        frames: 3,
+        size: [16, 9],
+        date: '2026-12-07',
+        includePublished: false,
+        renderLocked: makeSyntheticRenderer(),
+      });
+      assert.equal(roRes.exitCode, 2);
+      assert.equal(roRes.error.code, 'usage.invalid-board-out');
+      assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
+    }
+  }
+
+  // CLI 无治理参数传 --probe-only --board-out（本机具备无头浏览器时）默认产出三份探针报告文件
+  const { browserOk } = await import(pathToFileURL(path.join(REPO, 'tests', 'ci', 'browser.mjs')).href);
+  if (browserOk) {
+    const cliProbeOut = path.join(dir, 'cli-probe-board-out-reports');
+    const cliProbeBoard = path.join(dir, 'cli-probe-board-dir');
+    const rCliProbe = spawnSync(process.execPath, [
+      REBUILD_CLI, '--probe-only', '--frames', '1', '--date', '2026-12-07',
+      '--out', cliProbeOut, '--board-out', cliProbeBoard, '--json',
+    ], { cwd: REPO, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(rCliProbe.status, 0, rCliProbe.stderr);
+    assert.equal(fs.existsSync(path.join(cliProbeOut, 'report.json')), true);
+    assert.equal(fs.existsSync(path.join(cliProbeOut, 'report.md')), true);
+    assert.equal(fs.existsSync(path.join(cliProbeOut, 'board-controllability.json')), true);
+  }
+
+  // --board-out 中 index.html 为软链或目录时，必须返回 exitCode 2（usage.invalid-board-out）并逐字节保留原 --out/report.json
+  for (const kind of ['symlink', 'dir']) {
+    const badBoardDir = path.join(dir, `bad-board-${kind}`);
+    fs.mkdirSync(badBoardDir, { recursive: true });
+    const badIndex = path.join(badBoardDir, 'index.html');
+    if (kind === 'symlink') {
+      const dummyHtml = path.join(dir, 'dummy.html');
+      fs.writeFileSync(dummyHtml, '<html/>', 'utf8');
+      fs.symlinkSync(dummyHtml, badIndex);
+    } else {
+      fs.mkdirSync(badIndex);
+    }
+    const badBoardRes = await runNightlyRebuild({
+      outDir: sentinelOut,
+      boardOutDir: badBoardDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(badBoardRes.exitCode, 2);
+    assert.equal(badBoardRes.error.code, 'usage.invalid-board-out');
+    assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
+  }
+
+  const badSurrogateSnap = structuredClone(validSnap);
+  badSurrogateSnap.breakingChanges.entries = [{ id: 'bad', date: '2026-12-07', contract: 'source', kind: 'optional', summary: 'bad\uD800text' }];
+  const surrogateRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: badSurrogateSnap,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(surrogateRes.exitCode, 2);
+  assert.equal(surrogateRes.error.code, 'usage.invalid-governance-input');
+
+  // appendControllabilityRow 锁内软链防跟随
+  const { appendControllabilityRow, buildControllabilityRow } = await import(pathToFileURL(path.join(REPO, 'beiming/verify/controllability.mjs')).href);
+  const symJsonlTarget = path.join(dir, 'jsonl-victim.txt');
+  fs.writeFileSync(symJsonlTarget, 'keep-jsonl\n', 'utf8');
+  const symJsonl = path.join(dir, 'sym-controllability.jsonl');
+  fs.symlinkSync(symJsonlTarget, symJsonl);
+  const fakeRow = buildControllabilityRow({
+    filmId: 'probe',
+    recordedAt: '2026-12-07T00:00:00Z',
+    rebuild: {
+      format: 'rebuild-regression/0.1',
+      filmId: 'probe',
+      pass: true,
+      reason: 'ok',
+      tier: 'hash-same-machine',
+      gate: { psnrMinDb: 50, maxDiffFrac: 0.001, diffLevel: 5 / 255 },
+      rev: 0,
+      lockCheck: 'full',
+      totalFrames: 1,
+      identicalFrames: 1,
+      failedFrames: [],
+      mismatchedDeliverables: [],
+      worstPsnrDb: Infinity,
+      worstFracGt5: 0,
+    },
+  });
+  await assert.rejects(() => appendControllabilityRow(symJsonl, fakeRow), (e) => e?.code === 'usage.invalid-out' || e?.code === 'ELOOP');
+  assert.equal(fs.readFileSync(symJsonlTarget, 'utf8'), 'keep-jsonl\n');
+  assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
 });

@@ -362,17 +362,22 @@ function normalizeIndicator(raw, kind) {
       if (!nightly) bad('scoreboard.controllability.nightlyRebuild 结构非法、状态矛盾或含非公开路径');
       detail = { ...detail, nightlyRebuild: nightly };
       const nightlyBadge = nightly.ok
-        ? '夜间重建 通过'
+        ? (nightly.coverage?.mode === 'probe-only' ? '夜间重建 通过（仅探针）' : '夜间重建 通过')
         : nightly.deadlineTriggered
           ? '夜间重建 红灯（触发截止时间）'
           : nightly.withinBudget === false
             ? '夜间重建 红灯（超预算）'
             : '夜间重建 红灯';
+      const cleanedDisplay = display
+        .split(/\s*[·|]\s*/)
+        .map((s) => s.trim())
+        .filter((s) => s && !/^夜间重建(?:\s|$)/.test(s))
+        .join(' · ');
       if (nightly.ok === false) {
         value = value === null ? 0 : Math.min(value, 0);
-        display = `${nightlyBadge} · ${display}`;
-      } else if (!display.includes('夜间重建')) {
-        display = `${display} · ${nightlyBadge}`;
+        display = cleanedDisplay ? `${nightlyBadge} · ${cleanedDisplay}` : nightlyBadge;
+      } else {
+        display = cleanedDisplay ? `${cleanedDisplay} · ${nightlyBadge}` : nightlyBadge;
       }
     }
     return { value, display, detail };
@@ -464,7 +469,7 @@ function normalizeIndicator(raw, kind) {
     if (legacy !== null) parts.push(`旧作品夜间重建 ${pct(legacy.rate)}`);
     if (nightly !== null) {
       const nightlyBadge = nightly.ok
-        ? '通过'
+        ? (nightly.coverage?.mode === 'probe-only' ? '通过（仅探针）' : '通过')
         : nightly.deadlineTriggered
           ? '红灯（触发截止时间）'
           : nightly.withinBudget === false

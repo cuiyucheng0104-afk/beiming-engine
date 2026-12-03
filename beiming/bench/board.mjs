@@ -619,6 +619,9 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   if (coveredWorks.some((w) => nextDayWorks.includes(w))) bad(`${at}/coverage 覆盖集与次日待跑集不得重叠`, RangeError);
   const hashStatus = oneOf(n.hashStatus, NIGHTLY_HASH_STATUSES, `${at}/hashStatus`);
   const toleranceStatus = oneOf(n.toleranceStatus, NIGHTLY_TOLERANCE_STATUSES, `${at}/toleranceStatus`);
+  if (mode === 'probe-only' && (splitHalfActive || totalWorks !== 0 || coveredWorks.length !== 0 || nextDayWorks.length !== 0 || passedWorks !== 0 || toleranceStatus !== 'not-run')) {
+    bad(`${at}/coverage/mode 为 probe-only 时不得带有已发布作品或容差门状态`, RangeError);
+  }
   const wallMs = amount(n.wallMs, `${at}/wallMs`);
   const budgetMaxWallSec = amount(n.budgetMaxWallSec, `${at}/budgetMaxWallSec`);
   if (!(budgetMaxWallSec > 0)) bad(`${at}/budgetMaxWallSec 必须大于 0`, RangeError);
@@ -635,14 +638,18 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
     n.ok === true
     && (
       deadlineTriggered
-      || totalWorks < 1
-      || coveredWorks.length < 1
-      || passedWorks < coveredWorks.length
-      || hashStatus !== 'pass'
-      || (toleranceStatus !== 'pass' && toleranceStatus !== 'not-applicable')
       || !withinBudget
-      || (mode === 'full' && (coveredWorks.length !== totalWorks || nextDayWorks.length !== 0))
-      || (mode === 'split-half' && totalWorks > 1 && (nextDayWorks.length === 0 || coveredWorks.length + nextDayWorks.length !== totalWorks))
+      || hashStatus !== 'pass'
+      || (mode === 'probe-only'
+        ? toleranceStatus !== 'not-run'
+        : (
+          totalWorks < 1
+          || coveredWorks.length < 1
+          || passedWorks < coveredWorks.length
+          || (toleranceStatus !== 'pass' && toleranceStatus !== 'not-applicable')
+          || (mode === 'full' && (coveredWorks.length !== totalWorks || nextDayWorks.length !== 0))
+          || (mode === 'split-half' && totalWorks > 1 && (nextDayWorks.length === 0 || coveredWorks.length + nextDayWorks.length !== totalWorks))
+        ))
     )
   ) {
     bad(`${at}/ok 为 true 但覆盖模式/作品数或哈希/容差/截止/预算状态未通过`, RangeError);
@@ -1835,7 +1842,9 @@ function page(board) {
         ['夜间重建总态', control.nightlyRebuild.ok ? '通过' : control.nightlyRebuild.deadlineTriggered ? '红灯（触发截止时间）' : control.nightlyRebuild.withinBudget === false ? '红灯（超预算）' : '红灯'],
         [
           '夜间作品覆盖',
-          `${fmt(control.nightlyRebuild.coverage.passedWorks, 0)} / ${fmt(control.nightlyRebuild.coverage.coveredWorks.length, 0)} 通过（登记 ${fmt(control.nightlyRebuild.coverage.totalWorks, 0)} 部${control.nightlyRebuild.coverage.mode === 'split-half' ? `，轮跑一半，次日待跑 ${control.nightlyRebuild.coverage.nextDayWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.mode === 'subset' ? `，指定子集 ${control.nightlyRebuild.coverage.coveredWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.coveredWorks.length === control.nightlyRebuild.coverage.totalWorks ? '，全量覆盖' : '，未全量覆盖'}）`,
+          control.nightlyRebuild.coverage.mode === 'probe-only'
+            ? '仅探针（未跑已发布作品）'
+            : `${fmt(control.nightlyRebuild.coverage.passedWorks, 0)} / ${fmt(control.nightlyRebuild.coverage.coveredWorks.length, 0)} 通过（登记 ${fmt(control.nightlyRebuild.coverage.totalWorks, 0)} 部${control.nightlyRebuild.coverage.mode === 'split-half' ? `，轮跑一半，次日待跑 ${control.nightlyRebuild.coverage.nextDayWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.mode === 'subset' ? `，指定子集 ${control.nightlyRebuild.coverage.coveredWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.coveredWorks.length === control.nightlyRebuild.coverage.totalWorks ? '，全量覆盖' : '，未全量覆盖'}）`,
         ],
         [
           '夜间哈希 / 容差',
