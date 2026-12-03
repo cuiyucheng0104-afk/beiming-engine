@@ -1059,8 +1059,8 @@ def _parse_world_env_size(raw):
         w, h = int(raw[0]), int(raw[1])
     else:
         raise ValueError(f'worldEnvSize 须为两个正整数 [width, height]，收到 {raw!r}')
-    if not (1 <= w <= WORLD_ENV_MAX_DIM and 1 <= h <= WORLD_ENV_MAX_DIM):
-        raise ValueError(f'worldEnvSize 超出允许范围 [1, {WORLD_ENV_MAX_DIM}]：{[w, h]}')
+    if not (4 <= w <= WORLD_ENV_MAX_DIM and 4 <= h <= WORLD_ENV_MAX_DIM):
+        raise ValueError(f'worldEnvSize 超出允许范围 [4, {WORLD_ENV_MAX_DIM}]：{[w, h]}')
     if w * h * 12 > WORLD_ENV_MAX_BYTES:
         raise ValueError(f'worldEnvSize {[w, h]} 对应 {w * h * 12} 字节，超过环境贴图单文件上限 {WORLD_ENV_MAX_BYTES}')
     return w, h
@@ -1172,7 +1172,7 @@ def _node_sig(node, scene, dg=None):
     return (node.name, getattr(node, 'bl_idname', ''), node.type, bool(getattr(node, 'mute', False)), tuple(sorted(attrs)), inputs, outputs)
 
 
-def _walk_world_surface(tree, start_socket, scene, dg=None):
+def _walk_world_surface(tree, start_socket, scene, dg=None, multi_frame=False):
     """递归遍历从 World Surface 输出可达的活动节点图（含嵌套 ShaderNodeGroup），
     拒收单张等距贴图无法表达的射线/相机/物体上下文节点，并返回确定性节点与连线签名。"""
     nodes_sig = {}
@@ -1241,6 +1241,8 @@ def _walk_world_surface(tree, start_socket, scene, dg=None):
                     'contract.unsupported-input',
                     f'世界着色器节点 {src.name}（{src.bl_idname}）依赖光线/相机/物体上下文，单张等距环境贴图无法等价表达，显式拒收',
                 )
+            if multi_frame and (src.type == 'SCENE_TIME' or src.bl_idname == 'GeometryNodeInputSceneTime'):
+                raise GraphError('contract.unsupported-input', f'世界着色器节点 {src.name} 使用 Scene Time，单张环境贴图无法表示多帧时间变化')
             if src.type == 'TEX_COORD' and (out_sock.identifier in WORLD_UNSUPPORTED_TEXCOORD_OUTPUTS or out_sock.name in WORLD_UNSUPPORTED_TEXCOORD_OUTPUTS):
                 raise GraphError(
                     'contract.unsupported-input',
@@ -1257,6 +1259,15 @@ def _walk_world_surface(tree, start_socket, scene, dg=None):
     return tuple((k, nodes_sig[k]) for k in sorted(nodes_sig)), tuple(sorted(links_sig))
 
 
+def _world_camera_visibility(world, check_rays=True):
+    vis = getattr(world, 'cycles_visibility', None)
+    if check_rays:
+        for ray in ('diffuse', 'glossy', 'transmission', 'scatter'):
+            if getattr(vis, ray, True) is False:
+                raise GraphError('contract.unsupported-input', f'世界关闭了 {ray} 射线可见性，场景包仅支持独立设置 camera 可见性')
+    return bool(getattr(vis, 'camera', True))
+
+
 def _world_signature(scene, dg=None):
     world = scene.world
     if world is None:
@@ -1270,7 +1281,7 @@ def _world_signature(scene, dg=None):
     vol_link = source_node(vol_sock) if vol_sock is not None else None
     volume = _volume_entry('世界', vol_link[0]) if vol_link else None
     nodes_sig, links_sig = _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg)
-    return ('linked', bool(world.cycles_visibility.camera), volume, nodes_sig, links_sig)
+    return ('linked', _world_camera_visibility(world), volume, nodes_sig, links_sig)
 
 
 def _bake_world_env(scene, world, size):
@@ -1291,7 +1302,9 @@ def _bake_world_env(scene, world, size):
                     bake_world.node_tree.links.remove(link)
         tmp_scene.world = bake_world
         if hasattr(scene, 'frame_current'):
-            tmp_scene.frame_set(scene.frame_current)
+            tmp_scene.render.fps = scene.render.fps
+            tmp_scene.render.fps_base = scene.render.fps_base
+            tmp_scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
 
         # 相机放在原点朝向 Blender +Y（核心 Y-up 的 -Z），+X 向右，+Z 向上：
         # 经度 u=(x+0.5)/W -> phi=(u-0.5)*2π，纬度 v=(y+0.5)/H -> theta=v*π，与 light.wgsl::env_uv 一致。
@@ -1358,10 +1371,12 @@ def _bake_world_env(scene, world, size):
     return rgb, fallback_color
 
 
-def _collect_world(scene, env_size=None, dg=None):
+def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
     orig_world = scene.world
     if orig_world is None:
         return dict(color=[0, 0, 0], visibleToCamera=False), None
+    if multi_frame and any(getattr(owner.animation_data, 'drivers', ()) for owner in (orig_world, orig_world.node_tree) if owner):
+        raise GraphError('contract.unsupported-input', '世界或其节点树含驱动器，无法保证多帧共用静态世界')
     world = orig_world.evaluated_get(dg) if (dg is not None and hasattr(orig_world, 'evaluated_get')) else orig_world
     volume = None
     env_pixels = None
@@ -1397,7 +1412,8 @@ def _collect_world(scene, env_size=None, dg=None):
                         base = constant(node.inputs['Color'])[:3]
                         if any(not math.isfinite(c) or c < 0 for c in base):
                             raise ValueError('世界光颜色必须是非负有限数')
-                _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg)
+                camera_visible = _world_camera_visibility(world)
+                _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg, multi_frame=multi_frame)
                 size = WORLD_ENV_DEFAULT_SIZE if env_size is None else _parse_world_env_size(env_size)
                 env_pixels, color = _bake_world_env(scene, orig_world, size)
                 env_meta = dict(file=WORLD_ENV_FILE, size=[size[0], size[1]], strength=1.0)
@@ -1407,7 +1423,9 @@ def _collect_world(scene, env_size=None, dg=None):
         color = list(world.color)
     if any(not math.isfinite(c) or c < 0 for c in color):
         raise ValueError('世界光颜色必须是非负有限数')
-    entry = dict(color=color, visibleToCamera=bool(world.cycles_visibility.camera))
+    if env_meta is None:
+        camera_visible = _world_camera_visibility(world, check_rays=any(color))
+    entry = dict(color=color, visibleToCamera=camera_visible)
     if env_meta is not None:
         entry['env'] = env_meta
     if volume is not None:
@@ -1654,7 +1672,7 @@ def _collect_pack(scene, entities, job, pose):
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
         stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights if o.evaluated_get(dg).data.type != 'SUN'}, frames=frames)
-        world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job), dg=dg)
+        world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job), dg=dg, multi_frame=len(frames) > 1)
         world_sig = _world_signature(scene, dg)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}

@@ -345,6 +345,24 @@ nt_v.links.new(bg_v.outputs['Background'], o_v.inputs['Surface'])
 scene.world = w_val
 val_anim_err = try_export(scene, entities, 'pack_val_anim', [1, 2], frame_pose)
 
+# Blender 5.2 的着色器菜单使用 GeometryNodeInputSceneTime。
+clock = nt_v.nodes.new('GeometryNodeInputSceneTime')
+bg_v.inputs['Color'].default_value = (1, 1, 1, 1)
+nt_v.links.new(clock.outputs['Frame'], bg_v.inputs['Strength'])
+w_val.cycles_visibility.camera = False
+w_val.cycles_visibility.glossy = False
+glossy_err = try_export(scene, entities, 'pack_glossy_hidden', [2], frame_pose)
+w_val.cycles_visibility.glossy = True
+assert try_export(scene, entities, 'pack_frame', [2], frame_pose, (4, 4)) is None
+frame_pack = json.loads((root / 'pack_frame' / 'pack.json').read_text())
+assert frame_pack['world']['visibleToCamera'] is False
+assert all(abs(c - 2.0) < 1e-5 for c in frame_pack['world']['color']), frame_pack['world']
+time_err = try_export(scene, entities, 'pack_time', [0, 1], frame_pose)
+nt_v.links.remove(bg_v.inputs['Strength'].links[0])
+assert try_export(scene, entities, 'pack_unused_time', [0, 1], frame_pose) is None
+bg_v.inputs['Strength'].driver_add('default_value').driver.expression = 'frame + 1'
+driver_err = try_export(scene, entities, 'pack_driver', [0, 1], frame_pose)
+
 scene, entities = setup_base_scene()
 w_gval = bpy.data.worlds.new('w_gval_anim')
 w_gval.use_nodes = True
@@ -370,6 +388,7 @@ grp_val_anim_err = try_export(scene, entities, 'pack_grp_val_anim', [1, 2], fram
 
 # 7. 超出单文件 1 GiB 字节上限的 worldEnvSize（如 [16384, 16384]）必须在烘焙前拒收
 oversize_err = try_export(scene, entities, 'pack_oversize', [1], noop_pose, env_size=(16384, 16384))
+undersize_err = try_export(scene, entities, 'pack_undersize', [1], noop_pose, env_size=(4, 3))
 
 print('RESULT:' + json.dumps({
     'constFiles': res_const['files'],
@@ -380,8 +399,12 @@ print('RESULT:' + json.dumps({
     'grpLpErr': grp_lp_err,
     'tcCamErr': tc_cam_err,
     'valAnimErr': val_anim_err,
+    'glossyErr': glossy_err,
+    'timeErr': time_err,
+    'driverErr': driver_err,
     'grpValAnimErr': grp_val_anim_err,
     'oversizeErr': oversize_err,
+    'undersizeErr': undersize_err,
 }, ensure_ascii=False))
 `;
 
@@ -402,8 +425,12 @@ print('RESULT:' + json.dumps({
   assert.match(out.grpLpErr ?? '', /contract\.unsupported-input/);
   assert.match(out.tcCamErr ?? '', /contract\.unsupported-input/);
   assert.match(out.valAnimErr ?? '', /世界或可见灯集合变化/);
+  assert.match(out.glossyErr ?? '', /contract\.unsupported-input:.*glossy/);
+  assert.match(out.timeErr ?? '', /contract\.unsupported-input:.*Scene Time/);
+  assert.match(out.driverErr ?? '', /contract\.unsupported-input:.*驱动器/);
   assert.match(out.grpValAnimErr ?? '', /世界或可见灯集合变化/);
   assert.match(out.oversizeErr ?? '', /超过环境贴图单文件上限/);
+  assert.match(out.undersizeErr ?? '', /worldEnvSize.*\[4, /);
 
   for (const dirName of ['pack_const', 'pack_proc', 'pack_hdri']) {
     const dir = path.join(root, dirName);

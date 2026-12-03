@@ -216,6 +216,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt, "device_type": format!("{:?}", g.adapter_info.device_type), "driver": g.adapter_info.driver }));
         }
         "render" => {
+            let (max_bounces, max_glossy_bounces) = parse_bounce_flags(&args).unwrap_or_else(|e| exit_pack_error(&e));
             let t0 = Instant::now();
             let g = gpu::Gpu::new()?;
             let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -237,8 +238,8 @@ fn main() -> Result<()> {
                 denoise_device: (denoise::OidnDevice::Cpu, false),
                 overrides: merge_bounce_overrides(
                     flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
-                    flag("--max-bounces").map(|s| s.parse()).transpose()?,
-                    flag("--max-glossy-bounces").map(|s| s.parse()).transpose()?,
+                    max_bounces,
+                    max_glossy_bounces,
                 )?,
                 camera: flag("--camera").map(|s| serde_json::from_str(&s)).transpose()?,
                 preset: flag("--preset"),
@@ -261,10 +262,7 @@ fn main() -> Result<()> {
         "pack-info" | "render-pack" => {
             if let Err(e) = pack_command(cmd, &args, &presets) {
                 match e.downcast_ref::<pack::PackError>() {
-                    Some(pe) => {
-                        eprintln!("{}", pe.json());
-                        std::process::exit(pack::exit_code(pe.code));
-                    }
+                    Some(pe) => exit_pack_error(pe),
                     None => return Err(e),
                 }
             }
@@ -384,6 +382,7 @@ fn main() -> Result<()> {
         "denoise" => denoise_files(&flag)?,
         _ => {
             eprintln!("usage: core-render render <bundle.js> -o out.png [--assets DIR] [--state f.json] [--camera JSON] [--spp N] | pack-info <pack dir> | render-pack <pack dir> -o out.png | serve | setup | info | fncheck-host <id>");
+            eprintln!("render / render-pack: [--max-bounces N] [--max-glossy-bounces N]. maxGlossyBounces values 0 and 1 both stop after the first glossy hit.");
             std::process::exit(2);
         }
     }
@@ -522,6 +521,24 @@ fn usage(at: &str, message: String) -> anyhow::Error {
     pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message }.into()
 }
 
+fn exit_pack_error(e: &pack::PackError) -> ! {
+    eprintln!("{}", e.json());
+    std::process::exit(pack::exit_code(e.code))
+}
+
+fn parse_bounce_flags(argv: &[String]) -> Result<(Option<u32>, Option<u32>), pack::PackError> {
+    let number = |name: &str| -> Result<Option<u32>, pack::PackError> {
+        let bad = |message| pack::PackError { code: pack::BAD_ARGUMENT, at: name.into(), message };
+        let mut first = None;
+        for (i, _) in argv.iter().enumerate().filter(|(_, arg)| *arg == name) {
+            let value = argv.get(i + 1).ok_or_else(|| bad("要给非负整数".into()))?;
+            first.get_or_insert(value.parse().map_err(|_| bad(format!("{value:?} 不是非负整数")))?);
+        }
+        Ok(first)
+    };
+    Ok((number("--max-bounces")?, number("--max-glossy-bounces")?))
+}
+
 /// 北冥：从 JSON 请求中读取可选的非负整数（`u32`）字段；缺失或 `null` 返回 `Ok(None)`，
 /// 负数、小数、字符串、布尔值或超出 `u32` 范围时返回 `BAD_ARGUMENT` 错误，与 `render-pack` 命令行口径一致。
 fn parse_opt_u32_field(v: &serde_json::Value, key: &str) -> Result<Option<u32>> {
@@ -623,12 +640,7 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
     let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
     let integer = |name: &str, s: &str| s.parse::<u32>().map_err(|_| usage(name, format!("{s:?} 不是非负整数")));
     let num = |name: &str| flag(name).map(|s| integer(name, &s)).transpose();
-    let req_num = |name: &str| {
-        argv.iter()
-            .position(|a| a == name)
-            .map(|i| argv.get(i + 1).ok_or_else(|| usage(name, "要给非负整数".into())).and_then(|s| integer(name, s)))
-            .transpose()
-    };
+    let (max_bounces, max_glossy_bounces) = parse_bounce_flags(argv)?;
     let real = |name: &str| flag(name).map(|s| s.parse::<f32>().map_err(|_| usage(name, format!("{s:?} 不是数")))).transpose();
     let args = PackOptions {
         pack: PathBuf::from(argv.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?),
@@ -639,8 +651,8 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         hdr: flag("--hdr").map(PathBuf::from), signals: flag("--signals").map(PathBuf::from),
         preset: flag("--preset"),
         overrides: flag("--override").map(|s| serde_json::from_str(&s).map_err(|e| usage("--override", format!("{e}")))).transpose()?,
-        max_bounces: req_num("--max-bounces")?,
-        max_glossy_bounces: req_num("--max-glossy-bounces")?,
+        max_bounces,
+        max_glossy_bounces,
         pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
@@ -1167,6 +1179,15 @@ fn flip_rows_preserves_pixels() {
         assert!(pixels.chunks_exact(3).eq(original.chunks_exact(3).rev()));
         flip_rows(&mut pixels, 3);
         assert_eq!(pixels, original);
+    }
+}
+
+#[test]
+fn bounce_flags_require_a_value() {
+    for name in ["--max-bounces", "--max-glossy-bounces"] {
+        let err = parse_bounce_flags(&[name.into()]).unwrap_err();
+        assert_eq!((err.code, err.at.as_str()), (pack::BAD_ARGUMENT, name));
+        assert!(parse_bounce_flags(&[name.into(), "3".into(), name.into()]).is_err());
     }
 }
 

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, canDeriveWorldLightgroup, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
+import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, canDeriveWorldLightgroup, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -184,6 +184,36 @@ test('分灯组的负对照：一层要从过变成不过才算判出，没乘�
   // 整条负对照：每一个灯组都判出才算
   const all = [lightNegativeCaught(steady, { ok: false }), lightNegativeCaught(noisy, { ok: false })];
   assert.equal(all.every((x) => x.caught), false);
+});
+
+test('纯环境光场景的灯功率负对照不适用，世界层仍参与判定', (t) => {
+  const root = tmp(t), pack = 'sky', dir = path.join(root, 'scene-packs', pack);
+  fs.mkdirSync(dir, { recursive: true });
+  const manifest = { lights: [], materials: [], world: { env: { file: 'sky.f32', size: [4, 4] } } };
+  fs.writeFileSync(path.join(dir, 'pack.json'), JSON.stringify(manifest));
+  const control = lampPowerNegative(root, null, { pack, frame: 0 }, [], () => {});
+  assert.equal(control.notApplicable, true);
+  assert.equal(control.caught, null);
+  assert.deepEqual(control.channels, []);
+  const name = 'lightgroup:world', black = new Float32Array(3);
+  assert.deepEqual(judgedChannels({ channels: [name] }), [name]);
+  const world = deriveWorldLightgroup({ color: Float32Array.of(1e-8, 0, 0), lampLayers: {}, pack: manifest });
+  assert.equal(judgeChannel(name, 1, 1, { cores: [world], seeds: [black, black], converged: black }).ok, false);
+});
+
+test('全黑世界层容许两个灯组相减的浮点舍入，真实的正负残差均判失败', () => {
+  const pack = { lights: [{ name: 'key', visibleToCamera: false }, { name: 'fill', visibleToCamera: false }], materials: [], world: { color: [0, 0, 0] } };
+  const lampLayers = {
+    'lightgroup:key': Float32Array.of(0.1, 0.1, 1000),
+    'lightgroup:fill': Float32Array.of(0.2, 0.2, 0.2),
+  };
+  const derive = (color) => deriveWorldLightgroup({ pack, lampLayers, color: Float32Array.of(color, 0.3, 1000.2) });
+  const black = new Float32Array(3);
+  const judge = (world) => judgeChannel('lightgroup:world', 1, 1, { cores: [world], seeds: [black, black], converged: black });
+  assert.deepEqual(derive(0.3), black);
+  assert.ok(judge(derive(0.3)).ok);
+  assert.equal(judge(derive(0.301)).ok, false);
+  assert.throws(() => derive(0.299), /lightgroup:world.*残差/);
 });
 
 test('lightgroup:world 残差派生：严格限于分层互斥场景，可见灯与自发光材质显式拒收（不双扣误判）', (t) => {

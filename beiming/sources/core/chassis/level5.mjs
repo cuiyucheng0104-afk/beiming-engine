@@ -183,7 +183,7 @@ export function canDeriveWorldLightgroup(pack) {
   return { ok: true };
 }
 
-/** 在已证明分层严格互斥的前提下，按 color - Σ(灯组分层) 派生 lightgroup:world（仅允许消除浮点舍入微负残差，不减 emission 以杜绝双扣）。 */
+/** 在已证明分层互斥的前提下，按 color - Σ(灯组分层) 派生 lightgroup:world，按各通道的灯组能量消除浮点舍入误差。 */
 export function deriveWorldLightgroup({ color, lampLayers, emission = null, pack }) {
   const verdict = canDeriveWorldLightgroup(pack);
   if (!verdict.ok) throw new Error(`lightgroup:world 无法由残差安全派生：${verdict.reason}`);
@@ -191,14 +191,23 @@ export function deriveWorldLightgroup({ color, lampLayers, emission = null, pack
     throw new Error('lightgroup:world 无法由残差安全派生：passes/emission.f32 含非零自发光，无法证明与分灯组互斥');
   }
   const required = [...new Set(pack.lights.map((l) => `lightgroup:${l.group ?? l.name}`))];
-  const world = new Float32Array(color);
-  for (const lg of required) {
+  const layers = required.map((lg) => {
     const g = lampLayers instanceof Map ? lampLayers.get(lg) : lampLayers?.[lg];
     if (!g) throw new Error(`lightgroup:world 残差派生缺少分灯组层 ${lg}`);
-    if (g.length !== world.length) throw new Error(`${lg} 长度 ${g.length} 与 color（${world.length}）不符`);
-    for (let i = 0; i < world.length; i++) world[i] -= g[i];
+    if (g.length !== color.length) throw new Error(`${lg} 长度 ${g.length} 与 color（${color.length}）不符`);
+    return g;
+  });
+  const world = new Float32Array(color.length);
+  for (let i = 0; i < world.length; i++) {
+    let residual = color[i], sumAbs = 0;
+    for (const layer of layers) {
+      residual -= layer[i];
+      sumAbs += Math.abs(layer[i]);
+    }
+    const tol = sumAbs > 0 ? Math.max(1e-6, 4e-6 * sumAbs) : 0;
+    if (!Number.isFinite(residual) || residual < -tol) throw new Error(`lightgroup:world 分量 ${i} 的残差 ${residual} 无效（舍入容差 ${tol}）`);
+    world[i] = Math.abs(residual) <= tol ? 0 : residual;
   }
-  for (let i = 0; i < world.length; i++) if (world[i] < 0) world[i] = 0;
   return world;
 }
 
@@ -233,6 +242,8 @@ export function coreLayer(dir, name, n, worldCtx = null) {
  *  写成新的普通文件（原包里的清单若本身是软链接，副本里的那个也是，直接写会写回原包） */
 export function scaledLightsPack(packDir, factor, out) {
   const src = fs.realpathSync(packDir), name = path.basename(packDir);
+  const pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
+  if (Array.isArray(pack.lights) && pack.lights.length === 0) return null;
   // 删旧副本之前先看清它在哪：副本的位置和原包是同一处、或一个在另一个里面，删了就是删原包
   const parent = path.dirname(path.resolve(out));
   fs.mkdirSync(parent, { recursive: true });
@@ -241,7 +252,7 @@ export function scaledLightsPack(packDir, factor, out) {
   if (within(dst, src) || within(src, dst)) throw new Error(`${name} 的副本位置（${out}）和原包重叠：分灯组的负对照不动原包`);
   fs.rmSync(out, { recursive: true, force: true });
   fs.cpSync(src, out, { recursive: true, dereference: true });
-  const file = path.join(out, 'pack.json'), pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
+  const file = path.join(out, 'pack.json');
   // shortcut: 只认功率写在清单 lights[].watts 里的灯；平行光或功率逐帧给的场景包进第 5 级时再补
   if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${name} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
   // 灯表带 watts 列时渲染读的是表里的（场景包契约 5.5），改清单不起作用
@@ -352,6 +363,20 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
   } finally { for (const r of runs) fs.rmSync(r.dir, { recursive: true, force: true }); }
 }
 
+const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
+
+export function lampPowerNegative(root, bin, g, base, log) {
+  const control = { name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame };
+  const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
+  if (scaled === null) return { ...control, notApplicable: true, caught: null, channels: [] };
+  log(`负对照：${g.pack} ${control.name}，${NEGATIVE_SEEDS.length} 个种子`);
+  const lampSet = new Set(lightGroups(root, g.pack));
+  const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
+    .filter((c) => lampSet.has(c.name))
+    .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
+  return { ...control, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) };
+}
+
 export async function runLevel5({ root, only, negative = true, log = () => {} }) {
   if (!root) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）');
   const all = level5Points(root, only);
@@ -374,23 +399,16 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       const physical = JSON.parse(fs.readFileSync(path.join(root, 'refs', g.refs.physical, 'ref.json'), 'utf8'));
       log(`负对照：${g.pack} 生产参考改用物理参考的设置（不夹取、不滤光泽），${NEGATIVE_SEEDS.length} 个种子`);
       const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, args: coreArgs(physical), welch: false, log });
-      const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
       negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map(brief) });
-      log(`负对照：${g.pack} 每盏灯的功率乘 ${LIGHT_NEGATIVE}，${NEGATIVE_SEEDS.length} 个种子`);
-      const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
       const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles.production.channels;
-      const lampSet = new Set(lightGroups(root, g.pack));
-      const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
-        .filter((c) => c.name.startsWith('lightgroup:') && (lampSet.size === 0 || lampSet.has(c.name)))
-        .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
-      negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) });
+      negatives.push(lampPowerNegative(root, bin, g, base, log));
     }
   }
   return {
     format: 'beiming.core.level5/2', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
     rows, negatives, missing: lost,
-    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.caught) && (!negative || negatives.length > 0) && !lost.length,
+    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.notApplicable || x.caught) && (!negative || negatives.length > 0) && !lost.length,
   };
 }
 
@@ -424,7 +442,10 @@ export const command = defineCommand({
         ctx.out(`    亮度分位 ${p.percentiles.map((q) => `${q.pass ? '' : '✗'}P${q.p} ${q.core.toPrecision(5)}/${q.ref.toPrecision(5)}（${q.rel === null ? '—' : `${(q.rel * 100).toFixed(2)}%`}）`).join('  ')}`);
       }
     }
-    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+    for (const x of report.negatives) {
+      if (x.notApplicable) ctx.out(`负对照 ${x.pack} ${x.name} 不适用（场景没有灯具）`);
+      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+    }
     for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame} ${m.profile ?? ''}：${m.reason}`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-level5', message: report.missing.length ? `第 5 级有不过的项或漏判（漏 ${report.missing.length} 个）` : '第 5 级有不过的项', hint: `明细见 ${file}` } }) };
