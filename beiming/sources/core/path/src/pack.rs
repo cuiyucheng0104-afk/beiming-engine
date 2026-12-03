@@ -2963,6 +2963,41 @@ mod tests {
         assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
         assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
         assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
+
+        // Blender 5.2.3 bakes samples at k/256. At the interior tie, sample 128 takes the last tied stop.
+        let mut step = json!({
+            "nodes": [{"id": "step", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                "elements": [
+                    {"position": 0, "color": [1, 0, 0]}, {"position": 0.5, "color": [1, 0, 0]},
+                    {"position": 0.5, "color": [0, 1, 0]}, {"position": 1, "color": [0, 1, 0]}],
+                "inputs": {"fac": 0.5}}],
+            "outputs": {"baseColor": {"node": "step", "output": "color"}}
+        });
+        for (fac, color) in [(127.0/256.0, [1.0, 0.0, 0.0]), (127.5/256.0, [0.5, 0.5, 0.0]), (0.5, [0.0, 1.0, 0.0])] {
+            step["nodes"][0]["inputs"]["fac"] = json!(fac);
+            let mut expected = plain.clone();
+            expected.materials[0].params.base_color = Some(color);
+            let mut from_graph = plain.clone();
+            from_graph.materials[0].graph = Some(crate::nodegraph::Graph::parse(&step, "g").unwrap());
+            assert_eq!(render(&from_graph), render(&expected), "ColorRamp fac={fac}");
+        }
+    }
+
+    #[test]
+    fn exported_bump_width_reaches_both_height_offsets_and_normal_reconstruction() {
+        let mut graph = crate::nodegraph::tests::grainy();
+        let bump = graph["nodes"].as_array().unwrap().iter().position(|n| n["type"] == "bump").unwrap();
+        for (width, invert) in [(0.05, false), (0.1, true), (0.5, false)] {
+            graph["nodes"][bump]["inputs"]["filterWidth"] = json!(width);
+            graph["nodes"][bump]["invert"] = json!(invert);
+            let parsed = crate::nodegraph::Graph::parse(&graph, "graph").unwrap();
+            let code = crate::nodegraph::compile(&parsed, "ball", "graph").unwrap();
+            for offset in [1, 2] {
+                assert!(code.contains(&format!("node_graph_texco_object(sd, width, {offset}u, {width})")));
+            }
+            let normal = code.lines().find(|line| line.contains("svm_node_set_bump(")).unwrap();
+            assert!(normal.ends_with(&format!("0.01, {invert}, {width});")), "{normal}");
+        }
     }
 
     /// 高光等级与各向异性/切线端到端（要显卡，没有就跳过）：
