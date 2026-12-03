@@ -440,5 +440,40 @@
       "F29"
     ],
     "why": "three 的能力声明把 outputs.meta 写成 false，声明自己不交每帧元数据，躲开 F1 的元数据一半和元数据核对记录"
+  },
+  {
+    "file": "F30-non-ext-declares-range.json",
+    "violates": [
+      "F30"
+    ],
+    "why": "仓内 blender 帧源把 granularity 写成 range，非 ext.<名字> 帧源必须保持 frame"
+  },
+  {
+    "file": "F30-legacy-declares-range.json",
+    "violates": [
+      "F30"
+    ],
+    "why": "仓内 legacy-page 帧源把 granularity 写成 range，非 ext.<名字> 帧源必须保持 frame"
+  },
+  {
+    "file": "F30-ext-range-declares-full.json",
+    "violates": [
+      "F30"
+    ],
+    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 conformance 写成 full，必须是 limited"
+  },
+  {
+    "file": "F30-ext-range-random-access.json",
+    "violates": [
+      "F30"
+    ],
+    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 randomAccess 写成 true，必须是 false"
+  },
+  {
+    "file": "F30-ext-range-declares-meta.json",
+    "violates": [
+      "F30"
+    ],
+    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 outputs.meta 写成 true，必须是 false"
   }
 ]
