@@ -3988,8 +3988,10 @@ mod tests {
         assert_eq!(desktop, GpuOptions::default());
         assert_eq!(desktop.kernel, KernelSwitches { strict: false, cutout_lite: 0, last_direct: false, last_sun: false, light_pick: false });
         assert!(!desktop.uniform_tables_on(false, false) && desktop.table_views_on(false, false));
+        // （北冥：`compact_attrs` 跟着场景的特性走：没有贴图、材质函数、不透明粒子的场景开着）
         for hwrt in [false, true] {
-            assert!(KernelVariant::new(hwrt, desktop.kernel, 0).flags().iter().all(|&(name, on)| on == (name == "hwrt" && hwrt)));
+            assert!(KernelVariant::new(hwrt, desktop.kernel, 0).flags().iter().all(|&(name, on)| on == ((name == "hwrt" && hwrt) || name == "compact_attrs")));
+            assert!(KernelVariant::new(hwrt, desktop.kernel, F_TEX).flags().iter().all(|&(name, on)| on == (name == "hwrt" && hwrt)));
         }
         let android = GpuOptions::from_vars(&vars(&[]), true);
         assert_eq!(android.kernel, KernelSwitches { strict: true, cutout_lite: 1, last_direct: true, last_sun: false, light_pick: false });
