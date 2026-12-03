@@ -87,7 +87,8 @@ test('帧源出片链的写法：render-pack 请求带 denoise: false 与 passes
   assert.equal(src.match(/preview\.png/g)?.length, 1, '预览 PNG 只出现在 out 的参数里');
   const layers = /const LAYERS = \{([\s\S]*?)\n\};/.exec(src)[1];
   const files = [...layers.matchAll(/: \['([^']+)'/g)].map(([, f]) => f);
-  assert.equal(files.length, 6, layers);
+  assert.equal(files.length, 7, layers);
+  assert.ok(files.includes('motion.f32'), layers);
   assert.ok(files.every((f) => /\.(f32|u32)$/.test(f)), layers);
   // 负对照改的那一句在 post.rs 里恰好一次
   const post = fs.readFileSync(path.join(HERE, '..', 'path', 'src', 'post.rs'), 'utf8');

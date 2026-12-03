@@ -18,13 +18,14 @@
 //!                         [--denoise-device cpu|cuda|hip|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
-//!                         [--shutter-angle DEG [--shutter-samples N]]
+//!                         [--shutter-angle DEG [--shutter-samples N] [--shutter-position start|center|end]]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
 //!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
 //!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
 //!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉；
-//!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），窗口从这一帧的起点打开，
-//!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter)
+//!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），
+//!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter；
+//!                         --shutter-position：窗口从这一帧的起点打开（start，缺省）、以帧起点为中心（center）、在帧起点关上（end）)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
@@ -596,6 +597,7 @@ struct PackOptions {
     light_paths: bool,
     shutter_angle: Option<f32>,
     shutter_samples: Option<u32>,
+    shutter_position: Option<String>,
     #[serde(skip)]
     stats: Option<PathBuf>,
 }
@@ -678,16 +680,20 @@ impl PackOptions {
         Ok((denoise::OidnDevice::parse(v).ok_or_else(|| usage("--denoise-device", format!("{v:?} 不是 {}", denoise::OidnDevice::NAMES)))?, true))
     }
 
-    /// 运动模糊：快门角（度）与窗口里取几个时刻；快门角是 0 或没给时 None。
-    fn shutter(&self) -> Result<Option<(f32, Option<u32>)>> {
+    /// 运动模糊：快门角（度）、窗口里取几个时刻与快门位置（不给是从帧起点打开）；快门角是 0 或没给时 None。
+    fn shutter(&self) -> Result<Option<(f32, Option<u32>, pack::ShutterPosition)>> {
         let angle = self.shutter_angle.unwrap_or(0.0);
         if !(0.0..=360.0).contains(&angle) {
             return Err(usage("--shutter-angle", format!("{angle} 不是 [0, 360] 里的度数")));
         }
+        let position = match self.shutter_position.as_deref() {
+            None => pack::ShutterPosition::Start,
+            Some(s) => pack::ShutterPosition::parse(s).ok_or_else(|| usage("--shutter-position", format!("{s:?} 不是 {}", pack::ShutterPosition::NAMES)))?,
+        };
         match self.shutter_samples {
             Some(0) => Err(usage("--shutter-samples", "快门窗口里至少取 1 个时刻".into())),
             Some(n) if angle == 0.0 && n > 1 => Err(usage("--shutter-samples", format!("快门角是 0，却要取 {n} 个时刻"))),
-            n => Ok((angle > 0.0).then_some((angle, n))),
+            n => Ok((angle > 0.0).then_some((angle, n, position))),
         }
     }
 
@@ -741,7 +747,7 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
-        shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?,
+        shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?, shutter_position: flag("--shutter-position"),
     };
     if cmd == "render-pack" {
         println!("{}", render_pack(args, presets, None)?);
@@ -825,8 +831,15 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         }
     };
     let t = Instant::now();
+    // 快门窗口：快门角 ÷ 360 帧长，打开的时刻照快门位置（时间键契约 5.5）；窗口要的行包里没有的，渲之前就报错。窗口里动的实例
+    // 照 Cycles 不把法线烘进世界空间（`Pack::in_motion`），快门里各个时刻的场景只差实例在哪
+    let window = shutter.map(|(angle, _, position)| (f64::from(angle) / 360.0, position));
+    if let Some((_, position)) = window {
+        pack::check_shutter_window(&p, frame, position)?;
+        p.in_motion = pack::rows_in_motion(&p, frame, position);
+    }
     let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
-    let motion = pack::motion_step(&p, frame, size, &b)?;
+    let motion = pack::motion_step(&p, frame, size, &b, window)?;
     let timings = vec![("gpu_init_ms".into(), init_ms), ("pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
     let job = Job {
         // （场景来自场景包，不来自游戏脚本：`finish` 不读 `game`）
@@ -854,13 +867,16 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         passes: args.passes,
         light_paths: args.light_paths,
     };
-    // 运动模糊：快门窗口是 [第 frame 帧起点, 起点 + 快门时长)（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
-    // `pack::build_at` 从第 frame、frame + 1 两行状态插值出来
-    let open = shutter.map_or(0.0, |(angle, _)| f64::from(angle) / 360.0);
-    let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, (u * open) as f32, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
-    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps)| Shutter { steps, scene_at: &mut scene_at }))?;
-    if let Some((angle, _)) = shutter {
+    // 运动模糊：快门窗口是 [打开, 打开 + 快门时长)，打开的时刻照快门位置（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
+    // `pack::build_at` 从相邻两行状态插值出来
+    let (open, length) = window.map_or((0.0, 0.0), |(w, position)| (position.open(w), w));
+    let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, open + u * length, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
+    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps, _)| Shutter { steps, scene_at: &mut scene_at }))?;
+    if let Some((angle, _, position)) = shutter {
         stats["shutter"]["angleDeg"] = angle.into();
+        if position != pack::ShutterPosition::Start {
+            stats["shutter"]["position"] = position.name().into();
+        }
     }
     stats["pack"] = serde_json::json!({ "id": p.id, "frame": frame, "frames": p.count });
     if let Some(f) = &job.stats {
@@ -875,8 +891,8 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
 /// 通道的数值照输出通道契约：color 是 RGBA（RGB 是样本均值，已经预乘 A）；depth、objectId、normal 取辅助样本；
 /// denoiseAlbedo 是首次命中处漫反射类闭包的反照率之和的均值（照 Cycles 的降噪特征，不跟反射、不按粗糙度加权）；denoiseNormal 照 Cycles 的降噪特征换到它的相机空间（看 +Z、Y 向上：
 /// kernel/film/denoising_passes.h 把世界空间的法线经 worldtocamera 变过去），见 STRUCTURES.md「输出通道」。
-/// motion 照输出通道契约 5.6（快门角为 0）：辅助样本的命中点在相邻一帧的屏幕位置之差，宿主一侧用双精度求（`motion::layer`），
-/// `motion` 是 None（只有一帧的包）时全 0。分灯组 `lightgroup:<名>` 每组一个文件 `lightgroup-<名>.f32`（RGB；文件名里冒号换成连字符，
+/// motion 照输出通道契约 5.6：辅助样本的命中点在相邻一帧（开着快门时是快门打开、关上两个时刻）的屏幕位置之差，宿主一侧用双精度求
+/// （`motion::layer`），`motion` 是 None（只有一帧的包、不开快门）时全 0。分灯组 `lightgroup:<名>` 每组一个文件 `lightgroup-<名>.f32`（RGB；文件名里冒号换成连字符，
 /// Windows 不收冒号），名字与次序照 `lightgroups`（场景包里的全部组）。另写一份通道声明 passes.json（passes/0.1，列交出的七个固定通道
 /// 与各分灯组）。带 --light-paths 时另出八个光路通道 `<通道名>.f32`（RGB，照输出通道契约 5.11：直接光、间接光是光的累加和除以同类表面颜色的
 /// 累加和），三类表面颜色（样本均值，不是登记的通道）写进 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，文件名记在通道声明的
@@ -1112,11 +1128,15 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
             Ok(Some(gpu::ShutterStep { scene: sc, prep, params, samples }))
         }
     });
-    let up = g.upload(&sc, &g.film_buffer(sc.width, sc.height, &params.film)?, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
-    // 北冥：离线出图：三角形已经在显卡上，处理器这边的副本（顶点、属性、平铺的三角形与软件求交的树）不再用，渲之前先放掉
+    let mut up = g.upload(&sc, &g.film_buffer(sc.width, sc.height, &params.film)?, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
+    // 北冥：离线出图：三角形已经在显卡上，处理器这边的副本（顶点、属性、平铺的三角形与软件求交的树）不再用，渲之前先放掉。开着快门时
+    // 顶点、属性与树留给快门的各步比（只动了实例的那一步原位改，`Gpu::update_shutter_step`）
     let (flat_triangles, bvh_nodes) = (sc.tris.len(), prep.nodes.len());
+    if next_step.is_some() {
+        up.shutter = Some(gpu::ShutterCopy::take(&mut sc, &mut prep));
+    }
     (sc.tris, sc.tri_flags, sc.attrs, prep.tri_verts, prep.nodes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let frame = g.render_uploaded(&up, sc.width, sc.height, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
+    let frame = g.render_uploaded(&mut up, sc.width, sc.height, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
     drop(up);
     let passes = match &job.passes {
         Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), &job.lightgroups)?),
