@@ -2148,12 +2148,14 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const intranetHttpUrl = `http://${['10', '20', '30', '40'].join('.')}:8080/internal`;
   const loopbackHttpUrl = `http://${['127', '0', '0', '1'].join('.')}:9000/job`;
   const upperSignedUrl = `HTTPS://example.com/obj?${'X-Amz-Signature'}=deadbeef123456`;
+  const tabSignedUrl = `HTTPS://example.com/obj?\t${'X-Amz-Signature'}=deadbeef123456`;
   for (const leakSummary of [
     `触发自 ${intranetHttpUrl}`,
     `回调 ${loopbackHttpUrl}`,
     '服务在 http://localhost:8080。',
     'callback\thttp://localhost:8080。',
     `下载自 ${upperSignedUrl}`,
+    `含制表符签名 ${tabSignedUrl}`,
     `隐蔽 http://${['10', '20', '\u000730', '40'].join('.')}/api`,
   ]) {
     const leakRes = await runNightlyRebuild({
@@ -2168,6 +2170,25 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     assert.equal(leakRes.exitCode, 2, `应拦截泄露摘要：${leakSummary}`);
     assert.equal(leakRes.error.code, 'usage.invalid-governance-input');
   }
+
+  // signed-urls.mjs 独立 list 与 strip 演练对大写 HTTPS:// 签名链同样命中并可剥离
+  const signedToolRepo = path.join(dir, 'signed-urls-upper-repo');
+  fs.mkdirSync(signedToolRepo, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd: signedToolRepo });
+  const upperSampleFile = path.join(signedToolRepo, 'note.md');
+  fs.writeFileSync(upperSampleFile, `见 ${upperSignedUrl}\n`, 'utf8');
+  spawnSync('git', ['add', 'note.md'], { cwd: signedToolRepo });
+  const signedCli = path.join(REPO, 'tools/compliance/signed-urls.mjs');
+  const rSignedList = spawnSync(process.execPath, [signedCli, 'list', '--root', signedToolRepo, '--json'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rSignedList.status, 0, rSignedList.stderr);
+  const listEnv = JSON.parse(rSignedList.stdout);
+  assert.equal(listEnv.result.count, 1, 'signed-urls list 必须命中大写 HTTPS:// 签名链接');
+  const rSignedStrip = spawnSync(process.execPath, [signedCli, 'strip', '--path', 'note.md', '--root', signedToolRepo, '--json'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rSignedStrip.status, 0, rSignedStrip.stderr);
+  const stripEnv = JSON.parse(rSignedStrip.stdout);
+  assert.equal(stripEnv.result.written, false);
+  assert.equal(stripEnv.result.files.length, 1);
+  assert.equal(stripEnv.result.files[0].removed, 1, 'signed-urls strip 演练必须剥离大写 HTTPS:// 签名链接');
 
   // --board-out 指向普通文件、已有只读目录、不可写父目录下尚不存在的目录、或其 index.html 为软链/目录时，均返回 exitCode 2（usage.invalid-board-out）并保留原 report.json
   const boardAsFile = path.join(dir, 'board-is-file.txt');

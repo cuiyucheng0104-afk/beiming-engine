@@ -730,11 +730,62 @@ function normalizeGovernanceSnapshot(raw) {
 }
 
 const GOVERNANCE_COMPLIANCE_RULES = CONTENT_RULES.filter((r) => r.id !== 'comp.fsl-boundary');
+const GOVERNANCE_PRE_REDACT_RULES = GOVERNANCE_COMPLIANCE_RULES.filter((r) => r.id !== 'comp.local-paths');
 // eslint-disable-next-line no-control-regex
 const GOVERNANCE_CTRL_RE = /[\u0000-\u001F\u007F]/;
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_CTRL_GLOBAL_RE = /[\u0000-\u001F\u007F]+/g;
 const LOOPBACK_URL_RE = /https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?![a-z0-9.-])/i;
 
-function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks }) {
+function scanGovernanceTextViews(val, rules) {
+  const base = val.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  const views = [
+    base.replace(GOVERNANCE_CTRL_GLOBAL_RE, ' '),
+    base.replace(GOVERNANCE_CTRL_GLOBAL_RE, ''),
+  ];
+  for (const plain of views) {
+    if (LOOPBACK_URL_RE.test(plain)) {
+      throw Object.assign(new Error('治理快照含有本机回环地址，已拒绝写入报告'), {
+        code: 'usage.invalid-governance-input',
+        exitCode: 2,
+      });
+    }
+    for (const rule of rules) {
+      if (rule.scan(plain, 'nightly-governance.json').length > 0) {
+        throw Object.assign(new Error(`治理快照命中仓库公开合规规则（${rule.id}），已拒绝写入报告`), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+    }
+  }
+}
+
+function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks, rawSnapshot = null }) {
+  if (rawSnapshot !== null) {
+    const walkRaw = (val) => {
+      if (typeof val === 'string') {
+        if (!val.isWellFormed()) {
+          throw Object.assign(new Error('治理快照含有非法代理码元，已拒绝写入报告'), {
+            code: 'usage.invalid-governance-input',
+            exitCode: 2,
+          });
+        }
+        scanGovernanceTextViews(val, GOVERNANCE_PRE_REDACT_RULES);
+        return;
+      }
+      if (val === null || typeof val !== 'object') return;
+      if (Array.isArray(val)) {
+        for (const item of val) walkRaw(item);
+        return;
+      }
+      for (const [k, v] of Object.entries(val)) {
+        walkRaw(k);
+        walkRaw(v);
+      }
+    };
+    walkRaw(rawSnapshot);
+  }
   const walk = (val) => {
     if (typeof val === 'string') {
       if (!val.isWellFormed() || GOVERNANCE_CTRL_RE.test(val) || hasLocalPath(val)) {
@@ -743,21 +794,7 @@ function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath
           exitCode: 2,
         });
       }
-      const plain = val.normalize('NFKC').replace(/\p{Cf}/gu, '');
-      if (LOOPBACK_URL_RE.test(plain)) {
-        throw Object.assign(new Error('治理快照含有本机回环地址，已拒绝写入报告'), {
-          code: 'usage.invalid-governance-input',
-          exitCode: 2,
-        });
-      }
-      for (const rule of GOVERNANCE_COMPLIANCE_RULES) {
-        if (rule.scan(plain, 'nightly-governance.json').length > 0) {
-          throw Object.assign(new Error(`治理快照命中仓库公开合规规则（${rule.id}），已拒绝写入报告`), {
-            code: 'usage.invalid-governance-input',
-            exitCode: 2,
-          });
-        }
-      }
+      scanGovernanceTextViews(val, GOVERNANCE_COMPLIANCE_RULES);
       return;
     }
     if (val === null || typeof val !== 'object') return;
@@ -894,9 +931,10 @@ function resolveNightlyGovernance({
   const publicCheckCtx = { date, boardMod, hasLocalPath, inspectRawJsonLeaks };
 
   if (governance !== undefined) {
+    let clean;
     let safe;
     try {
-      const clean = normalizeGovernanceSnapshot(governance);
+      clean = normalizeGovernanceSnapshot(governance);
       toBoardGovernanceInput(clean);
       safe = redactObjectLocalPaths({ governance: clean }).governance;
       toBoardGovernanceInput(safe);
@@ -906,7 +944,7 @@ function resolveNightlyGovernance({
         exitCode: 2,
       });
     }
-    assertPublicGovernanceSnapshot(safe, publicCheckCtx);
+    assertPublicGovernanceSnapshot(safe, { ...publicCheckCtx, rawSnapshot: clean });
     return safe;
   }
 
@@ -985,7 +1023,7 @@ function resolveNightlyGovernance({
         exitCode: 1,
       });
     }
-    assertPublicGovernanceSnapshot(snapshot, publicCheckCtx);
+    assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: merged });
     return snapshot;
   }
 
@@ -999,7 +1037,7 @@ function resolveNightlyGovernance({
       exitCode: 2,
     });
   }
-  assertPublicGovernanceSnapshot(snapshot, publicCheckCtx);
+  assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: merged });
   return snapshot;
 }
 
