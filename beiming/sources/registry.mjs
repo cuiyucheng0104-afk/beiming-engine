@@ -212,7 +212,7 @@ const handshakeProblems = (caps, declared, name) => {
 /**
  * 进程外的外部帧源插件驱动（帧源名 ext.<名字>）。command、args 起插件；子进程的环境只有 envAllowlist 里的变量（Windows 另留 SystemRoot、ComSpec）。
  * maxWallMs 是单个请求（含握手）的单调时钟时限，超时杀整棵进程树并报 timeout.budget；maxLineBytes 是一行回包的上限，超了立即判坏；
- * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退，再 SIGTERM、SIGKILL（Windows 用 taskkill /T /F）。
+ * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树）。
  * caps 是登记的能力声明（不起进程也拿得到，出帧计划和帧缓存键用它），握手时和插件报的逐项核对；planRender 缺省用 planExtRender。
  * 协议里出的错（回的不是 JSON、不成形、进程意外退出、报了没登记的错误码）一律封装成带已登记错误码的 Error，不往外漏原生异常。
  */
@@ -259,19 +259,23 @@ export function createIpcSourceDriver(options) {
     const failPending = (error) => {
       for (const [id, p] of [...pending]) { pending.delete(id); clearTimeout(p.timer); p.reject(error); }
     };
+    /** 结束整棵进程树；落定的时候树 kill 已经发出去（Windows 上等 taskkill 退出），进程自己的 exit 另见 ctl.done */
     ctl.killTree = (signal = 'SIGKILL') => {
-      const { pid } = ctl.child;
-      if (!pid) return;
+      const pid = ctl.child?.pid;
+      const direct = () => { try { ctl.child.kill('SIGKILL'); } catch { /* 已经退出 */ } };
+      if (!pid) return Promise.resolve();
       if (process.platform === 'win32') {
-        // 整棵树先交给 taskkill /T /F，它退出后再兜底杀进程本身
-        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-        killer.once('error', () => {});
-        killer.once('exit', () => { try { ctl.child.kill('SIGKILL'); } catch { /* 已经退出 */ } });
-        return;
+        // 整棵树交给 taskkill /T /F：要在父进程还活着时发，它才找得到孙进程；taskkill 退出或起不来之后，再兜底杀进程本身
+        return new Promise((resolve) => {
+          const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          killer.once('error', () => { direct(); resolve(); });
+          killer.once('exit', () => { direct(); resolve(); });
+        });
       }
       // 起进程时 detached: true：插件自成进程组，连它起的子进程一起结束
       try { process.kill(-pid, signal); } catch { /* 组已经没了 */ }
       try { ctl.child.kill(signal); } catch { /* 已经退出 */ }
+      return Promise.resolve();
     };
     // 协议坏了：所有在途请求报错，进程树立刻结束
     ctl.crash = (message) => {
@@ -417,7 +421,7 @@ export function createIpcSourceDriver(options) {
       return src;
     } catch (error) {
       // 握手不过、起不来：进程树不能留着
-      await ctl.killTree('SIGKILL');
+      await waitBounded(ctl.killTree('SIGKILL'), 2_000);
       await waitBounded(ctl.done, 2_000);
       live = null;
       throw error;
@@ -441,12 +445,14 @@ export function createIpcSourceDriver(options) {
     ctl.phase = 'stopping';
     const left = () => deadline - performance.now();
     let exited = await waitBounded(ctl.done, Math.floor(left() * 0.6));
-    if (!exited && process.platform !== 'win32') {
-      ctl.killTree('SIGTERM');
+    if (!exited) {
+      // 第二步：POSIX 上先 SIGTERM 请它自己退（进程组连子进程一起）；Windows 上没有这个礼节，直接整棵树强杀。
+      // 发 kill 本身也有上限（taskkill 卡住也不拖过 stop 的时限）
+      await waitBounded(ctl.killTree(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM'), 2_000);
       exited = await waitBounded(ctl.done, Math.min(1_000, left() / 2));
     }
     if (!exited) {
-      ctl.killTree('SIGKILL');
+      await waitBounded(ctl.killTree('SIGKILL'), 2_000);
       exited = await waitBounded(ctl.done, left());
     }
     const timedOut = !exited;

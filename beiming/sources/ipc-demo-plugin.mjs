@@ -253,7 +253,7 @@ async function serve() {
       send({ id, ok: false, error: { code: CODES.has(e?.code) ? e.code : 'failure.source-worker', message: String(e?.message ?? e) } });
     }
   }
-  process.exit(0); // stdin 关了（EOF）：退出
+  // stdin 关了（EOF）：手上的句柄都放掉了，进程自己退出。不在这里 process.exit：Windows 上往管道写是异步的，会截掉还没写完的回包
 }
 
 if (process.argv.includes('--serve')) await serve();

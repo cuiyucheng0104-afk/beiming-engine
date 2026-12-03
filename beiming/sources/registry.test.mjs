@@ -541,7 +541,7 @@ test('协议出错一律封装成带已登记错误码的 Error：回的不是 J
   assert.equal((await source.stop()).ok, true);
 });
 
-test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；EOF 和 SIGTERM 都不退的进程升级到 SIGKILL 结束', { timeout: 60000 }, async (t) => {
+test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；不理 EOF 的进程先等到宽限期满、再升级到强杀结束', { timeout: 60000 }, async (t) => {
   const plain = demoDriver();
   const source = await plain.start();
   assert.equal(await rejectCode(source.stop({ timeoutMs: 0 })), 'usage.bad-argument', 'timeoutMs 出值域，进程不动');
@@ -549,13 +549,14 @@ test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；EOF 和
   assert.equal(source.caps().id, NAME, 'stop 报错之后进程还在');
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 
+  // 宽限期是时限的 60%（900 毫秒）：过了才升级；之后 POSIX 上是 SIGTERM 再 SIGKILL，Windows 上直接 taskkill 整棵树
   const stubborn = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [STUBBORN], stopTimeoutMs: 1500, caps: CAPS });
   const stubbornSource = await stubborn.start();
   const started = performance.now();
   const stopped = await stubbornSource.stop();
   const elapsed = performance.now() - started;
   assert.deepEqual(stopped, { ok: true, complete: true, timedOut: false, errors: [] });
-  assert.ok(elapsed >= 1000 && elapsed < 4000, `先等它自己退、再 SIGTERM、最后 SIGKILL（${elapsed} 毫秒）`);
+  assert.ok(elapsed >= 800 && elapsed < 4000, `宽限期内不杀（900 毫秒），升级后及时结束（${elapsed} 毫秒）`);
   const again = await stubborn.start();
   assert.equal(again.caps().id, NAME, '停了之后能再起');
   assert.deepEqual(await again.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
