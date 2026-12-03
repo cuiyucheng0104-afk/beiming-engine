@@ -32,6 +32,7 @@ const LAYERS = {
   normal: ['normal.f32', ['X', 'Y', 'Z']],
   denoiseAlbedo: ['denoiseAlbedo.f32', ['R', 'G', 'B']],
   denoiseNormal: ['denoiseNormal.f32', ['X', 'Y', 'Z']],
+  motion: ['motion.f32', ['X', 'Y']],
 };
 const bad = (message) => new SourceError('usage.bad-argument', message);
 const show = (v) => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } };
@@ -224,8 +225,8 @@ function cameraAt(pack, k, size) {
 
 /**
  * 交不出的请求报带码的错：要的输出没声明 → contract.unsupported-output；快门参数出值域 → usage.bad-argument；
- * 快门角 0 配多个子帧 → contract.shutter-conflict；快门角大于 0 → contract.unsupported-option（内核有运动模糊，这里还没把快门交给它，见 README.md「运动模糊」）；
- * 采样数、缩放出值域 → usage.bad-argument。取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
+ * 快门角 0 配多个子帧 → contract.shutter-conflict；采样数、缩放出值域 → usage.bad-argument。取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
+ * 子帧采样数（快门窗口里取几个时刻）哪里都没写时不定：内核每个颜色样本取一个时刻（原生运动模糊，同 Cycles 逐样本取时刻），shutterSamples 不出现。
  */
 export function planRender(c, shot, size, tier, opts, want, locked) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
@@ -234,11 +235,10 @@ export function planRender(c, shot, size, tier, opts, want, locked) {
   if (!record(opts ?? {}) || (opts?.shutter !== undefined && !record(opts.shutter))) throw bad('opts 和 opts.shutter 必须是对象');
   const o = opts ?? {}, mine = o.shutter ?? {}, theirs = record(shot.shutter) ? shot.shutter : {};
   const angleDeg = mine.angleDeg ?? theirs.angleDeg ?? 0;
-  const shutterSamples = mine.samples ?? locked.shutterSamples ?? theirs.samples ?? 1;
+  const shutterSamples = mine.samples ?? locked.shutterSamples ?? theirs.samples;
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须在 [0, 360] 度，给的是 ${show(angleDeg)}`);
-  if (!Number.isInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
+  if (shutterSamples !== undefined && (!Number.isInteger(shutterSamples) || shutterSamples < 1)) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
-  if (angleDeg > 0) throw new SourceError('contract.unsupported-option', `核心帧源的运动模糊还没做：生效的快门角是 ${angleDeg} 度，只能出快门角 0 的帧`);
   const preset = record(shot.tiers?.[tier]) ? shot.tiers[tier] : {};
   const scale = o.scale ?? preset.scale ?? c[tier].scale;
   const samples = o.samples ?? preset.samples ?? c[tier].samples;
@@ -246,6 +246,7 @@ export function planRender(c, shot, size, tier, opts, want, locked) {
   if (!Number.isInteger(samples) || samples < 1 || samples > 2 ** 32 - 1) throw bad(`每像素采样数必须是不小于 1 的整数，给的是 ${show(samples)}`);
   return {
     angleDeg,
+    ...(angleDeg > 0 && shutterSamples !== undefined ? { shutterSamples } : {}),
     samples,
     size: [Math.max(1, Math.round(size[0] * scale)), Math.max(1, Math.round(size[1] * scale))],
     // 没要颜色层就是「只要元数据」：不出像素
@@ -388,6 +389,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
           ({ stats: res } = await request({
             op: 'render-pack', pack: dir, frame: f, spp: plan.samples, width: w, height: h, seed: locked.seed,
             denoise: false, out: join(out, 'preview.png'), passes: out, lightPaths: plan.layers.some((n) => LIGHT_PATHS.includes(n)),
+            ...(plan.angleDeg > 0 ? { shutterAngle: plan.angleDeg, shutterSamples: plan.shutterSamples } : {}),
           }));
           for (const name of plan.layers) {
             const [file, components] = LAYERS[name];

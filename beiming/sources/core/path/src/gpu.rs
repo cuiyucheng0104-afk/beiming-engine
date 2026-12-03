@@ -593,6 +593,9 @@ pub struct Uploaded {
     pub region_words: usize,
     /// The environment map (`put_env` replaces it: a dynamic sky's sun moved, another sky).
     pub env_tex: wgpu::Texture,
+    /// 北冥：运动模糊时这一份在处理器上的副本（`ShutterCopy`）：快门的下一步与它相同（只动了实例）就原位改
+    /// （`Gpu::update_shutter_step`）。`upload` 不留它（不开快门的渲染不多占内存），开快门的调用方自己填；None 时各步都整份重传。
+    pub shutter: Option<ShutterCopy>,
 }
 
 impl Uploaded {
@@ -1182,6 +1185,87 @@ pub fn tlas_rows(w: glam::Mat4) -> [f32; 12] {
     let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
     let [r0, r1, r2] = [row(0), row(1), row(2)];
     [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]]
+}
+
+/// 北冥：运动模糊时已经传上显卡的那一份在处理器上的副本，`Gpu::update_shutter_step` 拿快门的下一步与它比。三大块（三角形
+/// 顶点、属性、软件求交的树）原样留着逐字节比（比摘要快十几倍），别的只留摘要（`rest_key`）。开快门时处理器这边因此多留一份
+/// 三角形与属性。
+pub struct ShutterCopy {
+    tri_verts: Vec<[f32; 4]>,
+    attrs: Vec<crate::scene::GpuTriAttr>,
+    nodes: Vec<crate::bvh::GpuNode>,
+    rest: [u8; 32],
+}
+
+impl ShutterCopy {
+    /// 从刚传上去的这一份场景里把三大块拿走（不复制），别的算摘要。
+    pub fn take(scene: &mut Scene, prep: &mut crate::Prepared) -> ShutterCopy {
+        let rest = rest_key(scene, prep);
+        ShutterCopy { tri_verts: std::mem::take(&mut prep.tri_verts), attrs: std::mem::take(&mut scene.attrs), nodes: std::mem::take(&mut prep.nodes), rest }
+    }
+
+    /// 快门的下一步除了实例在哪之外，和这一份是不是一样：三大块逐字节相同，摘要相同。
+    fn matches(&self, scene: &Scene, prep: &crate::Prepared) -> bool {
+        use rayon::prelude::*;
+        fn same(a: &[u8], b: &[u8]) -> bool {
+            a.len() == b.len() && a.par_chunks(1 << 20).zip(b.par_chunks(1 << 20)).all(|(x, y)| x == y)
+        }
+        same(bytemuck::cast_slice(&self.tri_verts), bytemuck::cast_slice(&prep.tri_verts))
+            && same(bytemuck::cast_slice(&self.attrs), bytemuck::cast_slice(&scene.attrs))
+            && same(bytemuck::cast_slice(&self.nodes), bytemuck::cast_slice(&prep.nodes))
+            && self.rest == rest_key(scene, prep)
+    }
+}
+
+/// 北冥：`Gpu::upload` 传上显卡的东西里，除了三大块（`ShutterCopy` 原样留着）与 `update_shutter_step` 原位重写的三样（实例记录
+/// `Table::Instances`、物体表 `Table::Objects`，中心与包围盒跟着实例走、TLAS 里各实例的变换与掩码）之外全部的摘要。大块按 1 MiB
+/// 分段并行摘要。`upload` 多传了别的东西，这里要跟着加，不然那一样在快门里变了也会被当成没变。
+fn rest_key(scene: &Scene, prep: &crate::Prepared) -> [u8; 32] {
+    use rayon::prelude::*;
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut put = |b: &[u8]| {
+        let parts: Vec<u8> = b.par_chunks(1 << 20).flat_map_iter(|c| <[u8; 32]>::from(Sha256::digest(c))).collect();
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(Sha256::digest(&parts));
+    };
+    let counts = |v: &[usize]| v.iter().flat_map(|n| (*n as u64).to_le_bytes()).collect::<Vec<u8>>();
+    put(&counts(&prep.groups));
+    put(bytemuck::cast_slice(&prep.emitters));
+    put(bytemuck::cast_slice(&prep.gpu_emitter_tris));
+    put(bytemuck::cast_slice(crate::ltree::nodes_of(prep.light_tree.as_ref())));
+    put(bytemuck::cast_slice(&prep.env.texels));
+    put(&counts(&[prep.env.width as usize, prep.env.height as usize]));
+    put(bytemuck::cast_slice(&prep.env_cdf));
+    put(bytemuck::cast_slice(&prep.energy));
+    put(bytemuck::cast_slice(&scene.materials));
+    put(&[u8::from(scene.preset.native.energy_compensation != 0.0)]);
+    put(bytemuck::cast_slice(&scene.lights));
+    put(bytemuck::cast_slice(&scene.media));
+    put(bytemuck::cast_slice(&scene.object_ext));
+    put(bytemuck::cast_slice(&scene.patterns));
+    put(bytemuck::cast_slice(&scene.cycles_volumes));
+    put(bytemuck::cast_slice(&scene.gpu_vcolors));
+    put(&crate::texpack::set_key(&scene.textures).to_le_bytes());
+    // 两张表与 TLAS 的长度，每个实例用哪个网格，网格在池里的位置（BLAS 照它们建）
+    put(&counts(&[scene.objects.len(), scene.object_stride(), scene.gpu_instances.len(), scene.proc_records.len(), scene.procs.len()]));
+    put(&counts(&scene.instances.iter().map(|i| i.mesh as usize).collect::<Vec<_>>()));
+    put(&counts(&scene.meshes.iter().flat_map(|m| [m.first, m.count, m.opaque, u32::from(m.deforms)].map(|x| x as usize)).collect::<Vec<_>>()));
+    if let Some(l) = &scene.proc_layout {
+        put(bytemuck::cast_slice(&l.head));
+        put(&counts(&l.blob_of));
+        for (b, at) in &l.blobs {
+            put(&b.hash);
+            put(&counts(&[*at, usize::from(l.sw)]));
+        }
+    }
+    for g in &scene.grids {
+        put(&counts(&[g.id, g.dims[0], g.dims[1], g.dims[2], g.z0].map(|x| x as usize)));
+        if let Some(d) = &g.data {
+            put(bytemuck::cast_slice(d));
+        }
+    }
+    h.finalize().into()
 }
 
 /// Entries of the live radiance cache (pathtrace.wgsl CACHE_SIZE).
@@ -2510,7 +2594,7 @@ impl Gpu {
         self.queue.submit([]);
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         timings.push(("upload_ms".into(), t0.elapsed().as_secs_f64() * 1000.0));
-        Ok(Uploaded { bg, bg_parts, heap, uniform, film: b_film, params: b_params, kernel, verts: b_verts, attrs: b_attrs, prev_verts: b_prev, dynamic_first, accel, grids, vcolors: !scene.gpu_vcolors.is_empty(), media_nodes: scene.media_nodes.clone(), media_hidden: std::cell::RefCell::new(scene.media.iter().map(|m| m.a[1] == crate::scene::MEDIUM_HIDDEN).collect()), words, cdf_words: env_cdf.len(), region_words, env_tex })
+        Ok(Uploaded { bg, bg_parts, heap, uniform, film: b_film, params: b_params, kernel, verts: b_verts, attrs: b_attrs, prev_verts: b_prev, dynamic_first, accel, grids, vcolors: !scene.gpu_vcolors.is_empty(), media_nodes: scene.media_nodes.clone(), media_hidden: std::cell::RefCell::new(scene.media.iter().map(|m| m.a[1] == crate::scene::MEDIUM_HIDDEN).collect()), words, cdf_words: env_cdf.len(), region_words, env_tex, shutter: None })
     }
 
     /// Bytes Metal allocates for an AABB BLAS over `count` boxes in `boxes` (its own size query through wgpu-hal; None
@@ -2730,6 +2814,41 @@ impl Gpu {
         }
     }
 
+    /// 北冥：快门的下一步只动了实例（与 `up` 留的副本 `ShutterCopy` 比，别的都相同）：在 `up` 上原位改，不整份重传。重写实例记录
+    /// 与物体表两张表，TLAS 换上这一刻各实例与程序几何的变换和掩码、在显卡上重建并等建完；三角形、属性、BLAS、别的表与贴图都不碰。
+    /// 副本相同，两张表与 TLAS 的长度就相同。`up` 没留副本、这一步动了实例之外的东西（三角形挪了、内核变体不同……）时不动 `up`，
+    /// 返回 false，调用方整份重传。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn update_shutter_step(&self, up: &mut Uploaded, step: &ShutterStep) -> Result<bool> {
+        let sc = &step.scene;
+        let Some(copy) = up.shutter.as_ref() else { return Ok(false) };
+        let kernel = Kernel::new(sc, step.prep.groups);
+        if (kernel.features, kernel.hash) != (up.kernel.features, up.kernel.hash) || !copy.matches(sc, &step.prep) {
+            return Ok(false);
+        }
+        let records: Vec<crate::scene::GpuInstance> = sc.gpu_instances.iter().chain(&sc.proc_records).copied().collect();
+        for (table, bytes) in [(Table::Instances, bytemuck::cast_slice::<_, u8>(&records)), (Table::Objects, bytemuck::cast_slice(&sc.objects))] {
+            if !bytes.is_empty() {
+                up.heap.write(&self.queue, table, 0, bytes);
+            }
+        }
+        if let Some(a) = up.accel.as_mut() {
+            let (inst_base, proc_base) = (a.inst_base, a.proc_base);
+            let moved = sc.instances.iter().enumerate().map(|(k, i)| (inst_base + k, i.world, instance_mask(i.cast_shadow, i.hidden)));
+            for (slot, world, mask) in moved.chain(sc.procs.iter().enumerate().map(|(j, p)| (proc_base + j, p.world, instance_mask(p.cast_shadow, p.hidden)))) {
+                if let Some(Some(t)) = a.tlas.get_mut_single(slot) {
+                    t.transform = tlas_rows(world);
+                    t.mask = mask;
+                }
+            }
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&a.tlas]);
+            self.queue.submit([enc.finish()]);
+        }
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(true)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     /// Render `spp` samples. `base` holds everything except the per-dispatch sample index.
     /// 北冥：`aux` 为真时用要辅助层的变体（`KernelVariant::aux`）：清零之后、第一个颜色样本之前先从入口 `AUX_ENTRY` 调度一次
@@ -2749,15 +2868,16 @@ impl Gpu {
     /// 步数等于样本数时每个样本一个时刻，期望相同。代价是每一步要重建并重传一次场景。
     #[allow(clippy::too_many_arguments)]
     pub fn render_shutter(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
-        let up = self.upload(scene, &self.film_buffer(scene.width, scene.height, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
-        self.render_uploaded(&up, scene.width, scene.height, base, spp, aux, timings, shutter)
+        let mut up = self.upload(scene, &self.film_buffer(scene.width, scene.height, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
+        self.render_uploaded(&mut up, scene.width, scene.height, base, spp, aux, timings, shutter)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// 北冥：`render_shutter` 在场景传上显卡（`upload`，输出缓冲 `film_buffer(w, h, &base.film)`）之后的那一段。离线出图的调用方
-    /// 在两步之间放掉处理器这边的三角形副本（main.rs `finish`）。
+    /// 在两步之间放掉处理器这边的三角形副本（main.rs `finish`）。快门的各步先试着在 `up` 上原位改（`update_shutter_step`），
+    /// 改不了的那一步整份重传；统计多两项：各步上传（含判断能不能原位改）的总毫秒数 `shutter_upload_ms`，原位改的步数 `shutter_in_place`。
     #[allow(clippy::too_many_arguments)]
-    pub fn render_uploaded(&self, up: &Uploaded, w: u32, h: u32, base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
+    pub fn render_uploaded(&self, up: &mut Uploaded, w: u32, h: u32, base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
         let d = &self.device;
         // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，且 sample_clamp 保值舍入屏障依赖其非零，
         // 所以开渲前及快门每一步上传前均拦住。
@@ -2780,13 +2900,14 @@ impl Gpu {
         let film = FilmSwitches::of(&base, aux);
         let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
         let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
-        let (b_film, b_params, bg) = (&up.film, &up.params, &up.bg);
+        let b_film = up.film.clone();
+        let (b_params, bg) = (&up.params, &up.bg);
         let film_size = b_film.size();
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
         let t1 = Instant::now();
         let mut enc = d.create_command_encoder(&Default::default());
-        enc.clear_buffer(b_film, 0, None);
-        self.sync_tables(&up, &mut enc);
+        enc.clear_buffer(&b_film, 0, None);
+        self.sync_tables(up, &mut enc);
         self.queue.submit([enc.finish()]);
         let (mut submits, mut syncs) = (1u64, 0u64);
         let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>| {
@@ -2897,13 +3018,34 @@ impl Gpu {
         };
         match shutter {
             None => {
-                run(&up, &pipeline, p, 0, spp, &mut submits, &mut syncs)?;
+                run(&*up, &pipeline, p, 0, spp, &mut submits, &mut syncs)?;
             }
             Some(next) => {
                 let mut end = 0u32;
-                while let Some(step) = next()? {
+                // 整份重传过的那一份（原位改不了的那一步起，之后的步在它上面试着原位改）
+                let mut fresh: Option<Uploaded> = None;
+                let (mut upload_ms, mut in_place) = (0.0f64, 0u32);
+                let keep = up.shutter.is_some();
+                while let Some(mut step) = next()? {
                     check_sobol_mask(&step.params, "快门步全局参数")?;
-                    let moment = self.upload(&step.scene, b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
+                    let tu = Instant::now();
+                    let target = match fresh.as_mut() {
+                        Some(f) => f,
+                        None => &mut *up,
+                    };
+                    if self.update_shutter_step(target, &step)? {
+                        in_place += 1;
+                    } else {
+                        let mut f = self.upload(&step.scene, &b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
+                        if keep {
+                            // 下一步与这一份比；最初那一份的副本用不着了，放掉
+                            f.shutter = Some(ShutterCopy::take(&mut step.scene, &mut step.prep));
+                            up.shutter = None;
+                        }
+                        fresh = Some(f);
+                    }
+                    upload_ms += tu.elapsed().as_secs_f64() * 1000.0;
+                    let moment: &Uploaded = fresh.as_ref().unwrap_or(&*up);
                     let mut enc = d.create_command_encoder(&Default::default());
                     self.sync_tables(&moment, &mut enc);
                     self.queue.submit([enc.finish()]);
@@ -2914,8 +3056,10 @@ impl Gpu {
                     p.integrator.pass_kind = PASS_KIND_COLOR;
                     let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    run(&moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
+                    run(moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
                 }
+                timings.push(("shutter_upload_ms".into(), upload_ms));
+                timings.push(("shutter_in_place".into(), f64::from(in_place)));
             }
         }
         timings.push(("trace_ms".into(), t1.elapsed().as_secs_f64() * 1000.0));
@@ -2939,7 +3083,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         }));
         let mut enc = d.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(b_film, 0, &readback, 0, film_size);
+        enc.copy_buffer_to_buffer(&b_film, 0, &readback, 0, film_size);
         self.queue.submit([enc.finish()]);
         submits += 1;
         let slice = readback.slice(..film_size);

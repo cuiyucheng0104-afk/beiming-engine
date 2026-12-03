@@ -7,7 +7,7 @@
 | `caps.mjs` | 能力声明 `caps(version)`，纯数据，默认值都在这里（草稿档 24 个样本、缩放 0.5） |
 | `source.mjs` | `startSource({ bin })` → `{ caps, open, stop }`，会话的 `manifest`、`render`、`query`、`close`；`planRender` 是一次 `render` 的计划（纯函数） |
 | `probe.mjs` | 一致性探针：把校准场景写成场景包，经帧源接口出层，七项读数交给 `beiming/kernel/conformance/suite.mjs` 的 `evaluateSourceConformance` 判 |
-| `source.test.mjs` | 能力声明、成片档与快门角被拒、元数据与层引用过契约、从 Blender 导出的场景包、探针七项 |
+| `source.test.mjs` | 能力声明、成片档被拒、开着快门出帧与 motion 层、元数据与层引用过契约、从 Blender 导出的场景包、探针七项 |
 | `node-caps.json`、`node-caps.test.mjs` | 材质节点能力表：每种节点支持不支持、选项与输入、编成哪个着色器函数；测试核实际工程里出现过的节点类型都登记了。见下面「材质节点图」 |
 | `path/`、`shaders/`、`chassis/` | 内核源码、照 Cycles 移植的着色器、渲染底盘（构建、第 2 级、回归、冻结、场景包写出器） |
 
@@ -38,7 +38,7 @@ await s.close(); await src.stop();
 | `depth`、`objectId`、`normal` | 出 | 取辅助样本（sub = 0、针孔、像素中心，每像素一个），不做平均；`objectId` 的层引用只带 `id`，覆盖率在同目录的 `objectId.coverage.f32`（帧源接口契约 3.3「带覆盖率的 objectId 怎么装进文件」待定，层引用没有放第二个文件的格子） |
 | `denoiseAlbedo`、`denoiseNormal` | 出 | 法线照 Cycles 降噪特征的相机空间；反照率照 Cycles 取相机首次命中处漫反射类闭包的反照率之和（不跟反射、不按粗糙度加权；带清漆或透射的材质还是上游口径的底色） |
 | `diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment` | 出 | 输出通道契约 3.1 的八个光路通道（R、G、B，f32），口径照 Cycles 同名渲染层；`render` 要了其中任意一个时才传 `lightPaths: true`（对应 `render-pack --light-paths`）让内核写出，细节见 [path/README.md](path/README.md)「读场景包」 |
-| `motion` | 内核出，帧源还不交 | `core-render render-pack --passes` 照输出通道契约 0.2.0-draft 的 5.6（快门角为 0：下一帧的屏幕位置减这一帧的，最后一帧向后差分，只有一帧的包全 0）出 `motion.f32`，通道声明七个固定通道齐了（PS1 满足），解析对拍见 [path/README.md](path/README.md)「读场景包」。帧源这一侧的能力声明（`caps.mjs`）还写 `false`、`render` 要了照旧拒，等能力声明与 `source.mjs` 跟上。现在只有刚体；动态网格端到端没接，除了场景包契约定动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进输出缓冲第 9 格，冻结标记升版本 |
+| `motion` | 出 | 像素每帧（原点左上、y 向下），取辅助样本的命中点，宿主一侧用双精度算：快门角为 0 是下一帧的屏幕位置减这一帧的（输出通道契约 5.6；最后一帧向后差分，只有一帧的包全 0），开着快门是快门关上那一刻的减打开那一刻的、除以快门角 ÷ 360，两个时刻的矩阵照颜色样本的快门插值。解析对拍见 [path/README.md](path/README.md)「读场景包」。现在只有刚体；动态网格端到端没接，除了场景包契约定动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进输出缓冲第 9 格，冻结标记升版本 |
 | `lightgroup:*` | 内核出，帧源还不交 | `core-render render-pack --passes` 按场景包灯清单首次出现次序写出 `lightgroup-<名>.f32`（R、G、B，文件名冒号换连字符）并记入 `passes.json`，见 [path/README.md](path/README.md)「读场景包」。帧源一侧的 `caps.mjs` 仍声明 `'lightgroup:*': false`，`render` 要了照旧报 `contract.unsupported-output` |
 
 ## 材质节点图
@@ -65,21 +65,22 @@ await s.close(); await src.stop();
 
 ## 运动模糊
 
-内核（`core-render render-pack`）有了运动模糊，帧源这一侧（`source.mjs`）还没接：生效的快门角大于 0 的 `render` 照旧报 `contract.unsupported-option`，能力声明没变。
+生效的快门照帧源接口契约 5.9 的次序取（这次调用 → 锁文件 → 镜头条目），快门角大于 0 时交给内核（`core-render` 的 `shutterAngle`、`shutterSamples`），快门从帧起点打开（时间键契约 5.5 的 `start`）。
 
-- 内核现在支持：`--shutter-angle`（常驻进程的请求里是 `shutterAngle`，度，0 到 360）开快门；刚体（实例矩阵）的平移、旋转、缩放与相机的运动；可以和景深同时开。快门从帧起点打开；窗口里的状态取场景包每帧状态表相邻两行，照 Cycles 变换分解后插值（旋转沿圆弧，不是矩阵逐项线性插值）。`--shutter-samples`（`shutterSamples`）定窗口里取几个时刻，不给就是每个颜色样本一个。不开快门时画面与加这个功能之前逐字节相同。做法、口径、出处与和 Cycles 不一样的地方见 [path/README.md](path/README.md)「读场景包」的「运动模糊」一条。
-- 还不支持：变形（顶点逐帧变的网格）的运动模糊；快门以帧为中心或在帧末打开；一帧之内变焦；卷帘快门与自定义曝光曲线；灯在快门里的移动；场景包的最后一帧（没有下一行状态可插值，报 `usage.bad-argument`）。
-- 帧源接上之前要契约先定三件事：场景包第 k 行之外的时刻怎么得到（场景包契约第 6 节还写着「在两行之间插值，还是另加行」不定；内核现在取相邻两行插值，所以最后一帧渲不了）；原生运动模糊的帧源默认取几个时刻（帧源接口契约第 6 节待定）；快门位置（时间键契约 5.5 只有从帧起点打开一种，没有放「以帧为中心」的字段）。
-- 核对：`chassis/shutter.test.mjs`（要编好的渲染程序与显卡），量法与读数在 `path/README.md` 的同一条里。
+- 内核支持：刚体（实例矩阵）的平移、旋转、缩放与相机的运动，可以和景深同时开；窗口里的状态取场景包每帧状态表相邻两行，照 Cycles 变换分解后插值（旋转沿圆弧，不是矩阵逐项线性插值）。不开快门时画面与加这个功能之前逐字节相同。快门位置（以帧起点为中心、在帧起点关上）内核有（`render-pack --shutter-position`），帧源接口契约还没有请求它的字段，经帧源出的帧都从帧起点打开。做法、口径、出处与和 Cycles 不一样的地方见 [path/README.md](path/README.md)「读场景包」的「运动模糊」一条。
+- 子帧采样数（快门窗口里取几个时刻）：这次调用、锁文件、镜头条目都没写时，内核每个颜色样本取一个时刻（原生运动模糊，同 Cycles 逐样本取时刻；帧源接口契约第 6 节「原生运动模糊的帧源默认的子帧采样数」待定，这是这个帧源的取法），写了就照写的取。
+- 窗口要读场景包之外的状态时报 `usage.bad-argument`：快门从帧起点打开时场景包的最后一帧没有下一行可插值。要出镜头的最后一帧，场景包多导出一帧。
+- 还不支持：变形（顶点逐帧变的网格）的运动模糊；一帧之内变焦；卷帘快门与自定义曝光曲线；灯在快门里的移动。
+- 核对：`chassis/shutter.test.mjs`（颜色）、`chassis/motion.test.mjs`（motion 层），要编好的渲染程序与显卡；`source.test.mjs` 查帧源交给内核的快门与直接调渲染程序出的逐字节相同。量法与读数在 `path/README.md` 的同一条里。
 
 ## 拒绝的请求
 
 | 请求 | 错误码 |
 |---|---|
 | `open` 时 `env.tier` 是 `final` | `contract.unsupported-mode`，信息「核心帧源还没过门：只进看板、不出成片」 |
-| 生效的快门角大于 0 | `contract.unsupported-option`：内核有运动模糊了，帧源这一侧还没把快门交给它，见「运动模糊」 |
+| 开着快门渲场景包的最后一帧 | `usage.bad-argument`：没有下一行可插值，见「运动模糊」 |
 | 快门角 0 配多个子帧 | `contract.shutter-conflict` |
-| 要了 `motion`、`lightgroup:<名>` | `contract.unsupported-output` |
+| 要了 `lightgroup:<名>` | `contract.unsupported-output` |
 | 场景查询 `anchor`、`intersect`、`contact` | `contract.unsupported-query`：场景包里没有锚点，网格之间的穿插与接触没算 |
 | 场景包读不对 | 内核报的码（`contract.bad-value` 等），见 path/README.md |
 

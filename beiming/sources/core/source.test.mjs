@@ -1,4 +1,4 @@
-// 核心帧源接口（source.mjs、caps.mjs）的测试：能力声明过帧源接口契约；成片档与快门角大于 0 被拒；一次 render 的元数据过每帧元数据契约、
+// 核心帧源接口（source.mjs、caps.mjs）的测试：能力声明过帧源接口契约；成片档被拒；开着快门的 render 把快门交给内核、交出 motion 层；一次 render 的元数据过每帧元数据契约、
 // 层引用与帧源核对记录过帧源接口契约（F1、F17、F21、F27 等）；从 Blender 导出的场景包（BEIMING_CORE_TEST_PACKS）经帧源出一帧，
 // 每个通道的文件字节数对、有限、不全为同一个值，编号都在实体清单里；一致性探针（probe.mjs）七项都过。
 // 要渲染程序与显卡的几条：BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败；否则只用编好的那份，没有或渲不出来就跳过。
@@ -55,7 +55,7 @@ async function rendered(t, session, f, opts, want) {
 test('能力声明：过帧源接口契约的结构定义与判定函数（含 F10、F15、F22、F29），落在登记表 core 一项之内', () => {
   const c = caps('0123456789abcdef');
   ok(validate(c));
-  assert.equal(c.outputs.motion, false, 'motion 照实写交不出');
+  assert.equal(c.outputs.motion?.type, 'f32', 'motion 内核出、帧源交');
   for (const n of ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment']) {
     assert.equal(c.outputs[n]?.type, 'f32', `${n} 是可选的光路通道，内核交得出，照登记表写 f32`);
   }
@@ -87,14 +87,17 @@ test('成片档被拒：env.tier 是 final 时 open 报带码的错，信息里�
   assert.match(e.message, /还没过门/);
 });
 
-test('快门角大于 0 报 contract.unsupported-option；快门角 0 配多个子帧报 contract.shutter-conflict；没声明的输出报 contract.unsupported-output', () => {
+test('生效的快门照这次调用 → 锁文件 → 镜头条目取，交给内核；子帧采样数哪里都没写时不交（内核每个颜色样本一个时刻）；快门角 0 配多个子帧报 contract.shutter-conflict；没声明的输出报 contract.unsupported-output', () => {
   const c = caps('x'), shot = shotOf('pack');
   const code = (f) => { try { f(); return null; } catch (e) { return e.code; } };
-  assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 1 } }, ['color'], {})), 'contract.unsupported-option');
-  assert.equal(code(() => planRender(c, shotOf('pack', { shutter: { angleDeg: 180 } }), [64, 36], 'draft', {}, ['color'], {})), 'contract.unsupported-option');
-  assert.match((() => { try { planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 1, samples: 1 } }, ['color'], {}); } catch (e) { return e.message; } })(), /运动模糊还没做/);
+  const plan = (s, opts, locked = {}) => planRender(c, s, [64, 36], 'draft', opts, ['color', 'motion'], locked);
+  assert.deepEqual([plan(shot, { shutter: { angleDeg: 90, samples: 3 } })].map((p) => [p.angleDeg, p.shutterSamples]), [[90, 3]]);
+  assert.deepEqual([plan(shotOf('pack', { shutter: { angleDeg: 180 } }), {})].map((p) => [p.angleDeg, p.shutterSamples]), [[180, undefined]]);
+  assert.deepEqual([plan(shotOf('pack', { shutter: { angleDeg: 180, samples: 2 } }), {}, { shutterSamples: 5 })].map((p) => [p.angleDeg, p.shutterSamples]), [[180, 5]], '锁文件的子帧采样数顶替镜头条目的');
+  assert.equal(plan(shot, {}).shutterSamples, undefined, '快门角 0 不交子帧采样数');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 0, samples: 2 } }, ['color'], {})), 'contract.shutter-conflict');
-  assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', {}, ['color', 'motion'], {})), 'contract.unsupported-output');
+  assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 0 } }, ['color'], {})), 'usage.bad-argument');
+  assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', {}, ['color', 'lightgroup:key'], {})), 'contract.unsupported-output');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { scale: 2 }, ['color'], {})), 'usage.bad-argument');
   assert.deepEqual(planRender(c, shot, [64, 36], 'draft', {}, ['color'], {}).size, [32, 18], '草稿档默认缩放 0.5');
 });
@@ -151,6 +154,7 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
       { shotFrame: 0, want: ['meta'], shutterAngleDeg: 0, size: [w, h], ...(await call(['meta'])) },
       { shotFrame: 0, want: ['color', 'motion'], shutterAngleDeg: 0, ...(await call(['color', 'motion'])) },
       { shotFrame: 0, want: ['color'], shutterAngleDeg: 0, shutterSamples: 2, ...(await call(['color'], { shutter: { angleDeg: 0, samples: 2 } })) },
+      // 只有一帧的包开不了快门：窗口要下一行的状态
       { shotFrame: 0, want: ['color'], shutterAngleDeg: 90, shutterSamples: 1, ...(await call(['color'], { shutter: { angleDeg: 90, samples: 1 } })) },
     ],
     queries: [
@@ -164,8 +168,47 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
     ],
     metaEntities: [{ shotFrame: 0, entities: r.meta.entities.map(({ id, name, class: c }) => ({ id, name, class: c })) }],
   };
-  assert.equal(rec.renders[4].code, 'contract.unsupported-option');
+  assert.deepEqual([rec.renders[2].status, rec.renders[2].layers], ['ok', ['color', 'motion']]);
+  assert.equal(rec.renders[4].code, 'usage.bad-argument');
   ok(validate(rec));
+  await s.close();
+});
+
+test('开着快门经帧源出一帧：快门交给内核，颜色与 motion 层和直接调渲染程序出的逐字节相同；元数据记生效的快门角，层引用与核对记录过帧源接口契约', async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('moving');
+  writePack(dir, movingPack({ count: 3, board: (k) => translate(0.05 * k, 0, -0.1 * k), camera: () => translate(0, 0, 3) }));
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  const [w, h] = [64, 36], env = envOf(), input = inputOf(dir, [w, h], { out: 3, shutter: { angleDeg: 180 }, tiers: { draft: { samples: 8, scale: 1 } } });
+  const s = await src.open(input, env);
+  const r = await rendered(t, s, 1, { shutter: { angleDeg: 180, samples: 4 } }, ['meta', 'color', 'motion']);
+  if (!r) return;
+  assert.equal(r.meta.camera.shutterAngleDeg, 180);
+  assert.deepEqual([r.layers.motion.shape, r.layers.motion.components], [[h, w, 2], ['X', 'Y']]);
+  ok(validate(r.meta));
+  const out = fresh('direct');
+  const direct = spawnSync(bin, ['render-pack', dir, '--frame', '1', '--spp', '8', '--width', String(w), '--height', String(h), '--no-denoise', '-o', path.join(out, 'o.png'), '--passes', out, '--presets', PRESETS, '--shutter-angle', '180', '--shutter-samples', '4'], { env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'THREERT_HWRT')), THREERT_SEED: '7' }, encoding: 'utf8' });
+  assert.equal(direct.status, 0, direct.stderr);
+  for (const name of ['color', 'motion']) assert.equal(r.layers[name].hash, sha(path.join(out, `${name}.f32`)), `${name} 层和直接调渲染程序的不同`);
+  const motion = new Float32Array(fs.readFileSync(path.join(out, 'motion.f32')).buffer);
+  assert.ok(motion.some((v) => Math.abs(v) > 0.1), 'motion 层全是 0：板在动');
+  // 镜头条目的快门（子帧采样数不写，内核每个颜色样本一个时刻）；最后一帧开着快门要读包外的状态，报 usage.bad-argument
+  const shotLevel = await s.render(1, {}, ['meta', 'color']);
+  assert.equal(shotLevel.meta.camera.shutterAngleDeg, 180);
+  assert.notEqual(shotLevel.layers.color.hash, r.layers.color.hash, '子帧采样数不同，画面应不同');
+  assert.equal(await codeOf(s.render(2, {}, ['color'])), 'usage.bad-argument');
+  const layerRefs = Object.entries(r.layers).map(([output, ref]) => {
+    const file = path.join(env.workspace, ref.file);
+    return { output, shape: ref.shape, hash: ref.hash, fileHash: sha(file), fileBytes: fs.statSync(file).size };
+  });
+  ok(validate({
+    format: 'source-check/0.1', shot: 's01', caps: src.caps(), scenePack: true, manifest: s.manifest(),
+    opens: [{ hasLock: false, hasSeed: true, usesCards: false, usesAssets: false, host: 'offscreen', mode: 'build-script', status: 'ok' }],
+    renders: [{ shotFrame: 1, want: ['meta', 'color', 'motion'], shutterAngleDeg: 180, shutterSamples: 4, size: [w, h], status: 'ok', meta: true, layers: Object.keys(r.layers), layerRefs, metaShutterAngleDeg: r.meta.camera.shutterAngleDeg, colorRef: r.meta.colorRef, shotColorRef: 'scene' }],
+    metaEntities: [{ shotFrame: 1, entities: r.meta.entities.map(({ id, name, class: c }) => ({ id, name, class: c })) }],
+  }));
   await s.close();
 });
 
