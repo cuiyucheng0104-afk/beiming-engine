@@ -43,6 +43,7 @@ export function evaluateBreathPixel({
   const perPixel = number(factor, 'pxK') * (projection === 'orthographic' ? 1 : Math.max(depth, 1e-4));
   if (!(number(perPixel, 'pixel footprint') > 0)) throw bad('pixel footprint');
   const width = Math.max(worldSize, minPx * perPixel);
+  // Locked fx.breath/minpx parity: the 1 px draw floor does not enter the area ratio, even for minPx < 1.
   const diameter = Math.max(1, width / Math.max(perPixel, 1e-5));
   const w = (1 - smoothstep(0, 1, 2 * radius / diameter)) * weight
     * (worldSize / Math.max(width, 1e-8)) ** 2 * fade;
@@ -72,13 +73,27 @@ function softFade(T, map, viewZ, { uRes, uNear, uFar, uSoftness }) {
 }
 
 function checkMap(map, THREE) {
-  if (map !== null && (!map?.isTexture || map.compareFunction != null || map.isCubeTexture
+  if (map === null) return;
+  if (!map?.isTexture || map.compareFunction != null || map.isCubeTexture
     || map.isArrayTexture || map.isDataArrayTexture || map.isCompressedArrayTexture
-    || map.is3DTexture || map.isData3DTexture || map.isVideoTexture)) throw bad('tDepth');
-  if (map && !map.isDepthTexture && (map.type === THREE.IntType || map.type === THREE.UnsignedIntType
-    || [THREE.RedIntegerFormat, THREE.RGIntegerFormat, THREE.RGBIntegerFormat, THREE.RGBAIntegerFormat].includes(map.format))) {
-    throw bad('normalized or floating-point device depth');
+    || map.is3DTexture || map.isData3DTexture || map.isVideoTexture) throw bad('tDepth');
+  const { type, format, internalFormat } = map;
+  let gpuFormat;
+  if (map.isDepthTexture) {
+    if (format === THREE.DepthFormat) {
+      if (type === THREE.FloatType) gpuFormat = 'depth32float';
+      if (type === THREE.UnsignedIntType) gpuFormat = 'depth24plus';
+      if (type === THREE.UnsignedShortType) gpuFormat = 'depth16unorm';
+    } else if (format === THREE.DepthStencilFormat) {
+      if (type === THREE.FloatType) gpuFormat = 'depth32float-stencil8';
+      if (type === THREE.UnsignedInt248Type) gpuFormat = 'depth24plus-stencil8';
+    }
+  } else {
+    const channels = format === THREE.RGBAFormat ? 'rgba' : format === THREE.RGFormat ? 'rg' : format === THREE.RedFormat ? 'r' : '';
+    const bits = type === THREE.HalfFloatType ? 16 : type === THREE.FloatType ? 32 : 0;
+    if (channels && bits) gpuFormat = channels + bits + 'float';
   }
+  if (!gpuFormat || (internalFormat != null && internalFormat !== gpuFormat)) throw bad('tDepth texture format');
 }
 
 function pixelFactor(camera, height) {
@@ -109,7 +124,7 @@ export function create(ctx, params = {}) {
   const spec = { count: 64, drag: 2.6, ...params?.spec };
   const count = number(spec.count, 'spec.count', 1, 4096);
   number(spec.drag, 'spec.drag', 1e-4, 50);
-  if (!Number.isInteger(count) || !Number.isInteger(spec.seed ?? 11)) throw bad('count or seed');
+  if (!Number.isInteger(count)) throw bad('spec.count');
   for (const key of ['mouth', 'direction']) {
     if (spec[key] == null) continue;
     if (!Array.isArray(spec[key]) || spec[key].length !== 3) throw bad(key);
@@ -188,8 +203,10 @@ export function create(ctx, params = {}) {
     checkMap(map, THREE);
     const samples = map && (renderer?.backend.utils.getTextureSampleData(map).primarySamples
       ?? (map.isDepthTexture ? map.renderTarget?.samples || 1 : 1));
-    const next = map ? [map.isDepthTexture === true, map.type, map.format, map.internalFormat,
-      map.normalized, map.minFilter, map.magFilter, samples].join('/') : '';
+    // Borrowed prepasses change format by replacement or by target.dispose(), reconfiguration and redraw.
+    // r187 advances the attachment version on allocation, including recreation with the same Three texture.
+    const next = map ? [map.renderTarget ? map.id : '', map.renderTarget ? map.version : '',
+      map.isDepthTexture === true, map.type, map.format, map.internalFormat, map.normalized, map.minFilter, map.magFilter, samples].join('/') : '';
     if (next !== layout) {
       // A new node gives r187 a new pipeline key even if only this texture's sample count changed.
       binding = map ? T.uniformTexture(map) : null;
@@ -209,7 +226,11 @@ export function create(ctx, params = {}) {
   group.add(points);
   const viewport = new THREE.Vector4(), lastSize = uniforms.uRes.value.clone();
   points.onBeforeRender = (renderer, _scene, activeCamera) => {
-    const target = renderer.getRenderTarget();
+    const target = renderer.getRenderTarget() ?? renderer.getOutputRenderTarget();
+    const map = uniforms.tDepth.value;
+    if (map && target && (target.depthTexture === map || target.textures.includes(map))) {
+      throw bad('tDepth: sample an independent prepass, outside the active render target');
+    }
     const height = target ? target.viewport.w : renderer.getViewport(viewport).w * renderer.getPixelRatio();
     pxK = pixelFactor(activeCamera, height);
     camera = activeCamera;
@@ -218,7 +239,7 @@ export function create(ctx, params = {}) {
       else renderer.getDrawingBufferSize(lastSize);
       uniforms.uRes.value.copy(lastSize);
     }
-    bindDepth(uniforms.tDepth.value, renderer);
+    bindDepth(map, renderer);
   };
   return {
     object: group, points, material, uniforms, entities: { plume: { object: group, root: true } },
@@ -230,6 +251,7 @@ export function create(ctx, params = {}) {
     dispose() {
       if (disposed) return;
       disposed = true;
+      points.removeFromParent();
       geometry.dispose();
       material.dispose();
     },
