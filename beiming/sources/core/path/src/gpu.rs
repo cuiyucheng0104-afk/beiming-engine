@@ -417,45 +417,6 @@ pub struct Params {
     pub n2: KernelN2Ext,
 }
 
-/// Room the live view's in-place geometry edits grow into (live/edits.rs `edit_geometry`), past the scene's own data:
-/// triangles (verts, attrs, BLAS vertices), kernel records and TLAS instances, object-table entries, procedural words.
-/// Only scenes with editable geometry (procedural meshes, `own_blas` meshes) under hardware RT get any: a quarter of
-/// what they have, at least a minimum; `THREERT_EDIT_RESERVE` scales it (0: none). Past it an edit rebuilds the scene.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct EditRoom {
-    pub tris: usize,
-    pub records: usize,
-    pub objects: usize,
-    pub proc_words: usize,
-}
-
-impl EditRoom {
-    fn reserve() -> f64 {
-        std::env::var("THREERT_EDIT_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)
-    }
-
-    /// Whether the scene gets room (`for_scene`): editable geometry under hardware RT.
-    pub fn editable(scene: &Scene, hwrt: bool) -> bool {
-        hwrt && Self::reserve() > 0.0 && (!scene.procs.is_empty() || scene.retained.has_own_instances())
-    }
-
-    pub(crate) fn for_scene(scene: &Scene, tris: usize, records: usize, hwrt: bool) -> EditRoom {
-        let k = Self::reserve();
-        let (procs, meshes) = (!scene.procs.is_empty(), scene.retained.has_own_instances());
-        let part = |n: usize, min: usize| ((n as f64 * 0.25 * k) as usize).max((min as f64 * k) as usize);
-        if !Self::editable(scene, hwrt) {
-            return EditRoom::default();
-        }
-        let blob_words = scene.proc_layout.as_ref().map_or(0, |l| l.head.len() + l.blob_words);
-        EditRoom {
-            tris: if meshes { part(tris, 1 << 16) } else { 0 },
-            records: part(records, 1024),
-            objects: part(scene.objects.len() / scene.object_stride(), 1024),
-            proc_words: if procs { part(blob_words, 1 << 20) } else { 0 },
-        }
-    }
-}
-
 /// The acceleration structure's binding in the scene's group (trace_hw.wgsl `acc`): the last, after every buffer.
 const ACC_BINDING: u32 = 19;
 
@@ -609,15 +570,13 @@ pub struct Uploaded {
     /// The density grids (the atlas the kernel reads), when the scene has any.
     pub grids: Option<GridsGpu>,
     /// Each medium's node (the media table's order).
-    /// The scene has vertex colours (F_VCOLOR): three words per triangle in `words`, the edit room's included.
+    /// The scene has vertex colours (F_VCOLOR): three words per triangle in `words`.
     pub vcolors: bool,
     pub media_nodes: Vec<u32>,
     /// Per medium: its node is hidden (`set_medium_hidden`). The live view runs no media pass while all are.
     pub media_hidden: std::cell::RefCell<Vec<bool>>,
-    /// Room for in-place geometry edits (`EditRoom`), and the scene's 32-bit arrays (heap.rs `Stream`: the
-    /// environment's CDF, the procedural region, the vertex colours), with the CDF's length and the region's words
-    /// in use (the room follows them).
-    pub room: EditRoom,
+    /// The scene's 32-bit arrays (heap.rs `Stream`: the environment's CDF, the procedural region, the vertex colours),
+    /// with the CDF's length and the region's words in use.
     pub words: Heap<Stream>,
     pub cdf_words: usize,
     pub region_words: usize,
@@ -2108,37 +2067,24 @@ impl Gpu {
             let data: &[u8] = if bytes.is_empty() { &[0u8; 512] } else { bytes };
             d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage })
         };
-        // The same with `extra` zeroed bytes after the data (the edit room; none: as `buf`).
-        let buf_room = |label: &str, bytes: &[u8], extra: usize, usage: wgpu::BufferUsages| {
-            if extra == 0 {
-                return buf(label, bytes, usage);
-            }
-            let b = d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: ((bytes.len() + extra) as u64).next_multiple_of(4), usage, mapped_at_creation: true });
-            if !bytes.is_empty() {
-                b.slice(..bytes.len() as u64).get_mapped_range_mut().expect("mapped at creation").copy_from_slice(bytes);
-            }
-            b.unmap();
-            b
-        };
         let records: Vec<crate::scene::GpuInstance> = scene.gpu_instances.iter().chain(&scene.proc_records).copied().collect();
-        let room = EditRoom::for_scene(scene, tri_verts.len() / 3, records.len(), self.hwrt);
-        // 北冥：最大的三块在建之前先对设备的上限（`storage_fits`；过程几何那一块 `upload_words` 自己查）
+        // 北冥：最大的三块在建之前先对设备的上限（`storage_fits`；过程几何那一块 `upload_words` 自己查）。离线渲染不在原地改几何，
+        // 三角形、实例记录、物体表都不留编辑余量
         let limit = d.limits().max_storage_buffer_binding_size as u64;
-        storage_fits("三角形顶点", (std::mem::size_of_val(tri_verts) + room.tris * 48) as u64, limit)?;
-        storage_fits("三角形属性", (std::mem::size_of_val(&scene.attrs[..]) + room.tris * std::mem::size_of::<crate::scene::GpuTriAttr>()) as u64, limit)?;
+        storage_fits("三角形顶点", std::mem::size_of_val(tri_verts) as u64, limit)?;
+        storage_fits("三角形属性", std::mem::size_of_val(&scene.attrs[..]) as u64, limit)?;
         storage_fits("加速结构节点", nodes.len() as u64, limit)?;
         let st = wgpu::BufferUsages::STORAGE;
-        // (COPY_SRC: the live view's in-place edits grow these past their room by a copy, live/edits.rs `edit_geometry`.)
         let edit = st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let b_verts = buf_room("verts", bytemuck::cast_slice(tri_verts), room.tris * 48, edit | wgpu::BufferUsages::COPY_SRC);
+        let b_verts = buf("verts", bytemuck::cast_slice(tri_verts), edit);
         let dynamic_first: usize = groups[..4].iter().sum();
         // The dynamic tail (groups 4..8; the instanced pool follows it, its deforming meshes first: theirs too).
         let dynamic_end: usize = groups.iter().sum::<usize>() + crate::scene::deforming_pool(&scene.meshes);
         let prev = &tri_verts[(dynamic_first * 3).min(tri_verts.len())..(dynamic_end * 3).min(tri_verts.len())];
         let b_prev = buf("prev verts", bytemuck::cast_slice(prev), edit);
-        // The vertex colours' bytes on the GPU (the edit room's included).
-        timings.push(("vcolor_mb".into(), if scene.gpu_vcolors.is_empty() { 0.0 } else { (scene.gpu_vcolors.len() * 4 + room.tris * 12) as f64 / (1 << 20) as f64 }));
-        let b_attrs = buf_room("attrs", bytemuck::cast_slice(&scene.attrs), room.tris * std::mem::size_of::<crate::scene::GpuTriAttr>(), edit);
+        // The vertex colours' bytes on the GPU.
+        timings.push(("vcolor_mb".into(), (scene.gpu_vcolors.len() * 4) as f64 / (1 << 20) as f64));
+        let b_attrs = buf("attrs", bytemuck::cast_slice(&scene.attrs), edit);
         // 北冥：三角形两块缓冲实际分配的字节数（`pack-info --upload` 的显存账）
         timings.push(("verts_bytes".into(), b_verts.size() as f64));
         timings.push(("attrs_bytes".into(), b_attrs.size() as f64));
@@ -2146,8 +2092,7 @@ impl Gpu {
         // What the triangles hold on the GPU besides their BLASes: vertices (a, b, c), attributes, the software BVH's nodes
         // (ROADMAP § 6 step 2's table: a meshed representation against voxel data).
         timings.push(("tri_data_mb".into(), (std::mem::size_of_val(tri_verts) + std::mem::size_of_val(&scene.attrs[..]) + nodes.len()) as f64 / (1 << 20) as f64));
-        let (words, region_words, proc_room) = self.upload_words(scene, env_cdf, room.proc_words, room.tris, timings)?;
-        let room = EditRoom { proc_words: proc_room, ..room };
+        let (words, region_words) = self.upload_words(scene, env_cdf, timings)?;
         // Density grids: field A of each in the atlas (stacked along z), their data.
         let grids = (!scene.grids.is_empty()).then(|| {
             let dims = [scene.grids.iter().map(|g| g.dims[0]).max().unwrap(), scene.grids.iter().map(|g| g.dims[1]).max().unwrap(), scene.grids.iter().map(|g| g.dims[2]).sum()];
@@ -2164,8 +2109,8 @@ impl Gpu {
         let b_params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("params"), size: std::mem::size_of::<Params>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         let (tex_view, tex_info) = self.texture_pages(scene, timings);
-        // The scene's tables, the sections of one buffer (heap.rs), written as it is made. The objects' and the
-        // records' have the edits' room after them (the procedural objects' records follow the model instances').
+        // The scene's tables, the sections of one buffer (heap.rs), written as it is made (the procedural objects' records
+        // follow the model instances').
         let none = [crate::scene::GpuInstance::default()];
         let spheres = crate::light_groups(&scene.lights);
         // 北冥：材质表在这里统一写能量补偿那一位（全局开关：预设的 energyCompensation，非 0 即开；`Params::set_preset`
@@ -2174,29 +2119,29 @@ impl Gpu {
         // 北冥：物体扩展表，每个物体一项：场景包读入器填了就用它的，否则全 0。
         let n_objects = scene.objects.len() / scene.object_stride();
         let object_ext = if scene.object_ext.len() == n_objects { scene.object_ext.clone() } else { vec![crate::scene::GpuObjectExt::default(); n_objects] };
-        let parts: [(Table, &[u8], usize); Table::COUNT] = [
-            (Table::LightTree, bytemuck::cast_slice(light_tree), 0),
-            (Table::Materials, bytemuck::cast_slice(&materials), 0),
-            (Table::Lights, bytemuck::cast_slice(&scene.lights), 0),
-            (Table::LightGroups, bytemuck::cast_slice(&spheres), 0),
-            (Table::Emitters, bytemuck::cast_slice(emitters), 0),
-            (Table::TexInfo, bytemuck::cast_slice(&tex_info[..]), 0),
-            (Table::Objects, bytemuck::cast_slice(&scene.objects), room.objects * scene.object_stride() * 16),
-            (Table::Instances, bytemuck::cast_slice(if records.is_empty() { &none[..] } else { &records[..] }), room.records * std::mem::size_of::<crate::scene::GpuInstance>()),
-            (Table::Media, bytemuck::cast_slice(&scene.media), 0),
-            (Table::Energy, bytemuck::cast_slice(energy), 0),
-            (Table::GlassEnergy, bytemuck::cast_slice(crate::glass_energy_lut()), 0),
-            (Table::EmitterTris, bytemuck::cast_slice(emitter_tris), 0),
-            (Table::ObjectExt, bytemuck::cast_slice(&object_ext), room.objects * std::mem::size_of::<crate::scene::GpuObjectExt>()),
-            (Table::GgxGenSchlickIorS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[..crate::GGX_GEN_SCHLICK_LEN]), 0),
-            (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..]), 0),
-            (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
-            (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables()), 0),
-            (Table::CyclesVolumes, bytemuck::cast_slice(&scene.cycles_volumes), 0),
+        let parts: [(Table, &[u8]); Table::COUNT] = [
+            (Table::LightTree, bytemuck::cast_slice(light_tree)),
+            (Table::Materials, bytemuck::cast_slice(&materials)),
+            (Table::Lights, bytemuck::cast_slice(&scene.lights)),
+            (Table::LightGroups, bytemuck::cast_slice(&spheres)),
+            (Table::Emitters, bytemuck::cast_slice(emitters)),
+            (Table::TexInfo, bytemuck::cast_slice(&tex_info[..])),
+            (Table::Objects, bytemuck::cast_slice(&scene.objects)),
+            (Table::Instances, bytemuck::cast_slice(if records.is_empty() { &none[..] } else { &records[..] })),
+            (Table::Media, bytemuck::cast_slice(&scene.media)),
+            (Table::Energy, bytemuck::cast_slice(energy)),
+            (Table::GlassEnergy, bytemuck::cast_slice(crate::glass_energy_lut())),
+            (Table::EmitterTris, bytemuck::cast_slice(emitter_tris)),
+            (Table::ObjectExt, bytemuck::cast_slice(&object_ext)),
+            (Table::GgxGenSchlickIorS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[..crate::GGX_GEN_SCHLICK_LEN])),
+            (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..])),
+            (Table::Patterns, bytemuck::cast_slice(&scene.patterns)),
+            (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables())),
+            (Table::CyclesVolumes, bytemuck::cast_slice(&scene.cycles_volumes)),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
-        storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
-        let heap = Heap::filled(d, &parts.map(|p| (p.1.len() + p.2) as u64), |put| parts.iter().for_each(|p| put(p.0, 0, p.1)));
+        storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| p.1.len() as u64)), limit)?;
+        let heap = Heap::filled(d, &parts.map(|p| p.1.len() as u64), |put| parts.iter().for_each(|p| put(p.0, 0, p.1)));
         timings.push(("instances_bytes".into(), heap.cap(Table::Instances) as f64));
 
         let env_tex = self.env_texture(env);
@@ -2221,7 +2166,7 @@ impl Gpu {
             // 北冥：分段计时：展开三角形（之后是建 BLAS、建 TLAS）
             timings.push(("blas_verts_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
             let tblas = Instant::now();
-            let vbuf = buf_room("blas_verts", bytemuck::cast_slice(&verts), room.tris * 36, wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE);
+            let vbuf = buf("blas_verts", bytemuck::cast_slice(&verts), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE);
             let huge_scene = huge(groups, !scene.gpu_instances.is_empty());
             let mut first = 0usize;
             let groups: Vec<(usize, usize, u8, bool)> = groups
@@ -2234,7 +2179,7 @@ impl Gpu {
                 })
                 .collect();
             let pool_first = first;
-            let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (GROUPS + scene.instances.len() + scene.procs.len() + room.records) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
+            let mut t = d.create_tlas(&wgpu::CreateTlasDescriptor { label: None, max_instances: (GROUPS + scene.instances.len() + scene.procs.len()) as u32, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
             let sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor> = groups
                 .iter()
                 .map(|&(_, count, _, opaque)| wgpu::BlasTriangleGeometrySizeDescriptor {
@@ -2350,7 +2295,7 @@ impl Gpu {
             timings.push(("blas_verts_bytes".into(), vbuf.size() as f64));
             let fast_build = groups.iter().enumerate().filter(|g| g.1 .1 > 0).map(|(i, _)| i >= 4).chain(scene.meshes.iter().map(|m| m.deforms));
             let blas_list: Vec<(Vec<(u32, u32, bool)>, bool)> = parts.iter().cloned().zip(fast_build).collect();
-            if let Some((blas, scratch, tlas)) = accel_bytes(d, &vbuf, 12, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len() + room.records) as u32) {
+            if let Some((blas, scratch, tlas)) = accel_bytes(d, &vbuf, 12, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len()) as u32) {
                 timings.push(("blas_bytes".into(), blas as f64));
                 timings.push(("blas_scratch_bytes".into(), scratch as f64));
                 timings.push(("tlas_bytes".into(), tlas as f64));
@@ -2462,7 +2407,7 @@ impl Gpu {
         }
         // The uniform tables: four tables' sections again in uniform buffers (merged.rs `UNIFORM_TABLES`).
         let uniform = self.uniform_tables.then(|| {
-            // What the scene has of each, against what its array holds (the sections have the edits' room after it).
+            // What the scene has of each, against what its array holds.
             let used = [tex_info.len() as u64, scene.objects.len() as u64, records.len() as u64, scene.media.len() as u64];
             for note in uniform_overflow(used) {
                 eprintln!("threert: {note}");
@@ -2475,7 +2420,7 @@ impl Gpu {
         self.queue.submit([]);
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         timings.push(("upload_ms".into(), t0.elapsed().as_secs_f64() * 1000.0));
-        Ok(Uploaded { bg, bg_parts, heap, uniform, film: b_film, params: b_params, kernel, verts: b_verts, attrs: b_attrs, prev_verts: b_prev, dynamic_first, accel, grids, vcolors: !scene.gpu_vcolors.is_empty(), media_nodes: scene.media_nodes.clone(), media_hidden: std::cell::RefCell::new(scene.media.iter().map(|m| m.a[1] == crate::scene::MEDIUM_HIDDEN).collect()), room, words, cdf_words: env_cdf.len(), region_words, env_tex })
+        Ok(Uploaded { bg, bg_parts, heap, uniform, film: b_film, params: b_params, kernel, verts: b_verts, attrs: b_attrs, prev_verts: b_prev, dynamic_first, accel, grids, vcolors: !scene.gpu_vcolors.is_empty(), media_nodes: scene.media_nodes.clone(), media_hidden: std::cell::RefCell::new(scene.media.iter().map(|m| m.a[1] == crate::scene::MEDIUM_HIDDEN).collect()), words, cdf_words: env_cdf.len(), region_words, env_tex })
     }
 
     /// Bytes Metal allocates for an AABB BLAS over `count` boxes in `boxes` (its own size query through wgpu-hal; None
@@ -2552,24 +2497,19 @@ impl Gpu {
     }
 
     /// The scene's 32-bit arrays (heap.rs `Stream`): the environment's CDF, the procedural region (scene::ProcLayout:
-    /// headers and materials, then the geometries' blobs) and the vertex colours, each with its edit room
-    /// (`room_words` after the region, as much of it as the binding limit leaves; `room_tris` triangles' colours).
-    /// Written straight into the new buffer's mapping; the blobs are copied on the GPU from the last upload when its
-    /// geometries are the same. Returns the heap, the region's words in use and the room it got.
-    fn upload_words(&self, scene: &Scene, env_cdf: &[f32], room_words: usize, room_tris: usize, timings: &mut Vec<(String, f64)>) -> Result<(Heap<Stream>, usize, usize)> {
+    /// headers and materials, then the geometries' blobs) and the vertex colours. Written straight into the new buffer's
+    /// mapping; the blobs are copied on the GPU from the last upload when its geometries are the same. Returns the heap
+    /// and the region's words in use.
+    fn upload_words(&self, scene: &Scene, env_cdf: &[f32], timings: &mut Vec<(String, f64)>) -> Result<(Heap<Stream>, usize)> {
         let t = Instant::now();
         let l = scene.proc_layout.as_ref();
         let (head, blob_words) = l.map_or((0, 0), |l| (l.head.len(), l.blob_words));
         let colors: &[u8] = bytemuck::cast_slice(&scene.gpu_vcolors);
-        let color_bytes = if colors.is_empty() { 0 } else { colors.len() + room_tris * 12 };
-        let sizes = |room: usize| [(env_cdf.len() * 4) as u64, ((head + blob_words + room) * 4) as u64, color_bytes as u64];
-        let (used, limit) = (Heap::<Stream>::size_for(&sizes(0)), self.device.limits().max_storage_buffer_binding_size as u64);
+        let sizes = [(env_cdf.len() * 4) as u64, ((head + blob_words) * 4) as u64, colors.len() as u64];
+        let (used, limit) = (Heap::<Stream>::size_for(&sizes), self.device.limits().max_storage_buffer_binding_size as u64);
         if used > limit {
             return Err(anyhow!("procedural geometry: {} MB of data, more than this device binds in one buffer ({} MB)", used >> 20, limit >> 20));
         }
-        // (A section's size is rounded up to where the next may start.)
-        let room = room_words.min(((limit - used) / 4).saturating_sub(crate::heap::ALIGN / 4) as usize);
-        let sizes = sizes(room);
         let blob_at = (head * 4) as u64;
         let blob_bytes = (blob_words * 4) as u64;
         let key = l.map(|l| l.key());
@@ -2613,7 +2553,7 @@ impl Gpu {
             timings.push(("proc_data_mb".into(), ((head + blob_words) * 4) as f64 / (1 << 20) as f64));
             *cache = Some(ProcCache { key, buf: heap.buffer.clone(), offset: heap.at(Stream::Procs) + blob_at, bytes: blob_bytes });
         }
-        Ok((heap, head + blob_words, room))
+        Ok((heap, head + blob_words))
     }
 
     /// A grid's data (four f32 a cell) into the atlas, from layer `z0`.

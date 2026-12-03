@@ -641,7 +641,7 @@ pub enum SkyData {
 pub struct Scene {
     pub name: String,
     /// The light tree keeps a slot for emitters added in place (`ltree::build_slotted`): set by the live view for a
-    /// scene whose geometry it can edit (gpu.rs `EditRoom::editable`); offline renders build without it.
+    /// scene whose geometry it can edit; offline renders build without it.
     pub emitter_slot: bool,
     /// 北冥：发光面做不做直接光采样（Cycles 材质的 emission_sampling）。true：发光的三角形进灯的列表（上游的做法）；false：不进，
     /// 只在射线打中时计入（Cycles 的 NONE；灯的列表空着，材质采样打中发光面时权重取 1）。场景包那一路是 false（pack::build）。

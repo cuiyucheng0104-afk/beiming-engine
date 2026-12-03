@@ -1226,16 +1226,6 @@
       "external": "C++ 编译器"
     },
     {
-      "name": "THREERT_EDIT_RESERVE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "硬件光追下可编辑几何体预留增长空间的缩放系数（0 表示不预留）",
-      "default": "1.0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
       "name": "THREERT_LOOP_GUARD",
       "group": "北冥核心光追内核（beiming/sources/core）",
       "purpose": "着色器遍历循环保护步数上限（0 关闭，正整数覆写上限）",
