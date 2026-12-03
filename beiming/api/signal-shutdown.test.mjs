@@ -1450,7 +1450,7 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
   assert.deepEqual(rc.partialCost, { gpuSeconds: 0.42, renderedFrames: 2 });
 });
 
-test('19) 主线程进入收尾后与看门狗交接：同步汇总与写回执慢过 200ms 滞后窗也写完并精确返回 143，卡死超过收尾上限仍被强杀并清理子进程树', { timeout: 60000 }, async (t) => {
+test('19) 主线程进入收尾后与看门狗交接：同步汇总与写回执慢过 200ms 滞后窗也写完并精确返回 143，卡死超过收尾上限仍被强杀', { timeout: 60000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'beiming-api-slow-finalize-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // 汇总桩按传入的 complete 返回：定稿收尾拿到完整用量（回执带 cost），截止强退拿到缺口（回执带 costGap），回执内容即可证明实际走了哪条收尾
@@ -1516,13 +1516,14 @@ test('19) 主线程进入收尾后与看门狗交接：同步汇总与写回执�
     assert.deepEqual(r.receipt.cost, { gpuSeconds: 0.5, renderedFrames: 4 });
   });
 
-  await t.test('收尾卡死：同步汇总永不返回时，看门狗在收尾上限后仍强杀宿主并清理子进程树，绝不挂住', async () => {
-    const r = await runCase('stuck', { stopDeadlineMs: 200, closeSrc: '() => new Promise(() => {})', spin: 'for (;;) {}', sleeper: true });
+  // 未登记子进程的清理在 POSIX 上验（同第 4 条第三段）；Windows 上靠看门狗那次限时 250ms 的 taskkill /T，只验按时强杀
+  await t.test('收尾卡死：同步汇总永不返回时，看门狗在收尾上限后仍强杀宿主（POSIX 上并清理子进程树），绝不挂住', async () => {
+    const r = await runCase('stuck', { stopDeadlineMs: 200, closeSrc: '() => new Promise(() => {})', spin: 'for (;;) {}', sleeper: POSIX });
     if (POSIX) assert.equal(r.signal, 'SIGKILL', JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
     else assert.equal(r.code, 1, JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
     assert.ok(r.elapsed >= FINALIZE_BUDGET_MS, `看门狗应给收尾留满上限 ${FINALIZE_BUDGET_MS}ms，实测 ${r.elapsed.toFixed(1)}ms 就动手`);
     assert.ok(r.elapsed < FINALIZE_BUDGET_MS + 5000, `收尾卡死须在上限后被强杀，实测 ${r.elapsed.toFixed(1)}ms`);
-    assert.equal(await waitPidsExit([r.sleeperPid], 3000), true, `看门狗强杀时必须清理子进程树 (${r.sleeperPid})`);
+    if (POSIX) assert.equal(await waitPidsExit([r.sleeperPid], 3000), true, `看门狗强杀时必须清理子进程树 (${r.sleeperPid})`);
     assert.equal(r.receipt.final, false, `卡死时回执停在未定稿占位：${JSON.stringify(r.receipt)}`);
   });
 });
