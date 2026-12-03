@@ -97,6 +97,8 @@ test('生效的快门照这次调用 → 锁文件 → 镜头条目取，交给�
   assert.equal(plan(shot, {}).shutterSamples, undefined, '快门角 0 不交子帧采样数');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 0, samples: 2 } }, ['color'], {})), 'contract.shutter-conflict');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 0 } }, ['color'], {})), 'usage.bad-argument');
+  assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 25 } }, ['color'], {})), 'contract.unsupported-option', '时刻比草稿档的 24 个样本多，交不出');
+  assert.equal(planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 24 } }, ['color'], {}).shutterSamples, 24);
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', {}, ['color', 'lightgroup:key'], {})), 'contract.unsupported-output');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { scale: 2 }, ['color'], {})), 'usage.bad-argument');
   assert.deepEqual(planRender(c, shot, [64, 36], 'draft', {}, ['color'], {}).size, [32, 18], '草稿档默认缩放 0.5');

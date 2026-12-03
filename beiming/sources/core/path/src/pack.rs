@@ -2820,7 +2820,7 @@ pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option
 /// 取第 k − 1 帧（向后差分），只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。
 /// 开着快门（`shutter` 是快门角 ÷ 360 与快门位置）：两个时刻是快门打开与关上的那一刻（时间键契约 5.5），实例与相机的矩阵照颜色
 /// 样本的快门取（`instance_at`、`camera_at`，插值用双精度的同一种），fovY 照 `fov_at`，两个屏幕位置之差除以快门角 ÷ 360；相邻行
-/// 被隐藏的实例和颜色一样整个窗口取第 k 行，只剩相机的运动。每个这一帧画出来的实例行：它在内核物体表里的下标 → 命中点到两个时刻
+/// 被隐藏的实例和颜色一样整个窗口取第 k 行，只剩相机的运动，端点正好落在它被隐藏的那一帧时和整帧差分一样写 0。每个这一帧画出来的实例行：它在内核物体表里的下标 → 命中点到两个时刻
 /// 的刚体变换（快门角为 0 时另一帧里被隐藏的是 None，motion 写 0，见 `motion::rigid`）；两行落到同一个物体上时分不出命中的是哪一行，报错。
 pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Option<(f64, ShutterPosition)>) -> Result<Option<crate::motion::Step>> {
     let aspect = size.0 as f64 / size.1.max(1) as f64;
@@ -2830,10 +2830,12 @@ pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Opt
     let (here, there, forward, window) = match shutter {
         Some((w, position)) => {
             let (open, close) = (position.open(w), position.open(w) + w);
+            // 端点落在另一个整帧上、这个实例在那一帧被隐藏：和整帧差分一样没有定义，写 0
+            let hidden_at = |row: usize, t: f64| t != 0.0 && t.fract() == 0.0 && hidden(p.instance_matrix((k as f64 + t) as usize, row));
             for (o, row) in drawn() {
                 let f = p.instance_matrix(k, row);
                 let moved = match (crate::motion::rigid(f, instance_at(p, k, row, open)?.f64()), crate::motion::rigid(f, instance_at(p, k, row, close)?.f64())) {
-                    (Some(a), Some(b)) => Some((Some(a), b)),
+                    (Some(a), Some(b)) if !hidden_at(row, open) && !hidden_at(row, close) => Some((Some(a), b)),
                     _ => None,
                 };
                 if objects.insert(o, moved).is_some() {
@@ -4110,6 +4112,49 @@ mod tests {
                 assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4, "第 {k} 帧 {position:?}：{a:?} 对整帧差分 {b:?}");
             }
         }
+    }
+
+    /// 快门端点正好落在实例被隐藏的那一帧：motion 和整帧差分一样写 0，不只剩相机的运动。第 1 行第 2 帧被隐藏、相机第 2 帧横移，
+    /// 第 1 帧 360 度从帧起点打开的快门在第 2 帧关上；半帧的窗口碰不到第 2 帧，实例照颜色样本整个窗口取第 1 帧的，只剩相机的运动。
+    #[test]
+    fn a_shutter_ending_on_a_frame_that_hides_the_row_gives_no_motion() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0));
+        let mut p = three_frames(moving);
+        for x in &mut p.frames_instances.data[2 * 32 + 16..2 * 32 + 16 + 12] {
+            *x = 0.0;
+        }
+        p.frames_camera.data[2 * 19 + 12] += 0.3;
+        let size = (640u32, 320u32);
+        let b = build(&p, 1, size, None, &presets(), None).unwrap();
+        let o = b.placed[1].object.unwrap();
+        let x = moving(1.0).transform_point3(glam::DVec3::new(0.3, -0.2, 0.0)).as_vec3();
+        let read = |shutter| motion_step(&p, 1, size, &b, shutter).unwrap().unwrap().motion([x.x, x.y, x.z, (o + 1) as f32], size.0, size.1).unwrap();
+        assert_eq!(read(None), [0.0, 0.0], "整帧差分：第 2 帧被隐藏");
+        assert_eq!(read(Some((1.0, ShutterPosition::Start))), [0.0, 0.0], "关上那一刻落在第 2 帧");
+        assert!(read(Some((0.5, ShutterPosition::Start)))[0].abs() > 1.0, "半帧的窗口只剩相机的运动");
+    }
+
+    /// 快门里变焦：motion 层那一刻的 fovY 在相邻两行之间按半视角的正切线性插值（`fov_at`），落在整帧上就是那一行的。第 1 帧 180 度从
+    /// 帧起点打开，关上那一刻在两行正中：不动的点的读数等于两个 fovY 下屏幕位置之差除以 0.5；照角度线性插值的 fovY 差得开。
+    #[test]
+    fn zoom_inside_the_shutter_interpolates_the_half_angle_tangent() {
+        let mut p = three_frames(|_| glam::DMat4::from_translation(glam::DVec3::new(1.0, 0.0, 0.0)));
+        for (k, fov) in [0.8f32, 0.9, 1.05].into_iter().enumerate() {
+            p.frames_camera.data[k * 19 + 16] = fov;
+        }
+        let (f1, f2) = (f64::from(0.9f32), f64::from(1.05f32));
+        let half = 2.0 * (((f1 * 0.5).tan() + (f2 * 0.5).tan()) * 0.5).atan();
+        assert_eq!([fov_at(&p, 1, 0.0).unwrap(), fov_at(&p, 1, 1.0).unwrap(), fov_at(&p, 2, -1.0).unwrap()], [f1, f2, f1]);
+        assert!((fov_at(&p, 1, 0.5).unwrap() - half).abs() < 1e-12 && (fov_at(&p, 2, -0.5).unwrap() - half).abs() < 1e-12);
+        assert!((half - (f1 + f2) * 0.5).abs() > 1e-4, "照角度线性插值差得开");
+        let size = (640u32, 320u32);
+        let b = build(&p, 1, size, None, &presets(), None).unwrap();
+        let o = b.placed[1].object.unwrap();
+        let x = glam::DVec3::new(1.3, -0.2, 0.0);
+        let got = motion_step(&p, 1, size, &b, Some((0.5, ShutterPosition::Start))).unwrap().unwrap().motion([x.x as f32, x.y as f32, x.z as f32, (o + 1) as f32], size.0, size.1).unwrap();
+        let at = |fov: f64| crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0).screen(x, size.0, size.1).unwrap();
+        let want = (at(half) - at(f1)) / 0.5;
+        assert!((f64::from(got[0]) - want.x).abs() < 1e-4 && (f64::from(got[1]) - want.y).abs() < 1e-4 && want.length() > 1.0, "{got:?} 对 {want:?}");
     }
 
     /// 窗口里动不动（`rows_in_motion`）：窗口要插值的相邻两行不同就动，有一行被隐藏的不动。只被一行用的网格，照 Cycles 开着运动模糊时
