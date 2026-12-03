@@ -1,0 +1,225 @@
+{
+  "format": "beiming.verify.raster-gate/1",
+  "spec": "beiming/sources/core/RASTER-GATES.md",
+  "anchorM4Gates": "beiming/bench/questions/level-4/gates-m4.json",
+  "signoffPolicy": "beiming/verify/signoffs.json",
+  "gates": {
+    "gate1": {
+      "id": "gate1",
+      "name": "样片画风对重登记金标准",
+      "targets": {
+        "determinismRunsMin": 2,
+        "unitScenes": {
+          "scene": "engine/shade/r187-toon-regression.scene.mjs",
+          "golden": "engine/shade/r187-toon-regression.golden.json",
+          "reregisterRequired": true,
+          "sceneCount": 4,
+          "variantCount": 16,
+          "scenes": [
+            "bands-rim-fill-sky",
+            "shadow-deform",
+            "surface-layers",
+            "instanced-tints"
+          ],
+          "variantsByScene": {
+            "bands-rim-fill-sky": [
+              "tint-rim-sky/default",
+              "tint-rim-sky/rest",
+              "tint-rim-sky/noid-translucent",
+              "tint-rim-sky/hooks"
+            ],
+            "shadow-deform": [
+              "custom/default",
+              "custom/rest",
+              "custom/noid-translucent",
+              "custom/hooks"
+            ],
+            "surface-layers": [
+              "layers/default",
+              "layers/rest",
+              "layers/noid-translucent",
+              "layers/hooks"
+            ],
+            "instanced-tints": [
+              "plain/default",
+              "plain/rest",
+              "plain/noid-translucent",
+              "plain/hooks"
+            ]
+          }
+        },
+        "keyframes": {
+          "work": "beiming-10s",
+          "frames": [0, 40, 73, 120, 200, 239],
+          "baseline": "beiming/sources/legacy-page/baselines/published-baselines.json",
+          "policy": "docs/style-baselines/POLICY.md",
+          "reregisterRequired": true
+        }
+      },
+      "thresholds": {
+        "determinismDiffCountMax": 0,
+        "unitScenes": {
+          "psnrMinDb": 45,
+          "ssimMin": 0.992,
+          "diffGt5PctMax": 0.2
+        },
+        "keyframes": {
+          "psnrMinDb": 42,
+          "ssimMin": 0.99,
+          "diffGt5PctMax": 0.5,
+          "inkMaskIouMin": 0.95
+        }
+      },
+      "negativeControls": [
+        {
+          "id": "disable-ink",
+          "description": "关闭 engine/offscreen/tsl/ink.js 墨线通道"
+        },
+        {
+          "id": "disable-kuwahara",
+          "description": "关闭 engine/offscreen/tsl/kuwahara.js 水墨滤波"
+        },
+        {
+          "id": "shift-step1-0.15",
+          "description": "将三渲二亮暗分界 step1 偏移 0.15"
+        }
+      ]
+    },
+    "gate2": {
+      "id": "gate2",
+      "name": "带骨骼蒙皮角色镜头",
+      "targets": {
+        "frames": 48,
+        "width": 1920,
+        "height": 1080,
+        "fps": 24,
+        "channels": ["color", "objectId", "depth", "normal"],
+        "orderRunModes": ["sequential", "single", "shuffled"]
+      },
+      "thresholds": {
+        "color": {
+          "psnrMinDb": 45,
+          "ssimMin": 0.992,
+          "diffGt5PctMax": 0.2
+        },
+        "skinning": {
+          "bbox2dIouMin": 0.95,
+          "depthRelErrorMax": 0.001,
+          "normalAngleRmsDegMax": 1
+        },
+        "orderRunsDiffCountMax": 0
+      },
+      "negativeControls": [
+        {
+          "id": "freeze-bind-pose",
+          "description": "冻结骨骼在 bind pose，角色不随骨骼变形"
+        },
+        {
+          "id": "skip-skinning-aux-or-shadow",
+          "description": "让 objectId、depth 或阴影材质跳过骨骼蒙皮矩阵变形"
+        }
+      ]
+    },
+    "gate3": {
+      "id": "gate3",
+      "name": "赤龙读深度后期链",
+      "targets": {
+        "pipeline": "beiming/sources/three/fire-breath/pipeline.js",
+        "lock": "beiming/sources/three/fire-breath/film.lock",
+        "anchor": "beiming/bench/questions/level-4/gates-m4.json",
+        "minFrames": 1,
+        "stages": [
+          "post.ao",
+          "particle.soft",
+          "post.bloom",
+          "post.volumetric",
+          "post.grade-cl",
+          "post.lens-fx"
+        ]
+      },
+      "thresholds": {
+        "finalSrgb": {
+          "psnrMinDb": 50,
+          "rmseMax": 0.00316228,
+          "diffGe5PctMax": 0.1
+        },
+        "intermediate": {
+          "aoRmseMax": 0.002,
+          "shaftRmseMax": 0.003,
+          "hdrSceneRelErrorMax": 0.01,
+          "hdrFxRelErrorMax": 0.01
+        },
+        "semantic": {
+          "peakPositionMaxRelError": 0.03,
+          "plumeLengthMaxRelError": 0.1,
+          "bloomRadiusMaxRelError": 0.15,
+          "fireVigorMaxRelError": 0.2
+        }
+      },
+      "negativeControls": [
+        {
+          "id": "ablate-post-ao",
+          "description": "消融关闭 post.ao 阶段"
+        },
+        {
+          "id": "ablate-particle-soft",
+          "description": "消融关闭 particle.soft 深度软粒子阶段"
+        },
+        {
+          "id": "ablate-post-bloom",
+          "description": "消融关闭 post.bloom 辉光阶段"
+        },
+        {
+          "id": "ablate-post-volumetric",
+          "description": "消融关闭 post.volumetric 体积光束阶段"
+        },
+        {
+          "id": "ablate-post-grade-cl",
+          "description": "消融关闭 post.grade-cl 调色阶段"
+        },
+        {
+          "id": "ablate-post-lens-fx",
+          "description": "消融关闭 post.lens-fx 镜头特效阶段"
+        },
+        {
+          "id": "zero-depth-texture",
+          "description": "向后期链与软粒子喂入全 0 的 depthTexture"
+        }
+      ]
+    }
+  },
+  "safetyBounds": {
+    "gate1": {
+      "determinismDiffCountMax": [0, 0],
+      "unitScenes.psnrMinDb": [45, 100],
+      "unitScenes.ssimMin": [0.992, 1],
+      "unitScenes.diffGt5PctMax": [0, 0.2],
+      "keyframes.psnrMinDb": [42, 100],
+      "keyframes.ssimMin": [0.99, 1],
+      "keyframes.diffGt5PctMax": [0, 0.5],
+      "keyframes.inkMaskIouMin": [0.95, 1]
+    },
+    "gate2": {
+      "color.psnrMinDb": [45, 100],
+      "color.ssimMin": [0.992, 1],
+      "color.diffGt5PctMax": [0, 0.2],
+      "skinning.bbox2dIouMin": [0.95, 1],
+      "skinning.depthRelErrorMax": [0, 0.001],
+      "skinning.normalAngleRmsDegMax": [0, 1],
+      "orderRunsDiffCountMax": [0, 0]
+    },
+    "gate3": {
+      "finalSrgb.psnrMinDb": [50, 100],
+      "finalSrgb.rmseMax": [0, 0.00316228],
+      "finalSrgb.diffGe5PctMax": [0, 0.1],
+      "intermediate.aoRmseMax": [0, 0.002],
+      "intermediate.shaftRmseMax": [0, 0.003],
+      "intermediate.hdrSceneRelErrorMax": [0, 0.01],
+      "intermediate.hdrFxRelErrorMax": [0, 0.01],
+      "semantic.peakPositionMaxRelError": [0, 0.03],
+      "semantic.plumeLengthMaxRelError": [0, 0.1],
+      "semantic.bloomRadiusMaxRelError": [0, 0.15],
+      "semantic.fireVigorMaxRelError": [0, 0.2]
+    }
+  }
+}
