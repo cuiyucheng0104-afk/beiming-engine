@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, CliError } from './lib/cli.mjs';
 import { readFilmDocument } from './lib/film-json.mjs';
@@ -33,6 +33,103 @@ function loadUserDefaults() {
   } catch {
     return {};
   }
+}
+
+function resolveGuard(cliGuard, userCfg, host) {
+  if (cliGuard != null && String(cliGuard).trim()) return String(cliGuard).trim();
+  if (userCfg.guards && typeof userCfg.guards === 'object' && Object.hasOwn(userCfg.guards, host)) {
+    const hostGuard = userCfg.guards[host];
+    if (Array.isArray(hostGuard) && hostGuard.length > 0) return hostGuard.map(String);
+    if (typeof hostGuard === 'string' && hostGuard.trim()) return hostGuard.trim();
+    return null;
+  }
+  if (Array.isArray(userCfg.guard) && userCfg.guard.length > 0) return userCfg.guard.map(String);
+  if (typeof userCfg.guard === 'string' && userCfg.guard.trim()) return userCfg.guard.trim();
+  return null;
+}
+
+function runGuardProcess(cmd, args, { env, shell, timeoutMs, onCleanup }) {
+  return new Promise(resolve => {
+    const isWindows = process.platform === 'win32';
+    let child;
+    try {
+      child = spawn(cmd, args, { env, shell, windowsHide: true, detached: !isWindows, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ error });
+      return;
+    }
+
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const done = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unregisterCleanup();
+      resolve({ stdout, stderr, ...result });
+    };
+    const terminateTree = () => {
+      if (settled) return;
+      try {
+        if (child.pid && !isWindows) {
+          // 父进程可先于仍持有管道的组内后代退出。
+          process.kill(-child.pid, 'SIGKILL');
+        } else if (child.pid && child.exitCode === null && child.signalCode === null) {
+          // 已退出的 Windows 根 PID 可能被复用。
+          const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          if (result.status !== 0) child.kill('SIGKILL');
+        }
+      } catch {
+        try { child.kill('SIGKILL'); } catch { /* 已退出或无法终止 */ }
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const timer = setTimeout(() => {
+      terminateTree();
+      done({ timedOut: true });
+    }, timeoutMs);
+    const unregisterCleanup = onCleanup(() => {
+      terminateTree();
+      done({ signal: 'SIGKILL' });
+    });
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout = (stdout + chunk).slice(-(32 << 20)); });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-(32 << 20)); });
+    child.once('error', error => done({ error }));
+    child.once('close', (code, signal) => done({ code, signal }));
+  });
+}
+
+async function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs, onCleanup }) {
+  const env = {
+    ...process.env,
+    BEIMING_DSTACK_HOST: String(host),
+    BEIMING_DSTACK_SERVER: String(server),
+    BEIMING_DSTACK_GPU: String(gpuSpec),
+    BEIMING_DSTACK_FILM: String(filmRel),
+  };
+  const [cmd, ...args] = Array.isArray(guardSpec) ? guardSpec : [guardSpec];
+  const shell = !Array.isArray(guardSpec) && (/\s/.test(cmd) || (!path.isAbsolute(cmd) && !cmd.startsWith('.')));
+  const r = await runGuardProcess(cmd, args, { env, shell, timeoutMs, onCleanup });
+  const detail = [r.stdout, r.stderr].filter(Boolean).join('\n').trim().split('\n').slice(-4).join(' | ');
+  if (r.timedOut || r.signal === 'SIGTERM' || r.signal === 'SIGKILL') {
+    throw new CliError('timeout.remote-guard', `节点 ${host} 派发前门禁超时（>${Math.round(timeoutMs / 1000)}s）${detail ? `：${detail}` : ''}`, '检查门禁脚本与目标节点 SSH 连通性后重试');
+  }
+  if (r.error?.code === 'ENOENT' || r.code === 127) {
+    throw new CliError('env.guard-not-found', `派发前门禁命令不可用：${cmd}`, '检查 --guard 或 ~/.config/beiming/dstack.json 中配置的门禁脚本路径与可执行权限');
+  }
+  if (r.error) {
+    throw new CliError('env.guard-error', `派发前门禁执行失败：${r.error.message}`, '检查门禁脚本路径与权限');
+  }
+  if (r.code !== 0) {
+    throw new CliError(
+      'busy.remote-guard',
+      `节点 ${host} 未通过派发前门禁（退出码 ${r.code}）${detail ? `：${detail}` : ''}`,
+      '目标算力节点当前繁忙或未满足空闲条件，请待空闲后重试或改派其他节点',
+    );
+  }
+  return detail;
 }
 
 function sh(cmd, args, { label, allowFail = false } = {}) {
@@ -67,6 +164,7 @@ export const command = defineCommand({
     crf: { type: 'number', min: 0, max: 51, arg: '<0–51>', describe: '覆盖 x264 CRF（默认按档位 14 母版；日常审片/回传建议 --crf 20 体积小 8 倍、跨网秒拉）' },
     'no-mux': { type: 'boolean', describe: '只输出纯画面视频，不做音频响度归一封装' },
     'work-root': { type: 'string', arg: '<远端目录>', describe: '算力机宿主挂载根目录（未传时读 ~/.config/beiming/dstack.json）' },
+    guard: { type: 'string', arg: '<命令>', describe: '派发前本机门禁检查命令（非零退出即拒绝派发并退出码 5；未传时读 dstack.json 的 guards[host] 或 guard）' },
   },
   examples: [
     'node tools/dstack-render.mjs films/beiming-10s --out out/beiming_remote.mp4',
@@ -95,6 +193,17 @@ export const command = defineCommand({
     const imageSpec = ctx.opts.image || userCfg.image || 'nvidia/cuda:13.0.0-base-ubuntu24.04';
     if (!host || !server) {
       throw new CliError('usage.missing-host', '未指定算力节点 (--host) 或控制面 (--server)', '通过命令行传入 --host / --server，或在 ~/.config/beiming/dstack.json 中配置 host / server / workRoot');
+    }
+    const guardSpec = resolveGuard(ctx.opts.guard, userCfg, host);
+    if (guardSpec) {
+      const configuredTimeout = userCfg.guardTimeoutMs;
+      const guardTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
+        ? configuredTimeout
+        : 30_000;
+      const guardOut = await runPreDispatchGuard(guardSpec, {
+        host, server, gpuSpec, filmRel, timeoutMs: guardTimeoutMs, onCleanup: ctx.onCleanup,
+      });
+      ctx.log.info(`0/4 派发前门禁通过（${host}）${guardOut ? `：${guardOut}` : ''}`);
     }
     const runSlug = Date.now().toString(36).slice(-5);
     const taskName = `bm-${filmName.replace(/[^a-z0-9-]/gi, '-').toLowerCase().slice(0, 12)}-${runSlug}`;

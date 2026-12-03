@@ -9,9 +9,14 @@
   "host": "<gpu-node-ssh-alias>",
   "server": "<dstack-control-ssh-alias>",
   "gpu": "RTX5090:1",
-  "workRoot": "/var/tmp/beiming-dstack"
+  "workRoot": "/var/tmp/beiming-dstack",
+  "guards": {
+    "<gpu-node-ssh-alias>": "/path/to/pre-dispatch-guard.sh"
+  }
 }
 ```
+
+配置了 `"guards": { "<host>": "<命令>" }`（或全局 `"guard"`、CLI `--guard`）后，`tools/dstack-render.mjs` 会在任何 `rsync` / `ssh` / `dstack apply` 动作前先运行该门禁命令；非零退出将立即中止并返回退出码 `5`（`busy.remote-guard`），避免打扰共用算力节点。
 
 ## 路线一：推送预装基础镜像（推荐机队长期使用，容器冷启 0 秒）
 
