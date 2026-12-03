@@ -42,7 +42,7 @@ pub fn parse<T: serde::de::DeserializeOwned>(what: &str, v: &Value) -> Result<T>
 /// (`groups`: triples of u32; `colors`: per vertex.)
 pub fn geometry(w: &mut World, id: u32, p: &[f32], n: &[f32], uv: &[f32], idx: &[u32], groups: Option<&[u32]>, colors: Option<&[f32]>) -> Result<()> {
     let groups = groups.map_or(vec![], |g| g.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect());
-    let g = Geometry { positions: p.to_vec(), normals: n.to_vec(), uvs: uv.to_vec(), indices: idx.to_vec(), groups, colors: colors.map_or(vec![], |c| c.to_vec()) };
+    let g = Geometry { positions: p.to_vec().into(), normals: n.to_vec(), uvs: uv.to_vec(), indices: idx.to_vec().into(), groups, colors: colors.map_or(vec![], |c| c.to_vec()) };
     Ok(w.set_geometry(id, g)?)
 }
 

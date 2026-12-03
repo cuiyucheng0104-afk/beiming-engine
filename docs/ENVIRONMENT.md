@@ -239,7 +239,6 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_CORE_FILM_DUMP` | 北冥核心光追内核（`beiming/sources/core`） | 调试开关：设为文件路径时把读回的原始输出缓冲（小端 f32）写盘，并旁写同名前缀的 `.params` | 不设 |
 | `CARGO_NET_OFFLINE` | 北冥核心光追内核（Cargo） | 设为 `true` 或 `1` 时，`chassis/build.mjs` 调 `cargo` 构建显式附带 `--offline`，禁止访问 crates.io | 不设 |
 | `CXX` | 北冥核心光追内核（C++ 编译器） | 编译 Cycles 对拍参考程序（`beiming/sources/core/fncheck/cycles/build.mjs`）使用的 C++20 编译器 | macOS 为 `clang++`，其余平台为 `g++` |
-| `THREERT_EDIT_RESERVE` | 北冥核心光追内核（ThreeRT） | 硬件光追下可编辑几何体预留增长空间的缩放系数（`0` 表示不预留） | `1.0` |
 | `THREERT_LOOP_GUARD` | 北冥核心光追内核（ThreeRT） | 着色器遍历循环保护步数上限（`0` 关闭，正整数覆写上限） | 软件遍历与浏览器默认 `65536`，桌面硬件光追默认不设 |
 | `THREERT_UNIFORM_TABLES` | 北冥核心光追内核（ThreeRT） | 是否把有界表（纹理页、物体、实例、介质）改放 uniform 缓冲：`1` 开启、`0` 关闭 | Android 开启，其余平台关闭 |
 | `THREERT_TABLE_VIEWS` | 北冥核心光追内核（ThreeRT） | 内核是否按独立缓冲视图绑定七张场景表：`1` 开启、`0` 走整块偏移 | 非合并布局下桌面开启、Android 关闭 |

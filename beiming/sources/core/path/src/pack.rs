@@ -1883,8 +1883,9 @@ pub fn det3(m: &[f32]) -> f64 {
     m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5])
 }
 
-/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。
-fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool) -> R<Vec<f64>> {
+/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。北冥：直接解成原生的类型（`f32` 或 `u32`），不经双精度中转
+/// （值不变：单精度与 32 位以内的无符号整数换成双精度再换回来本来就逐位相同）。
+fn accessor_values<T: Copy>(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool, get: fn(&[u8]) -> T) -> R<Vec<T>> {
     use gltf::accessor::{DataType, Dimensions};
     let dims_ok = matches!((comps, a.dimensions()), (3, Dimensions::Vec3) | (1, Dimensions::Scalar));
     let size = match (a.data_type(), float) {
@@ -1916,12 +1917,7 @@ fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps:
         for c in 0..comps {
             let o = start + i * stride + c * size;
             let b = o.checked_add(size).and_then(|e| blob.get(o..e)).ok_or_else(|| bad(at, format!("{what} 的访问器越出了二进制块")))?;
-            out.push(match (size, float) {
-                (4, true) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (4, false) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (2, _) => u16::from_le_bytes([b[0], b[1]]) as f64,
-                _ => b[0] as f64,
-            });
+            out.push(get(b));
         }
     }
     Ok(out)
@@ -1955,14 +1951,22 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         }
         let pos_a = pr.get(&gltf::Semantic::Positions).ok_or_else(|| bad(&mat, format!("网格 {} 没有 POSITION", m.name)))?;
         let nrm_a = pr.get(&gltf::Semantic::Normals).ok_or_else(|| bad(&mat, format!("网格 {} 没有 NORMAL", m.name)))?;
-        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true)?;
-        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true)?;
+        let f32s = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true, f32s)?;
+        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true, f32s)?;
         let n = pos.len() / 3;
         if nrm.len() != pos.len() {
             return Err(bad(&mat, format!("网格 {} 的 NORMAL 有 {} 个、POSITION 有 {n} 个", m.name, nrm.len() / 3)));
         }
         let indices: Vec<u32> = match pr.indices() {
-            Some(ia) => accessor_values(&ia, blob, &mat, "下标", 1, false)?.into_iter().map(|x| x as u32).collect(),
+            Some(ia) => {
+                let get: fn(&[u8]) -> u32 = match ia.data_type() {
+                    gltf::accessor::DataType::U32 => |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    gltf::accessor::DataType::U16 => |b| u16::from_le_bytes([b[0], b[1]]) as u32,
+                    _ => |b| b[0] as u32,
+                };
+                accessor_values(&ia, blob, &mat, "下标", 1, false, get)?
+            }
             None => (0..n as u32).collect(),
         };
         if indices.len() % 3 != 0 {
@@ -1978,9 +1982,9 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         if tris != m.tris {
             return Err(bad(&join(&mat, "tris"), format!("清单写 {} 个三角形，几何文件里的网格 {} 是 {tris} 个", m.tris, m.name)));
         }
-        let normals: Vec<f32> = nrm.iter().map(|x| *x as f32).collect();
-        zero += indices.iter().filter(|&&k| normals[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
-        out.push(world::Geometry { positions: pos.iter().map(|x| *x as f32).collect(), normals, uvs: vec![0.0; n * 2], indices, groups: vec![], colors: vec![] });
+        zero += indices.iter().filter(|&&k| nrm[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
+        // 北冥：场景包没有贴图坐标，`uvs` 留空（不分配一份全 0）
+        out.push(world::Geometry { positions: pos.into(), normals: nrm, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] });
     }
     Ok((out, zero))
 }
@@ -2187,7 +2191,8 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
         .iter()
         .enumerate()
         .map(|(gi, g)| {
-            let mut g = g.clone();
+            // 北冥：顶点与下标共享包里的那一份（`Arc`），只有法线每帧另算一份
+            let mut g = world::Geometry { positions: g.positions.clone(), normals: g.normals.clone(), uvs: g.uvs.clone(), indices: g.indices.clone(), groups: g.groups.clone(), colors: g.colors.clone() };
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
@@ -3005,7 +3010,7 @@ mod tests {
     fn geometry_is_read_and_checked() {
         let meshes = [Mesh { name: "ramp".into(), tris: 1 }];
         let (g, zero) = read_glb(&glb(2), &meshes).unwrap();
-        assert_eq!((g[0].indices.clone(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
+        assert_eq!((g[0].indices.to_vec(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
         assert_eq!(read_glb(&glb(7), &meshes).unwrap_err().code, BAD_VALUE, "下标越界");
         assert_eq!(read_glb(&glb(2), &[Mesh { name: "ramp".into(), tris: 2 }]).unwrap_err().at, "geometry.meshes[0].tris");
         let mut cut = glb(2);
@@ -3045,6 +3050,152 @@ mod tests {
 
     fn presets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets")
+    }
+
+    /// 静止的 BLAS 建完就压缩（gpu.rs `upload`，要硬件求交，没有就跳过）：包里原件与镜像件共用的网格的 BLAS 压缩之后，渲出来的颜色、
+    /// 降噪特征与辅助层与不压缩的逐位相同，同一个 Gpu 再传一次（全部复用压缩过的）也相同
+    #[test]
+    fn compacted_blases_render_as_the_built_ones() {
+        // 原件与镜像件共用的网格换成一块 128×128 格、3 万多个三角形的起伏板
+        let mut p = pack(1, true);
+        let n = 128usize;
+        let at = |i: usize, j: usize| [i as f32 / n as f32 - 0.5, j as f32 / n as f32 - 0.5, 0.02 * ((i * 7 + j * 13) % 17) as f32 / 17.0];
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+        for i in 0..=n {
+            for j in 0..=n {
+                positions.extend_from_slice(&at(i, j));
+                normals.extend_from_slice(&[0.0, 0.0, 1.0]);
+            }
+        }
+        let v = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+        for i in 0..n {
+            for j in 0..n {
+                indices.extend_from_slice(&[v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        p.geometry[0] = world::Geometry { positions: positions.into(), normals, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] };
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let mut timings = vec![];
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut timings).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let compacted = timings.iter().find(|t| t.0 == "blas_compacted").map_or(0.0, |t| t.1);
+            ((bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()), compacted)
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) if g.hwrt => g,
+            Ok(_) => return eprintln!("skipped: 没有硬件求交"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let (packed, compacted) = render(&g);
+        assert!(compacted > 0.0, "静止的网格 BLAS 要压缩");
+        assert!(packed.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let mut plain = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap();
+        plain.keep_blases = true;
+        let (built, none) = render(&plain);
+        assert_eq!(none, 0.0);
+        assert!(packed == built, "压缩过的 BLAS 渲出来与不压缩的不同");
+        assert!(render(&g).0 == built, "再传一次（复用压缩过的 BLAS）不同");
+    }
+
+    /// 紧凑的三角形属性（gpu.rs `compact_attrs`）只省掉这样的内核不读的几格（要显卡，没有就跳过）：包里镜像实例、图案节点（倒角、
+    /// 遮蔽要查同一个物体）、三种灯都有，没有贴图与材质函数，走紧凑的存法；把补进省掉那几格的 0 换成随三角形变的 NaN，渲出来的颜色、
+    /// 降噪特征与辅助层逐位相同
+    #[test]
+    fn compact_attrs_leave_out_only_what_the_kernel_does_not_read() {
+        let p = pack(1, true);
+        let sc0 = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::compact_attrs(crate::gpu::Kernel::new(&sc0, [0; crate::GROUPS]).features), "这个包要走紧凑的存法");
+        assert!(sc0.materials.iter().any(|m| m.pattern_count > 0), "要有图案节点");
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut vec![]).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            (bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>())
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let plain = render(&g);
+        assert!(plain.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let zeros = "    var a = TriAttr();\n    a.n0 = vec4<f32>(c.n0.xyz, 0.0);\n    a.n1 = vec4<f32>(c.n1.xyz, 0.0);\n    a.n2 = vec4<f32>(c.n2.xyz, 0.0);\n";
+        let nans = "    let q = bitcast<f32>(0x7fc00000u + i % 7u);\n    var a = TriAttr(vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q));\n    a.n0 = vec4<f32>(c.n0.xyz, q);\n    a.n1 = vec4<f32>(c.n1.xyz, q);\n    a.n2 = vec4<f32>(c.n2.xyz, q);\n";
+        let template = crate::gpu::kernel_template();
+        assert_eq!(template.matches(zeros).count(), 1, "紧凑存法的读法改了，这条测试跟着改");
+        let poisoned = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap().with_template(template.replace(zeros, nans));
+        assert!(plain == render(&poisoned), "紧凑的内核读了省掉的格子");
+    }
+
+    /// 软件求交（THREERT_HWRT=0）的设备不开光追特性，上传与出图不能用只有开了它才许的缓冲用途（如 BLAS_INPUT）。开设备之前就要
+    /// 设好环境变量，所以在子进程里只跑这一条（要显卡，没有就跳过）
+    #[test]
+    fn software_traversal_renders_without_ray_tracing_features() {
+        const NAME: &str = "pack::tests::software_traversal_renders_without_ray_tracing_features";
+        if std::env::var("THREERT_HWRT").as_deref() != Ok("0") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact"]).env("THREERT_HWRT", "0").output().unwrap();
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && stdout.contains("1 passed"), "软件求交没跑通：\n{stdout}\n{stderr}");
+            return;
+        }
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        assert!(!g.hwrt, "THREERT_HWRT=0 开的是软件求交的设备");
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+        assert!(f.color.iter().flatten().any(|x| *x > 0.0), "画面不是全黑");
+    }
+
+    /// 同一份全是实例的场景用 `prepare_as` 准备两次，两次的顶点、三角形属性与实例记录逐位相同；`prepare_once` 准备出的也一样，
+    /// 之后网格池放掉了
+    #[test]
+    fn preparing_a_scene_twice_gives_the_same_arrays() {
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(sc.tris.is_empty() && !sc.instances.is_empty() && !sc.pool_tris.is_empty(), "全是实例的场景");
+        let bits = |p: &crate::Prepared, sc: &crate::scene::Scene| {
+            (bytemuck::cast_slice::<_, u32>(&p.tri_verts).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.attrs).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.gpu_instances).to_vec())
+        };
+        let first = crate::prepare_as(true, &mut sc, &mut vec![]);
+        let a = bits(&first, &sc);
+        let again = crate::prepare_as(true, &mut sc, &mut vec![]);
+        assert!(a == bits(&again, &sc), "再准备一次，数组不同");
+        let once = crate::prepare_once(true, &mut sc, &mut vec![], None);
+        assert!(a == bits(&once, &sc), "prepare_once 准备出的数组不同");
+        assert!(sc.pool_tris.is_empty() && sc.pool_attrs.is_empty(), "prepare_once 之后网格池放掉了");
+    }
+
+    /// 拼进内核的几何函数、体积函数与材质函数是游戏自己写的 WGSL，可能直接读 `attrs`：带它们的场景三角形属性照完整的存法，读
+    /// `uv` 的函数编得过（要显卡，没有就跳过）
+    #[test]
+    fn scenes_with_their_own_wgsl_keep_the_full_attrs() {
+        let scene = || build(&pack(1, true), 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::Kernel::new(&scene(), [0; crate::GROUPS]).compact_attrs(), "这个包本来走紧凑的存法");
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let geometry = "fn gf_probe(i: GIn) -> GOut { var o = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); if attrs[0].uv.x > 0.5 { o.t = i.tmin; } return o; }";
+        let volume = "fn vf_probe(i: VIn, p: array<vec4<f32>, 8>) -> VOut { return VOut(attrs[0].uv.x, vec3<f32>(1.0), vec3<f32>(0.0)); }";
+        for (geometry_fns, volume_fns) in [(vec![("probe".to_string(), geometry.to_string(), String::new())], vec![]), (vec![], vec![("probe".to_string(), volume.to_string(), String::new())])] {
+            let mut sc = scene();
+            (sc.geometry_fns, sc.volume_fns) = (geometry_fns, volume_fns);
+            let k = crate::gpu::Kernel::new(&sc, [0; crate::GROUPS]);
+            assert!(!k.compact_attrs(), "带自己的 WGSL 的场景照完整的存法");
+            let v = g.kernel_variant(&k, crate::gpu::FilmSwitches::default());
+            assert!(v.flags().contains(&("compact_attrs", false)), "内核的编译开关与上传的格式不一致");
+            crate::gpu::try_kernel_wgsl(&crate::gpu::kernel_source(&crate::gpu::kernel_template(), &k), &v).unwrap();
+        }
+        let material = "fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.roughness = attrs[0].uv.x; return o; }";
+        g.check_wgsl(Some(material), crate::gpu::KernelSwitches::default(), g.hwrt).unwrap();
     }
 
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
@@ -3809,10 +3960,10 @@ mod tests {
         let quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -3950,10 +4101,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4078,10 +4229,10 @@ mod tests {
         let nx = deg(60.0).sin();
         let nz = deg(60.0).cos();
         let tilted_quad = world::Geometry {
-            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0],
+            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0].into(),
             normals: vec![nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4181,10 +4332,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4217,7 +4368,7 @@ mod tests {
                     }
                 }
             }
-            world::Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+            world::Geometry { positions: positions.into(), normals, uvs, indices: indices.into(), groups: vec![], colors: vec![] }
         };
         let make_mat = |name: &str, color: [f32; 3], roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
             name: name.into(),
@@ -4332,10 +4483,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4603,13 +4754,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4838,13 +4989,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4990,13 +5141,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -5483,10 +5634,10 @@ mod tests {
         let make_quad = |w: f32, h: f32| {
             let (hw, hh) = (w * 0.5, h * 0.5);
             world::Geometry {
-                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0],
+                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -5510,7 +5661,7 @@ mod tests {
                 }
                 idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
             }
-            world::Geometry { positions: pos, normals: nrm, uvs, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nrm, uvs, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let empty_mat = |name: &str, color: [f32; 3], metal: f32, rough: f32, em: [f32; 3], em_s: f32| desc::Material {
             name: name.into(), color, opacity: 1.0, metalness: metal, roughness: rough,
@@ -5877,10 +6028,10 @@ mod tests {
             // 可选一面朝 +Z 的完美镜面（roughness=0, metallic=1）放在 z=-2，相机在 (0,0,2) 看 -Z，镜面应把 +Z 反射或把环境反射回来
             if with_mirror {
                 w.set_geometry(1, world::Geometry {
-                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0],
+                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0].into(),
                     normals: [0.0, 0.0, 1.0].repeat(4),
                     uvs: vec![0.0; 8],
-                    indices: vec![0, 1, 2, 0, 2, 3],
+                    indices: vec![0, 1, 2, 0, 2, 3].into(),
                     groups: vec![],
                     colors: vec![],
                 }).unwrap();
@@ -5895,10 +6046,10 @@ mod tests {
             } else {
                 // 空场景放一个在相机后面的极小三角形满足 build 非空几何
                 w.set_geometry(1, world::Geometry {
-                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0],
+                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0].into(),
                     normals: [0.0, 0.0, 1.0].repeat(3),
                     uvs: vec![0.0; 6],
-                    indices: vec![0, 1, 2],
+                    indices: vec![0, 1, 2].into(),
                     groups: vec![],
                     colors: vec![],
                 }).unwrap();
