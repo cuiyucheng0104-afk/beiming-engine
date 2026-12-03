@@ -15,6 +15,9 @@ import { CAPS, EXECUTOR_DIGEST, NAME, SCENE, VERSION } from './ipc-demo-plugin.m
 import * as sources from './index.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender } from './registry.mjs';
 
+// 超时在时限附近就报、宽限期满才升级到强杀，都是对墙钟耗时的上界断言：和别的测试并发时互相挤占处理器，判法就不准，所以这个文件单独跑
+export const BEIMING_TEST_SERIAL = '进程外驱动的超时与强杀按墙钟计时，和别的测试同时跑会互相挤占处理器';
+
 const PLUGIN = realpathSync.native(fileURLToPath(new URL('./ipc-demo-plugin.mjs', import.meta.url)));
 const minimalFilm = JSON.parse(readFileSync(new URL('../kernel/contracts/film/examples/minimal.json', import.meta.url), 'utf8'));
 const DIGEST_RE = /^sha256:[a-f0-9]{64}$/;

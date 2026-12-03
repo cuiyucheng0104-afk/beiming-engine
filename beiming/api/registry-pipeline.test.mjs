@@ -21,6 +21,8 @@ const PAYLOAD = `sha256:${'b'.repeat(64)}`;
 const coded = (code) => (e) => e?.code === code && !(e instanceof TypeError) && !(e instanceof RangeError) && !(e instanceof SyntaxError);
 const real = (p) => realpathSync.native(p);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+/** 把一层 u32 读成数组：readFileSync 给的 Buffer 可能落在共享内存池里（Node 24.22 起 64 KiB 以内的文件都是），不是从 ArrayBuffer 起点开始的，先拷一份再当数组看 */
+const u32Of = (file) => new Uint32Array(Uint8Array.from(readFileSync(file)).buffer);
 
 let root;
 before(() => { root = mkdtempSync(join(tmpdir(), 'beiming-registry-pipeline-')); });
@@ -105,9 +107,9 @@ test('注册表里只有 ext.full-demo：sourcePool → renderPlan 出帧、元�
     assert.deepEqual(JSON.parse(readFileSync(rec.metaPath, 'utf8')), rec.meta, '元数据文件就是记录里的元数据');
   }
   // 第 3 帧立方体在正中（参考实现沿 X 轴每帧走 0.4 米、第 7 帧回到起点）：编号层的中心像素是它的编号
-  const ids0 = new Uint32Array(readFileSync(cold.records[3].objectId).buffer.slice(0, SIZE[0] * SIZE[1] * 4));
+  const ids0 = u32Of(cold.records[3].objectId);
   assert.equal(ids0[Math.floor(SIZE[1] / 2) * SIZE[0] + Math.floor(SIZE[0] / 2)], 1);
-  const ids1 = new Uint32Array(readFileSync(cold.records[0].objectId).buffer.slice(0, SIZE[0] * SIZE[1] * 4));
+  const ids1 = u32Of(cold.records[0].objectId);
   assert.notEqual(ids1[Math.floor(SIZE[1] / 2) * SIZE[0] + Math.floor(SIZE[0] / 2)], 1, '第 0 帧立方体还在左边，中心不是它：帧与帧真的不一样');
 
   // 二次渲染：换了注册表实例、换了个池，同一个执行器摘要 → 全部命中，不起插件
