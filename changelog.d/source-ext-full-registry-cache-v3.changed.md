@@ -1,0 +1,3 @@
+- `beiming/api/pipeline.mjs` 不再静态导入 three、blender、core 帧源，统一经 `beiming/sources/index.mjs` 的执行器注册表取；`sourcePool`、`renderPlan`、`buildShotCacheInputs`、`shotSources` 可注入 `registry`，外部帧源插件登记进注册表后即可出帧、走帧缓存，未登记的帧源名报 `contract.unknown-source`（此前报 `contract.unsupported-mode`）。
+- 镜头帧缓存升到 `frame-cache/0.3`：缓存键第 5 项可带执行器摘要 `executorDigest`（能力声明里带它的帧源才进键：核心帧源、full 档的外部帧源插件），第 1 项可带推理锁 `inferLocks` 与负摘要 `payloadDigest`（次序无关，多一把、少一把、换一把都失效）。格式号进了键：升级后已有的 `frame-cache/0.2` 缓存整体失效一次，旧格式的镜头版本不再命中、`prune` 时整版清理。
+- 核心帧源的能力声明 `beiming/sources/core/caps.mjs` 带上按版本算的执行器摘要 `executorDigest`，它的缓存键第 5 项随之多这一项；three、blender 镜头的第 5 项仍是原来的五个键、不带执行器摘要。

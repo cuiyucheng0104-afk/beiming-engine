@@ -1,0 +1,4 @@
+- 帧源契约 `beiming/kernel/contracts/source/CONTRACT.md` 升到 `0.3.0-draft`，向后兼容：外部帧源插件 `ext.<名字>` 新增完整档（`conformance: full`），能力声明必须带执行器摘要 `executorDigest`、`outputs.meta` 为 true、`randomAccess` 为 true；新增反例 F29（缺元数据输出）、F4（非随机访问）、F31（缺执行器摘要）与正例 `caps-ext-full.json`、`check-ext-full.json`。
+- 执行器注册表 `beiming/sources/registry.mjs`（`createExecutorRegistry`、`createBuiltinRegistry`）：按帧源名登记和取用帧源驱动，内建登记 three、blender、core；出口模块 `beiming/sources/index.mjs`。
+- 进程外帧源插件驱动 `createIpcSourceDriver`：JSON-lines 协议、环境变量白名单、限长读包、单请求超时、整棵进程树收尾（Windows 走 taskkill）；参考插件 `beiming/sources/ipc-demo-plugin.mjs`（`ext.full-demo`）只依赖 Node.js，单测与一致性套件 `ext.full-demo` 用它当进程外样本。
+- 新错误码：`contract.unknown-source`（请求或解析了未在执行器注册表中登记的帧源名，退出码 4）、`failure.source-worker`（进程外帧源插件故障）。

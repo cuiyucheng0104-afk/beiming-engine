@@ -1,5 +1,6 @@
 // 渲染、核验、交付三类作业真正干活的地方。全部经各组件的公共入口：
-//   帧源 sources/blender（原生 cards-data 资产镜头）、host/page 上的 three（cards-data 镜头）和 sources/core（场景包镜头，只出草稿档）；
+//   帧源经执行器注册表 sources/index.mjs 取（createBuiltinRegistry：sources/blender 的原生 cards-data 资产镜头、host/page 上的 three、
+//   只出草稿档的 sources/core；登记进注册表的外部帧源插件 ext.<名字> 同样经这里），不在作业里静态导入哪一个帧源；
 //   kernel/eval 的事件表与镜头输入；verify 的 L1、L2（纯函数门、包围盒核对门）、L3（谓词求值、防削弱）；
 //   comp 的分流拼接、混音、编码、六件套；observe 的成片量测、联系表与切点条带。
 // 帧落盘的布局（每个作业一个目录，在工作区 deliver/ 下，不进修订快照）：
@@ -25,17 +26,11 @@ import {
 } from '../comp/index.mjs';
 import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
-import { DEFAULT_STOP_TIMEOUT_MS, startSource as startPage } from '../host/page/host.mjs';
+import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
 import { eventsTable, renderingOf, shotInput, shutterSubs } from '../kernel/eval/index.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYdif, deliverSpec, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
-import { caps as blenderCaps } from '../sources/blender/caps.mjs';
-import { caps as coreCaps } from '../sources/core/caps.mjs';
-import { sourceKey as coreKey } from '../sources/core/chassis/build.mjs';
-import { findRenderer, packDir, planRender as planCore, startSource as startCore } from '../sources/core/source.mjs';
-import { planRender as planBlender, startSource as startBlender } from '../sources/blender/host.mjs';
-import { caps as threeCaps } from '../sources/three/caps.mjs';
-import { planRender as planThree } from '../sources/three/plan.mjs';
+import { createBuiltinRegistry, isValidExecutorDigest } from '../sources/index.mjs';
 import { readExr, writeExr } from '../verify/exr/exr.mjs';
 import {
   checkL1, DEFAULT_MAX_ALIAS_EDGE, DEFAULT_MAX_NOISE_RESIDUAL, evaluateAssertion, evaluateFloor, guardPredicates, IOU_MIN, parseAssertion, runPureFunctionGate, scopeRange, toVerdict, verifySampledBboxes,
@@ -50,6 +45,10 @@ const jsonBytes = (value) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
 const PAGE_FILM_DIR = join(BEIMING, 'api');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const coded = (code, message) => Object.assign(new Error(message), { code });
+
+// 没给注册表时用内建的（three、blender、core），一个进程只建一次
+let builtin = null;
+const defaultRegistry = () => (builtin ??= createBuiltinRegistry());
 
 async function raceMonotonic(promise, deadlineMs) {
   let timer;
@@ -75,19 +74,19 @@ async function raceMonotonic(promise, deadlineMs) {
 }
 
 /**
- * 一个作业里用到的帧源：按需起，作业结束 stop。
+ * 一个作业里用到的帧源：按需起，作业结束 stop。帧源都经执行器注册表取（registry，省略时是内建的 three、blender、core）：
+ * 没登记的帧源名在 get 时报 contract.unknown-source；登记了的外部帧源插件（ext.<名字>）按名字起停，和内建的走同一条路。
+ * Blender 按 device 分槽（一台设备一个进程），其余帧源一个名字一个会话。
  * renders 是 { 镜头: 次数 }：这个池开出的会话的 render 每调一次记一次（终渲、补渲、L2 的探针都算），一次没调的镜头不出现。
  * budget 是核心作业声明的预算（api/work.mjs 准入过的）：核心帧源照它的 maxWallMs 收 core-render 的进程，不给不限时。
  * stop 受单调时钟上限约束，返回 { ok, complete, timedOut, errors }，便于上层如实标注不完整清理。
  */
-export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS } = {}) {
-  const blenders = new Map();
-  const blenderPromises = new Map();
+export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, registry = defaultRegistry() } = {}) {
+  const slots = new Map(); // 槽（blender:<device> 或帧源名）→ 起好的帧源
+  const starting = new Map(); // 槽 → 起进程中的 promise（并发的 get 共用一次启动）
   const renders = {};
   const inFlight = new Set();
   const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
-  let page = null, pagePromise = null;
-  let core = null, corePromise = null;
   let stopped = false;
   let stopPromise = null;
   let launchCleanupIncomplete = false;
@@ -141,57 +140,52 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
     if (onLateStop) wrapped.catch(() => {});
     return wrapped;
   };
-  async function start(source, device) {
-    if (stopped || signal?.aborted) throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
-    const lib = typeof library === 'function' ? library() : library;
+  // 照帧源的类型给驱动的 start 传它要的：内建的三个在这里组参数，外部帧源插件的驱动自己管怎么起
+  const launch = (source, driver, device) => {
     if (source === 'blender') {
       if (!blenderBin) throw coded('env.missing-tool', '这台服务器上没有 Blender：blender 镜头渲不了');
-      if (blenders.has(device)) return blenders.get(device);
-      if (!blenderPromises.has(device)) {
-        const cards = Object.values(lib).filter(({ card }) => card.id === 'camera.spline' || card.livesIn.includes('source:blender')).map(c => c.dir);
-        const p = trackLaunch(startBlender({ blenderBin, assets: assetPaths(workspace), cards, device }))
-          .then((src) => { blenders.set(device, src); return src; })
-          .finally(() => { blenderPromises.delete(device); });
-        blenderPromises.set(device, p);
-      }
-      return await blenderPromises.get(device);
+      const lib = typeof library === 'function' ? library() : library;
+      const cards = Object.values(lib).filter(({ card }) => card.id === 'camera.spline' || card.livesIn.includes('source:blender')).map(c => c.dir);
+      return driver.start({ blenderBin, assets: assetPaths(workspace), cards, device });
     }
     if (source === 'three') {
-      if (page) return page;
-      if (!pagePromise) {
-        const onCleanupStatus = (info) => {
-          if (!info?.incomplete) return;
-          launchCleanupIncomplete = true;
-          if (info.timedOut) launchCleanupTimedOut = true;
-          launchErrors.push(String(info.error ?? 'launch-cleanup-incomplete'));
-        };
-        pagePromise = trackLaunch(
-          startPage({ cards: threeCardDirs(lib), handleSignals: false, signal, stopTimeoutMs: stopLimit, onCleanupStatus }),
-        ).then(
-          (src) => { page = src; return src; },
+      const lib = typeof library === 'function' ? library() : library;
+      return Promise.resolve().then(() => driver.start({ cards: threeCardDirs(lib), handleSignals: false, signal, stopTimeoutMs: stopLimit, onCleanupStatus }));
+    }
+    // 核心帧源只用编好的渲染程序，没有报 env.missing-tool，不在作业里现编；终渲档在 open 时由帧源拒
+    if (source === 'core') return driver.start({ maxWallMs: budget?.maxWallMs });
+    return driver.start();
+  };
+  const onCleanupStatus = (info) => {
+    if (!info?.incomplete) return;
+    launchCleanupIncomplete = true;
+    if (info.timedOut) launchCleanupTimedOut = true;
+    launchErrors.push(String(info.error ?? 'launch-cleanup-incomplete'));
+  };
+  async function start(source, device) {
+    if (stopped || signal?.aborted) throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
+    const driver = registry.get(source); // 没登记的帧源名：contract.unknown-source
+    const slot = source === 'blender' ? `blender:${device}` : source;
+    if (slots.has(slot)) return slots.get(slot);
+    if (!starting.has(slot)) {
+      const p = trackLaunch(Promise.resolve().then(() => launch(source, driver, device)))
+        .then(
+          (src) => { slots.set(slot, src); return src; },
           (e) => {
             if (stopped || signal?.aborted) throw signal?.reason ?? e;
-            throw coded('env.missing-tool', `起不了无头浏览器：${String(e.message).split('\n')[0]}`);
+            if (source === 'three') throw coded('env.missing-tool', `起不了无头浏览器：${String(e.message).split('\n')[0]}`);
+            throw e;
           },
-        ).finally(() => { pagePromise = null; });
-      }
-      return await pagePromise;
+        )
+        .finally(() => { starting.delete(slot); });
+      starting.set(slot, p);
     }
-    // 核心帧源只用编好的渲染程序（findRenderer），没有报 env.missing-tool，不在作业里现编；终渲档在 open 时由帧源拒
-    if (source === 'core') {
-      if (core) return core;
-      if (!corePromise) {
-        corePromise = trackLaunch(startCore({ bin: findRenderer(), maxWallMs: budget?.maxWallMs }))
-          .then((src) => { core = src; return src; })
-          .finally(() => { corePromise = null; });
-      }
-      return await corePromise;
-    }
-    throw coded('contract.unsupported-mode', `帧源 ${source} 这台服务器没接`);
+    return await starting.get(slot);
   }
   return {
+    registry,
     renders,
-    activeCount: () => blenders.size + (page ? 1 : 0) + (core ? 1 : 0),
+    activeCount: () => slots.size,
     get: async (source, device = 'auto') => counted(await start(source, device)),
     stop({ timeoutMs = stopLimit } = {}) {
       if (stopPromise) return stopPromise;
@@ -210,10 +204,8 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
           }
         }
 
-        const targets = [...blenders.values(), page, core].filter(Boolean);
-        blenders.clear();
-        page = null;
-        core = null;
+        const targets = [...slots.values()];
+        slots.clear();
 
         const results = await Promise.all(targets.map(async (src) => {
           const left = Math.max(1, deadline - monotonicMs());
@@ -382,19 +374,17 @@ async function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperL
 
 /* ---------------- 镜头帧缓存的键（A16，设计文档「缓存键」的六项） ---------------- */
 
-// 不起帧源也拿得到的能力声明：确定性分档和两个档位的默认采样数（Blender 的版本号不影响这几项）
-const SOURCE_CAPS = { three: () => threeCaps(), blender: () => blenderCaps(''), core: () => coreCaps(coreKey()) };
-const SOURCE_PLAN = { three: planThree, blender: planBlender, core: planCore };
 const hexOf = (digest) => String(digest).replace(/^sha256:/, '');
 
 /**
- * 帧源照这次请求该出的画幅 [宽, 高]：帧源自己的出帧计划（纯函数，不起帧源）算的，和它真出帧时用的是同一个函数。
- * 不是 film.output.size：草稿档默认按能力声明缩小，镜头条目的 tiers.<档位>.scale 也能改。算不出来（镜头条目有帧源才判得出的错）交 null
+ * 帧源照这次请求该出的画幅 [宽, 高]：注册表里这个帧源的出帧计划（纯函数，不起帧源）算的，和它真出帧时用的是同一个函数。
+ * 不是 film.output.size：草稿档默认按能力声明缩小，镜头条目的 tiers.<档位>.scale 也能改。算不出来（镜头条目有帧源才判得出的错）交 null；
+ * 帧源没登记进注册表是 contract.unknown-source，照常抛。
  */
-function renderSize({ film, lock, shot, tier, want }) {
+function renderSize({ film, lock, shot, tier, want, registry = defaultRegistry() }) {
+  const driver = registry.get(renderingOf(shot).source); // 没登记的帧源名：contract.unknown-source
   try {
-    const source = renderingOf(shot).source;
-    return SOURCE_PLAN[source](SOURCE_CAPS[source](), shot, film.output.size, tier, {}, [...want, 'meta'], { shutterSamples: lock.shots?.[shot.id]?.shutterSamples }).size;
+    return driver.planRender(driver.caps(), shot, film.output.size, tier, {}, [...want, 'meta'], { shutterSamples: lock.shots?.[shot.id]?.shutterSamples }).size;
   } catch {
     return null;
   }
@@ -431,8 +421,11 @@ const deviceOf = (source = {}) => ({ backend: String(source.backend ?? 'none'), 
  *      前面的镜头改长、这个镜头整体后移之后画面可以不一样，所以平移过的镜头重渲；
  *   ② 入口文件和它可能引用的工作区源码（shots/ 下不是别的镜头入口的文件），加上用到的资产在锁里的摘要；cards-data 镜头没有入口；
  *   ③ 镜头的 tracks 声明的摘要，没有写 'none'；④ 镜头的卡、叠加层卡和数据层的卡在锁里的版本与实现哈希；
- *   ⑤ 帧源与宿主、锁里的运行时版本与镜像加上按作业实时计算的引擎代码/字体/卡摘要、浏览器构建、显卡后端、系统、锁里声明的出片机器（lock.machine：机器类别、显卡驱动版本）与显卡；
+ *   ⑤ 帧源与宿主、锁里的运行时版本与镜像加上按作业实时计算的引擎代码/字体/卡摘要、浏览器构建、显卡后端、系统、锁里声明的出片机器（lock.machine：机器类别、显卡驱动版本）与显卡，
+ *      外加执行器摘要 executorDigest（能力声明里带它的帧源才有：核心帧源、full 档的外部帧源插件）；
  *   ⑥ 档位、采样数、画幅、快门子帧相位、这一档要帧源交的层（layersOf）。colorRef 在镜头条目里，已经在 ① 里。
+ * 推理锁（inferLocks）和负摘要（payloadDigest）折进 ①：显式给、或镜头条目 / renderer 里带，不带的调用方和以前一样算。
+ * 帧源经执行器注册表取（registry，省略时是内建的 three、blender、core），没登记的帧源名报 contract.unknown-source。
  * shortcut: 镜头代码引用别的镜头的入口文件，这里看不出来；出现这种写法时把 shots/ 全部进键。
  */
 /** 一档要帧源交、要随帧落盘的层：颜色和编号层总要；终渲档加上 delivery.layers 点名的通道（片子契约：终渲要落盘的通道） */
@@ -477,18 +470,33 @@ const isExpectedKeyError = (e) => (
   || e instanceof RangeError
 );
 
-const entryAbsOf = (rendering, base) => (rendering.source === 'core' ? packDir(base, rendering.entry) : join(base, rendering.entry));
+/** 注册表里登记了的帧源驱动；没登记的交 null（这个帧源真要出帧时才报 contract.unknown-source，别在算别的镜头的缓存键时连带报） */
+const registeredDriver = (registry, source) => {
+  try {
+    return registry.get(source); // 没登记的帧源名：contract.unknown-source
+  } catch (e) {
+    if (e?.code === 'contract.unknown-source') return null;
+    throw e;
+  }
+};
+// 镜头入口的绝对路径：驱动带 packDir 的帧源（核心帧源的场景包目录）由它解析，其余按片子目录拼
+const entryAbsOf = (rendering, base, registry) => {
+  const pack = registeredDriver(registry, rendering.source)?.packDir;
+  return pack ? pack(base, rendering.entry) : join(base, rendering.entry);
+};
 
-export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events = eventsTable(film), device, engineDigest, cardsDigest, engineRoot }) {
+export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events = eventsTable(film), device, engineDigest, cardsDigest, engineRoot, registry = defaultRegistry(), inferLocks, payloadDigest }) {
   const r = renderingOf(shot), source = r.source;
-  const caps = SOURCE_CAPS[source]?.();
-  if (!caps) throw coded('contract.unsupported-mode', `帧源 ${source} 这台服务器没接`);
+  const driver = registry.get(source); // 没登记的帧源名：contract.unknown-source
+  const caps = driver.caps();
   const base = filmDirOf(shot, filmDir);
   const overlays = (film.overlays ?? []).filter((o) => o.shot === shot.id);
+  const locks = inferLocks ?? r.inferLocks ?? shot.inferLocks;
+  const payload = payloadDigest ?? r.payloadDigest ?? shot.payloadDigest;
 
   const loadedFiles = [];
   if (typeof r.entry === 'string' && r.entry) {
-    const entryAbs = entryAbsOf(r, base);
+    const entryAbs = entryAbsOf(r, base, registry);
     const entryStat = statSync(entryAbs, { throwIfNoEntry: false });
     if (entryStat) {
       const ownFiles = entryStat.isDirectory()
@@ -502,7 +510,7 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
         if (x.id === shot.id) continue;
         const other = renderingOf(x);
         if (typeof other.entry !== 'string' || !other.entry) continue;
-        const otherAbs = entryAbsOf(other, base);
+        const otherAbs = entryAbsOf(other, base, registry);
         const otherRel = relative(base, otherAbs).split(sep).join('/');
         otherFiles.add(otherRel);
         if (otherRel && !otherRel.startsWith('..') && statSync(otherAbs, { throwIfNoEntry: false })?.isDirectory()) {
@@ -549,7 +557,11 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
       browserBuild: source === 'three' ? browserBuild() : 'none',
       gpuBackend: `${source === 'three' ? chromeArgs().join(' ') : 'auto'} ${device?.backend ?? 'unprobed'}`,
       driver: `${process.platform} ${process.arch} ${release()} ${canonicalJson(lock.machine ?? null)} ${device?.gpu ?? 'unprobed'}`,
+      // 执行器摘要：能力声明里带它的帧源（核心帧源、full 档的外部帧源插件）才进键，换了执行器的帧不得命中旧缓存
+      ...(isValidExecutorDigest(caps.executorDigest) && { executorDigest: caps.executorDigest }),
     },
+    ...(locks !== undefined && { inferLocks: locks }),
+    ...(payload !== undefined && { payloadDigest: payload }),
     determinism: caps.determinism,
     tier,
     samples: Number.isSafeInteger(samples) && samples > 0 ? samples : caps[tier].samples,
@@ -608,9 +620,12 @@ const floatsOf = (buf) => new Float32Array(buf.buffer.slice(buf.byteOffset, buf.
  * cache 是 jobs/cache.mjs 的 openShotCache 句柄，不给就每帧都渲（和接缓存之前一样）。给了：
  *   命中的帧核过颜色层和每个辅助层的 SHA-256、要的层一层不缺、条目是这一帧的（见 restore）才用，坏了缺了、不是这一帧的当没命中重渲；元数据的 timing 记 0，别的原样；
  *   容差档帧源（determinism 是 tolerance）出的一段连续帧里混了几轮的帧时查接缝尖峰，有尖峰就让这个镜头这一版的缓存失效、把旧帧在这一轮重渲。
+ * 帧源经 pool（sourcePool）的注册表取，也可以单独给 registry（省略时是 pool.registry，再省略是内建的）；没登记的帧源名报 contract.unknown-source。
+ * plan 的每一项可以带 inferLocks、payloadDigest（推理锁与负摘要，进这一镜头的缓存键），不带给作业级的，再不带就不进键。
+ * convert 是把渲好的帧转 EXR、PNG 的那一步（convertShot），测试可以换掉它。
  * shortcut: 抽样帧（不连续）不查接缝，相邻帧差在抽样间隔上没有可比性；要查时改渲连续区间。
  */
-export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, viewChain, onFrame, onInFlightGpu, cache, engineRoot }) {
+export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, viewChain, onFrame, onInFlightGpu, cache, engineRoot, registry = pool?.registry ?? defaultRegistry(), inferLocks, payloadDigest, convert = convertShot }) {
   const events = eventsTable(film);
   const records = [], shots = [], versions = {};
   const want = layersOf(film, tier), aux = want.filter((name) => name !== 'color');
@@ -634,14 +649,15 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     }
   }
   let gpuMs = 0;
-  for (const { shot, frames } of plan) {
+  for (const { shot, frames, ...context } of plan) {
     signal?.throwIfAborted();
     const source = renderingOf(shot).source;
+    const keyedContext = { inferLocks: context.inferLocks ?? inferLocks, payloadDigest: context.payloadDigest ?? payloadDigest };
     const dir = join(outDir, shot.id);
     mkdirSync(dir, { recursive: true });
     const live = new Map(); // 这一轮真渲的帧：全片帧号 → 记录
     const native = source === 'three' && shot.colorRef === 'scene';
-    const size = cache ? renderSize({ film, lock, shot, tier, want }) : null;
+    const size = cache ? renderSize({ film, lock, shot, tier, want, registry }) : null;
     const seams = new Map(); // 全片帧号 → { runId, colorFloats }，查接缝用
     let mine, session, keyed = null, device = cache ? readDevices(cache)[source] : undefined, seam;
 
@@ -655,6 +671,8 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
           engineDigest: engineDigests.get(source),
           cardsDigest: cardDigests.get(shot.id),
           engineRoot,
+          registry,
+          ...keyedContext,
         });
       } catch (e) {
         if (isExpectedKeyError(e)) { keyed = null; return; }
@@ -796,7 +814,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     }
     signal?.throwIfAborted();
     const paperLinear = source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
-    await convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed, signal });
+    await convert(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed, signal });
     records.push(...mine);
     if (keyed && frames.length) versions[shot.id] = { entry: entryOf(frames[0]), hit: live.size === 0 };
     shots.push({ shot: shot.id, renderedFrames: live.size, cachedFrames: mine.length - live.size, ...(seam ? { seam } : {}) });
@@ -838,11 +856,12 @@ export function readIndex(file, root) {
 
 /* ---------------- 验收 ---------------- */
 
-/** 镜头文件：build-script / native-code 镜头的入口（相对片子目录） */
-export function shotSources(film, filmDir) {
+/** 镜头文件：build-script / native-code 镜头的入口（相对片子目录）。没登记的帧源不读它的入口：这个镜头真要出帧时才报 contract.unknown-source，L1 只报它自己查得出的条文 */
+export function shotSources(film, filmDir, { registry = defaultRegistry() } = {}) {
   const out = {};
   for (const s of film.shots ?? []) {
-    const r = s.renderer ?? s;
+    const r = renderingOf(s);
+    if (!registeredDriver(registry, r.source)) continue;
     // 核心镜头的 entry 可以是场景包目录：目录不是镜头代码，不读（读了是 EISDIR，核验作业在 L1 就崩）
     if (typeof r.entry === 'string' && statSync(join(filmDir, r.entry), { throwIfNoEntry: false })?.isFile()) out[s.id] = { [r.entry]: readFileSync(join(filmDir, r.entry), 'utf8') };
   }
