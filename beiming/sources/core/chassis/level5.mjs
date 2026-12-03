@@ -143,8 +143,68 @@ export function renderSeed(bin, packDir, { frame: k, size: [w, h], spp, seed, ov
   return { dir, adapter: s.adapter ?? s.gpu ?? null, seconds };
 }
 
-/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。当参考包要求 lightgroup:world 而核心未单独落盘时，按能量守恒用 color - emission - Σ(灯组分层) 派生 */
-export function coreLayer(dir, name, n, lampGroups = null) {
+/** 判定场景包是否满足「分层严格互斥」条件，允许用 color - Σ(lampGroups) 精确派生 lightgroup:world：
+ *  必须同时满足：① 全部灯对相机不可见（visibleToCamera 为假，否则会同时写入 emission 与分灯组）；
+ *  ② 没有任何自发光材质（emission 闭包、emissionStrength>0、节点图输出/包含 emission、或自发光体积）；
+ *  ③ 世界体积无自发光。不满足时返回 { ok: false, reason }，拒绝残差派生以免双扣或误归因。 */
+export function canDeriveWorldLightgroup(pack) {
+  if (!pack || !Array.isArray(pack.lights) || !Array.isArray(pack.materials)) {
+    return { ok: false, reason: '缺少有效的场景包清单（lights / materials），无法证明分层互斥' };
+  }
+  for (const l of pack.lights) {
+    if (l.visibleToCamera) {
+      return { ok: false, reason: `灯 ${l.name} 对相机可见（visibleToCamera=true），会同时计入 emission 与分灯组，分层不互斥` };
+    }
+  }
+  for (const m of pack.materials) {
+    if (m.closure === 'emission') {
+      return { ok: false, reason: `材质 ${m.name} 使用 emission 闭包，自发光会混入 color 而不在分灯组中` };
+    }
+    if ((m.params?.emissionStrength ?? 0) > 0) {
+      return { ok: false, reason: `材质 ${m.name} 含非零 emissionStrength（${m.params.emissionStrength}），自发光会混入 color` };
+    }
+    if (m.graph?.outputs && Object.hasOwn(m.graph.outputs, 'emissionStrength')) {
+      return { ok: false, reason: `材质 ${m.name} 的节点图驱动 emissionStrength，自发光会混入 color` };
+    }
+    if (m.closure === 'graph' && (m.graph?.nodes ?? []).some((nd) => (
+      nd.kind === 'emission'
+      || (nd.emissionStrength ?? 0) > 0
+      || (nd.kind === 'principled' && ((nd.params?.emissionStrength ?? 0) > 0 || Object.hasOwn(nd.inputs ?? {}, 'emissionStrength')))
+    ))) {
+      return { ok: false, reason: `材质 ${m.name} 的闭包节点图含自发光节点，自发光会混入 color` };
+    }
+    if ((m.volume?.emissionStrength ?? 0) > 0) {
+      return { ok: false, reason: `材质 ${m.name} 的体积含非零 emissionStrength，自发光会混入 color` };
+    }
+  }
+  if ((pack.world?.volume?.emissionStrength ?? 0) > 0) {
+    return { ok: false, reason: '世界体积含非零 emissionStrength，自发光会混入 color' };
+  }
+  return { ok: true };
+}
+
+/** 在已证明分层严格互斥的前提下，按 color - Σ(灯组分层) 派生 lightgroup:world（仅允许消除浮点舍入微负残差，不减 emission 以杜绝双扣）。 */
+export function deriveWorldLightgroup({ color, lampLayers, emission = null, pack }) {
+  const verdict = canDeriveWorldLightgroup(pack);
+  if (!verdict.ok) throw new Error(`lightgroup:world 无法由残差安全派生：${verdict.reason}`);
+  if (emission && !allZero(emission)) {
+    throw new Error('lightgroup:world 无法由残差安全派生：passes/emission.f32 含非零自发光，无法证明与分灯组互斥');
+  }
+  const required = [...new Set(pack.lights.map((l) => `lightgroup:${l.group ?? l.name}`))];
+  const world = new Float32Array(color);
+  for (const lg of required) {
+    const g = lampLayers instanceof Map ? lampLayers.get(lg) : lampLayers?.[lg];
+    if (!g) throw new Error(`lightgroup:world 残差派生缺少分灯组层 ${lg}`);
+    if (g.length !== world.length) throw new Error(`${lg} 长度 ${g.length} 与 color（${world.length}）不符`);
+    for (let i = 0; i < world.length; i++) world[i] -= g[i];
+  }
+  for (let i = 0; i < world.length; i++) if (world[i] < 0) world[i] = 0;
+  return world;
+}
+
+/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。当参考包要求 lightgroup:world 而核心未单独落盘时，
+ *  仅在场景包已证明分层严格互斥（无可见灯、无自发光材质/体积、且 emission.f32 全零）时由 color - Σ(灯组分层) 精确派生，否则显式报错。 */
+export function coreLayer(dir, name, n, worldCtx = null) {
   if (name === 'color') {
     const rgba = readF32(path.join(dir, 'passes', 'color.f32')), rgb = new Float32Array(3 * n);
     if (rgba.length !== 4 * n) throw new Error(`color 层的大小不对：${rgba.length} 个数，要 ${4 * n}`);
@@ -153,20 +213,16 @@ export function coreLayer(dir, name, n, lampGroups = null) {
   }
   const file = path.join(dir, 'passes', `${name.replace(':', '-')}.f32`);
   if (!fs.existsSync(file)) {
-    if (name === 'lightgroup:world' && Array.isArray(lampGroups)) {
-      const world = coreLayer(dir, 'color', n);
+    if (name === 'lightgroup:world') {
+      if (!worldCtx?.pack) {
+        throw new Error('核心没有出 lightgroup:world 这一层，且缺少场景包清单（pack）无法证明分层互斥');
+      }
+      const color = coreLayer(dir, 'color', n);
       const emFile = path.join(dir, 'passes', 'emission.f32');
-      if (fs.existsSync(emFile)) {
-        const em = readF32(emFile);
-        for (let i = 0; i < world.length; i++) world[i] -= em[i];
-      }
-      for (const lg of lampGroups) {
-        if (lg === 'lightgroup:world') continue;
-        const g = coreLayer(dir, lg, n);
-        for (let i = 0; i < world.length; i++) world[i] -= g[i];
-      }
-      for (let i = 0; i < world.length; i++) if (world[i] < 0) world[i] = 0;
-      return world;
+      const emission = fs.existsSync(emFile) ? readF32(emFile) : null;
+      const required = [...new Set((worldCtx.pack.lights ?? []).map((l) => `lightgroup:${l.group ?? l.name}`))];
+      const lampLayers = Object.fromEntries(required.map((lg) => [lg, coreLayer(dir, lg, n)]));
+      return deriveWorldLightgroup({ color, lampLayers, emission, pack: worldCtx.pack });
     }
     throw new Error(`核心没有出 ${name} 这一层`);
   }
@@ -279,10 +335,11 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
     log(`  ${profile} 种子 ${seed}`);
     return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: args ?? coreArgs(ref), dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
   });
-  const lampGroups = lightGroups(root, g.pack);
+  const packManifest = JSON.parse(fs.readFileSync(path.join(packDir, 'pack.json'), 'utf8'));
+  const worldCtx = { pack: packManifest };
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
-      cores: runs.map((r) => coreLayer(r.dir, name, n, lampGroups)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
+      cores: runs.map((r) => coreLayer(r.dir, name, n, worldCtx)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
       ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure,
     }));
     const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));

@@ -26,6 +26,22 @@ FILES = sorted(['pack.json', 'geometry.glb', 'instances.u32', 'frames/instances.
 WORLD_ENV_FILE = 'world_env.f32'
 WORLD_ENV_DEFAULT_SIZE = (2048, 1024)
 WORLD_ENV_MAX_DIM = 16384
+WORLD_ENV_MAX_BYTES = 1 << 30
+# 依赖光线类型、相机视口或物体上下文的 World 节点无法由单张等距环境贴图等价表达，显式拒收。
+WORLD_UNSUPPORTED_NODES = frozenset({
+    'LIGHT_PATH', 'CAMERA', 'AMBIENT_OCCLUSION', 'BEVEL',
+    'OBJECT_INFO', 'PARTICLE_INFO', 'HAIR_INFO', 'POINT_INFO',
+})
+WORLD_UNSUPPORTED_TEXCOORD_OUTPUTS = frozenset({'Camera', 'Window'})
+_WORLD_UI_RNA_PROPS = frozenset({
+    'rna_type', 'name', 'label', 'location', 'location_absolute',
+    'width', 'width_hidden', 'height', 'dimensions', 'select',
+    'color', 'use_custom_color', 'show_options', 'show_preview',
+    'show_texture', 'hide', 'mute', 'parent', 'bl_idname', 'bl_label',
+    'bl_description', 'bl_icon', 'bl_static_type', 'bl_width_default',
+    'bl_width_min', 'bl_width_max', 'bl_height_default',
+    'bl_height_min', 'bl_height_max', 'warning_propagation',
+})
 
 
 def js_number(value):
@@ -1045,6 +1061,8 @@ def _parse_world_env_size(raw):
         raise ValueError(f'worldEnvSize 须为两个正整数 [width, height]，收到 {raw!r}')
     if not (1 <= w <= WORLD_ENV_MAX_DIM and 1 <= h <= WORLD_ENV_MAX_DIM):
         raise ValueError(f'worldEnvSize 超出允许范围 [1, {WORLD_ENV_MAX_DIM}]：{[w, h]}')
+    if w * h * 12 > WORLD_ENV_MAX_BYTES:
+        raise ValueError(f'worldEnvSize {[w, h]} 对应 {w * h * 12} 字节，超过环境贴图单文件上限 {WORLD_ENV_MAX_BYTES}')
     return w, h
 
 
@@ -1070,17 +1088,173 @@ def _world_needs_bake(world):
     return True
 
 
+def _round_sig_value(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return round(val, 7) if math.isfinite(val) else repr(val)
+    if isinstance(val, str) or val is None:
+        return val
+    if hasattr(val, '__len__'):
+        return tuple(_round_sig_value(x) for x in val)
+    return repr(val)
+
+
+def _socket_default_sig(sock):
+    if not hasattr(sock, 'default_value'):
+        return ('no_default',)
+    return _round_sig_value(constant_value(sock))
+
+
 def _socket_sig(sock):
     if sock.is_linked:
         return ('linked',)
-    if not hasattr(sock, 'default_value'):
-        return ('no_default',)
-    val = constant_value(sock)
-    if isinstance(val, list):
-        return tuple(round(float(x), 7) if isinstance(x, (int, float)) else x for x in val)
-    if isinstance(val, float):
-        return round(val, 7)
-    return val
+    return _socket_default_sig(sock)
+
+
+def _node_sig(node, scene, dg=None):
+    attrs = []
+    for prop in node.bl_rna.properties:
+        pid = prop.identifier
+        if pid in _WORLD_UI_RNA_PROPS:
+            continue
+        if prop.type in ('BOOLEAN', 'INT', 'FLOAT', 'ENUM', 'STRING'):
+            try:
+                attrs.append((pid, _round_sig_value(getattr(node, pid))))
+            except Exception:
+                pass
+    if hasattr(node, 'color_ramp') and node.color_ramp is not None:
+        cr = node.color_ramp
+        attrs.append((
+            'color_ramp', cr.color_mode, cr.interpolation, getattr(cr, 'hue_interpolation', None),
+            tuple((_round_sig_value(float(e.position)), _round_sig_value([float(c) for c in e.color])) for e in cr.elements),
+        ))
+    mapping = getattr(node, 'mapping', None)
+    if mapping is not None and hasattr(mapping, 'curves'):
+        attrs.append((
+            'curve_mapping', bool(getattr(mapping, 'use_clip', False)),
+            _round_sig_value(float(getattr(mapping, 'clip_min_x', 0.0))),
+            _round_sig_value(float(getattr(mapping, 'clip_min_y', 0.0))),
+            _round_sig_value(float(getattr(mapping, 'clip_max_x', 1.0))),
+            _round_sig_value(float(getattr(mapping, 'clip_max_y', 1.0))),
+            tuple(
+                (getattr(curve, 'extend', ''), tuple((_round_sig_value([float(c) for c in pt.location]), getattr(pt, 'handle_type', '')) for pt in curve.points))
+                for curve in mapping.curves
+            ),
+        ))
+    img = getattr(node, 'image', None)
+    if img is not None:
+        cs = getattr(getattr(img, 'colorspace_settings', None), 'name', '')
+        attrs.append(('image', img.name, img.filepath, tuple(img.size), getattr(img, 'source', ''), cs, getattr(img, 'alpha_mode', '')))
+        iu = getattr(node, 'image_user', None)
+        if iu is not None:
+            iu_sig = (
+                int(getattr(iu, 'frame_current', 0)),
+                int(getattr(iu, 'frame_offset', 0)),
+                int(getattr(iu, 'frame_start', 0)),
+                int(getattr(iu, 'frame_duration', 0)),
+                bool(getattr(iu, 'use_cyclic', False)),
+                bool(getattr(iu, 'use_auto_refresh', False)),
+            )
+            if getattr(img, 'source', '') in ('SEQUENCE', 'MOVIE') and int(getattr(iu, 'frame_duration', 0)) > 1:
+                iu_sig = (*iu_sig, int(getattr(scene, 'frame_current', 0)))
+            attrs.append(('image_user', iu_sig))
+    obj = getattr(node, 'object', None)
+    if obj is not None:
+        eval_obj = obj.evaluated_get(dg) if (dg is not None and hasattr(obj, 'evaluated_get')) else obj
+        mat = tuple(_round_sig_value(float(x)) for row in eval_obj.matrix_world for x in row)
+        attrs.append(('object', obj.name, mat))
+    inputs = tuple((s.identifier, _socket_sig(s)) for s in node.inputs)
+    # 输出插口（如 ShaderNodeValue / ShaderNodeRGB）即便连线也携带可关键帧驱动的 default_value，必须纳入签名。
+    outputs = tuple((s.identifier, _socket_default_sig(s)) for s in node.outputs)
+    return (node.name, getattr(node, 'bl_idname', ''), node.type, bool(getattr(node, 'mute', False)), tuple(sorted(attrs)), inputs, outputs)
+
+
+def _walk_world_surface(tree, start_socket, scene, dg=None):
+    """递归遍历从 World Surface 输出可达的活动节点图（含嵌套 ShaderNodeGroup），
+    拒收单张等距贴图无法表达的射线/相机/物体上下文节点，并返回确定性节点与连线签名。"""
+    nodes_sig = {}
+    links_sig = set()
+    visited_sockets = set()
+
+    def _find_matching_socket(sockets, identifier, name):
+        for s in sockets:
+            if s.identifier == identifier:
+                return s
+        for s in sockets:
+            if s.name == name and getattr(s, 'type', '') != 'CUSTOM':
+                return s
+        return None
+
+    def _visit_socket(cur_tree, sock, group_stack, prefix, active_trees):
+        sock_key = (prefix, sock.node.name, sock.identifier, sock.is_output)
+        if sock_key in visited_sockets:
+            return
+        visited_sockets.add(sock_key)
+        valid_links = [l for l in sock.links if l.is_valid and not l.is_muted]
+        for link in valid_links:
+            src = link.from_node
+            out_sock = link.from_socket
+            links_sig.add((prefix, src.name, out_sock.identifier, link.to_node.name, link.to_socket.identifier))
+            if src.type == 'REROUTE':
+                _visit_socket(cur_tree, src.inputs[0], group_stack, prefix, active_trees)
+                continue
+            if src.type == 'GROUP_INPUT':
+                if not group_stack:
+                    continue
+                parent_tree, group_node, parent_prefix = group_stack[-1]
+                outer_sock = _find_matching_socket(group_node.inputs, out_sock.identifier, out_sock.name)
+                if outer_sock is not None:
+                    _visit_socket(parent_tree, outer_sock, group_stack[:-1], parent_prefix, active_trees)
+                continue
+            if src.type == 'GROUP':
+                node_key = (prefix, src.name)
+                if node_key not in nodes_sig:
+                    nodes_sig[node_key] = _node_sig(src, scene, dg)
+                sub_tree = src.node_tree
+                if sub_tree is None:
+                    raise ValueError(f'世界节点组 {src.name} 未绑定 node_tree')
+                if dg is not None and hasattr(sub_tree, 'evaluated_get'):
+                    sub_tree = sub_tree.evaluated_get(dg)
+                if sub_tree.name in active_trees:
+                    raise ValueError(f'世界节点组 {sub_tree.name} 存在循环引用')
+                group_outputs = [n for n in sub_tree.nodes if n.type == 'GROUP_OUTPUT']
+                active_outs = [n for n in group_outputs if getattr(n, 'is_active_output', False)]
+                if active_outs:
+                    group_outputs = active_outs
+                sub_prefix = f'{prefix}/{src.name}[{sub_tree.name}]'
+                next_stack = (*group_stack, (cur_tree, src, prefix))
+                next_trees = active_trees | {sub_tree.name}
+                for go in group_outputs:
+                    go_key = (sub_prefix, go.name)
+                    if go_key not in nodes_sig:
+                        nodes_sig[go_key] = _node_sig(go, scene, dg)
+                    matched = _find_matching_socket(go.inputs, out_sock.identifier, out_sock.name)
+                    targets = [matched] if matched is not None else [s for s in go.inputs if getattr(s, 'type', '') != 'CUSTOM']
+                    for go_sock in targets:
+                        _visit_socket(sub_tree, go_sock, next_stack, sub_prefix, next_trees)
+                continue
+            if src.type in WORLD_UNSUPPORTED_NODES:
+                raise GraphError(
+                    'contract.unsupported-input',
+                    f'世界着色器节点 {src.name}（{src.bl_idname}）依赖光线/相机/物体上下文，单张等距环境贴图无法等价表达，显式拒收',
+                )
+            if src.type == 'TEX_COORD' and (out_sock.identifier in WORLD_UNSUPPORTED_TEXCOORD_OUTPUTS or out_sock.name in WORLD_UNSUPPORTED_TEXCOORD_OUTPUTS):
+                raise GraphError(
+                    'contract.unsupported-input',
+                    f'世界着色器节点 {src.name} 使用了 {out_sock.name} 坐标，依赖渲染相机视口，单张等距环境贴图无法等价表达，显式拒收',
+                )
+            node_key = (prefix, src.name)
+            if node_key not in nodes_sig:
+                nodes_sig[node_key] = _node_sig(src, scene, dg)
+                for in_sock in src.inputs:
+                    if getattr(in_sock, 'enabled', True):
+                        _visit_socket(cur_tree, in_sock, group_stack, prefix, active_trees)
+
+    _visit_socket(tree, start_socket, (), '', {tree.name})
+    return tuple((k, nodes_sig[k]) for k in sorted(nodes_sig)), tuple(sorted(links_sig))
 
 
 def _world_signature(scene, dg=None):
@@ -1090,34 +1264,13 @@ def _world_signature(scene, dg=None):
     if dg is not None and hasattr(world, 'evaluated_get'):
         world = world.evaluated_get(dg)
     if not _world_needs_bake(world):
-        return ('const', world_entry(scene))
+        return ('const', _collect_world(scene, dg=dg)[0])
     output = active_output(world.node_tree, 'OUTPUT_WORLD')
     vol_sock = _enabled_socket(output, 'Volume')
     vol_link = source_node(vol_sock) if vol_sock is not None else None
     volume = _volume_entry('世界', vol_link[0]) if vol_link else None
-    nodes_sig = []
-    for node in sorted(world.node_tree.nodes, key=lambda n: n.name):
-        attrs = []
-        for attr in ('blend_type', 'use_clamp', 'operation', 'interpolation_type', 'clamp', 'data_type',
-                     'vector_type', 'projection', 'extension', 'sky_type', 'sun_elevation', 'sun_rotation',
-                     'altitude', 'air_density', 'dust_density', 'ozone_density'):
-            if hasattr(node, attr):
-                v = getattr(node, attr)
-                attrs.append((attr, round(float(v), 7) if isinstance(v, float) else v))
-        if hasattr(node, 'color_ramp'):
-            cr = node.color_ramp
-            attrs.append(('color_ramp', cr.color_mode, cr.interpolation,
-                          tuple((round(float(e.position), 7), tuple(round(float(c), 7) for c in e.color)) for e in cr.elements)))
-        img = getattr(node, 'image', None)
-        if img is not None:
-            attrs.append(('image', img.name, img.filepath, tuple(img.size)))
-        inputs = tuple((s.identifier, _socket_sig(s)) for s in node.inputs)
-        nodes_sig.append((node.name, getattr(node, 'bl_idname', ''), node.type, bool(getattr(node, 'mute', False)), tuple(attrs), inputs))
-    links_sig = sorted(
-        (l.from_node.name, l.from_socket.identifier, l.to_node.name, l.to_socket.identifier, bool(l.is_muted), bool(l.is_valid))
-        for l in world.node_tree.links
-    )
-    return ('linked', bool(world.cycles_visibility.camera), volume, tuple(nodes_sig), tuple(links_sig))
+    nodes_sig, links_sig = _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg)
+    return ('linked', bool(world.cycles_visibility.camera), volume, nodes_sig, links_sig)
 
 
 def _bake_world_env(scene, world, size):
@@ -1205,10 +1358,11 @@ def _bake_world_env(scene, world, size):
     return rgb, fallback_color
 
 
-def _collect_world(scene, env_size=None):
-    world = scene.world
-    if world is None:
+def _collect_world(scene, env_size=None, dg=None):
+    orig_world = scene.world
+    if orig_world is None:
         return dict(color=[0, 0, 0], visibleToCamera=False), None
+    world = orig_world.evaluated_get(dg) if (dg is not None and hasattr(orig_world, 'evaluated_get')) else orig_world
     volume = None
     env_pixels = None
     env_meta = None
@@ -1243,8 +1397,9 @@ def _collect_world(scene, env_size=None):
                         base = constant(node.inputs['Color'])[:3]
                         if any(not math.isfinite(c) or c < 0 for c in base):
                             raise ValueError('世界光颜色必须是非负有限数')
+                _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg)
                 size = WORLD_ENV_DEFAULT_SIZE if env_size is None else _parse_world_env_size(env_size)
-                env_pixels, color = _bake_world_env(scene, world, size)
+                env_pixels, color = _bake_world_env(scene, orig_world, size)
                 env_meta = dict(file=WORLD_ENV_FILE, size=[size[0], size[1]], strength=1.0)
             else:
                 raise ValueError('世界光必须是 Background 或有效的世界着色器节点树')
@@ -1260,8 +1415,8 @@ def _collect_world(scene, env_size=None):
     return entry, env_pixels
 
 
-def world_entry(scene, env_size=None):
-    return _collect_world(scene, env_size=env_size)[0]
+def world_entry(scene, env_size=None, dg=None):
+    return _collect_world(scene, env_size=env_size, dg=dg)[0]
 
 
 def light_entry(obj, evaluated, owners):
@@ -1499,7 +1654,7 @@ def _collect_pack(scene, entities, job, pose):
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
         stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights if o.evaluated_get(dg).data.type != 'SUN'}, frames=frames)
-        world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job))
+        world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job), dg=dg)
         world_sig = _world_signature(scene, dg)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}

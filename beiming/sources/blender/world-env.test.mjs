@@ -14,6 +14,7 @@ import { floorGate, THRESHOLDS, welchGate } from '../../verify/floorgate.mjs';
 import { hdrFlip } from '../../verify/hdrflip.mjs';
 import { welchTest } from '../../verify/welch.mjs';
 import { buildRenderer, findBlender, PRESETS } from '../core/chassis/build.mjs';
+import { verifyScenePackDir } from './export-pack.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXPORT_PACK_PY = path.join(HERE, 'export_pack.py');
@@ -255,11 +256,132 @@ res_hdri = ep.export_scene_pack(scene, entities, {
     'sourceSha256': '3' * 64, 'label': 'hdri', 'worldEnvSize': [64, 32],
 }, noop_pose)
 
+# 5. Light Path -> Is Camera Ray（顶层与嵌套节点组内）及 TexCoord.Camera 必须显式拒收
+def try_export(cur_scene, cur_entities, out_name, frames, pose_fn, env_size=(64, 32)):
+    try:
+        ep.export_scene_pack(cur_scene, cur_entities, {
+            'outDir': str(root / out_name), 'frames': frames, 'packId': f'pack:{out_name}@1',
+            'sourceSha256': '4' * 64, 'label': out_name, 'worldEnvSize': list(env_size),
+        }, pose_fn)
+        return None
+    except Exception as e:
+        return f'{type(e).__name__}:{getattr(e, "code", "")}:{e}'
+
+scene, entities = setup_base_scene()
+w_lp = bpy.data.worlds.new('w_lp')
+w_lp.use_nodes = True
+nt_lp = w_lp.node_tree
+nt_lp.nodes.clear()
+o_lp = nt_lp.nodes.new('ShaderNodeOutputWorld')
+lp = nt_lp.nodes.new('ShaderNodeLightPath')
+bg_a = nt_lp.nodes.new('ShaderNodeBackground')
+bg_b = nt_lp.nodes.new('ShaderNodeBackground')
+bg_a.inputs['Color'].default_value = (1.0, 0.2, 0.2, 1.0)
+bg_b.inputs['Color'].default_value = (0.1, 0.4, 1.0, 1.0)
+mx = nt_lp.nodes.new('ShaderNodeMixShader')
+nt_lp.links.new(lp.outputs['Is Camera Ray'], mx.inputs['Fac'])
+nt_lp.links.new(bg_a.outputs['Background'], mx.inputs[1])
+nt_lp.links.new(bg_b.outputs['Background'], mx.inputs[2])
+nt_lp.links.new(mx.outputs['Shader'], o_lp.inputs['Surface'])
+scene.world = w_lp
+lp_err = try_export(scene, entities, 'pack_lp', [1], noop_pose)
+
+scene, entities = setup_base_scene()
+w_glp = bpy.data.worlds.new('w_glp')
+w_glp.use_nodes = True
+nt_glp = w_glp.node_tree
+nt_glp.nodes.clear()
+o_glp = nt_glp.nodes.new('ShaderNodeOutputWorld')
+ng_lp = bpy.data.node_groups.new('grp_lp', 'ShaderNodeTree')
+ng_lp.interface.new_socket(name='Shader', in_out='OUTPUT', socket_type='NodeSocketShader')
+go_lp = ng_lp.nodes.new('NodeGroupOutput')
+lp2 = ng_lp.nodes.new('ShaderNodeLightPath')
+bg2a = ng_lp.nodes.new('ShaderNodeBackground')
+bg2b = ng_lp.nodes.new('ShaderNodeBackground')
+mx2 = ng_lp.nodes.new('ShaderNodeMixShader')
+ng_lp.links.new(lp2.outputs['Is Camera Ray'], mx2.inputs['Fac'])
+ng_lp.links.new(bg2a.outputs['Background'], mx2.inputs[1])
+ng_lp.links.new(bg2b.outputs['Background'], mx2.inputs[2])
+ng_lp.links.new(mx2.outputs['Shader'], go_lp.inputs[0])
+gn_lp = nt_glp.nodes.new('ShaderNodeGroup')
+gn_lp.node_tree = ng_lp
+nt_glp.links.new(gn_lp.outputs[0], o_glp.inputs['Surface'])
+scene.world = w_glp
+grp_lp_err = try_export(scene, entities, 'pack_grp_lp', [1], noop_pose)
+
+scene, entities = setup_base_scene()
+w_tc = bpy.data.worlds.new('w_tc')
+w_tc.use_nodes = True
+nt_tc = w_tc.node_tree
+nt_tc.nodes.clear()
+o_tc = nt_tc.nodes.new('ShaderNodeOutputWorld')
+bg_tc = nt_tc.nodes.new('ShaderNodeBackground')
+tc_cam = nt_tc.nodes.new('ShaderNodeTexCoord')
+nt_tc.links.new(tc_cam.outputs['Camera'], bg_tc.inputs['Color'])
+nt_tc.links.new(bg_tc.outputs['Background'], o_tc.inputs['Surface'])
+scene.world = w_tc
+tc_cam_err = try_export(scene, entities, 'pack_tc_cam', [1], noop_pose)
+
+# 6. ShaderNodeValue 输出关键帧动画（顶层与嵌套节点组内）驱动 Background.Strength，多帧导出必须拒收
+@contextlib.contextmanager
+def frame_pose(frame):
+    bpy.context.scene.frame_set(frame)
+    yield
+
+scene, entities = setup_base_scene()
+w_val = bpy.data.worlds.new('w_val_anim')
+w_val.use_nodes = True
+nt_v = w_val.node_tree
+nt_v.nodes.clear()
+o_v = nt_v.nodes.new('ShaderNodeOutputWorld')
+bg_v = nt_v.nodes.new('ShaderNodeBackground')
+val_n = nt_v.nodes.new('ShaderNodeValue')
+val_n.outputs[0].default_value = 1.0
+val_n.outputs[0].keyframe_insert('default_value', frame=1)
+val_n.outputs[0].default_value = 3.5
+val_n.outputs[0].keyframe_insert('default_value', frame=2)
+nt_v.links.new(val_n.outputs[0], bg_v.inputs['Strength'])
+nt_v.links.new(bg_v.outputs['Background'], o_v.inputs['Surface'])
+scene.world = w_val
+val_anim_err = try_export(scene, entities, 'pack_val_anim', [1, 2], frame_pose)
+
+scene, entities = setup_base_scene()
+w_gval = bpy.data.worlds.new('w_gval_anim')
+w_gval.use_nodes = True
+nt_gv = w_gval.node_tree
+nt_gv.nodes.clear()
+o_gv = nt_gv.nodes.new('ShaderNodeOutputWorld')
+bg_gv = nt_gv.nodes.new('ShaderNodeBackground')
+ng_v = bpy.data.node_groups.new('grp_val_anim', 'ShaderNodeTree')
+ng_v.interface.new_socket(name='Str', in_out='OUTPUT', socket_type='NodeSocketFloat')
+go_v = ng_v.nodes.new('NodeGroupOutput')
+val_g = ng_v.nodes.new('ShaderNodeValue')
+val_g.outputs[0].default_value = 0.5
+val_g.outputs[0].keyframe_insert('default_value', frame=1)
+val_g.outputs[0].default_value = 2.0
+val_g.outputs[0].keyframe_insert('default_value', frame=2)
+ng_v.links.new(val_g.outputs[0], go_v.inputs[0])
+gn_v = nt_gv.nodes.new('ShaderNodeGroup')
+gn_v.node_tree = ng_v
+nt_gv.links.new(gn_v.outputs[0], bg_gv.inputs['Strength'])
+nt_gv.links.new(bg_gv.outputs['Background'], o_gv.inputs['Surface'])
+scene.world = w_gval
+grp_val_anim_err = try_export(scene, entities, 'pack_grp_val_anim', [1, 2], frame_pose)
+
+# 7. 超出单文件 1 GiB 字节上限的 worldEnvSize（如 [16384, 16384]）必须在烘焙前拒收
+oversize_err = try_export(scene, entities, 'pack_oversize', [1], noop_pose, env_size=(16384, 16384))
+
 print('RESULT:' + json.dumps({
     'constFiles': res_const['files'],
     'procFiles': res_proc['files'],
     'hdriFiles': res_hdri['files'],
     'mutErr': mut_err,
+    'lpErr': lp_err,
+    'grpLpErr': grp_lp_err,
+    'tcCamErr': tc_cam_err,
+    'valAnimErr': val_anim_err,
+    'grpValAnimErr': grp_val_anim_err,
+    'oversizeErr': oversize_err,
 }, ensure_ascii=False))
 `;
 
@@ -276,6 +398,12 @@ print('RESULT:' + json.dumps({
   assert.equal(out.procFiles.includes('world_env.f32'), true);
   assert.equal(out.hdriFiles.includes('world_env.f32'), true);
   assert.match(out.mutErr ?? '', /世界或可见灯集合变化/);
+  assert.match(out.lpErr ?? '', /contract\.unsupported-input/);
+  assert.match(out.grpLpErr ?? '', /contract\.unsupported-input/);
+  assert.match(out.tcCamErr ?? '', /contract\.unsupported-input/);
+  assert.match(out.valAnimErr ?? '', /世界或可见灯集合变化/);
+  assert.match(out.grpValAnimErr ?? '', /世界或可见灯集合变化/);
+  assert.match(out.oversizeErr ?? '', /超过环境贴图单文件上限/);
 
   for (const dirName of ['pack_const', 'pack_proc', 'pack_hdri']) {
     const dir = path.join(root, dirName);
@@ -284,6 +412,9 @@ print('RESULT:' + json.dumps({
     const inv = inventoryFiles(dir);
     assert.deepEqual(spChecks.SP1({ pack, files: inv }), []);
     assert.deepEqual(spChecks.SP8({ pack, files: inv }), []);
+    // 独立读回校验（含 SP6 roundTrip 摘要覆盖 world_env.f32）
+    const verified = await verifyScenePackDir(dir);
+    assert.equal(verified.record.roundTrip.before, verified.record.roundTrip.after, `${dirName} SP6 roundTrip 必须一致`);
     if (dirName !== 'pack_const') {
       assert.deepEqual(pack.world.env, { file: 'world_env.f32', size: [64, 32], strength: 1 });
       const raw = readF32(path.join(dir, 'world_env.f32'));
@@ -294,6 +425,16 @@ print('RESULT:' + json.dumps({
     const pi = spawnSync(bin, ['pack-info', dir, '--frame', '0', '--width', '64', '--height', '48', '--record', recPath, '--presets', PRESETS], { encoding: 'utf8' });
     assert.equal(pi.status, 0, `pack-info ${dirName} 失败：${pi.stderr}`);
     assert.ok(fs.existsSync(recPath));
+  }
+
+  // verifyScenePackDir 反例：world_env.f32 含 NaN 或负像素必须被 SP8 拒收
+  for (const [label, badVal] of [['nan', Number.NaN], ['neg', -0.1]]) {
+    const badDir = path.join(root, `pack_proc_bad_${label}`);
+    fs.cpSync(path.join(root, 'pack_proc'), badDir, { recursive: true });
+    const raw = readF32(path.join(badDir, 'world_env.f32'));
+    raw[0] = badVal;
+    await writeFile(path.join(badDir, 'world_env.f32'), Buffer.from(raw.buffer));
+    await assert.rejects(() => verifyScenePackDir(badDir), /SP8/, `verifyScenePackDir 应拒收 ${label} 像素`);
   }
 });
 

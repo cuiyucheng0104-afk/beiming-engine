@@ -691,6 +691,9 @@ pub struct WorldEnv {
 
 /// 等距环境贴图单边上限，防止恶意清单申请过大纹理。
 const ENV_MAX_DIM: u64 = 16384;
+/// GPU `env_tex` 使用 `Rgba16Float` 纹理（见 `gpu::Gpu::write_env_texels`），单通道最大可表示辐射度 65000.0；
+/// 超限时显式拒收而非静默削平，且加载时经 `f16` 往返量化，确保重要性采样 CDF 与 GPU 纹理完全一致。
+pub const ENV_MAX_TEXEL: f32 = 65000.0;
 
 /// 一个读进来、校验过的场景包。
 #[derive(Clone, Debug)]
@@ -1779,10 +1782,17 @@ fn load_world_env(root: &Path, spec: &WorldEnvSpec) -> R<WorldEnv> {
                 return Err(bad("world.env.file", format!("{} 第 {pi} 像素分量 {c} 是 {v}，必须是有限非负 f32", spec.file)));
             }
             let scaled = v * s;
-            if !scaled.is_finite() {
-                return Err(fail(UNSUPPORTED, "world.env.strength", format!("{} 第 {pi} 像素分量 {c} 乘以强度 {s} 超出单精度有限范围", spec.file)));
+            if !scaled.is_finite() || scaled > ENV_MAX_TEXEL {
+                return Err(fail(
+                    UNSUPPORTED,
+                    "world.env.file",
+                    format!(
+                        "{} 第 {pi} 像素分量 {c} 乘以强度 {s} 后为 {scaled}，超出 GPU 环境纹理（Rgba16Float）上限 {ENV_MAX_TEXEL}",
+                        spec.file
+                    ),
+                ));
             }
-            rgb[c] = scaled;
+            rgb[c] = half::f16::from_f32(scaled).to_f32();
         }
         let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         if lum > brightest {
@@ -2570,6 +2580,22 @@ pub fn apply_world_env(env: Option<&WorldEnv>, prep: &mut crate::Prepared, param
     }
     prep.env = baked.env;
     prep.env_cdf = cdf;
+}
+
+/// 渲染/上传前校验 `world.env` 尺寸不超过当前显卡设备的 2D 纹理单边上限，避免创建纹理时驱动报错。
+pub fn check_world_env_limits(env: Option<&WorldEnv>, max_texture_dimension_2d: u32) -> std::result::Result<(), PackError> {
+    let Some(env) = env else { return Ok(()) };
+    if env.spec.width > max_texture_dimension_2d || env.spec.height > max_texture_dimension_2d {
+        return Err(fail(
+            UNSUPPORTED,
+            "world.env.size",
+            format!(
+                "环境贴图尺寸 {}×{} 超出当前显卡 2D 纹理上限 {max_texture_dimension_2d}",
+                env.spec.width, env.spec.height
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 渲染前查一次：软件求交（`hwrt` 为假）把实例摊平成世界空间的三角形，节点图的物体坐标拿不到实例的矩阵，会悄悄算成世界坐标，
@@ -5775,8 +5801,27 @@ mod tests {
         write_f32("ok.f32", &[0.1, 0.2, 0.3, 1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.4, 0.6, 0.8]);
         let env = load_world_env(&dir, &spec).unwrap();
         assert_eq!(env.texels.len(), 4);
-        assert!((env.texels[0][0] - 0.2).abs() < 1e-6 && (env.texels[1][0] - 2.0).abs() < 1e-6 && env.texels[0][3] == 1.0);
+        // 加载后的 texels 已按 f16 量化，保证 env_cdf 与 GPU Rgba16Float 上传数据逐位一致
+        assert_eq!(env.texels[0][0], half::f16::from_f32(0.2).to_f32());
+        assert_eq!(env.texels[1][0], half::f16::from_f32(2.0).to_f32());
+        assert_eq!(env.texels[0][3], 1.0);
         assert!(env.brightest > 1.0);
+
+        // 合法上限 65000.0 允许且按 f16 精确表示；超过 65000.0（含乘 strength 后超限）显式拒收而非静默削平
+        write_f32("max_ok.f32", &[65000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let max_env = load_world_env(&dir, &WorldEnvSpec { file: "max_ok.f32".into(), width: 2, height: 2, strength: 1.0 }).unwrap();
+        assert_eq!(max_env.texels[0][0], half::f16::from_f32(65000.0).to_f32());
+
+        write_f32("over_raw.f32", &[70000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "over_raw.f32".into(), width: 2, height: 2, strength: 1.0 }).unwrap_err().code, UNSUPPORTED);
+
+        write_f32("over_scaled.f32", &[40000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "over_scaled.f32".into(), width: 2, height: 2, strength: 2.0 }).unwrap_err().code, UNSUPPORTED);
+
+        // 设备 2D 纹理单边上限校验
+        assert!(check_world_env_limits(Some(&env), 2).is_ok());
+        assert_eq!(check_world_env_limits(Some(&env), 1).unwrap_err().code, UNSUPPORTED);
+        assert!(check_world_env_limits(None, 1).is_ok());
 
         write_f32("short.f32", &[0.1, 0.2, 0.3]);
         assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "short.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
@@ -5886,7 +5931,8 @@ mod tests {
             let mid = 4 * 8 + 4;
             (f.color[mid], f.alpha[mid])
         };
-        // 五向方位/仰角直视校验：-Z 黄、+X 红、-X 绿、+Y 蓝、-Y 青（64° 仰角避开极点 v=0 双线性折返）
+        // 五向方位/仰角直视校验：-Z 黄、+X 红、-X 绿、+Y 蓝、-Y 青
+        // （共享采样器 address_mode_v 保持 Repeat 以守住上游金标 sky/aerial-perspective 逐像素回归基线，故仰角取 64° 避开极点半纹素折返）
         let (c_nz, a_nz) = render_dir(Vec3::NEG_Z, Vec3::Y, true, false, false);
         assert!((c_nz[0] - 2.0).abs() < 0.05 && (c_nz[1] - 2.0).abs() < 0.05 && c_nz[2] < 0.05 && (a_nz - 1.0).abs() < 1e-4, "-Z 应见黄：{c_nz:?} a={a_nz}");
         let (c_px, _) = render_dir(Vec3::X, Vec3::Y, true, false, false);

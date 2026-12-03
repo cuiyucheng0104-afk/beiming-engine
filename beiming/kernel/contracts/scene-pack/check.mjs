@@ -122,6 +122,10 @@ export const checks = {
       if (!sameList(fr[k].shape, w)) out.push(`frames.${k} 的 shape 是 ${JSON.stringify(fr[k].shape)}，必须是 ${JSON.stringify(w)}`);
     }
     if (fr.materials && fr.materials.shape[0] !== fr.count) out.push(`frames.materials 的第一维是 ${fr.materials.shape[0]}，帧数是 ${fr.count}`);
+    const env = pack.world?.env;
+    if (env && env.strength !== undefined && (typeof env.strength !== 'number' || !Number.isFinite(env.strength) || env.strength < 0)) {
+      out.push(`world.env.strength 是 ${String(env.strength)}，必须是有限非负数`);
+    }
     const rows = obj.format === 'scene-pack-check/0.1' ? obj.tables?.instances : undefined;
     if (rows && rows.length !== n) out.push(`解出来的实例表有 ${rows.length} 行，实例数是 ${n}`);
     if (obj.format === 'scene-pack-check/0.1' && obj.files) {
@@ -130,7 +134,6 @@ export const checks = {
         const b = t.shape.reduce((s, v) => s * v, 1) * 4;
         if (bytes.has(t.file) && bytes.get(t.file) !== b) out.push(`${t.file} 是 ${bytes.get(t.file)} 字节，照 shape 必须是 ${b}`);
       }
-      const env = pack.world?.env;
       if (env && Array.isArray(env.size) && env.size.length === 2) {
         const b = env.size[0] * env.size[1] * 3 * 4;
         if (bytes.has(env.file) && bytes.get(env.file) !== b) out.push(`${env.file} 是 ${bytes.get(env.file)} 字节，照 world.env.size 必须是 ${b}`);

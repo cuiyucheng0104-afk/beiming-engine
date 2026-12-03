@@ -372,6 +372,16 @@ test('场景包可选 world.env：正例与 SP1/SP8 文件引用/字节数通过
     mutate(p);
     assert.notDeepEqual(loaded.validate(p).schemaErrors, [], String(mutate));
   }
+  // 反例（SP8）：world.env.strength 为非有限数（Infinity 绕过 JSON Schema minimum: 0，由 SP8 显式拒收；-Infinity / NaN 被 schema 或 SP8 拒收）
+  const infPack = JSON.parse(packText);
+  infPack.world.env.strength = Number.POSITIVE_INFINITY;
+  assert.deepEqual(Object.keys(loaded.validate(infPack).violations), ['SP8']);
+  for (const badStrength of [Number.NEGATIVE_INFINITY, Number.NaN]) {
+    const p = JSON.parse(packText);
+    p.world.env.strength = badStrength;
+    const res = loaded.validate(p);
+    assert.ok(res.schemaErrors.length > 0 || Object.hasOwn(res.violations, 'SP8'), `strength=${String(badStrength)}`);
+  }
   // 反例（SP8）：world_env.f32 字节数不等于 w * h * 3 * 4
   const badBytes = JSON.parse(checkText);
   badBytes.files.find((f) => f.path === 'world_env.f32').bytes -= 12;

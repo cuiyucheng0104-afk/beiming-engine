@@ -298,6 +298,11 @@ print('BLENDER_GLOSSY8_DONE')
   const missingVal = spawnSync(bin, ['pack-info', packDir, '--max-bounces'], { encoding: 'utf8' });
   assert.equal(missingVal.status, 2, `缺失 --max-bounces 参数值应返回退出码 2，收到 ${missingVal.status}`);
 
+  // 内核语义校验：maxGlossyBounces=0 与 1 均在首次光泽反射后触顶（glossy_bounce >= max_glossy_bounce），同种子逐像素全同
+  const g0Img = renderCoreSeed(bin, packDir, 0, { maxBounces: KERNEL_MAX_BOUNCES, maxGlossyBounces: 0 });
+  const g1Img = renderCoreSeed(bin, packDir, 0, { maxBounces: KERNEL_MAX_BOUNCES, maxGlossyBounces: 1 });
+  assert.deepEqual([...g0Img], [...g1Img], '内核口径下 maxGlossyBounces=0 与 1 均在首次光泽反射后触顶，应逐像素一致');
+
   const tierMeans = {};
   let cyclesG8 = null;
   let refManifestG8 = null;

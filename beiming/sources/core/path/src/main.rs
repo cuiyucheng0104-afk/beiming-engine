@@ -417,8 +417,8 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
         denoise_device: (denoise::OidnDevice::Cpu, false),
         overrides: merge_bounce_overrides(
             v.get("overrides").filter(|o| !o.is_null()).cloned(),
-            v["maxBounces"].as_u64().map(|x| u32::try_from(x).context("maxBounces out of u32 range")).transpose()?,
-            v["maxGlossyBounces"].as_u64().map(|x| u32::try_from(x).context("maxGlossyBounces out of u32 range")).transpose()?,
+            parse_opt_u32_field(v, "maxBounces")?,
+            parse_opt_u32_field(v, "maxGlossyBounces")?,
         )?,
         camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
         preset: v["preset"].as_str().map(String::from),
@@ -522,8 +522,23 @@ fn usage(at: &str, message: String) -> anyhow::Error {
     pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message }.into()
 }
 
+/// 北冥：从 JSON 请求中读取可选的非负整数（`u32`）字段；缺失或 `null` 返回 `Ok(None)`，
+/// 负数、小数、字符串、布尔值或超出 `u32` 范围时返回 `BAD_ARGUMENT` 错误，与 `render-pack` 命令行口径一致。
+fn parse_opt_u32_field(v: &serde_json::Value, key: &str) -> Result<Option<u32>> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => match val.as_u64() {
+            Some(n) => u32::try_from(n).map(Some).map_err(|_| usage(key, format!("{key} 超出 u32 范围：{n}"))),
+            None => Err(usage(key, format!("{key} 须为非负整数，收到 {val}"))),
+        },
+    }
+}
+
 /// 北冥：合并 `--max-bounces` / `--max-glossy-bounces` 到 preset `--override` JSON 的 `native` 段。
 /// 显式弹射开关覆盖 `--override` 中同名字段，其余字段原样保留；两项都未给时原样返回。
+/// 弹射计数采用内核口径（`NativePreset::max_bounces` / `max_glossy_bounces`，即 Cycles 界面上限 + 1；
+/// 注意 `integrator.wgsl` 在光泽散射后以 `glossy_bounce >= max_glossy_bounce` 终止，因此内核值 `0` 与 `1`
+/// 均在首次光泽反射后触顶，对应 Cycles 界面 `glossy_bounces = 0`）。
 fn merge_bounce_overrides(
     overrides: Option<serde_json::Value>,
     max_bounces: Option<u32>,
@@ -678,6 +693,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
                 pack::check_traversal(&sc, g.hwrt)?;
+                pack::check_world_env_limits(p.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
                 let mut prep = prepare(&g, &mut sc, &mut timings);
                 let mut params = prep.params;
                 pack::apply_world_env(p.world_env.as_deref(), &mut prep, &mut params);
@@ -938,6 +954,7 @@ struct Shutter<'a> {
 /// 不渲（`pack::check_traversal`；场景包的场景才会有这一项）：每个时刻的场景各查一遍，快门里才被移开的实例也拦得住。
 fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
     pack::check_traversal(sc, g.hwrt)?;
+    pack::check_world_env_limits(job.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
     let mut prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
     pack::apply_world_env(job.world_env.as_deref(), &mut prep, &mut params);
@@ -1173,4 +1190,26 @@ fn merge_bounce_overrides_interop_and_validation() {
     // --override 非对象或 --override.native 非对象时报错
     assert!(merge_bounce_overrides(Some(serde_json::json!(42)), Some(8), None).is_err());
     assert!(merge_bounce_overrides(Some(serde_json::json!({ "native": [] })), None, Some(9)).is_err());
+
+    // serve JSON 弹射字段统一校验：接受缺失/null/非负 u32，拒绝负数、小数、字符串、布尔、u64 溢出
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({}), "maxBounces").unwrap(), None);
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxBounces": null }), "maxBounces").unwrap(), None);
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxGlossyBounces": 0 }), "maxGlossyBounces").unwrap(), Some(0));
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxGlossyBounces": 9 }), "maxGlossyBounces").unwrap(), Some(9));
+    for bad in [
+        serde_json::json!({ "maxBounces": -1 }),
+        serde_json::json!({ "maxBounces": 1.5 }),
+        serde_json::json!({ "maxBounces": 1.0 }),
+        serde_json::json!({ "maxBounces": "8" }),
+        serde_json::json!({ "maxBounces": true }),
+        serde_json::json!({ "maxBounces": u64::MAX }),
+    ] {
+        assert!(parse_opt_u32_field(&bad, "maxBounces").is_err(), "{bad}");
+    }
+
+    // maxGlossyBounces=0 与 1 在预设解析后分别写入 0 与 1（内核 integrator.wgsl 以 glossy_bounce >= max_glossy_bounce 判停，二者均在首次光泽反射后触顶）
+    for v in [0u32, 1u32, 9u32] {
+        let ov = merge_bounce_overrides(None, None, Some(v)).unwrap().unwrap();
+        assert_eq!(ov["native"]["maxGlossyBounces"], v);
+    }
 }
