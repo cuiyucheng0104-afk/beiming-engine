@@ -63,6 +63,10 @@
       "meaning": "改了创建之后不得改的键"
     },
     {
+      "code": "contract.infer-digest-mismatch",
+      "meaning": "推理产出与内容锁登记的输出对不上：角色缺了或多了，或 cas://sha256 摘要、字节数不符"
+    },
+    {
       "code": "contract.locality-wan-budget-exceeded",
       "meaning": "合成作业跨亲和域执行且输入产物总字节数超过允许的跨广域网传输预算"
     },
@@ -135,6 +139,10 @@
       "meaning": "找不到 FFmpeg 可执行文件"
     },
     {
+      "code": "env.infer-backend-unreachable",
+      "meaning": "推理后端连不上、回了非 2xx、响应超过字节上限，或回的响应不合协议"
+    },
+    {
       "code": "env.lib-mismatch",
       "meaning": "本机要加载的动态库的 sha256 和锁文件里钉住的不同；这里的锁文件是帧源钉库的那份，不是锁文件契约（LK）的锁"
     },
@@ -153,6 +161,10 @@
     {
       "code": "failure.ffmpeg",
       "meaning": "FFmpeg 进程执行失败"
+    },
+    {
+      "code": "failure.infer-backend",
+      "meaning": "推理后端把作业判为失败或取消"
     },
     {
       "code": "timeout.budget",

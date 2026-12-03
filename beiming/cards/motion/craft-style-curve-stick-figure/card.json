@@ -1,13 +1,14 @@
 {
   "format": "card/0.1",
   "id": "motion.craft-style-curve-stick-figure",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "motion",
   "title": "火柴人切线连续握手与弹簧骨骼",
-  "intent": "查阅双臂切线连续握手曲线与确定性分段弹簧骨骼求解器的工艺出处",
-  "visibleToAgent": false,
+  "intent": "在暖白哑光纸底上以 60 fps 确定性阻尼弹簧骨骼、等粗圆帽二次贝塞尔四肢与切线连续牵手曲线演绎杠杆原理与力矩平衡短片，并提供纯像素纸墨强调色滤镜",
+  "visibleToAgent": true,
   "livesIn": [
-    "data"
+    "data",
+    "comp"
   ],
   "impl": [
     {
@@ -15,35 +16,83 @@
       "entry": "cards/motion/craft-style-curve-stick-figure/evaluate.mjs",
       "shape": "evaluate",
       "hosts": [],
-      "selftest": "cards/c14-craft.test.mjs"
+      "selftest": "cards/motion/craft-style-curve-stick-figure/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/motion/craft-style-curve-stick-figure/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/motion/craft-style-curve-stick-figure/selftest.test.mjs"
     }
   ],
-  "params": {},
+  "params": {
+    "springStiffness": {
+      "type": "number",
+      "unit": "none",
+      "range": [4, 24],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "strokeWeight": {
+      "type": "number",
+      "unit": "px",
+      "range": [2, 6],
+      "default": 3.8,
+      "coupling": "resolution"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e04826",
+      "coupling": "view-transform"
+    },
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f6f2e8",
+      "coupling": "view-transform"
+    }
+  },
   "ports": {
-    "in": [],
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
     "out": [
       {
-        "name": "reference",
-        "type": "tracks.craftReference"
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
       }
     ],
     "order": {
       "before": [],
       "after": []
     },
-    "requires": []
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 60 fps 确定性阻尼弹簧模型输出杠杆倾角、支点位移、火柴人挤压拉伸与牵手脉冲 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 贝塞尔曲线火柴人渲染与 object.process(rgba, [W, H]) 纸墨单色强调滤镜"
+    ]
   },
   "conditions": {
     "appliesWhen": [
-      "查阅工艺手册中的技术说明"
+      "物理原理讲解、杠杆与力学示意、群体机制与切线连续曲线火柴人科普"
     ],
     "notWhen": [
-      "需要执行该技术时"
+      "需要写实五官服饰、厚重渐变或水彩涂抹质感的角色动画"
     ]
   },
   "calibration": "probe-moving-cube",
   "verify": {
-    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "selftest": "验证卡契约、纯同构源码、60 fps 确定性弹簧求解、乱序不变性、参数敏感性与纯像素纸墨强调变换",
     "predicates": []
   },
   "provenance": {
@@ -52,11 +101,11 @@
   },
   "status": [
     {
-      "level": "read",
+      "level": "reproduced",
       "host": "node",
-      "source": "craft-manual",
-      "gpu": "none",
-      "date": "2026-12-02"
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-03"
     }
   ],
   "exams": [
