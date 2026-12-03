@@ -2,7 +2,7 @@
 export { openWorkspace } from './workspace.mjs';
 export { Scheduler } from './scheduler.mjs';
 export { loadQueue, replayJob } from './queue.mjs';
-export { appendJobLedger, readJobLedger, normalizeLedgerEntry, summarizeJobLedger, quoteFromDraft, measureDiskBytes, PROCESS_AUDIT_FORMAT, resolveHostAuditPath, prepareProcessAuditRecord, appendProcessAudit, tryAppendProcessAudit, readProcessAudit } from './ledger.mjs';
+export { appendJobLedger, readJobLedger, normalizeLedgerEntry, summarizeJobLedger, quoteFromDraft, measureDiskBytes, checkPoolUsage, POOL_USAGE_UNITS, mergeUsage, PROCESS_AUDIT_FORMAT, resolveHostAuditPath, prepareProcessAuditRecord, appendProcessAudit, tryAppendProcessAudit, readProcessAudit } from './ledger.mjs';
 export { canonicalJson, computeFrameCacheKey, openShotCache, checkCacheSeams, renderShotsWithCache } from './cache.mjs';
 export { enforceAuthorMode, resolveWorkspace, buildContainerSpec, validateContainerSpec, planSandboxExec, detectSandboxBackend, runInWorkspaceSandbox, WarmProcessPool } from './sandbox.mjs';
 export { createJobWatchdog, runWithWatchdog, measureWorkspaceQuotaBytes, killProcessTree, processIsAlive, createVramProbe } from './watchdog.mjs';

@@ -545,7 +545,7 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
             let v0 = tri_verts[ti * 3u].xyz;
             var e1 = tri_verts[ti * 3u + 1u].xyz - v0;
             var e2 = tri_verts[ti * 3u + 2u].xyz - v0;
-            var a = attrs[ti];
+            var a = tri_attr(ti);
             var p = v0 + h.u * e1 + h.v * e2;
             if (has(F_INST) && h.inst != NO_INST) {
                 let r = instance_at(h.inst);
@@ -591,7 +591,7 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
             let mi = pword(pword(hd + 7u) + min((prim >> 23u) & 0xffu, pword(hd + 3u) - 1u));
             return material_at(mi);
         }
-        var a = attrs[prim];
+        var a = tri_attr(prim);
         if (has(F_INST) && inst != NO_INST) { a = inst_attr(instance_at(inst), a); }
         return material_at(bitcast<u32>(a.uv.w));
     }

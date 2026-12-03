@@ -19,7 +19,7 @@ const SITE_QA = path.join(ROOT, 'tools/site-qa.mjs');
 const OLD_CLAIMS = ['每一帧都由代码渲染', '每一帧都由代码画出来', '不是素材剪辑', '全部由代码逐帧渲染'];
 
 function baseCopy(overrides = {}) {
-  const lede = '98 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。';
+  const lede = '131 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。';
   const note = '注：部分作品以提案原画、AI 生成的画面或公有领域影像为素材，来源写在每部的案例卡里。';
   return {
     meta: ['北冥作品站', '作品站简介', '北冥', '作品站简介'],
@@ -38,12 +38,12 @@ function baseCopy(overrides = {}) {
 
 function baseWorks() {
   return {
-    all: 98,
-    visible: 98,
-    links: 98,
+    all: 131,
+    visible: 131,
+    links: 131,
     groups: [
       { key: 'webgl-3d', n: 1, label: '1 部', toc: '1' },
-      { key: 'styles', n: 66, label: '66 部', toc: '66' },
+      { key: 'styles', n: 99, label: '99 部', toc: '99' },
       { key: 'ppt-stories', n: 7, label: '7 部', toc: '7' },
       { key: 'ppt-keynote', n: 24, label: '24 部', toc: '24' },
     ],
@@ -94,11 +94,11 @@ function probeLoopbackPort() {
 function writeMinimalSite(dir, extraWorksHtml = '') {
   fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.site-build.json'), JSON.stringify({
-    counts: { all: 98, 'webgl-3d': 1, styles: 66, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
+    counts: { all: 131, 'webgl-3d': 1, styles: 99, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
     previews: 'none', fonts: 'fallback', gsap: '3.15.1',
   }));
   fs.writeFileSync(path.join(dir, 'data/works.json'), JSON.stringify({
-    counts: { all: 98, 'webgl-3d': 1, styles: 66, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
+    counts: { all: 131, 'webgl-3d': 1, styles: 99, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
     works: [],
   }));
   fs.writeFileSync(path.join(dir, 'index.html'), `<!doctype html>
@@ -114,7 +114,7 @@ function writeMinimalSite(dir, extraWorksHtml = '') {
     <section id="hero"><h1 class="hero-glyphs">北冥</h1></section>
     <section id="engine"><div class="step-layer"></div></section>
     <section id="works" data-works>
-      <p class="wk-lede">98 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。</p>
+      <p class="wk-lede">131 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。</p>
       ${extraWorksHtml}
       <p class="wk-note">注：素材来源写在每部的案例卡里。</p>
     </section>
@@ -175,10 +175,10 @@ test('S8 作品口径：可见文字、全部文字节点、替代文字与 meta
 
 test('S8 作品口径：页脚署名区块内的旧说法同样拦截，上游项目名仍按署名例外放行', async () => {
   const rows = await runCopyChecks(baseCopy({
-    visible: '98 部成片，每一部都由代码合成出片。页脚署名：RAEA，每一帧都由代码渲染。',
-    visibleT: '98 部成片，每一部都由代码合成出片。',
-    all: '98 部成片，每一部都由代码合成出片。页脚署名：RAEA，每一帧都由代码渲染。',
-    allT: '98 部成片，每一部都由代码合成出片。',
+    visible: '131 部成片，每一部都由代码合成出片。页脚署名：RAEA，每一帧都由代码渲染。',
+    visibleT: '131 部成片，每一部都由代码合成出片。',
+    all: '131 部成片，每一部都由代码合成出片。页脚署名：RAEA，每一帧都由代码渲染。',
+    allT: '131 部成片，每一部都由代码合成出片。',
     attribBlocks: [{ inFooter: true, text: '页脚署名：RAEA，每一帧都由代码渲染。' }],
   }));
   const termsRow = rows.find(r => r.name.includes('没有破折号与内部代号'));
@@ -527,11 +527,11 @@ if (args[0] === 'tools/build-showcase.py') {
   const dir = outIdx >= 0 ? args[outIdx + 1] : '';
   fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.site-build.json'), JSON.stringify({
-    counts: { all: 98, 'webgl-3d': 1, styles: 66, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
+    counts: { all: 131, 'webgl-3d': 1, styles: 99, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
     previews: 'none', fonts: 'fallback', gsap: '3.15.1',
   }));
   fs.writeFileSync(path.join(dir, 'data/works.json'), JSON.stringify({
-    counts: { all: 98, 'webgl-3d': 1, styles: 66, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
+    counts: { all: 131, 'webgl-3d': 1, styles: 99, 'ppt-stories': 7, 'ppt-keynote': 24, archived: 96 },
     works: [],
   }));
   fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html lang="zh-CN"><body><section id="works" data-works></section></body></html>');

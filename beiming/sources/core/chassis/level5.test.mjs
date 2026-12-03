@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
+import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, canDeriveWorldLightgroup, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -184,4 +184,104 @@ test('分灯组的负对照：一层要从过变成不过才算判出，没乘�
   // 整条负对照：每一个灯组都判出才算
   const all = [lightNegativeCaught(steady, { ok: false }), lightNegativeCaught(noisy, { ok: false })];
   assert.equal(all.every((x) => x.caught), false);
+});
+
+test('纯环境光场景的灯功率负对照不适用，世界层仍参与判定', (t) => {
+  const root = tmp(t), pack = 'sky', dir = path.join(root, 'scene-packs', pack);
+  fs.mkdirSync(dir, { recursive: true });
+  const manifest = { lights: [], materials: [], world: { env: { file: 'sky.f32', size: [4, 4] } } };
+  fs.writeFileSync(path.join(dir, 'pack.json'), JSON.stringify(manifest));
+  const control = lampPowerNegative(root, null, { pack, frame: 0 }, [], () => {});
+  assert.equal(control.notApplicable, true);
+  assert.equal(control.caught, null);
+  assert.deepEqual(control.channels, []);
+  const name = 'lightgroup:world', black = new Float32Array(3);
+  assert.deepEqual(judgedChannels({ channels: [name] }), [name]);
+  const world = deriveWorldLightgroup({ color: Float32Array.of(1e-8, 0, 0), lampLayers: {}, pack: manifest });
+  assert.equal(judgeChannel(name, 1, 1, { cores: [world], seeds: [black, black], converged: black }).ok, false);
+});
+
+test('全黑世界层容许两个灯组相减的浮点舍入，真实的正负残差均判失败', () => {
+  const pack = { lights: [{ name: 'key', visibleToCamera: false }, { name: 'fill', visibleToCamera: false }], materials: [], world: { color: [0, 0, 0] } };
+  const lampLayers = {
+    'lightgroup:key': Float32Array.of(0.1, 0.1, 1000),
+    'lightgroup:fill': Float32Array.of(0.2, 0.2, 0.2),
+  };
+  const derive = (color) => deriveWorldLightgroup({ pack, lampLayers, color: Float32Array.of(color, 0.3, 1000.2) });
+  const black = new Float32Array(3);
+  const judge = (world) => judgeChannel('lightgroup:world', 1, 1, { cores: [world], seeds: [black, black], converged: black });
+  assert.deepEqual(derive(0.3), black);
+  assert.ok(judge(derive(0.3)).ok);
+  assert.equal(judge(derive(0.301)).ok, false);
+  assert.throws(() => derive(0.299), /lightgroup:world.*残差/);
+});
+
+test('lightgroup:world 残差派生：严格限于分层互斥场景，可见灯与自发光材质显式拒收（不双扣误判）', (t) => {
+  const cleanPack = {
+    lights: [{ name: 'key', visibleToCamera: false }, { name: 'fill', group: 'fill-grp', visibleToCamera: false }],
+    materials: [{ name: 'paint', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.4 } }],
+    world: { color: [0.1, 0.1, 0.1], visibleToCamera: false },
+  };
+  assert.deepEqual(canDeriveWorldLightgroup(cleanPack), { ok: true });
+
+  // 1. 合法互斥场景（环境=1，不可见 key=2，fill=0.5，emission=0，color=3.5）→ 精确派生 1.0
+  const envOk = deriveWorldLightgroup({
+    color: Float32Array.from([3.5, 3.5, 3.5]),
+    lampLayers: { 'lightgroup:key': Float32Array.from([2, 2, 2]), 'lightgroup:fill-grp': Float32Array.from([0.5, 0.5, 0.5]) },
+    emission: Float32Array.from([0, 0, 0]),
+    pack: cleanPack,
+  });
+  assert.deepEqual([...envOk], [1, 1, 1]);
+
+  // 2. 回归（环境=1，相机可见面灯=2 → color=3, emission=2, lightgroup:key=2）：拒绝残差派生，绝不双扣夹成 0
+  const visibleLightPack = {
+    lights: [{ name: 'key', visibleToCamera: true }],
+    materials: cleanPack.materials,
+    world: cleanPack.world,
+  };
+  assert.equal(canDeriveWorldLightgroup(visibleLightPack).ok, false);
+  assert.throws(() => deriveWorldLightgroup({
+    color: Float32Array.from([3, 3, 3]),
+    lampLayers: { 'lightgroup:key': Float32Array.from([2, 2, 2]) },
+    emission: Float32Array.from([2, 2, 2]),
+    pack: visibleLightPack,
+  }), /visibleToCamera/);
+
+  // 3. 即使清单标不可见，只要 passes/emission.f32 出现非零自发光，照样拒收
+  assert.throws(() => deriveWorldLightgroup({
+    color: Float32Array.from([3, 3, 3]),
+    lampLayers: { 'lightgroup:key': Float32Array.from([2, 2, 2]), 'lightgroup:fill-grp': Float32Array.from([0, 0, 0]) },
+    emission: Float32Array.from([0.5, 0, 0]),
+    pack: cleanPack,
+  }), /emission\.f32/);
+
+  // 4. 各类自发光材质 / 自发光体积一律拒收（防反射里的自发光网格被误算进世界层）
+  for (const badMat of [
+    { name: 'bulb', closure: 'emission', params: { color: [1, 1, 1], strength: 5 } },
+    { name: 'glow', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], emissionStrength: 1.5 } },
+    { name: 'graph_em', closure: 'surface', params: {}, graph: { outputs: { emissionStrength: 'n0' }, nodes: [] } },
+    { name: 'closure_em', closure: 'graph', params: {}, graph: { nodes: [{ kind: 'emission' }] } },
+    { name: 'vol_em', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'principled', color: [1, 1, 1], density: 1, emissionStrength: 0.2 } },
+  ]) {
+    const p = { lights: [], materials: [badMat], world: cleanPack.world };
+    assert.equal(canDeriveWorldLightgroup(p).ok, false, badMat.name);
+    assert.throws(() => deriveWorldLightgroup({ color: Float32Array.from([2, 2, 2]), lampLayers: {}, pack: p }), /自发光/, badMat.name);
+  }
+  const worldVolEm = { lights: [], materials: cleanPack.materials, world: { color: [0, 0, 0], visibleToCamera: false, volume: { emissionStrength: 0.5 } } };
+  assert.equal(canDeriveWorldLightgroup(worldVolEm).ok, false);
+
+  // 5. coreLayer 落盘读取：互斥包成功派生；缺 pack 或含可见灯拒收；若已直接落盘 lightgroup-world.f32 则直接读取
+  const dir = tmp(t);
+  const passes = path.join(dir, 'passes');
+  fs.mkdirSync(passes, { recursive: true });
+  const writeF = (name, arr) => fs.writeFileSync(path.join(passes, name), new Uint8Array(Float32Array.from(arr).buffer));
+  writeF('color.f32', [3.5, 3.5, 3.5, 1]);
+  writeF('lightgroup-key.f32', [2, 2, 2]);
+  writeF('lightgroup-fill-grp.f32', [0.5, 0.5, 0.5]);
+  writeF('emission.f32', [0, 0, 0]);
+  assert.deepEqual([...coreLayer(dir, 'lightgroup:world', 1, { pack: cleanPack })], [1, 1, 1]);
+  assert.throws(() => coreLayer(dir, 'lightgroup:world', 1), /缺少场景包清单/);
+  assert.throws(() => coreLayer(dir, 'lightgroup:world', 1, { pack: visibleLightPack }), /visibleToCamera/);
+  writeF('lightgroup-world.f32', [0.75, 0.5, 0.25]);
+  assert.deepEqual([...coreLayer(dir, 'lightgroup:world', 1, { pack: visibleLightPack })], [0.75, 0.5, 0.25]);
 });

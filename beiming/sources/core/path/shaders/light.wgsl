@@ -247,7 +247,7 @@ fn sun_disks(d: vec3<f32>, pdf: f32) {
 // at a hit of it: its triangle's, with its instance's object and texture LOD offset if it has one. (Not the normals
 // and the tangent, which stay the mesh's: a light sample reads none, and placing them is work a sample.)
 fn emitter_attrs(em: EmitterTri) -> TriAttr {
-    var a = attrs[em.tri];
+    var a = tri_attr(em.tri);
     if (has(F_INST) && em.inst != NO_INST) { a.x = inst_x(instance_at(em.inst).info, a.x); }
     return a;
 }
@@ -260,7 +260,7 @@ fn emit_mis(hit: Hit, d: vec3<f32>, pdf: f32) -> f32 {
     if (is_proc(hit) || P.counts.y == 0u) { return 1.0; }
     // The hit triangle's emitter: its attributes' x.w is the entry + 1 (0: it is not light-sampled), counted from its
     // instance's first entry (the record's n2.w) when an instance places it.
-    var entry = bitcast<u32>(attrs[hit.tri].x.w);
+    var entry = bitcast<u32>(tri_attr(hit.tri).x.w);
     if (entry == 0u) { return 1.0; }
     if (has(F_INST) && hit.inst != NO_INST) { entry += bitcast<u32>(instance_at(hit.inst).n2.w); }
     let em = emitter_tri_at(entry - 1u);
@@ -762,7 +762,7 @@ fn sample_emitter_ris(x: vec3<f32>, n: vec3<f32>, m: u32, sd: ShadingPoint, rd: 
     let dist = sqrt(d2);
     let l = dl / dist;
     var cos_l = dot(ln, -l);
-    let m_card = material_at(bitcast<u32>(attrs[em.tri].uv.w)).tex1.z == MAT_EMITTER_CARD;
+    let m_card = material_at(bitcast<u32>(tri_attr(em.tri).uv.w)).tex1.z == MAT_EMITTER_CARD;
     if (!m_card) { cos_l = abs(cos_l); }
     if (cos_l <= 0.0) { return r; }
     r.le = shader_eval_emission(em, pick_b.x, pick_b.y, l);
@@ -798,7 +798,7 @@ fn sample_emitter(x: vec3<f32>, n: vec3<f32>, rd: u32) -> ES {
     let dist = sqrt(d2);
     let l = dl / dist;
     var cos_l = dot(ln, -l);
-    if (material_at(bitcast<u32>(attrs[em.tri].uv.w)).tex1.z != MAT_EMITTER_CARD) { cos_l = abs(cos_l); }
+    if (material_at(bitcast<u32>(tri_attr(em.tri).uv.w)).tex1.z != MAT_EMITTER_CARD) { cos_l = abs(cos_l); }
     if (cos_l <= 0.0 || (has(F_PEMIT) && !(cos_l > 0.0))) { return r; } // also a particle not shown (no area: NaN)
     r.le = shader_eval_emission(em, b1, b2, l);
     r.l = l;
@@ -936,7 +936,7 @@ fn shadow_tri(object: u32, prim: u32, inst: u32, u: f32, v: f32) -> ShadowTri {
     t.V0 = t.M0;
     t.V1 = t.M1;
     t.V2 = t.M2;
-    var a = attrs[prim];
+    var a = tri_attr(prim);
     if (has(F_INST) && inst != NO_INST) {
         let r = instance_at(inst);
         t.V0 = inst_vec(r, t.V0);
@@ -1650,7 +1650,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         let dist = sqrt(d2);
         let l = dl / dist;
         var cos_l = dot(ln, -l);
-        let m_card = material_at(bitcast<u32>(attrs[em.tri].uv.w)).tex1.z == MAT_EMITTER_CARD;
+        let m_card = material_at(bitcast<u32>(tri_attr(em.tri).uv.w)).tex1.z == MAT_EMITTER_CARD;
         if (!m_card) { cos_l = abs(cos_l); }
         if (cos_l <= 0.0) { return r; }
         r.le = shader_eval_emission(em, pick_b.x, pick_b.y, l);

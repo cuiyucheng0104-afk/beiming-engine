@@ -15,9 +15,13 @@ const det3 = (m) => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] -
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-/** 场景包清单里登记过的 file 字段的值：3.3、3.4、3.8。ext 里的键不算引用 */
-const fileRefs = (pack) => [pack.geometry.file, pack.instances.file,
-  ...['instances', 'camera', 'lights', 'materials'].flatMap((k) => (pack.frames[k] ? [pack.frames[k].file] : []))];
+/** 场景包清单里登记过的 file 字段的值：3.3、3.4、3.6（world.env）、3.8。ext 里的键不算引用 */
+const fileRefs = (pack) => [
+  pack.geometry.file,
+  pack.instances.file,
+  ...(pack.world?.env?.file ? [pack.world.env.file] : []),
+  ...['instances', 'camera', 'lights', 'materials'].flatMap((k) => (pack.frames[k] ? [pack.frames[k].file] : [])),
+];
 
 /** 清单里登记表之外的节点名，带上所在的材质 */
 const unknownNodes = (pack) => pack.materials.flatMap((m) => (m.pattern ?? []).filter((n) => !NODES.has(n.node)).map((n) => `材质 ${m.name} 的节点 ${n.node}`));
@@ -118,6 +122,10 @@ export const checks = {
       if (!sameList(fr[k].shape, w)) out.push(`frames.${k} 的 shape 是 ${JSON.stringify(fr[k].shape)}，必须是 ${JSON.stringify(w)}`);
     }
     if (fr.materials && fr.materials.shape[0] !== fr.count) out.push(`frames.materials 的第一维是 ${fr.materials.shape[0]}，帧数是 ${fr.count}`);
+    const env = pack.world?.env;
+    if (env && env.strength !== undefined && (typeof env.strength !== 'number' || !Number.isFinite(env.strength) || env.strength < 0)) {
+      out.push(`world.env.strength 是 ${String(env.strength)}，必须是有限非负数`);
+    }
     const rows = obj.format === 'scene-pack-check/0.1' ? obj.tables?.instances : undefined;
     if (rows && rows.length !== n) out.push(`解出来的实例表有 ${rows.length} 行，实例数是 ${n}`);
     if (obj.format === 'scene-pack-check/0.1' && obj.files) {
@@ -125,6 +133,10 @@ export const checks = {
       for (const t of [ins, fr.instances, fr.camera, fr.lights, fr.materials].filter(Boolean)) {
         const b = t.shape.reduce((s, v) => s * v, 1) * 4;
         if (bytes.has(t.file) && bytes.get(t.file) !== b) out.push(`${t.file} 是 ${bytes.get(t.file)} 字节，照 shape 必须是 ${b}`);
+      }
+      if (env && Array.isArray(env.size) && env.size.length === 2) {
+        const b = env.size[0] * env.size[1] * 3 * 4;
+        if (bytes.has(env.file) && bytes.get(env.file) !== b) out.push(`${env.file} 是 ${bytes.get(env.file)} 字节，照 world.env.size 必须是 ${b}`);
       }
     }
     return out;

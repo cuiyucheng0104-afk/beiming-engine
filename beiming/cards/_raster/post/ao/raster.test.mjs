@@ -73,20 +73,24 @@ test('raw visibility and depth guide agree with the locked AO kernel; invalid no
   assert.equal(evaluateAOPixel({ ...f, camera:c },12,5)[0],1);
 });
 
-test('four WGSL passes, atomic controls, binding restoration and owned resource lifetime', () => {
+test('AO renders bottom-up, flips, filters and composes with atomic controls and owned resources', () => {
   const { renderer, draws } = offlineRenderer(), h = create({ THREE }), dst = target(31,17);
   const args = { target:dst, color:dataTexture(null,31,17), depth:new THREE.DepthTexture(31,17), depthEncoding:'device' };
   const before = target(1,1);
   renderer.setRenderTarget(before);
   const layers = h.render(renderer,args);
-  assert.deepEqual(draws.map(d=>d.target),[layers.raw,layers.blurX,layers.filtered,dst]);
+  const scratch = draws[0].target;
+  assert.notEqual(scratch,layers.raw);
+  assert.deepEqual(draws.map(d=>d.target),[scratch,layers.raw,layers.blurX,layers.filtered,dst]);
   for (const layer of Object.values(layers)) assert.deepEqual([layer.width,layer.height],[15,8]);
   assert.match(draws[0].shader,/texture_depth_2d/);
+  assert.match(draws[1].shader,/textureLoad\(/);
+  assert.doesNotMatch(draws[1].shader,/textureSample/);
   renderer.setRenderTarget(dst);
   h.object.material.uniforms.tInput.value=args.color;
   h.object.material.uniforms.tDepth.value=args.depth;
   h.object.onBeforeRender(renderer);
-  assert.deepEqual(draws.slice(4).map(d=>d.target),[layers.raw,layers.blurX,layers.filtered]);
+  assert.deepEqual(draws.slice(5).map(d=>d.target),[scratch,layers.raw,layers.blurX,layers.filtered]);
   renderer.setRenderTarget(before);
   h.setState({ radius:2, samples:6 });
   for (const patch of [{ samples:1.5 },{ bias:NaN },{ enabled:1 },{ strength:-1 },{ method:'unknown' }]) {
@@ -99,7 +103,7 @@ test('four WGSL passes, atomic controls, binding restoration and owned resource 
   renderer.render = () => { throw new Error('injected draw failure'); };
   assert.throws(() => h.render(renderer,args),/injected/);
   assert.equal(renderer.getRenderTarget(),before);
-  const released = watchDisposal([...Object.values(layers),...new Set(draws.map(d=>d.material))]);
+  const released = watchDisposal([scratch,...Object.values(layers),...new Set(draws.map(d=>d.material))]);
   h.dispose(); h.dispose(); released();
   assert.throws(() => h.render(renderer,args),/disposed/);
   for (const r of [args.color,args.depth,dst,before]) r.dispose();
@@ -113,15 +117,16 @@ test('AO switches live color and native depth bindings independently, including 
     let previous;
     for (const [color,capture] of [[half,one],[full,one],[half,one],[half,four],[half,one]]) {
       card.render(renderer,{color,depth:capture.depthTexture,target:dst});
-      const [raw,,,finish]=draws.splice(0);
+      const passes=draws.splice(0), raw=passes[0], finish=passes.at(-1);
       assert.ok(raw.shader.includes(capture===four ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'));
+      assert.doesNotMatch(finish.shader,/texture_depth_/);
       if (previous) {
         assert.equal(raw.version!==previous.raw.version,capture!==previous.capture);
         assert.equal(raw.program!==previous.raw.program,capture!==previous.capture);
-        assert.ok(finish.version>previous.finish.version);
-        assert.notEqual(finish.program,previous.finish.program);
+        assert.equal(finish.version!==previous.finish.version,color!==previous.color);
+        assert.equal(finish.program!==previous.finish.program,color!==previous.color);
       }
-      previous={raw,finish,capture};
+      previous={raw,finish,capture,color};
     }
   } finally { card.dispose(); half.dispose(); full.dispose(); dst.dispose(); one.dispose(); four.dispose(); }
 });
@@ -210,6 +215,16 @@ test('Dawn pixels darken a recess, preserve alpha and keep sky and flat surfaces
       const pixels=await r.readRenderTargetPixelsAsync(raw,6,14,3,1), ref=applyAO(ramp);
       close(THREE.DataUtils.fromHalfFloat(pixels[0]),ref.raw[2*((ref.halfHeight-1-14)*ref.halfWidth+6)],0.002);
       assert.equal(THREE.DataUtils.fromHalfFloat(pixels[8]),1);
+
+      // The sky pixel at (12,28) lies three quarters across each axis of its AO footprint.
+      ramp.depth[28*32+12]=ramp.camera.far; depth.needsUpdate=true;
+      const {filtered}=card.render(r,{color,depth,target:output,camera:ramp.camera});
+      const taps=await r.readRenderTargetPixelsAsync(filtered,5,13,2,2);
+      const visibility=[1,3,3,9].reduce((sum,weight,i)=>sum+weight*THREE.DataUtils.fromHalfFloat(taps[4*i]),0)/16;
+      assert.ok(visibility<0.99);
+      const edge=await r.readRenderTargetPixelsAsync(output,12,28,1,1);
+      close(edge[0],1+(visibility-1)*card.uniforms.strength.value,0.0005);
+      assert.equal(edge[3],1);
     } finally { depth.dispose(); color.dispose(); output.dispose(); }
   } finally { card.dispose(); map.dispose(); input.dispose(); dst.dispose(); }
 }));

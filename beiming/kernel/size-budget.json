@@ -16,7 +16,8 @@
     },
     "beiming/cards": {
       "baselineLines": 18451,
-      "maxLines": 23100
+      "maxLines": 45000,
+      "reason": "将 33 张同化风格工艺卡升级为 data 与 comp 双端可执行卡，并新增共享纯像素与画布原语库 beiming/cards/_style-lib，预留 10% 裕量"
     },
     "beiming/comp": {
       "baselineLines": 3208,
@@ -34,6 +35,11 @@
     "beiming/host": {
       "baselineLines": 1447,
       "maxLines": 1900
+    },
+    "beiming/infer": {
+      "baselineLines": 848,
+      "maxLines": 1800,
+      "reason": "新增异步推理协议层：作业与内容锁的严格校验、请求键派生、内容寻址缓存、OpenAI 兼容与异步媒体两类适配器，以及受预算与取消约束的客户端出口"
     },
     "beiming/jobs": {
       "baselineLines": 5523,
@@ -66,13 +72,13 @@
     },
     "beiming/sources/blender": {
       "baselineLines": 5833,
-      "maxLines": 9500,
-      "reason": "材质节点图新增高光等级/各向异性/径向切线、Principled 透射/薄壁/IOR 与次表面、独立自发光/透明闭包及任意多闭包组合图导出与拒收测试"
+      "maxLines": 10200,
+      "reason": "材质节点图扩展（高光各向异性/透射/次表面/自发光与透明多闭包、16 停点色带与凹凸法线链）及程序化/HDRI 世界环境烘焙与对拍测试，预留节点扫参裕量"
     },
     "beiming/sources/core": {
       "baselineLines": 33586,
-      "maxLines": 54000,
-      "reason": "透射/玻璃/折射/薄壁、次表面散射、均质体积与独立自发光/透明闭包及多闭包组合图编译器（含按需闭包追加器、精简透明阴影与 4 项新函数级对拍），预留小幅裕量"
+      "maxLines": 54600,
+      "reason": "透射/玻璃/折射/薄壁、次表面散射、均质体积与独立自发光/透明闭包及多闭包组合图编译器（含按需闭包追加器、精简透明阴影与 4 项新函数级对拍）；大规模实例化场景的显存优化（紧凑的三角形属性、BLAS 压缩与分批建、处理器一侧共享几何）及程序生成场景包的生成器与测试，预留小幅裕量"
     },
     "beiming/sources/legacy-page": {
       "baselineLines": 2195,

@@ -11,13 +11,17 @@ export function offlineRenderer() {
   const renderer = new THREE.WebGPURenderer({ canvas: canvas() }), draws = [];
   renderer.backend.renderer = renderer;
   renderer.hasFeature = () => false;
-  renderer.render = (quad, camera) => {
-    const b = renderer.backend.createNodeBuilder(quad, renderer);
-    b.scene = new THREE.Scene(); b.camera = camera; b.context.material = quad.material;
-    b.build();
-    assert.match(b.fragmentShader, /@fragment/);
-    draws.push({ material: quad.material, target: renderer.getRenderTarget(), shader: b.fragmentShader,
-      program: quad.material.customProgramCacheKey(), version: quad.material.version });
+  renderer.render = (root, camera) => {
+    const scene = root.isScene ? root : new THREE.Scene();
+    root.traverseVisible(mesh => {
+      if (!mesh.isMesh) return;
+      const b = renderer.backend.createNodeBuilder(mesh, renderer);
+      b.scene = scene; b.camera = camera; b.context.material = mesh.material;
+      b.build();
+      assert.match(b.fragmentShader, /@fragment/);
+      draws.push({ material: mesh.material, target: renderer.getRenderTarget(), shader: b.fragmentShader,
+        program: mesh.material.customProgramCacheKey(), version: mesh.material.version });
+    });
   };
   return { renderer, draws };
 }

@@ -1,5 +1,5 @@
 // One quarter-size texel stores signed inscattering and the metric end-depth guide.
-import { checkEncoding, checkTarget, compositeMesh, depthNodes, passVariant, projection, screenPass, textureBindingKey, withTarget } from '../ao/raster.mjs';
+import { checkEncoding, checkTarget, compositeMesh, depthNodes, glDepthSampler, passVariant, projection, screenPass, textureBindingKey, withTarget } from '../ao/raster.mjs';
 
 function settings({ enabled = true, steps = 14, intensity = 1, beamGain = 7, mode = 'correction', extinction = 0, anisotropy = 0 } = {}) {
   if (typeof enabled !== 'boolean' || !Number.isInteger(steps) || steps < 0 || steps > 128 ||
@@ -50,6 +50,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
   const p = settings(params), active = p.enabled && p.steps > 0 && p.intensity > 0;
   const { Fn, Loop, float, vec2, vec4, ivec2, uv, uniform, uniformTexture, select, smoothstep, mix, screenCoordinate, textureSize } = THREE.TSL;
   const cam = depthNodes(THREE), world = uniform(new THREE.Matrix4()), light = uniform(new THREE.Vector3());
+  const gl = glDepthSampler(THREE,cam);
   const sun = uniform(new THREE.Vector3(0, 0, -1)), skyDepth = uniform(1), color = uniformTexture();
   const shadowMap = uniformTexture(), shadowMatrix = uniform(new THREE.Matrix4()), cloudMap = uniformTexture();
   const slope = uniform(new THREE.Vector2()), azimuth = uniform(new THREE.Vector2()), offset = uniform(new THREE.Vector2());
@@ -85,8 +86,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     const daylight = direct.mul(layer.mul(hole.oneMinus()).oneMinus()).mul(dusk.oneMinus());
     return daylight.mul(vis.mul(rim.mul(4.5).add(1)).sub(baseline)).add(vis.mul(p.beamGain).mul(direct).mul(hole).mul(layer));
   }
-  function distanceAt(st, hasHitMask) {
-    const d = cam.unpack(st);
+  function distanceAt(d, hasHitMask) {
     const inRange = d.r.greaterThanEqual(0).and(d.r.lessThan(skyDepth));
     // RedFormat loads a scalar in r187. Only RGBA captures store a separate hit flag.
     const hit = hasHitMask ? inRange.and(d.a.greaterThan(0)) : inRange;
@@ -94,15 +94,17 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
   }
   function march(shadow, packed, clouds, hasHitMask) {
     return Fn(() => {
-      const at = uv(), pixel = fullSize.reciprocal(), guide = float(0).toVar();
-      for (const x of [-1, 1]) for (const y of [-1, 1]) guide.assign(guide.max(distanceAt(at.add(pixel.mul(vec2(x, y))), hasHitMask)));
+      const at = gl.uv, pixel = fullSize.reciprocal(), guide = float(0).toVar();
+      for (const y of [-1, 1]) for (const x of [-1, 1]) {
+        const tap = gl.sample(at.add(pixel.mul(vec2(x,y)))).toVar();
+        guide.assign(guide.max(distanceAt(tap,hasHitMask)));
+      }
       const end = select(guide.greaterThanEqual(skyDepth), 110, guide.min(240)).toVar();
-      const originView = cam.position(at, float(0)), dirView = cam.position(at, float(1)).sub(originView);
+      const originView = cam.glPosition(at, float(0)), dirView = cam.glPosition(at, float(1)).sub(originView);
       const origin = world.mul(vec4(originView, 1)).xyz, ray = world.mul(vec4(dirView, 0)).xyz;
       const meters = ray.length(), g = p.anisotropy, cosine = ray.dot(sun).div(meters.max(1e-20)).clamp(-1, 1);
       const phase = float(1-g*g).div(float(1+g*g).sub(cosine.mul(2*g)).pow(1.5));
-      const frag = vec2(screenCoordinate.x, lowSize.y.sub(screenCoordinate.y));
-      const jitter = frag.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
+      const jitter = gl.frag.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
       const sum = float(0).toVar();
       Loop(p.steps, ({ i }) => {
         const t = float(i).add(jitter).div(p.steps), z = end.mul(t).mul(t.mul(0.65).add(0.35));
@@ -113,12 +115,11 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
       return vec4(sum.mul(phase).mul(end).mul(0.004 * p.intensity / p.steps), guide, 0, 1);
     })();
   }
-  const marcher = screenPass(THREE, null);
   function compose(hasHitMask) {
     return Fn(() => {
       const base = color.load(screenCoordinate.xy).setUpdateMatrix(false);
       if (!active) return base;
-      const guide = distanceAt(uv(), hasHitMask), pos = uv().mul(lowSize).sub(0.5), f = pos.fract();
+      const guide = distanceAt(cam.unpack(uv()), hasHitMask), pos = uv().mul(lowSize).sub(0.5), f = pos.fract();
       const sum = float(0).toVar(), total = float(0).toVar();
       for (const x of [0, 1]) for (const y of [0, 1]) {
         const idx = pos.floor().add(vec2(x, y)).clamp(0, lowSize.sub(1)), sample = low.load(ivec2(idx)).setUpdateMatrix(false);
@@ -130,7 +131,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     })();
   }
   const finish = screenPass(THREE, compose());
-  const bindMarch = passVariant(marcher, march), bindFinish = passVariant(finish, compose);
+  const bindMarch = passVariant(gl.mesh, march), bindFinish = passVariant(finish, compose);
   const object = compositeMesh(THREE, finish, (renderer, args) => passes(renderer, args, false));
   object.name = 'post.volumetric';
 
@@ -177,6 +178,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
       const { shadow, clouds } = frame;
       const { proj, matrix } = cameraData(frame, camera, width, height);
       world.value.fromArray(matrix); cam.sync(proj, depthEncoding, depth);
+      gl.resize(width,height);
       skyDepth.value = Math.min(frame.skyDepth ?? proj.far, proj.far);
       fullSize.value.set(width, height);
       lowSize.value.set(Math.max(2, Math.floor(width/4)), Math.max(2, Math.floor(height/4)));
@@ -193,14 +195,14 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     }
     color.value = input;
     withTarget(renderer, () => {
-      if (active) { renderer.setRenderTarget(shaft); marcher.render(renderer); }
+      if (active) gl.render(renderer,shaft);
       if (composeOutput) { renderer.setRenderTarget(target); finish.render(renderer); }
     });
     return shaft;
   }
   return { object, setFrame, render: (renderer, args) => passes(renderer, args, true), dispose() {
     if (disposed) return;
-    disposed = true;
-    shaft.dispose(); marcher.material.dispose(); object.material.dispose();
+    disposed = true; gl.dispose();
+    shaft.dispose(); object.material.dispose();
   } };
 }
