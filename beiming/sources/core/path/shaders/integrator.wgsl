@@ -1174,7 +1174,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         var bs: BsdfSample;
         var bs_avg_r2 = 0.0;
-        if (!has(F_TEX) && !has(F_FUNC)) {
+        if (!has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0) {
             @if(!n2_closures) { bs = surface_shader_bsdf_sample_closure_r2(sd, pick.closure, pick.rand, &bs_avg_r2); }
             @if(n2_closures) { bs = surface_shader_bsdf_sample_closure_p_r2(&sd, pick.closure, pick.rand, &bs_avg_r2); }
         } else {
