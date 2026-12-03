@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml';
 import { ARCHIVE_TARGETS, archiveWorktree } from '../../tools/env/worktree-archive.mjs';
 import { checkNpm } from '../../tools/env/lib/checks.mjs';
+import { sha256 } from '../../tools/env/lib/lockfile.mjs';
 
 const REPO = fs.realpathSync.native(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const ARCHIVE_CLI = path.join(REPO, 'tools', 'env', 'worktree-archive.mjs');
@@ -64,6 +65,22 @@ function git(args, cwd = REPO) {
   return spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });
 }
 
+// 共享目录的「已忽略且未入库」检查：只走无尾部斜杠的 pathspec。
+// Git 把符号链接当作非目录条目，带尾部斜杠的 pathspec 落到软链上会直接 fatal（exit 128），
+// 所以在真实仓库与含共享软链的子工作树里都只能用无尾斜杠形式。
+function assertSharedDirsIgnoredAndUntracked(root, dirs, label) {
+  for (const dir of dirs) {
+    const ig = git(['check-ignore', '-q', dir], root);
+    assert.notEqual(ig.status, 128, `${label}：git check-ignore ${dir} 不得触发 Git 致命错误（exit 128）：${ig.stderr}`);
+    assert.doesNotMatch(ig.stderr, /fatal/i, `${label}：git check-ignore ${dir} 不得报 fatal：${ig.stderr}`);
+    assert.equal(ig.status, 0, `${label}：${dir}（含符号链接形态）必须被 .gitignore 忽略`);
+    const tracked = git(['ls-files', '--', dir], root);
+    assert.notEqual(tracked.status, 128, `${label}：git ls-files ${dir} 不得触发 Git 致命错误（exit 128）：${tracked.stderr}`);
+    assert.equal(tracked.status, 0, tracked.stderr);
+    assert.equal(tracked.stdout.trim(), '', `${label}：${dir} 不得有已入库文件`);
+  }
+}
+
 function runNode(script, args, opts = {}) {
   return spawnSync(process.execPath, [script, ...args], {
     cwd: REPO,
@@ -101,6 +118,40 @@ function makeSetupWorkspace(t) {
   return { ws, setupScript: path.join(ws, 'tools', 'env', 'setup.mjs') };
 }
 
+// 最小桩：只保留 setup.mjs 用到的接口，让「一致共享 .venv」这条分支不依赖本机有没有 Python 与包，
+// 离线、跨平台都能稳定复现（setup.mjs 本身仍是仓库里的真实脚本）
+const STUB_CHECKS = `import fs from 'node:fs';
+import path from 'node:path';
+export const loadSpec = root => JSON.parse(fs.readFileSync(path.join(root, 'tools/env/spec.json'), 'utf8'));
+export const pf = map => (map ? map[process.platform] || map.linux || null : null);
+export function checkNode(spec) { return { ok: true, found: process.version, expected: spec.node.recommended }; }
+export function checkNpm() { return { ok: true, found: '桩：已与锁文件一致' }; }
+export function checkHeadlessShell() { return { ok: true, found: '桩：已安装' }; }
+export async function checkPython() { return { checks: [{ id: 'python.packages', ok: true, found: '桩：12 个包与锁文件一致' }] }; }
+`;
+
+const STUB_PYTHON = `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+export function venvPython(venvDir, platform = process.platform) {
+  return platform === 'win32' ? path.join(venvDir, 'Scripts', 'python.exe') : path.join(venvDir, 'bin', 'python');
+}
+export async function probePython(cmd) {
+  return { ok: true, path: cmd, version: [3, 12, 0], executable: cmd, prefix: path.dirname(path.dirname(cmd)), basePrefix: '/', platform: process.platform, machine: 'stub', system: 'stub', implementation: 'cpython', osName: 'posix', fullVersion: '3.12.0' };
+}
+`;
+
+function makeStubSetupWorkspace(t) {
+  const built = makeSetupWorkspace(t);
+  fs.writeFileSync(path.join(built.ws, 'tools', 'env', 'lib', 'checks.mjs'), STUB_CHECKS);
+  fs.writeFileSync(path.join(built.ws, 'tools', 'env', 'lib', 'python.mjs'), STUB_PYTHON);
+  return built;
+}
+
+function readdirSnapshot(dir) {
+  return fs.readdirSync(dir).sort();
+}
+
 test('orca.yaml：UTF-8 无 BOM、LF、合法 YAML 无重复键、纯跨平台 node 入口、sharedDirectories 已忽略且未入库', () => {
   const yamlPath = path.join(REPO, 'orca.yaml');
   assert.ok(fs.existsSync(yamlPath), '缺少根目录 orca.yaml');
@@ -133,18 +184,40 @@ test('orca.yaml：UTF-8 无 BOM、LF、合法 YAML 无重复键、纯跨平台 n
   assert.deepEqual(shared, ['node_modules', '.venv', '.cache']);
   assert.equal(new Set(shared).size, shared.length, 'sharedDirectories 不得重复');
 
-  if (HAS_GIT) {
-    for (const dir of shared) {
-      // 不带尾部斜杠与带尾部斜杠均须命中：Git 对符号链接按非目录条目匹配，带尾部斜杠的 .gitignore 规则无法忽略软链
-      const igLink = git(['check-ignore', '-q', dir]);
-      assert.equal(igLink.status, 0, `${dir}（含符号链接形态）必须被 .gitignore 忽略`);
-      const igDir = git(['check-ignore', '-q', `${dir}/`]);
-      assert.equal(igDir.status, 0, `${dir}/ 必须被 .gitignore 忽略`);
-      const tracked = git(['ls-files', '--', dir]);
-      assert.equal(tracked.status, 0, tracked.stderr);
-      assert.equal(tracked.stdout.trim(), '', `${dir} 不得有已入库文件`);
+  if (HAS_GIT) assertSharedDirsIgnoredAndUntracked(REPO, shared, '真实仓库');
+});
+
+test('.gitignore：干净沙盒与实体目录形态同时忽略 <dir> 与 <dir>/；含共享软链的模拟子工作树不触发 Git exit 128', t => {
+  if (!HAS_GIT) return;
+  const shared = ['node_modules', '.venv', '.cache'];
+  const sb = makeTempDir(t, 'beiming-gitignore-sb-');
+  const init = git(['init', '-q'], sb);
+  assert.equal(init.status, 0, `git init 失败：${init.stderr}`);
+  fs.copyFileSync(path.join(REPO, '.gitignore'), path.join(sb, '.gitignore'));
+
+  const assertBothFormsIgnored = (dir, label) => {
+    for (const spec of [dir, `${dir}/`]) {
+      const r = git(['check-ignore', '-q', spec], sb);
+      assert.equal(r.status, 0, `${label}：${spec} 必须被 .gitignore 忽略（stderr：${r.stderr}）`);
     }
+  };
+
+  // 形态一：干净沙盒（同名条目不存在）
+  for (const dir of shared) assertBothFormsIgnored(dir, '干净沙盒');
+  // 形态二：实体目录
+  for (const dir of shared) fs.mkdirSync(path.join(sb, dir), { recursive: true });
+  for (const dir of shared) assertBothFormsIgnored(dir, '实体目录');
+
+  // 形态三：共享软链（真实 Orca 子工作树的形态）——带尾斜杠的 pathspec 会被 Git 直接拒收（exit 128），
+  // 所以只允许无尾斜杠形式，并直接断言不出现 exit 128
+  const ext = makeTempDir(t, 'beiming-shared-target-');
+  for (const dir of shared) {
+    const target = path.join(ext, dir);
+    fs.mkdirSync(target, { recursive: true });
+    fs.rmSync(path.join(sb, dir), { recursive: true, force: true });
+    linkDir(target, path.join(sb, dir));
   }
+  assertSharedDirsIgnoredAndUntracked(sb, shared, '模拟子工作树（共享软链）');
 });
 
 test('.worktreeinclude：UTF-8 无 BOM、LF、仅含已忽略且未入库的字面量路径，无通配符与取反', () => {
@@ -176,7 +249,7 @@ test('.worktreeinclude：UTF-8 无 BOM、LF、仅含已忽略且未入库的字�
   }
 });
 
-test('worktree-archive.mjs：CLI 契约（--help、未知参数 exit 2 + C2 信封、非法 --root）', () => {
+test('worktree-archive.mjs：CLI 契约（--help、未知参数 exit 2 + C2 信封、非法 --root）', t => {
   const help = runNode(ARCHIVE_CLI, ['--help']);
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /用法/);
@@ -197,6 +270,19 @@ test('worktree-archive.mjs：CLI 契约（--help、未知参数 exit 2 + C2 信�
   const emptyRoot = runNode(ARCHIVE_CLI, ['--root', '', '--json']);
   assert.equal(emptyRoot.status, 2);
   assert.equal(JSON.parse(emptyRoot.stdout).error.code, 'usage.bad-value');
+
+  // --root 指向普通文件本身：不是目录，必须是 usage.bad-value（exit 2）
+  const fileRootDir = makeTempDir(t, 'beiming-archive-file-root-');
+  const plainFile = path.join(fileRootDir, 'plain.txt');
+  fs.writeFileSync(plainFile, 'not-a-directory\n');
+  const notDirRoot = runNode(ARCHIVE_CLI, ['--root', plainFile, '--json']);
+  assert.equal(notDirRoot.status, 2, `${notDirRoot.stdout}\n${notDirRoot.stderr}`);
+  assert.equal(JSON.parse(notDirRoot.stdout).error.code, 'usage.bad-value');
+
+  // --root 指向「普通文件/子路径」：lstat 抛 ENOTDIR，必须收敛为 usage.bad-value（exit 2），而不是内部错误（exit 1）
+  const underFile = runNode(ARCHIVE_CLI, ['--root', path.join(plainFile, 'child'), '--json']);
+  assert.equal(underFile.status, 2, `${underFile.stdout}\n${underFile.stderr}`);
+  assert.equal(JSON.parse(underFile.stdout).error.code, 'usage.bad-value');
 });
 
 test('worktree-archive.mjs：清理真实 out/_previews/_site，严格保留 films/ 与共享依赖目录，--dry-run 零副作用', t => {
@@ -306,7 +392,8 @@ test('setup.mjs：.venv 为不一致软链/目录联接、悬空软链或带 --r
     const repoVenvReady = probe.status === 0 && JSON.parse(probe.stdout).steps?.find(s => s.id === 'python')?.status === 'skipped';
     if (repoVenvReady) {
       removeLinkOnly(dangling.linkPath);
-      linkDir(repoVenv, venvLink);
+      // 源目标先取 realpath：否则在本仓库自身就是 Orca 共享软链工作树时会构造出「软链套软链」
+      linkDir(fs.realpathSync.native(repoVenv), venvLink);
       for (const extra of [[], ['--dry-run']]) {
         const r = runNode(setupScript, ['--skip-npm', '--skip-browser', '--no-hooks', '--json', ...extra], { cwd: ws });
         assert.equal(r.status, 0, `一致共享 .venv（${extra.join(' ')}）应幂等跳过：\n${r.stdout}\n${r.stderr}`);
@@ -356,7 +443,8 @@ test('setup.mjs：node_modules 为不一致软链/目录联接或悬空软链时
 
   if (checkNpm(REPO).ok) {
     removeLinkOnly(dangling.linkPath);
-    linkDir(path.join(REPO, 'node_modules'), nmLink);
+    // 源目标先取 realpath：否则在本仓库自身就是 Orca 共享软链工作树时会构造出「软链套软链」
+    linkDir(fs.realpathSync.native(path.join(REPO, 'node_modules')), nmLink);
     for (const extra of [[], ['--dry-run']]) {
       const r = runNode(setupScript, ['--skip-browser', '--skip-python', '--no-hooks', '--json', ...extra], { cwd: ws });
       assert.equal(r.status, 0, `一致共享 node_modules（${extra.join(' ')}）应幂等跳过：\n${r.stdout}\n${r.stderr}`);
@@ -365,4 +453,65 @@ test('setup.mjs：node_modules 为不一致软链/目录联接或悬空软链时
       assert.equal(j.steps.find(s => s.id === 'npm')?.status, 'skipped');
     }
   }
+});
+
+test('setup.mjs：一致共享 .venv（内部无 .gitignore）必须零写入——去掉 !isLinkedVenv 护栏即红', t => {
+  const { ws, setupScript } = makeStubSetupWorkspace(t);
+  const shared = makeTempDir(t, 'beiming-shared-venv-stub-');
+  const lockSha = sha256(fs.readFileSync(path.join(ws, 'requirements.lock')));
+  fs.writeFileSync(
+    path.join(shared, '.beiming-setup.json'),
+    JSON.stringify({ state: 'ok', lockSha256: lockSha, python: '3.12', installer: 'uv', at: new Date().toISOString() }, null, 2) + '\n',
+  );
+
+  const venvLink = path.join(ws, '.venv');
+  linkDir(shared, venvLink);
+  const before = readdirSnapshot(shared);
+  assert.equal(before.includes('.gitignore'), false, '共享 .venv 初始不得含 .gitignore');
+
+  for (const extra of [[], ['--dry-run']]) {
+    const label = extra.join(' ') || '实跑';
+    const r = runNode(setupScript, ['--skip-npm', '--skip-browser', '--no-hooks', '--json', ...extra], { cwd: ws });
+    assert.equal(r.status, 0, `一致共享 .venv（${label}）应幂等跳过：\n${r.stdout}\n${r.stderr}`);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.ok, true);
+    assert.equal(j.steps.find(s => s.id === 'python')?.status, 'skipped');
+    assert.equal(fs.existsSync(path.join(shared, '.gitignore')), false, `共享 .venv 内不得被写入 .gitignore（${label}）`);
+    assert.equal(fs.existsSync(path.join(venvLink, '.gitignore')), false, `经由软链也不得出现 .gitignore（${label}）`);
+    assert.deepEqual(readdirSnapshot(shared), before, `共享 .venv 目录必须零写入（${label}）`);
+  }
+});
+
+test('setup.mjs：真实共享 .venv（复制到临时目录并去掉 .gitignore）一致时同样零写入', t => {
+  const repoVenvReal = fs.realpathSync.native(path.join(REPO, '.venv'));
+  if (!fs.existsSync(path.join(repoVenvReal, '.beiming-setup.json'))) return;
+  const probe = runNode(path.join(REPO, 'tools', 'env', 'setup.mjs'), ['--skip-npm', '--skip-browser', '--no-hooks', '--dry-run', '--json'], { cwd: REPO });
+  const repoVenvReady = probe.status === 0 && JSON.parse(probe.stdout).steps?.find(s => s.id === 'python')?.status === 'skipped';
+  if (!repoVenvReady) return;
+
+  const staged = makeTempDir(t, 'beiming-staged-venv-');
+  for (const name of fs.readdirSync(repoVenvReal)) {
+    if (name === '.gitignore') continue; // 故意不带：验证护栏不会往共享环境里补写
+    const src = path.join(repoVenvReal, name);
+    const dst = path.join(staged, name);
+    const st = fs.lstatSync(src);
+    if (st.isSymbolicLink() && fs.statSync(fs.realpathSync.native(src)).isDirectory()) linkDir(fs.realpathSync.native(src), dst);
+    else if (st.isDirectory()) linkDir(src, dst);
+    else fs.copyFileSync(src, dst);
+  }
+  assert.equal(fs.existsSync(path.join(staged, '.gitignore')), false, '暂存的共享 .venv 不得含 .gitignore');
+  assert.ok(fs.existsSync(path.join(staged, 'pyvenv.cfg')), '暂存的共享 .venv 必须带 pyvenv.cfg');
+
+  const { ws, setupScript } = makeSetupWorkspace(t);
+  const venvLink = path.join(ws, '.venv');
+  linkDir(staged, venvLink);
+  const before = readdirSnapshot(staged);
+
+  const r = runNode(setupScript, ['--skip-npm', '--skip-browser', '--no-hooks', '--json'], { cwd: ws });
+  assert.equal(r.status, 0, `一致共享 .venv 应幂等跳过：\n${r.stdout}\n${r.stderr}`);
+  const j = JSON.parse(r.stdout);
+  assert.equal(j.ok, true);
+  assert.equal(j.steps.find(s => s.id === 'python')?.status, 'skipped');
+  assert.equal(fs.existsSync(path.join(staged, '.gitignore')), false, '共享 .venv 内不得被写入 .gitignore（setup.mjs 的 !isLinkedVenv 护栏）');
+  assert.deepEqual(readdirSnapshot(staged), before, '共享 .venv 目录必须零写入');
 });

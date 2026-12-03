@@ -49,7 +49,14 @@ export function archiveWorktree({ root = process.cwd(), dryRun = false } = {}) {
     throw usageError('--root 不能为空', '传入有效的工作区目录路径');
   }
   const resolved = path.resolve(root);
-  const rootStat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  } catch (e) {
+    // ENOTDIR（中间某一段是普通文件）、EACCES（无权限）、ELOOP（符号链接成环）等：都不是可用的工作区根目录，
+    // 一律收敛为用法错误（exit 2），而不是漏成内部错误（exit 1）
+    throw usageError(`工作区根目录无法访问：${resolved}（${e.code || e.message}）`, '检查 --root 路径后重试');
+  }
   if (!rootStat) throw usageError(`工作区根目录不存在：${resolved}`, '检查 --root 路径后重试');
   let rootReal;
   try {
