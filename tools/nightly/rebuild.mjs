@@ -731,8 +731,8 @@ function normalizeGovernanceSnapshot(raw) {
 
 const GOVERNANCE_COMPLIANCE_RULES = CONTENT_RULES.filter((r) => r.id !== 'comp.fsl-boundary');
 // eslint-disable-next-line no-control-regex
-const GOVERNANCE_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
-const LOOPBACK_URL_RE = /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
+const GOVERNANCE_CTRL_RE = /[\u0000-\u001F\u007F]/;
+const LOOPBACK_URL_RE = /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?![a-z0-9.-])/i;
 
 function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks }) {
   const walk = (val) => {
@@ -1210,7 +1210,14 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
       exitCode: 2,
     });
   }
-  fs.mkdirSync(boardOutDir, { recursive: true });
+  try {
+    fs.mkdirSync(boardOutDir, { recursive: true });
+  } catch (e) {
+    throw Object.assign(new Error(`无法创建看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+      code: 'usage.invalid-board-out',
+      exitCode: 2,
+    });
+  }
   return withFileLock(path.join(boardOutDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
@@ -1391,7 +1398,10 @@ export async function runNightlyRebuild(options = {}) {
         const st = fs.lstatSync(repFile);
         if (st.isFile()) {
           const prev = JSON.parse(fs.readFileSync(repFile, 'utf8'));
-          if (isPlainObj(prev) && prev.format === NIGHTLY_REBUILD_FORMAT && prev.date === targetDate && isPlainObj(prev.published)) {
+          if (isPlainObj(prev)
+            && prev.format === NIGHTLY_REBUILD_FORMAT
+            && prev.date === targetDate
+            && (isPlainObj(prev.published) || prev.mode === 'published-rebuild' || prev.mode === 'full-pipeline')) {
             return true;
           }
         }
@@ -1430,8 +1440,8 @@ export async function runNightlyRebuild(options = {}) {
   const outPrefix0 = useProbeOutPrefix ? 'probe-' : '';
   const outReportNames = [
     reportFileName(outPrefix0),
-    ...(writeMarkdown ? [reportMdName(outPrefix0)] : []),
-    ...(writeBoardExtra ? [reportBcName(outPrefix0)] : []),
+    ...(writeMarkdown || useProbeOutPrefix ? [reportMdName(outPrefix0)] : []),
+    ...(writeBoardExtra || useProbeOutPrefix ? [reportBcName(outPrefix0)] : []),
   ];
   const assertSafeOutTargets = (names) => {
     if (!outDir) return [];
@@ -1458,18 +1468,50 @@ export async function runNightlyRebuild(options = {}) {
       });
     });
   };
-  const assertSafeBoardOutTargets = (boardDir) => {
+  const assertSafeBoardOutTargets = (boardDir, { includeHistory = true } = {}) => {
     if (!boardDir) return;
     const resolved = path.resolve(boardDir);
-    let dirStat;
+    let dirStat = null;
     try {
       dirStat = fs.lstatSync(resolved);
     } catch (e) {
-      if (e?.code === 'ENOENT') return;
-      throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
-        code: 'usage.invalid-board-out',
-        exitCode: 2,
-      });
+      if (e?.code !== 'ENOENT') {
+        throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+          code: 'usage.invalid-board-out',
+          exitCode: 2,
+        });
+      }
+      // 目录尚未存在：向上找最近已存在的祖先目录，检查其可写性与类型（拦截 EACCES 等无权创建情况）
+      let anc = path.dirname(resolved);
+      while (true) {
+        let ancStat = null;
+        try { ancStat = fs.lstatSync(anc); } catch (ae) {
+          if (ae?.code !== 'ENOENT') {
+            throw Object.assign(new Error(`无法创建看板输出目录（${ae?.code ?? ae?.name ?? 'error'}）`), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+        }
+        if (ancStat) {
+          if (!ancStat.isDirectory()) {
+            throw Object.assign(new Error('--board-out 祖先路径不是目录'), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+          try { fs.accessSync(anc, fs.constants.W_OK); } catch (we) {
+            throw Object.assign(new Error(`无权创建看板输出目录（${we?.code ?? we?.name ?? 'EACCES'}）`), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+          return;
+        }
+        const parent = path.dirname(anc);
+        if (parent === anc) return;
+        anc = parent;
+      }
     }
     if (!dirStat.isDirectory()) {
       throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
@@ -1477,7 +1519,8 @@ export async function runNightlyRebuild(options = {}) {
         exitCode: 2,
       });
     }
-    listRegularTargets(resolved, ['board.json', 'index.html', 'history.json'], () => {
+    const targets = includeHistory ? ['board.json', 'index.html', 'history.json'] : ['board.json', 'index.html'];
+    listRegularTargets(resolved, targets, () => {
       throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
         code: 'usage.invalid-board-out',
         exitCode: 2,
@@ -1496,20 +1539,22 @@ export async function runNightlyRebuild(options = {}) {
     if (useProbeOutPrefix && safeReport.boardControllability?.nightlyRebuild) {
       safeReport.boardControllability.nightlyRebuild.reportPath = publicReportPathFor('probe-');
     }
+    const writeMdNow = writeMarkdown || useProbeOutPrefix;
+    const writeBcNow = (writeBoardExtra || useProbeOutPrefix) && Boolean(safeReport.boardControllability);
     const repName = reportFileName(prefix);
     const mdName = reportMdName(prefix);
     const bcName = reportBcName(prefix);
     const names = [
       repName,
-      ...(writeMarkdown ? [mdName] : []),
-      ...(writeBoardExtra && safeReport.boardControllability ? [bcName] : []),
+      ...(writeMdNow ? [mdName] : []),
+      ...(writeBcNow ? [bcName] : []),
     ];
     const existing = assertSafeOutTargets(names);
     fs.mkdirSync(outDir, { recursive: true });
     const contents = {
       [repName]: `${JSON.stringify(safeReport, null, 2)}\n`,
-      ...(writeMarkdown ? { [mdName]: renderNightlyMarkdownReport(safeReport) } : {}),
-      ...(writeBoardExtra && safeReport.boardControllability
+      ...(writeMdNow ? { [mdName]: renderNightlyMarkdownReport(safeReport) } : {}),
+      ...(writeBcNow
         ? { [bcName]: `${JSON.stringify(safeReport.boardControllability, null, 2)}\n` }
         : {}),
     };
@@ -1607,13 +1652,14 @@ export async function runNightlyRebuild(options = {}) {
       }
     }
     assertSafeOutTargets([...outReportNames, 'controllability.jsonl']);
+    assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: false });
     const boardMod = options.boardOutDir || governanceRequested
       ? await loadRepoModule('beiming', 'bench', 'board.mjs')
       : null;
     const boardHistory = options.boardOutDir
       ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
       : [];
-    assertSafeBoardOutTargets(options.boardOutDir);
+    assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: true });
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
       prevReport: options.prevReport ?? null,
@@ -2564,8 +2610,8 @@ export async function main(argv = process.argv.slice(2)) {
     collectGovernance: opts.collectGovernance,
     ...(governanceInput !== undefined ? { governanceInput } : {}),
     boardOutDir: opts.boardOutDir,
-    writeMarkdown: wantPublished || wantGovernance,
-    writeBoardExtra: wantPublished || wantGovernance,
+    writeMarkdown: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
+    writeBoardExtra: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
   });
 
   const pubSuffix = report.published

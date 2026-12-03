@@ -1474,5 +1474,25 @@ test('成片墙可控栏恒显夜间重建总态（含仅超预算红灯），�
   const preformattedProbeHtml = renderFilmWallHtml(preformattedProbeWall);
   assert.match(preformattedProbeHtml, /夜间重建 通过（仅探针）/);
   assert.doesNotMatch(preformattedProbeHtml, /夜间重建 通过(?!（仅探针）)/);
+
+  // 5. 预格式化 display 用 | 分隔且含旧「夜间重建 红灯」与「旧作品夜间重建」时，替换旧红灯并完整保留「旧作品夜间重建」
+  const pipeProbeWall = buildFilmWall({
+    date: '2026-12-07',
+    films: [],
+    scoreboard: {
+      fourIndicators: {
+        controllability: {
+          value: 1,
+          display: '旧作品夜间重建 100.0% | 夜间重建 红灯',
+          detail: preformattedProbeWall.fourIndicators.controllability.detail,
+        },
+      },
+    },
+  });
+  assert.equal(pipeProbeWall.fourIndicators.controllability.display, '旧作品夜间重建 100.0% · 夜间重建 通过（仅探针）');
+  const pipeProbeHtml = renderFilmWallHtml(pipeProbeWall);
+  assert.match(pipeProbeHtml, /旧作品夜间重建 100\.0%/);
+  assert.match(pipeProbeHtml, /夜间重建 通过（仅探针）/);
+  assert.doesNotMatch(pipeProbeHtml, /夜间重建 红灯/);
 });
 

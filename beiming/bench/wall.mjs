@@ -370,9 +370,10 @@ function normalizeIndicator(raw, kind) {
             ? '夜间重建 红灯（超预算）'
             : '夜间重建 红灯';
       const cleanedDisplay = display
-        .replace(/(?:^|\s*·\s*)夜间重建(?:\s+(?:通过|红灯)[^·]*|$)/g, '')
-        .replace(/^\s*·\s*|\s*·\s*$/g, '')
-        .trim();
+        .split(/\s*[·|]\s*/)
+        .map((s) => s.trim())
+        .filter((s) => s && !/^夜间重建(?:\s|$)/.test(s))
+        .join(' · ');
       if (nightly.ok === false) {
         value = value === null ? 0 : Math.min(value, 0);
         display = cleanedDisplay ? `${nightlyBadge} · ${cleanedDisplay}` : nightlyBadge;

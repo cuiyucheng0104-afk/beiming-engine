@@ -2043,6 +2043,8 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     assert.equal(probeOverRed.boardPublish.preservedPublishedNightly, true);
     assert.equal(fs.readFileSync(path.join(sharedOutDir, 'report.json'), 'utf8'), origPublishedReportRaw, '复用同一 --out 目录时原已发布作品 report.json 必须逐字节保留');
     assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-report.json')), true, '探针报告应写入独立的 probe-report.json');
+    assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-report.md')), true, '探针 Markdown 报告应同批写入 probe-report.md');
+    assert.equal(fs.existsSync(path.join(sharedOutDir, 'probe-board-controllability.json')), true, '探针看板摘要应同批写入 probe-board-controllability.json');
     const afterBoard = JSON.parse(fs.readFileSync(path.join(redBoardDir, 'board.json'), 'utf8'));
     assert.deepEqual(afterBoard.fourIndicators.controllability.nightlyRebuild, baseRedBoard.fourIndicators.controllability.nightlyRebuild);
     assert.deepEqual(afterBoard.fourIndicators.controllability.rebuild.exact, baseRedBoard.fourIndicators.controllability.rebuild.exact);
@@ -2050,14 +2052,66 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     assert.equal(afterBoard.fourIndicators.controllability.governance.alignmentCommits.totalCount, 1);
     const wallAfter = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: afterBoard });
     assert.match(wallAfter.fourIndicators.controllability.display, /红灯/);
+
+    // 紧接去掉治理参数重跑 --probe-only 并触发红灯：三份探针文件（probe-report.json / .md / probe-board-controllability.json）必须同批刷新为红灯且原 report.json 仍逐字节保留
+    const probeRedAfterGreen = await runNightlyRebuild({
+      outDir: sharedOutDir,
+      boardOutDir: redBoardDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      writeMarkdown: false,
+      writeBoardExtra: false,
+      renderLocked: (_film, _lock, info) => ({
+        frames: [
+          { frame: 0, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(info.run === 1 ? 0.2 : 0.9) },
+          { frame: 1, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(0.2) },
+          { frame: 2, width: 16, height: 9, color: new Float32Array(16 * 9 * 4).fill(0.2) },
+        ],
+        deliverables: {},
+      }),
+    });
+    assert.equal(probeRedAfterGreen.ok, false);
+    assert.equal(fs.readFileSync(path.join(sharedOutDir, 'report.json'), 'utf8'), origPublishedReportRaw);
+    const probeJsonRed = JSON.parse(fs.readFileSync(path.join(sharedOutDir, 'probe-report.json'), 'utf8'));
+    const probeBcRed = JSON.parse(fs.readFileSync(path.join(sharedOutDir, 'probe-board-controllability.json'), 'utf8'));
+    const probeMdRed = fs.readFileSync(path.join(sharedOutDir, 'probe-report.md'), 'utf8');
+    assert.equal(probeJsonRed.ok, false);
+    assert.equal(probeBcRed.nightlyRebuild.ok, false);
+    assert.match(probeMdRed, /未通过|红灯|失败/);
   }
+
+  // 同日早期失败的已发布作品夜跑（如缺浏览器 exit 3、无 published 字段，且看板尚未落盘）：复用 --out 跑 --probe-only 仍不得覆盖原 report.json
+  const earlyFailOut = path.join(dir, 'early-fail-published-out');
+  fs.mkdirSync(earlyFailOut, { recursive: true });
+  const earlyFailRaw = `${JSON.stringify({
+    format: 'nightly-rebuild-report/0.1',
+    mode: 'published-rebuild',
+    date: '2026-12-07',
+    ok: false,
+    exitCode: 3,
+  }, null, 2)}\n`;
+  fs.writeFileSync(path.join(earlyFailOut, 'report.json'), earlyFailRaw, 'utf8');
+  const probeOverEarlyFail = await runNightlyRebuild({
+    outDir: earlyFailOut,
+    boardOutDir: path.join(dir, 'fresh-board-after-early-fail'),
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(probeOverEarlyFail.ok, true, JSON.stringify(probeOverEarlyFail.error));
+  assert.equal(fs.readFileSync(path.join(earlyFailOut, 'report.json'), 'utf8'), earlyFailRaw);
+  assert.equal(fs.existsSync(path.join(earlyFailOut, 'probe-report.json')), true);
 
   // 成片墙展示纯探针绿灯时明确标注「仅探针」
   const probeBoardObj = buildBoard({ asOf: '2026-12-07', nightlyRebuild: probeGovRes.boardControllability.nightlyRebuild });
   const probeWall = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: probeBoardObj });
   assert.match(probeWall.fourIndicators.controllability.display, /夜间重建 通过（仅探针）/);
 
-  // 全角路径 ／tmp／job 经 NFKC 脱敏且 BEL 控制字符剥离，内网 HTTP / 回环地址必退出 2 且不覆写报告
+  // 全角路径 ／tmp／job 经 NFKC 脱敏且全部 C0 控制字符（含 BEL/TAB/LF/CR）剥离，内网/回环（含中文句号）/大写 HTTPS 签名链必退出 2
   const fullWidthOut = path.join(dir, 'nightly-fullwidth-path');
   const fullWidthRes = await runNightlyRebuild({
     outDir: fullWidthOut,
@@ -2068,7 +2122,7 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     governanceInput: {
       entries: [
         { id: 'chg-fw', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '读取 ／tmp／job 失败' },
-        { id: 'chg-bel', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '正常\u0007变更说明' },
+        { id: 'chg-bel', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '正常\u0007\t\r\n变更说明' },
       ],
     },
     renderLocked: makeSyntheticRenderer(),
@@ -2076,7 +2130,7 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(fullWidthRes.ok, true, JSON.stringify(fullWidthRes.error));
   assert.equal(fullWidthRes.governance.breakingChanges.entries[0].summary, '<路径已隐去>');
   assert.equal(fullWidthRes.governance.breakingChanges.entries[1].summary, '正常变更说明');
-  assert.equal(fs.readFileSync(path.join(fullWidthOut, 'report.json'), 'utf8').includes('\u0007'), false);
+  assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(fullWidthRes.governance.breakingChanges.entries[1].summary), false);
   const rFwImport = spawnSync(
     process.execPath,
     [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', path.join(dir, 'board-from-fw'), '--nightly-report', path.join(fullWidthOut, 'report.json')],
@@ -2086,9 +2140,12 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
 
   const intranetHttpUrl = `http://${['10', '20', '30', '40'].join('.')}:8080/internal`;
   const loopbackHttpUrl = `http://${['127', '0', '0', '1'].join('.')}:9000/job`;
+  const upperSignedUrl = `HTTPS://example.com/obj?${'X-Amz-Signature'}=deadbeef123456`;
   for (const leakSummary of [
     `触发自 ${intranetHttpUrl}`,
     `回调 ${loopbackHttpUrl}`,
+    '服务在 http://localhost:8080。',
+    `下载自 ${upperSignedUrl}`,
     `隐蔽 http://${['10', '20', '\u000730', '40'].join('.')}/api`,
   ]) {
     const leakRes = await runNightlyRebuild({
@@ -2100,8 +2157,42 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
       },
       renderLocked: makeSyntheticRenderer(),
     });
-    assert.equal(leakRes.exitCode, 2);
+    assert.equal(leakRes.exitCode, 2, `应拦截泄露摘要：${leakSummary}`);
     assert.equal(leakRes.error.code, 'usage.invalid-governance-input');
+  }
+
+  // --board-out 指向普通文件、或不可写父目录下尚不存在的目录、或其 index.html 为软链/目录时，均返回 exitCode 2（usage.invalid-board-out）并保留原 report.json
+  const boardAsFile = path.join(dir, 'board-is-file.txt');
+  fs.writeFileSync(boardAsFile, 'not-a-dir', 'utf8');
+  const fileBoardRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    boardOutDir: boardAsFile,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(fileBoardRes.exitCode, 2);
+  assert.equal(fileBoardRes.error.code, 'usage.invalid-board-out');
+  assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
+
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roParent = path.join(dir, 'ro-board-parent');
+    fs.mkdirSync(roParent, { mode: 0o555 });
+    t.after(() => { try { fs.chmodSync(roParent, 0o755); } catch {} });
+    const roRes = await runNightlyRebuild({
+      outDir: sentinelOut,
+      boardOutDir: path.join(roParent, 'cannot-create-board'),
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(roRes.exitCode, 2);
+    assert.equal(roRes.error.code, 'usage.invalid-board-out');
+    assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
   }
 
   // --board-out 中 index.html 为软链或目录时，必须返回 exitCode 2（usage.invalid-board-out）并逐字节保留原 --out/report.json
