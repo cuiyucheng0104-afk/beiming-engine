@@ -3,18 +3,19 @@
 //
 // 两档编码（离屏母版；页面渲染器、D 路线、网页版不走这里）：
 //   Pro（默认）  libx264 High + 合入前默认像素格式 rgba（FFmpeg swscale）→ 跨机器（含 CI）确定，终渲交付
-//   Fast（可选） h264_nvenc High、cq 7、合规 VBV；没有 NVENC 或画幅过小时自动退回 Pro
+//   Fast（可选） 硬件编码预览档（优先 h264_nvenc High cq 7，其次 h264_amf High cqp qp 12）；没有可用硬件编码器或画幅过小时自动退回 Pro
 //
 //   MODES = ['pro', 'fast']     DEFAULT_MODE = 'pro'
 //   MASTER_CQ = 7               Fast / 显式 nvenc 的 cq：三部作品上 PSNR-Y、最差帧、SSIM、VMAF 都不低于 x264 crf14 的最高 cq
 //                               （见 docs/offscreen/README.md 7.19）；避开会出坏流的 cq 6
+//   AMF_MASTER_QP = 12          Fast / 显式 amf 的 cqp 量化值（-qp_i / -qp_p）：1080p24 BT.709 TV 上对照 x264 crf14 medium 指标达标
 //   NVENC_MAXRATE / NVENC_BUFSIZE = 240M / 240M
 //     High@5.1 的 MaxCPB 至多 300000 kbit（表值 240000×High 1.25）；原先 480M 超了规格。240M 与 maxrate 同量级、≤ 两种口径的上限。
-//   resolveEncode({ mode, encoder, pixFmt, width, height, probe })
-//     → { mode: 'pro'|'fast', encoder: 'x264'|'nvenc', pixFmt, profile: 'high', reason }
-//     encoder 缺省或 auto：跟随 mode；显式 x264 / nvenc 照用、不探测（显式 nvenc 缺卡时由 FFmpeg 失败，不回退）
-//     Fast 在 NVENC 不可用或画幅 < 145×49 时退回 Pro（reason 说明原因）；退回时未显式指定的 pixFmt 也回到 rgba
-//   probeNvencAsync(bin) / resolveEncodeAsync(options)   Fast 的异步探测与解析；并发探测共用 Promise，可与宿主初始化、作品加载重叠
+//   resolveEncode({ mode, encoder, pixFmt, width, height, probe, probeAmf, probes })
+//     → { mode: 'pro'|'fast', encoder: 'x264'|'nvenc'|'amf', pixFmt, profile: 'high', reason }
+//     encoder 缺省或 auto：跟随 mode；显式 x264 / nvenc / amf 照用、不探测（显式硬件编码器缺卡时由 FFmpeg 失败，不回退）
+//     Fast 按 HW_ENCODERS 顺序（nvenc > amf）探测；画幅不足（NVENC < 145×49、AMF < 128×128）或都不可用时退回 Pro
+//   probeNvencAsync(bin) / probeAmfAsync(bin) / resolveEncodeAsync(options)   Fast 的异步探测与解析；并发探测共用 Promise，可与宿主初始化、作品加载重叠
 //   resolveEncoder(requested = 'auto', { width, height, probe, mode }) → { encoder, reason }
 //     兼容旧调用：默认 mode=pro，所以 auto 不再选 NVENC
 //   selectStitchableH264Level({ width, height, fps, level }) → string
@@ -36,15 +37,18 @@ import { CliError } from '../../tools/lib/cli.mjs';
 
 export const MODES = ['pro', 'fast'];
 export const DEFAULT_MODE = 'pro';
-export const ENCODERS = ['x264', 'nvenc'];
+export const ENCODERS = ['x264', 'nvenc', 'amf'];
 export const ENCODER_CHOICES = ['auto', ...ENCODERS];
 export const PIX_FMTS = ['rgba', 'yuv420p'];
 export const PRO_PIX_FMT = 'rgba';
 export const FAST_PIX_FMT = 'yuv420p';
 export const H264_PROFILE = 'high';
 export const MASTER_CQ = 7;
+export const AMF_MASTER_QP = 12;
 export const NVENC_MIN_WIDTH = 145;
 export const NVENC_MIN_HEIGHT = 49;
+export const AMF_MIN_WIDTH = 128;
+export const AMF_MIN_HEIGHT = 128;
 export const NVENC_MAXRATE = '240M';
 export const NVENC_BUFSIZE = '240M';
 export const H264_BT709_METADATA_BSF = 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0';
@@ -64,44 +68,63 @@ const STITCHABLE_H264_LEVELS = [
 ];
 const YUV_SETPARAMS = 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
 
-const NVENC_PROBE_ARGS = [
+const probeArgsFor = codec => [
   '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=256x256',
-  '-frames:v', '1', '-pix_fmt', 'yuv420p', '-c:v', 'h264_nvenc', '-f', 'null', '-',
+  '-frames:v', '1', '-pix_fmt', 'yuv420p', '-c:v', codec, '-f', 'null', '-',
 ];
-const nvencProbeCache = new Map();
-/** 试编一帧探测当前机器与 FFmpeg 是否可用 h264_nvenc（按 FFMPEG 路径缓存） */
-export function probeNvenc(bin = FFMPEG()) {
-  const cached = nvencProbeCache.get(bin);
-  if (typeof cached === 'boolean') return cached;
-  const ok = spawnSync(bin, NVENC_PROBE_ARGS, { stdio: 'ignore', timeout: 10000 }).status === 0;
-  nvencProbeCache.set(bin, ok);
-  return ok;
+function createEncoderProbe(codec) {
+  const args = probeArgsFor(codec);
+  const cache = new Map();
+  const sync = (bin = FFMPEG()) => {
+    const cached = cache.get(bin);
+    if (typeof cached === 'boolean') return cached;
+    const ok = spawnSync(bin, args, { stdio: 'ignore', timeout: 10000 }).status === 0;
+    cache.set(bin, ok);
+    return ok;
+  };
+  const asyncProbe = (bin = FFMPEG()) => {
+    const cached = cache.get(bin);
+    if (typeof cached === 'boolean') return Promise.resolve(cached);
+    if (cached) return cached;
+    const pending = new Promise(resolve => {
+      let child;
+      try { child = spawn(bin, args, { stdio: 'ignore' }); }
+      catch { resolve(false); return; }
+      const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(false); }, 10000);
+      timer.unref?.();   // 渲染先失败时不让探测的超时 timer 拖住进程退出
+      const done = ok => { clearTimeout(timer); resolve(ok); };
+      child.once('error', () => done(false));
+      child.once('close', code => done(code === 0));
+    }).then(ok => { cache.set(bin, ok); return ok; });
+    cache.set(bin, pending);
+    return pending;
+  };
+  return { sync, asyncProbe };
 }
 
-/** 异步版探测：并发调用复用同一个 Promise；失败/超时只表示 NVENC 不可用，由 Fast 按原语义退回 Pro。 */
-export function probeNvencAsync(bin = FFMPEG()) {
-  const cached = nvencProbeCache.get(bin);
-  if (typeof cached === 'boolean') return Promise.resolve(cached);
-  if (cached) return cached;
-  const pending = new Promise(resolve => {
-    let child;
-    try { child = spawn(bin, NVENC_PROBE_ARGS, { stdio: 'ignore' }); }
-    catch { resolve(false); return; }
-    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(false); }, 10000);
-    timer.unref?.();   // 渲染先失败时不让探测的超时 timer 拖住进程退出
-    const done = ok => { clearTimeout(timer); resolve(ok); };
-    child.once('error', () => done(false));
-    child.once('close', code => done(code === 0));
-  }).then(ok => { nvencProbeCache.set(bin, ok); return ok; });
-  nvencProbeCache.set(bin, pending);
-  return pending;
-}
+const nvencProber = createEncoderProbe('h264_nvenc');
+const amfProber = createEncoderProbe('h264_amf');
+
+/** 试编一帧探测当前机器与 FFmpeg 是否可用 h264_nvenc（按 FFMPEG 路径缓存） */
+export const probeNvenc = (bin = FFMPEG()) => nvencProber.sync(bin);
+/** 异步版 NVENC 探测：并发调用复用同一个 Promise；失败/超时只表示 NVENC 不可用。 */
+export const probeNvencAsync = (bin = FFMPEG()) => nvencProber.asyncProbe(bin);
+/** 试编一帧探测当前机器与 FFmpeg 是否可用 h264_amf（按 FFMPEG 路径缓存） */
+export const probeAmf = (bin = FFMPEG()) => amfProber.sync(bin);
+/** 异步版 AMF 探测：并发调用复用同一个 Promise；失败/超时只表示 AMF 不可用。 */
+export const probeAmfAsync = (bin = FFMPEG()) => amfProber.asyncProbe(bin);
+
+/** 声明式硬件编码器表（Fast + auto 按序探测，优先级：nvenc > amf > x264）。 */
+export const HW_ENCODERS = [
+  { name: 'nvenc', label: 'NVENC', minWidth: NVENC_MIN_WIDTH, minHeight: NVENC_MIN_HEIGHT, probe: probeNvenc, probeAsync: probeNvencAsync },
+  { name: 'amf', label: 'AMF', minWidth: AMF_MIN_WIDTH, minHeight: AMF_MIN_HEIGHT, probe: probeAmf, probeAsync: probeAmfAsync },
+];
 
 function asMode(mode) {
   const m = mode == null || mode === '' ? DEFAULT_MODE : String(mode);
   if (!MODES.includes(m)) {
     throw new CliError('usage.bad-value', `--mode 只能是 ${MODES.join('、')}，收到「${mode}」`, {
-      hint: 'pro（默认）是 x264 High 终渲档，跨机器确定；fast 是 NVENC 预览档，没有 NVENC 时退回 pro',
+      hint: 'pro（默认）是 x264 High 终渲档，跨机器确定；fast 是硬件编码预览档（NVENC / AMF），不可用时退回 pro',
     });
   }
   return m;
@@ -111,7 +134,7 @@ function asEncoderChoice(encoder) {
   const choice = encoder == null || encoder === '' ? 'auto' : String(encoder);
   if (!ENCODER_CHOICES.includes(choice)) {
     throw new CliError('usage.bad-value', `--encoder 只能是 ${ENCODER_CHOICES.join('、')}，收到「${encoder}」`, {
-      hint: '不写或 auto 跟随 --mode（pro→x264，fast→nvenc 并在缺卡时退回 pro）；显式 x264 / nvenc 照用、不探测',
+      hint: '不写或 auto 跟随 --mode（pro→x264，fast→nvenc/amf 并在缺卡时退回 pro）；显式 x264 / nvenc / amf 照用、不探测',
     });
   }
   return choice;
@@ -128,8 +151,29 @@ function asPixFmt(pixFmt) {
   return fmt;
 }
 
-/** 解析离屏母版编码档：Pro 默认 x264 High + rgba；Fast 选 NVENC，缺卡或小画幅时退回 Pro。 */
-export function resolveEncode({ mode = DEFAULT_MODE, encoder = null, pixFmt = null, width, height, probe = probeNvenc } = {}) {
+function pickProbeFn(hw, { probe, probeAmf: probeAmfFn, probes, asyncMode = false }) {
+  if (probes && typeof probes[hw.name] === 'function') return probes[hw.name];
+  if (hw.name === 'nvenc' && typeof probe === 'function') return probe;
+  if (hw.name === 'amf' && typeof probeAmfFn === 'function') return probeAmfFn;
+  // 向后兼容：旧调用方只传单探测 probe 时（不传 probeAmf/probes.amf），将其视为 NVENC 探测且不触发真实 AMF 探测
+  const legacySingleProbe = typeof probe === 'function' && probeAmfFn == null && probes?.amf == null;
+  if (hw.name === 'amf' && legacySingleProbe) return () => false;
+  return asyncMode ? hw.probeAsync : hw.probe;
+}
+
+function formatFallbackReason({ width, height, tooSmall, unavailable }) {
+  const parts = [];
+  if (tooSmall.length) {
+    parts.push(`画幅 ${width}×${height} 小于 ${tooSmall.map(hw => `${hw.label} 最小尺寸 ${hw.minWidth}×${hw.minHeight}`).join('、')}`);
+  }
+  if (unavailable.length) {
+    parts.push(`未检测到可用的 ${unavailable.map(hw => hw.label).join(' / ')}`);
+  }
+  return `${parts.join('，')}，Fast 退回 Pro`;
+}
+
+/** 解析离屏母版编码档：Pro 默认 x264 High + rgba；Fast 按 HW_ENCODERS 顺序选硬件编码器，缺卡或小画幅时退回 Pro。 */
+export function resolveEncode({ mode = DEFAULT_MODE, encoder = null, pixFmt = null, width, height, probe, probeAmf: probeAmfFn, probes = null } = {}) {
   const m = asMode(mode);
   const choice = asEncoderChoice(encoder);
   const given = asPixFmt(pixFmt);
@@ -137,35 +181,52 @@ export function resolveEncode({ mode = DEFAULT_MODE, encoder = null, pixFmt = nu
   const pro = (reason = null) => ({
     mode: 'pro', encoder: 'x264', pixFmt: pickPix(PRO_PIX_FMT), profile: H264_PROFILE, reason,
   });
-  const nvenc = (resolvedMode, reason = null) => ({
-    mode: resolvedMode, encoder: 'nvenc', pixFmt: pickPix(FAST_PIX_FMT), profile: H264_PROFILE, reason,
+  const hwResult = (name, resolvedMode, reason = null) => ({
+    mode: resolvedMode, encoder: name, pixFmt: pickPix(FAST_PIX_FMT), profile: H264_PROFILE, reason,
   });
 
   if (choice === 'x264') {
     return { mode: m, encoder: 'x264', pixFmt: pickPix(m === 'fast' ? FAST_PIX_FMT : PRO_PIX_FMT), profile: H264_PROFILE, reason: null };
   }
-  if (choice === 'nvenc') return nvenc(m);
+  if (HW_ENCODERS.some(hw => hw.name === choice)) return hwResult(choice, m);
 
   if (m === 'pro') return pro();
-  if ((width != null && width < NVENC_MIN_WIDTH) || (height != null && height < NVENC_MIN_HEIGHT)) {
-    return pro(`画幅 ${width}×${height} 小于 NVENC 最小尺寸 ${NVENC_MIN_WIDTH}×${NVENC_MIN_HEIGHT}，Fast 退回 Pro`);
+  const tooSmall = [];
+  const unavailable = [];
+  for (const hw of HW_ENCODERS) {
+    if ((width != null && width < hw.minWidth) || (height != null && height < hw.minHeight)) {
+      tooSmall.push(hw);
+      continue;
+    }
+    const fn = pickProbeFn(hw, { probe, probeAmf: probeAmfFn, probes, asyncMode: false });
+    if (fn()) return hwResult(hw.name, 'fast');
+    unavailable.push(hw);
   }
-  if (!probe()) return pro('未检测到可用的 NVENC，Fast 退回 Pro');
-  return nvenc('fast');
+  return pro(formatFallbackReason({ width, height, tooSmall, unavailable }));
 }
 
-/** 异步解析：只有 Fast + auto 的大画幅需要探测，其余分支与同步版一样立即给出结果。 */
-export function resolveEncodeAsync(opts = {}) {
-  let needsProbe = false;
-  const early = resolveEncode({ ...opts, probe: () => { needsProbe = true; return false; } });
-  if (!needsProbe) return Promise.resolve(early);
-  const probe = opts.probe ?? probeNvencAsync;
-  return Promise.resolve().then(() => probe()).then(ok => resolveEncode({ ...opts, probe: () => ok }));
+/** 异步解析：只有 Fast + auto 且画幅满足门槛时需要探测，其余分支与同步版一样立即给出结果。 */
+export async function resolveEncodeAsync(opts = {}) {
+  const { mode = DEFAULT_MODE, encoder = null, pixFmt = null, width, height, probe, probeAmf: probeAmfFn, probes = null } = opts;
+  const m = asMode(mode);
+  const choice = asEncoderChoice(encoder);
+  asPixFmt(pixFmt);
+  if (choice !== 'auto' || m !== 'fast') return resolveEncode(opts);
+
+  const results = {};
+  for (const hw of HW_ENCODERS) {
+    if ((width != null && width < hw.minWidth) || (height != null && height < hw.minHeight)) continue;
+    const fn = pickProbeFn(hw, { probe, probeAmf: probeAmfFn, probes, asyncMode: true });
+    const ok = Boolean(await fn());
+    results[hw.name] = () => ok;
+    if (ok) break;
+  }
+  return resolveEncode({ ...opts, probes: { ...(probes || {}), ...results } });
 }
 
 /** 兼容旧调用：默认 mode=pro，所以 auto 选 x264。Fast 请走 resolveEncode({ mode: 'fast' })。 */
-export function resolveEncoder(requested = 'auto', { width, height, probe = probeNvenc, mode = DEFAULT_MODE } = {}) {
-  const r = resolveEncode({ mode, encoder: requested, width, height, probe });
+export function resolveEncoder(requested = 'auto', { width, height, probe, probeAmf: probeAmfFn, probes = null, mode = DEFAULT_MODE } = {}) {
+  const r = resolveEncode({ mode, encoder: requested, width, height, probe, probeAmf: probeAmfFn, probes });
   return { encoder: r.encoder, reason: r.reason };
 }
 
@@ -176,6 +237,16 @@ export function nvencArgs({ cq = MASTER_CQ } = {}) {
 
 export function nvencLosslessArgs({ preset = 'p5' } = {}) {
   return ['-c:v', 'h264_nvenc', '-preset', preset, '-tune', 'lossless', '-rc', 'constqp', '-qp', '0'];
+}
+
+export function amfArgs({ qp = AMF_MASTER_QP } = {}) {
+  if (!(Number.isInteger(qp) && qp >= 0 && qp <= 51)) {
+    throw new CliError('usage.bad-value', `--qp 要是 0..51 的整数，收到「${qp}」`, {
+      hint: `AMF cqp 量化值默认 ${AMF_MASTER_QP}（数字越小画质越高，范围 0..51）`,
+    });
+  }
+  return ['-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'cqp',
+    '-qp_i', String(qp), '-qp_p', String(qp), '-profile:v', H264_PROFILE];
 }
 
 /** 按 ITU-T H.264 Table A-1（含 ref=4 DPB）为 stitchable x264 选出最低合规 Level，或校验显式指定的 level。 */
@@ -233,16 +304,18 @@ export function selectStitchableH264Level({ width, height, fps, level = null } =
 //   Fast 母版因此是 H.264 High@5.1：web-1080p24（maxLevel 4.1）的 qa delivery.codec 给软告警（warn，不阻断）；
 //   master-1080p24（maxLevel 5.1）不告警。web.mp4 另经 encodeWeb 重编为 High@4.1。Pro（默认 x264 High）不走这条。
 // pixFmt：rgba（走 COLOR.png 的 swscale；Pro 默认）或 yuv420p（GPU 已转好有限范围 BT.709，只过零拷贝 setparams 打标记；Fast 默认）
-export function encoderArgs({ width, height, fps, out, crf = 14, preset = 'medium', encoder = 'x264', cq = MASTER_CQ, pixFmt = PRO_PIX_FMT, gop = null, timescale = null, stitchable = false, level = null, nvencLossless = false } = {}) {
-  if (!ENCODERS.includes(encoder)) throw new CliError('usage.bad-value', `--encoder 只能是 ${ENCODERS.join(' 或 ')}，收到「${encoder}」`, { hint: `可选 x264 或 nvenc（命令行默认 --mode pro → x264 High）` });
+export function encoderArgs({ width, height, fps, out, crf = 14, preset = 'medium', encoder = 'x264', cq = MASTER_CQ, qp = AMF_MASTER_QP, pixFmt = PRO_PIX_FMT, gop = null, timescale = null, stitchable = false, level = null, nvencLossless = false } = {}) {
+  if (!ENCODERS.includes(encoder)) throw new CliError('usage.bad-value', `--encoder 只能是 ${ENCODERS.join('、')}，收到「${encoder}」`, { hint: `可选 ${ENCODERS.join('、')}（命令行默认 --mode pro → x264 High）` });
   if (!PIX_FMTS.includes(pixFmt)) throw new CliError('usage.bad-value', `--pix-fmt 只能是 ${PIX_FMTS.join(' 或 ')}，收到「${pixFmt}」`, { hint: 'rgba 走 FFmpeg swscale；yuv420p 由 GPU 直接输出 BT.709 限范围平面字节' });
   if (gop != null && !(Number.isInteger(gop) && gop >= 1)) throw new CliError('usage.bad-value', `--gop 要是 ≥ 1 的整数，收到「${gop}」`, { hint: '切片拼接时各段统一的关键帧间隔（-g），见 tools/offscreen/farm.mjs' });
   if (timescale != null && !(Number.isInteger(timescale) && timescale >= 1)) throw new CliError('usage.bad-value', `--timescale 要是 ≥ 1 的整数，收到「${timescale}」`, { hint: '切片拼接时各段统一的 MP4 视频轨时间基（-video_track_timescale），见 tools/offscreen/farm.mjs' });
-  const nvenc = encoder === 'nvenc';
-  const video = nvenc
+  if (stitchable && encoder !== 'x264') throw new CliError('usage.bad-value', `--stitchable 只支持 x264 编码器，收到「${encoder}」`, { hint: '跨系统切片协议锁定 x264 High 参数，请改用 --encoder x264' });
+  const video = encoder === 'nvenc'
     ? [...(nvencLossless ? nvencLosslessArgs() : nvencArgs({ cq })), '-bsf:v', H264_BT709_METADATA_BSF]
-    : [...x264Args({ crf, preset }), '-profile:v', H264_PROFILE];
-  if (stitchable && !nvenc) {
+    : encoder === 'amf'
+      ? [...amfArgs({ qp }), '-bsf:v', H264_BT709_METADATA_BSF]
+      : [...x264Args({ crf, preset }), '-profile:v', H264_PROFILE];
+  if (stitchable && encoder === 'x264') {
     const keyint = String(gop ?? 240);
     const lockedLevel = selectStitchableH264Level({ width, height, fps, level });
     video.push('-level:v', lockedLevel, '-g', keyint, '-keyint_min', keyint,

@@ -17,7 +17,7 @@ import { createGpuMeter } from '../render/lib/usage.mjs';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { renderFrames, renderFrameList } from './frames.mjs';
-import { ENCODER_CHOICES, MASTER_CQ, MODES, PIX_FMTS, resolveEncode, resolveEncodeAsync, startEncoder } from './encode.mjs';
+import { AMF_MASTER_QP, ENCODER_CHOICES, MASTER_CQ, MODES, PIX_FMTS, resolveEncode, resolveEncodeAsync, startEncoder } from './encode.mjs';
 import { parseFrameList, parseFrameRange, parseSize, resolveWork } from './args.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
@@ -93,8 +93,10 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
     if (deferProbe) picked.encoder = null; // 真正探测延迟到 executeOne，与建宿主/加载作品重叠
     const crf = Number(item.crf ?? defaults.crf ?? 14);
     const cq = Number(item.cq ?? defaults.cq ?? MASTER_CQ);
+    const qp = Number(item.qp ?? defaults.qp ?? AMF_MASTER_QP);
+    if (!(Number.isInteger(qp) && qp >= 0 && qp <= 51)) throw usageError('bad-value', `作业 ${id} 的 qp 要是 0..51 的整数，收到 ${item.qp ?? defaults.qp}`, null);
     const preset = String(item.preset ?? defaults.preset ?? 'medium');
-    return { id, mode, file, out, from, to, width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, preset };
+    return { id, mode, file, out, from, to, width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, qp, preset };
   });
 }
 
@@ -237,7 +239,7 @@ export async function runBatch(jobs, {
       addPartial(partial);
       await encSem.acquire();
       encHeld = true;
-      enc = startEncoder({ width: j.width, height: j.height, fps: j.fps, out: partial, crf: j.crf, preset: j.preset, encoder: j.encoder, cq: j.cq, pixFmt: j.pixFmt });
+      enc = startEncoder({ width: j.width, height: j.height, fps: j.fps, out: partial, crf: j.crf, preset: j.preset, encoder: j.encoder, cq: j.cq, qp: j.qp, pixFmt: j.pixFmt });
       activeEncoders.add(enc);
 
       const total = j.to - j.from, hashes = hashFrames ? [] : null;
@@ -265,7 +267,7 @@ export async function runBatch(jobs, {
       const outEntry = { path: j.out, sha256: shaHex(fs.readFileSync(j.out)), kind: 'video', job: j.id };
       return {
         id: j.id, ok: true, mode: 'render', work: repoRel(j.file), out: j.out,
-        frames: total, from: j.from, to: j.to, width: j.width, height: j.height, fps: j.fps, pixFmt: j.pixFmt, encoder: j.encoder, cq: j.encoder === 'nvenc' ? j.cq : null,
+        frames: total, from: j.from, to: j.to, width: j.width, height: j.height, fps: j.fps, pixFmt: j.pixFmt, encoder: j.encoder, cq: j.encoder === 'nvenc' ? j.cq : null, qp: j.encoder === 'amf' ? j.qp : null,
         seconds: +elapsed(t0).toFixed(2), renderFps: +(total / Math.max(renderS, 1e-6)).toFixed(1),
         cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames },
         frameHashes: hashes, outputs: [outEntry],
