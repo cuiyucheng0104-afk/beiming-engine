@@ -102,6 +102,8 @@ const CENTER = [0, 0, 6];
 
 /** 写出包，返回 { meshes, rows, mirrored, unique, instanced, files }（files 是 [{ path, bytes }]） */
 export function writeManyParts(dir, { scale = 1 } = {}) {
+  // 只写进新目录或空目录：目录里原有的东西不删、不覆盖
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw usageError('not-empty', `${dir} 不是空目录`, '换一个新目录或空目录');
   const meshes = plan(scale);
   // 网格：几何文件里一个网格一个三角形图元（POSITION、NORMAL、32 位下标），按次序摊进同一块二进制
   const geo = meshes.map((m, k) => torus(m.tris, k));
@@ -181,7 +183,6 @@ export function writeManyParts(dir, { scale = 1 } = {}) {
     ['frames/camera.f32', [f32(camera)]],
     ['frames/lights.f32', [f32(lights)]],
   ];
-  fs.rmSync(dir, { recursive: true, force: true });
   for (const [p, parts] of files) {
     fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true });
     const fd = fs.openSync(path.join(dir, p), 'w');
@@ -197,9 +198,9 @@ export const command = defineCommand({
   name: 'core-manyparts',
   summary: '写出一个大规模实例化的场景包（程序生成的几何，测试用）',
   usage: ['node beiming/sources/core/chassis/manyparts.mjs <输出目录> [--scale <0 到 1>]'],
-  positionals: [{ name: 'dir', label: '<输出目录>', describe: '写到这里（原有的内容先删掉）', required: true }],
+  positionals: [{ name: 'dir', label: '<输出目录>', describe: '写到这里（新目录或空目录）', required: true }],
   options: { scale: { type: 'number', arg: '<比例>', describe: '每个网格的三角形数乘这个比例（至少 2 个），缺省 1' } },
-  exitCodes: { 0: '写好了', 2: '用法错误' },
+  exitCodes: { 0: '写好了', 2: '用法错误，或输出目录不空' },
   async run(ctx) {
     const dir = ctx.args.dir;
     const scale = ctx.opts.scale ?? 1;

@@ -42,3 +42,12 @@ test('缩小的包：清单过契约的判定，几何文件里每个网格的�
   for (let i = 0; i < r.rows; i++) assert.equal(det(mats.subarray(16 * i, 16 * i + 16)) < 0, rows[4 * i + 3] === 1, `第 ${i} 行`);
   assert.equal(r.unique, manifest.geometry.meshes.reduce((a, m) => a + m.tris, 0));
 });
+
+test('输出目录不空就不写，里面原有的文件原样留着', () => {
+  const dir = path.join(TMP, 'busy');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'keep.txt'), 'x');
+  assert.throws(() => writeManyParts(dir, { scale: 0.001 }), /不是空目录/);
+  assert.deepEqual(fs.readdirSync(dir), ['keep.txt']);
+  assert.equal(fs.readFileSync(path.join(dir, 'keep.txt'), 'utf8'), 'x');
+});
