@@ -1800,6 +1800,45 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
   assert.equal(swapRes.error.code, 'usage.invalid-takeover-record');
   assert.equal(fs.readFileSync(swappedRecPath, 'utf8'), origRecBytes, '原始接管记录必须逐字节保留');
 
+  // 3c) 省略 --board-out 时（含失败报告路径与 controllability.jsonl / .lock 碰撞）：运行中切换 --out 软链仍由落盘前与追加前复查拦截并退出 2、原记录逐字节保留
+  for (const targetName of ['report.json', 'controllability.jsonl', 'controllability.jsonl.lock']) {
+    const noBoardSwapBase = path.join(dir, `midrun-noboard-${targetName.replace(/\./g, '-')}`);
+    const nbSafe = path.join(noBoardSwapBase, 'safe-out');
+    const nbHolder = path.join(noBoardSwapBase, 'rec-holder');
+    fs.mkdirSync(nbSafe, { recursive: true });
+    fs.mkdirSync(nbHolder, { recursive: true });
+    const nbRecPath = path.join(nbHolder, targetName);
+    fs.writeFileSync(nbRecPath, origRecBytes, 'utf8');
+    if (targetName.endsWith('.lock')) fs.utimesSync(nbRecPath, new Date(0), new Date(0));
+    const nbOutLink = path.join(noBoardSwapBase, 'active-out');
+    fs.symlinkSync(nbSafe, nbOutLink);
+    const nbStat = fs.statSync(nbRecPath);
+    let nbSwapped = false;
+    const nbRes = await runNightlyRebuild({
+      outDir: nbOutLink,
+      frames: 3,
+      size: [16, 9],
+      date: '2028-02-01',
+      includePublished: false,
+      takeoverRecord: record,
+      takeoverRecordMeta: { realPath: fs.realpathSync(nbRecPath), dev: nbStat.dev, ino: nbStat.ino },
+      takeoverExpectedDigest: record.recordDigest,
+      takeoverExpectedCommit: record.coreCommit,
+      renderLocked: (...args) => {
+        if (!nbSwapped) {
+          nbSwapped = true;
+          fs.unlinkSync(nbOutLink);
+          fs.symlinkSync(nbHolder, nbOutLink);
+        }
+        if (targetName === 'report.json') throw new Error('simulated-failure-before-report');
+        return baseSynth(...args);
+      },
+    });
+    assert.equal(nbRes.exitCode, 2, `省略 --board-out 时 ${targetName} 运行中切换 --out 必须退出 2`);
+    assert.equal(nbRes.error.code, 'usage.invalid-takeover-record');
+    assert.equal(fs.readFileSync(nbRecPath, 'utf8'), origRecBytes, `${targetName} 原记录必须逐字节保留`);
+  }
+
   // 4) CLI --help 列出接管参数；孤立钉值与碰撞均退出 2；且 parseRebuildArgs 完整解析四个接管参数
   const rebuildCli = path.join(REPO, 'tools/nightly/rebuild.mjs');
   const rHelp = spawnSync(process.execPath, [rebuildCli, '--help'], { encoding: 'utf8', timeout: 30_000 });

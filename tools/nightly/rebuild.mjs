@@ -952,22 +952,32 @@ export async function runNightlyRebuild(options = {}) {
     : 'out/nightly-rebuild/report.json';
 
   const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
+  const resolveFixedOutDir = () => {
+    if (!outDir) return null;
+    try {
+      return (fs.realpathSync.native ?? fs.realpathSync)(outDir);
+    } catch {
+      return path.resolve(outDir);
+    }
+  };
   const writeOut = (report) => {
     if (!outDir) return [];
-    assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    assertNoTakeoverRecordCollision(resolveFixedOutDir(), NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     fs.mkdirSync(outDir, { recursive: true });
+    const fixedOutDir = resolveFixedOutDir();
+    assertNoTakeoverRecordCollision(fixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     const safeReport = redactObjectLocalPaths(report);
     const files = [];
-    const reportFile = path.join(outDir, 'report.json');
+    const reportFile = path.join(fixedOutDir, 'report.json');
     fs.writeFileSync(reportFile, `${JSON.stringify(safeReport, null, 2)}\n`, 'utf8');
     files.push(reportFile);
     if (writeMarkdown) {
-      const mdFile = path.join(outDir, 'report.md');
+      const mdFile = path.join(fixedOutDir, 'report.md');
       fs.writeFileSync(mdFile, renderNightlyMarkdownReport(safeReport), 'utf8');
       files.push(mdFile);
     }
     if (writeBoardExtra && safeReport.boardControllability) {
-      const boardFile = path.join(outDir, 'board-controllability.json');
+      const boardFile = path.join(fixedOutDir, 'board-controllability.json');
       fs.writeFileSync(boardFile, `${JSON.stringify(safeReport.boardControllability, null, 2)}\n`, 'utf8');
       files.push(boardFile);
     }
@@ -1712,8 +1722,9 @@ export async function runNightlyRebuild(options = {}) {
     try {
       outputs = writeOut(redactedReport);
       if (outDir) {
-        assertNoTakeoverRecordCollision(outDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
-        const jsonlFile = path.join(outDir, 'controllability.jsonl');
+        const fixedOutDir = resolveFixedOutDir();
+        assertNoTakeoverRecordCollision(fixedOutDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
+        const jsonlFile = path.join(fixedOutDir, 'controllability.jsonl');
         await appendControllabilityRow(jsonlFile, controllabilityRow);
         outputs.push(jsonlFile);
       }
