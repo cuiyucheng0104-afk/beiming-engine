@@ -38,7 +38,7 @@
 //!   core-render as-size --blas N,N,… [--instances K]   # 北冥：问驱动这些三角形数的 BLAS 与 K 个实例的 TLAS 各占多少字节（不建）
 
 use beiming_core_path::script::ScriptHost;
-use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare, scene};
+use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare_once, scene};
 
 use anyhow::{anyhow, Context, Result};
 use glam::Vec3;
@@ -706,7 +706,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
                 let mut sc = b.scene;
                 pack::check_traversal(&sc, g.hwrt)?;
                 pack::check_world_env_limits(p.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
-                let mut prep = prepare(&g, &mut sc, &mut timings);
+                let mut prep = prepare_once(g.hwrt, &mut sc, &mut timings, None);
                 let mut params = prep.params;
                 pack::apply_world_env(p.world_env.as_deref(), &mut prep, &mut params);
                 let film = g.film_buffer(size.0, size.1, &gpu::KernelFilm::new(0))?;
@@ -967,7 +967,7 @@ struct Shutter<'a> {
 fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
     pack::check_traversal(sc, g.hwrt)?;
     pack::check_world_env_limits(job.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
-    let mut prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
+    let mut prep = prepare_once(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
     pack::apply_world_env(job.world_env.as_deref(), &mut prep, &mut params);
     if job.signals.is_some() {

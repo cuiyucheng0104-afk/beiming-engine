@@ -3154,6 +3154,50 @@ mod tests {
         assert!(f.color.iter().flatten().any(|x| *x > 0.0), "画面不是全黑");
     }
 
+    /// 同一份全是实例的场景用 `prepare_as` 准备两次，两次的顶点、三角形属性与实例记录逐位相同；`prepare_once` 准备出的也一样，
+    /// 之后网格池放掉了
+    #[test]
+    fn preparing_a_scene_twice_gives_the_same_arrays() {
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(sc.tris.is_empty() && !sc.instances.is_empty() && !sc.pool_tris.is_empty(), "全是实例的场景");
+        let bits = |p: &crate::Prepared, sc: &crate::scene::Scene| {
+            (bytemuck::cast_slice::<_, u32>(&p.tri_verts).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.attrs).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.gpu_instances).to_vec())
+        };
+        let first = crate::prepare_as(true, &mut sc, &mut vec![]);
+        let a = bits(&first, &sc);
+        let again = crate::prepare_as(true, &mut sc, &mut vec![]);
+        assert!(a == bits(&again, &sc), "再准备一次，数组不同");
+        let once = crate::prepare_once(true, &mut sc, &mut vec![], None);
+        assert!(a == bits(&once, &sc), "prepare_once 准备出的数组不同");
+        assert!(sc.pool_tris.is_empty() && sc.pool_attrs.is_empty(), "prepare_once 之后网格池放掉了");
+    }
+
+    /// 拼进内核的几何函数、体积函数与材质函数是游戏自己写的 WGSL，可能直接读 `attrs`：带它们的场景三角形属性照完整的存法，读
+    /// `uv` 的函数编得过（要显卡，没有就跳过）
+    #[test]
+    fn scenes_with_their_own_wgsl_keep_the_full_attrs() {
+        let scene = || build(&pack(1, true), 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::Kernel::new(&scene(), [0; crate::GROUPS]).compact_attrs(), "这个包本来走紧凑的存法");
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let geometry = "fn gf_probe(i: GIn) -> GOut { var o = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); if attrs[0].uv.x > 0.5 { o.t = i.tmin; } return o; }";
+        let volume = "fn vf_probe(i: VIn, p: array<vec4<f32>, 8>) -> VOut { return VOut(attrs[0].uv.x, vec3<f32>(1.0), vec3<f32>(0.0)); }";
+        for (geometry_fns, volume_fns) in [(vec![("probe".to_string(), geometry.to_string(), String::new())], vec![]), (vec![], vec![("probe".to_string(), volume.to_string(), String::new())])] {
+            let mut sc = scene();
+            (sc.geometry_fns, sc.volume_fns) = (geometry_fns, volume_fns);
+            let k = crate::gpu::Kernel::new(&sc, [0; crate::GROUPS]);
+            assert!(!k.compact_attrs(), "带自己的 WGSL 的场景照完整的存法");
+            let v = g.kernel_variant(&k, crate::gpu::FilmSwitches::default());
+            assert!(v.flags().contains(&("compact_attrs", false)), "内核的编译开关与上传的格式不一致");
+            crate::gpu::try_kernel_wgsl(&crate::gpu::kernel_source(&crate::gpu::kernel_template(), &k), &v).unwrap();
+        }
+        let material = "fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.roughness = attrs[0].uv.x; return o; }";
+        g.check_wgsl(Some(material), crate::gpu::KernelSwitches::default(), g.hwrt).unwrap();
+    }
+
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
     /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
     /// 没有节点图的包编出的内核不带节点图的代码；清单里的 graph 读得出来，带了图而又带图案节点的材质读入时就不收。

@@ -457,9 +457,17 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
 }
 
 /// 常驻进程按作业取种子。内核只收 u32，超出时和把同一个数写进 THREERT_SEED 一样取缺省。
-/// 北冥：一份场景只准备一次：准备会改动场景（三角形属性按遍历的次序重排，实例用的网格池拼进内核的数组后放掉），要再准备就
-/// 重新建一份场景。
 pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>, seed: Option<u64>) -> Prepared {
+    prepare_inner(hwrt, sc, timings, seed, false)
+}
+
+/// 北冥：只出一次图时的 `prepare_with_seed`：实例用的网格池拼进内核的数组后就放掉（几百万个三角形的场景省约 1 GB），这份场景
+/// 不能再准备。`core-render` 出图走这一个；同一份场景还要再准备的用 `prepare_with_seed`。
+pub fn prepare_once(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>, seed: Option<u64>) -> Prepared {
+    prepare_inner(hwrt, sc, timings, seed, true)
+}
+
+fn prepare_inner(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>, seed: Option<u64>, once: bool) -> Prepared {
     let t = Instant::now();
     // Software traversal: the instances become ordinary world-space triangles.
     if !hwrt && !sc.instances.is_empty() {
@@ -485,9 +493,9 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
         groups[group_of(*f)] += 1;
     }
     // 北冥：两份数组按最后的长度一次分配（逐个追加时倍增，中途新旧两份同时在、最后还多留近一倍的容量）。三角形属性是平铺的
-    // （遍历次序）在前、池在后；没有平铺的三角形时（场景包都是这样）直接接过池的那一份，不另拷
+    // （遍历次序）在前、池在后；只准备一次（`prepare_once`）又没有平铺的三角形时（场景包都是这样）直接接过池的那一份，不另拷
     let mut tri_verts: Vec<[f32; 4]> = Vec::with_capacity((bvh.order.len() + sc.pool_tris.len()) * 3);
-    let mut attrs = if bvh.order.is_empty() { std::mem::take(&mut sc.pool_attrs) } else { Vec::with_capacity(bvh.order.len() + sc.pool_attrs.len()) };
+    let mut attrs = if once && bvh.order.is_empty() { std::mem::take(&mut sc.pool_attrs) } else { Vec::with_capacity(bvh.order.len() + sc.pool_attrs.len()) };
     // 北冥：硬件求交的 BLAS 直接从这份顶点建（gpu.rs `BLAS_VERTEX_STRIDE`）：带非有限坐标的三角形在这里就换成原点上的三个顶点
     // （`scene::blas_tri`）。软件求交照旧，它的树自己跳过这样的三角形
     let corners = |t: [glam::Vec3A; 3]| {
@@ -604,8 +612,10 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
             _ => runs.push([k as u32, k as u32 + 1, obj]),
         }
     }
-    // 北冥：池里的三角形已经拼进了 `tri_verts` 与 `sc.attrs`，原来那份不再用，放掉（大场景约 1 GB）
-    (sc.pool_tris, sc.pool_attrs, sc.pool_vcolors) = (Vec::new(), Vec::new(), Vec::new());
+    // 北冥：池里的三角形已经拼进了 `tri_verts` 与 `sc.attrs`；只准备一次时原来那份不再用，放掉（大场景约 1 GB）
+    if once {
+        (sc.pool_tris, sc.pool_attrs, sc.pool_vcolors) = (Vec::new(), Vec::new(), Vec::new());
+    }
     let tri_order = bvh.order[..pool_first.min(bvh.order.len())].to_vec();
     // Many static emitters: a light tree samples them by importance at the shading point (`ltree`); each one's path
     // code with its triangle in the list (emit_mis). THREERT_LTREE=0: the CDF alone (A/B).

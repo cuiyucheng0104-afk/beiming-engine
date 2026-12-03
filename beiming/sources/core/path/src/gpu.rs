@@ -427,8 +427,8 @@ const ACC_BINDING: u32 = 19;
 /// 驱动按 32 位浮点三分量只读每行前 12 字节，不另存一份顶点。
 pub const BLAS_VERTEX_STRIDE: u64 = 16;
 
-/// 北冥：新建的三角形 BLAS 分批建、批批压缩，一批不超过这么多个三角形（一个网格超过就单独一批）：没压缩的原件与建的临时缓冲
-/// 只多出一批的量（668 万个三角形、181 个网格的场景，RTX 5090 上一批约 62 MB 原件加 14 MB 临时缓冲）。
+/// 北冥：新建的三角形 BLAS 分批建、批批压缩，一批不超过这么多个三角形（一个网格超过就单独一批，那一批按这个网格算）：没压缩的
+/// 原件与建的临时缓冲只多出最大的那一批的量（668 万个三角形、181 个网格的场景，RTX 5090 上一批约 62 MB 原件加 14 MB 临时缓冲）。
 pub const BLAS_BATCH_TRIS: u64 = 1 << 20;
 
 /// What the kernel's bind group layouts follow: the device's traversal and binding layout, and whether group 1 has
@@ -711,7 +711,7 @@ fn splice(src: &str, marker: &str, code: &str) -> String {
 }
 
 /// 内核模板拼进一个场景自己的代码之后的源码：三种函数、材质值节点图与多闭包组合图/精简阴影图。
-fn kernel_source(template: &str, k: &Kernel) -> String {
+pub(crate) fn kernel_source(template: &str, k: &Kernel) -> String {
     let src = splice(&splice(&splice(template, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
     let src = splice(&splice(&src, "node-graph-functions", &k.graph_functions), "node-graph-dispatch", &k.graph_dispatch);
     let src = splice(&splice(&src, "closure-graph-functions", &k.closure_graph_functions), "closure-graph-dispatch", &k.closure_graph_dispatch);
@@ -787,6 +787,8 @@ pub struct KernelVariant {
     /// `integrator.wgsl`），保留 `surface_shader_bsdf_sample_closure` 与关闭开关时完全一致的死代码消除与乘加融合，颜色逐位相同。
     /// 没有它时内核里没有光路通道的几样，与没有这一项时逐字相同。
     pub light_passes: bool,
+    /// 北冥：三角形属性按完整的存法读，不看特性（`Kernel::compact_attrs`：场景有拼进内核的体积函数、几何函数时）。
+    pub full_attrs: bool,
 }
 
 /// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
@@ -838,7 +840,7 @@ impl KernelVariant {
             ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH)) != 0),
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
-            ("compact_attrs", compact_attrs(self.features)),
+            ("compact_attrs", compact_attrs(self.features) && !self.full_attrs),
         ]
     }
 
@@ -1361,6 +1363,12 @@ impl Kernel {
         [("FEAT", self.features as f64)]
     }
 
+    /// 北冥：这份场景的三角形属性用不用紧凑的存法：特性上可以（`compact_attrs`），而且没有拼进内核的体积函数、几何函数（游戏
+    /// 自己写的 WGSL，可能直接读 `attrs`）。上传的格式与内核的编译开关（`KernelVariant::full_attrs`）都照这一个。
+    pub fn compact_attrs(&self) -> bool {
+        compact_attrs(self.features) && self.volume_functions.is_empty() && self.geometry_functions.is_empty()
+    }
+
     pub fn new(scene: &Scene, groups: [usize; GROUPS]) -> Kernel {
         let mut functions = String::new();
         if !scene.shaders.is_empty() {
@@ -1583,7 +1591,8 @@ pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE
 
 /// 北冥：内核读三角形属性里的贴图坐标、切线、贴图取级常数与粒子面积，只在贴图（`F_TEX`）、材质函数（`F_FUNC`）、不透明粒子
 /// （`F_PEMIT`）之下。三样都没有的场景，三角形属性用紧凑的存法（`scene::GpuTriAttrCompact`，每个三角形 48 字节，原来 96 字节；
-/// WESL 开关 `compact_attrs`，pathtrace.wgsl `tri_attr`）：内核读到的各格与完整存法逐位相同，画面不变。
+/// WESL 开关 `compact_attrs`，pathtrace.wgsl `tri_attr`）：内核读到的各格与完整存法逐位相同，画面不变。场景还有拼进内核的体积
+/// 函数、几何函数时照完整的存法（`Kernel::compact_attrs`）。
 pub fn compact_attrs(features: u32) -> bool {
     features & (F_TEX | F_FUNC | F_PEMIT) == 0
 }
@@ -1948,6 +1957,11 @@ impl Gpu {
         })
     }
 
+    /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
+    pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+    }
+
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
     fn kernel_module(&self, k: &Kernel, film: FilmSwitches) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
@@ -1958,7 +1972,7 @@ impl Gpu {
         cached(&mut mods, (k.hash, patches, film), || {
                 let src = kernel_source(&self.source, k);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
-                let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, ..KernelVariant::new(self.hwrt, self.switches, patches) };
+                let v = self.kernel_variant(k, film);
                 // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
                 // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
                 // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
@@ -1993,7 +2007,8 @@ impl Gpu {
             return Err(anyhow!("当前设备未开启硬件光追（hwrt），无法校验 hwrt=true 内核"));
         }
         let t0 = Instant::now();
-        let src = match material_functions.map(str::trim).filter(|s| !s.is_empty()) {
+        let functions = material_functions.map(str::trim).filter(|s| !s.is_empty());
+        let src = match functions {
             None => self.source.clone(),
             Some(code) => {
                 let stripped = without_comments(code);
@@ -2016,6 +2031,8 @@ impl Gpu {
             uniform_tables: self.uniform_tables,
             whole_tables: self.whole_tables,
             guard: loop_guard_of(false),
+            // 北冥：带材质函数的场景（`F_FUNC`）三角形属性照完整的存法，校验也照它
+            full_attrs: functions.is_some(),
             ..KernelVariant::new(hwrt, switches, 0)
         };
         let wgsl = try_kernel_wgsl(&src, &v).map_err(|e| anyhow!("{e}"))?;
@@ -2097,7 +2114,7 @@ impl Gpu {
         let records: Vec<crate::scene::GpuInstance> = scene.gpu_instances.iter().chain(&scene.proc_records).copied().collect();
         let kernel = Kernel::new(scene, groups);
         // 北冥：三角形属性的存法跟着内核走（`compact_attrs`）
-        let compact = compact_attrs(kernel.features);
+        let compact = kernel.compact_attrs();
         let attr_bytes = (scene.attrs.len() * if compact { std::mem::size_of::<crate::scene::GpuTriAttrCompact>() } else { std::mem::size_of::<crate::scene::GpuTriAttr>() }) as u64;
         // 北冥：最大的三块在建之前先对设备的上限（`storage_fits`；过程几何那一块 `upload_words` 自己查）。离线渲染不在原地改几何，
         // 三角形、实例记录、物体表都不留编辑余量
@@ -2302,7 +2319,7 @@ impl Gpu {
             }
             // 北冥：要新建的分批建（每批不超过 `BLAS_BATCH_TRIS` 个三角形，一个网格超过就单独一批），静止的建完就压缩：驱动给出
             // 压缩后的尺寸，再拷一份紧凑的、放掉原件（`compact_blas`）。压缩不成（这个后端不支持）的留着原件。一批的压缩拷贝做完
-            // （原件这时才放得掉）再建下一批，没压缩的原件与建的临时缓冲只多出一批的量。键相同的只建一个。
+            // （原件这时才放得掉）再建下一批，没压缩的原件与建的临时缓冲只多出最大的那一批的量。键相同的只建一个。
             let mut cache = self.tri_blases.lock().unwrap();
             let mut kept: std::collections::HashMap<[u8; 32], wgpu::Blas> = Default::default();
             let mut slots: Vec<Option<wgpu::Blas>> = vec![None; GROUPS + scene.meshes.len()];
