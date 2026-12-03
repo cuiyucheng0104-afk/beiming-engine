@@ -1,5 +1,5 @@
 // 帧源接口契约的判定函数：每条不变量一个，照 CONTRACT.md 第 4 节「怎么查」一栏写。
-// F4、F10、F15、F28、F29 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
+// F4、F10、F15、F28、F29、F30 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
 // 记录里没出现的段不判；实体清单、场景查询、镜头输入这些不带 format 的内嵌值不归这些条文管，一律返回空数组。
 
 const FULL_IDS = ['blender', 'three', 'core'];
@@ -26,7 +26,10 @@ const declared = (caps, name) => {
   return Object.hasOwn(caps.outputs, key) && caps.outputs[key] !== false;
 };
 const allDeclared = (caps, want) => want.every((n) => declared(caps, n));
-const isExt = (caps) => caps.id.startsWith('ext.');
+const EXT_ID_RE = /^ext\.[a-z0-9][a-z0-9-]*$/;
+const isExt = (caps) => typeof caps?.id === 'string' && caps.id.startsWith('ext.');
+const isValidExtId = (caps) => typeof caps?.id === 'string' && EXT_ID_RE.test(caps.id);
+const isExtRange = (caps) => isValidExtId(caps) && caps?.granularity === 'range';
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 const at = (r) => `第 ${r.shotFrame} 帧的 render`;
 const failedWith = (x, code) => x.status === 'error' && x.code === code;
@@ -178,19 +181,45 @@ const F4 = (obj) => {
 
 const F10 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps) return [];
+  if (!caps || isExtRange(caps)) return [];
   const want = FULL_IDS.includes(caps.id) ? 'full' : 'limited';
   return caps.conformance === want ? [] : [`帧源 ${caps.id} 的合规档是 ${caps.conformance}，应该是 ${want}`];
 };
 
 const F28 = (obj) => {
   const caps = capsOf(obj);
-  return caps && isExt(caps) && caps.outputs.meta !== false ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，ext.<名字> 必须是 false`] : [];
+  if (!caps || isExtRange(caps)) return [];
+  return isExt(caps) && caps.outputs.meta !== false ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，ext.<名字> 必须是 false`] : [];
 };
 
 const F29 = (obj) => {
   const caps = capsOf(obj);
   return caps && !isExt(caps) && caps.outputs.meta !== true ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，不是 ext.<名字> 的必须是 true`] : [];
+};
+
+const F30 = (obj) => {
+  const caps = capsOf(obj);
+  if (!caps) return [];
+  if (typeof caps.granularity !== 'string' || (caps.granularity !== 'frame' && caps.granularity !== 'range')) {
+    return [`F30：帧源 ${caps.id ?? '（缺 id）'} 的 granularity 是 ${JSON.stringify(caps.granularity)}，必须是 frame 或 range`];
+  }
+  if (!isValidExtId(caps)) {
+    return caps.granularity === 'frame'
+      ? []
+      : [`F30：帧源 ${caps.id ?? '（缺 id）'} 的 granularity 是 ${caps.granularity}，不是合法的 ext.<名字> 外部插件，必须是 frame`];
+  }
+  if (caps.granularity !== 'range') return [];
+  const out = [];
+  if (caps.conformance !== 'limited') {
+    out.push(`F30：帧源 ${caps.id} 声明 granularity 为 range，conformance 是 ${caps.conformance}，必须是 limited`);
+  }
+  if (caps.randomAccess !== false) {
+    out.push(`F30：帧源 ${caps.id} 声明 granularity 为 range，randomAccess 是 ${caps.randomAccess}，必须是 false`);
+  }
+  if (caps.outputs?.meta !== false) {
+    out.push(`F30：帧源 ${caps.id} 声明 granularity 为 range，outputs.meta 是 ${caps.outputs?.meta}，必须是 false`);
+  }
+  return out;
 };
 
 // 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。登记表里没有的帧源不查
@@ -243,4 +272,5 @@ export const checks = {
   F22,
   F28,
   F29,
+  F30,
 };
