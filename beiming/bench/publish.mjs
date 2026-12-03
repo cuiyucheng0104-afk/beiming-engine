@@ -27,6 +27,14 @@ export function isSafeRepoRelativePath(value) {
 }
 
 export const ALLOWED_RENDERERS = Object.freeze(['blender', 'three', 'core', 'legacy-page']);
+const HTML_ESCAPE_MAP = Object.assign(Object.create(null), { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' });
+/** HTML 实体转义：& < > " ' 五个字符；只收原始标量值（零陷阱调用）。 */
+export function escapeHtml(value) {
+  if (value !== null && value !== undefined && typeof value !== 'string' && typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) {
+    throw Object.assign(new TypeError('escapeHtml 只收字符串、有限数、布尔值或空值'), { code: 'usage.bad-argument', exitCode: 2 });
+  }
+  return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+}
 export const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
 export const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
 export const NIGHTLY_POLICY_ENUM = new Set(['alternate-half-nightly', 'full-nightly']);

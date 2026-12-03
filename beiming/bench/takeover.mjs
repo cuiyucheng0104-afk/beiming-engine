@@ -459,6 +459,9 @@ export function resolveHardSurfaceRenderer(raw = {}) {
   };
 }
 
+const VERIFIED_SUMMARIES = new WeakSet();
+export const isVerifiedTakeoverSummary = value => value !== null && typeof value === 'object' && VERIFIED_SUMMARIES.has(value);
+
 /** 校验接管记录后投影为不含裸摘要、提交号与隐藏场景名的看板公开摘要。 */
 export function toPublicTakeoverSummary(raw, options = {}) {
   const optKeys = ['asOf', 'allowUntrustedOffline', ...pins];
@@ -473,7 +476,24 @@ export function toPublicTakeoverSummary(raw, options = {}) {
   if (elapsed < 0n) reject('查询时刻早于签发时刻');
   const routing = resolveHardSurfaceRenderer({ record: verified, asOf: effectiveAsOf, allowUntrustedOffline: true });
   const maxChannelDiff = verified.evidence.packParity.scenes.reduce((m, s) => Math.max(m, s.maxChannelDiff), 0);
-  return frozen({
+  const mismatchCount = verified.evidence.packParity.scenes.reduce((sum, s) => sum + s.mismatchCount, 0);
+  let passedSceneCount = 0;
+  let negativeControlsCaughtCount = 0;
+  for (const scene of verified.evidence.hiddenLevel5.scenes) {
+    const negOk = scene.renderNegativeCaught && scene.lightNegativeCaught;
+    const profilesOk = PROFILES.every((profile) => {
+      const p = scene[profile];
+      return p.failedChannels === 0
+        && p.blackChannelMismatches === 0
+        && p.hdrFlipRatio <= limits.hiddenMaxHdrFlipRatio
+        && p.energyRatioMin >= limits.hiddenEnergyRatioMin
+        && p.energyRatioMax <= limits.hiddenEnergyRatioMax
+        && LUMA.every((key) => Math.abs(p[key]) <= limits.hiddenMaxLumaRelativeDiff);
+    });
+    if (negOk) negativeControlsCaughtCount += 1;
+    if (negOk && profilesOk) passedSceneCount += 1;
+  }
+  const summary = frozen({
     format: TAKEOVER_SUMMARY_FORMAT,
     filmType: verified.filmType,
     decidedAt: verified.decidedAt,
@@ -491,6 +511,10 @@ export function toPublicTakeoverSummary(raw, options = {}) {
         effectiveSampleSize: verified.evidence.blind.effectiveSampleSize,
         correctCount: verified.evidence.blind.correctCount,
         kCritFailAtOrAbove: verified.evidence.blind.kCritFailAtOrAbove,
+        negativeCalibrationCaught: verified.evidence.blind.negativeCalibrationCaught,
+        negativeCalibrationTotal: verified.evidence.blind.negativeCalibrationTotal,
+        dynamicClipsCount: verified.evidence.blind.dynamicClipsCount,
+        dynamicClipsPassed: verified.evidence.blind.dynamicClipsPassed,
       },
       speed: {
         passed: verified.gates.speed.passed,
@@ -498,19 +522,25 @@ export function toPublicTakeoverSummary(raw, options = {}) {
         packSecPerFrame: verified.evidence.speed.packSecPerFrame,
         limitSteadySec: limits.speedMaxSteadySecPerFrame,
         limitPackSec: limits.speedMaxPackSecPerFrame,
+        twoRunBitExact: verified.evidence.speed.twoRunBitExact,
       },
       packParity: {
         passed: verified.gates.packParity.passed,
         sceneCount: verified.evidence.packParity.scenes.length,
+        mismatchCount,
         maxChannelDiff,
         limitDiff: limits.packParityMaxChannelDiff,
       },
       hiddenLevel5: {
         passed: verified.gates.hiddenLevel5.passed,
         sceneCount: verified.evidence.hiddenLevel5.scenes.length,
+        passedSceneCount,
+        negativeControlsCaughtCount,
       },
     },
   });
+  VERIFIED_SUMMARIES.add(summary);
+  return summary;
 }
 
 export function renderTakeoverMarkdown(raw) {

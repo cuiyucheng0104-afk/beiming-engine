@@ -13,8 +13,7 @@ import process from 'node:process';
 import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { checkExtra } from '../verify/predicates.mjs';
-import { escapeHtml } from './board.mjs';
-import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic, sanitizeNightlyRebuildDetail } from './publish.mjs';
+import { escapeHtml, hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic, sanitizeNightlyRebuildDetail } from './publish.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
 
 export { hasDuplicateJsonKeys };

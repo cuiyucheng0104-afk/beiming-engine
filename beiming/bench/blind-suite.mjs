@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
-import { escapeHtml } from './board.mjs';
+import { escapeHtml } from './publish.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
 import {
   checkControlledDir,

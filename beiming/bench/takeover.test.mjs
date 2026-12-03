@@ -10,7 +10,7 @@ import {
   toPublicTakeoverSummary, verifyBlindGate, verifyHiddenLevel5Gate, verifyPackParityGate, verifySpeedGate, verifyTakeoverRecord,
 } from './takeover.mjs';
 import * as benchIndex from './index.mjs';
-import { buildBoard, renderBoardHtml } from './board.mjs';
+import { appendBoardHistory, buildBoard, renderBoardHtml } from './board.mjs';
 
 const hash = 'sha256:' + 'a'.repeat(64), otherHash = 'sha256:' + 'b'.repeat(64);
 const decidedAt = '2028-02-01T12:00:00.000000001Z';
@@ -1045,10 +1045,15 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     legacyRole: 'parallel-comparison',
   });
   const summaryJson = JSON.stringify(summaryDay0);
-  assert.equal(summaryJson.includes(approvedRecord.recordDigest), false);
-  assert.equal(summaryJson.includes(approvedRecord.coreCommit), false);
-  for (const scene of approvedRecord.evidence.hiddenLevel5.scenes) {
-    assert.equal(summaryJson.includes(scene.id), false, '公开摘要不得暴露隐藏场景名');
+  const forbiddenTokens = [
+    approvedRecord.recordDigest,
+    approvedRecord.recordDigest.slice(7),
+    approvedRecord.coreCommit,
+    ...Object.values(approvedRecord.evidenceDigests).flatMap((d) => [d, d.slice(7)]),
+    ...approvedRecord.evidence.hiddenLevel5.scenes.map((s) => s.sceneId),
+  ];
+  for (const token of forbiddenTokens) {
+    assert.equal(summaryJson.includes(token), false, `公开摘要不得泄露 ${token}`);
   }
 
   // 28 天后自动转为 oracle-only；早于签发日必拒收；生产缺少 expectedDigest/expectedCommit 必拒收
@@ -1068,7 +1073,7 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
   assert.throws(() => toPublicTakeoverSummary(approvedRecord, { asOf: '2028-02-01' }), /expectedDigest/);
 
   const rejectedInput = fixture();
-  rejectedInput.speed = speedEvidence(4.2, 5, rejectedInput.coreCommit);
+  rejectedInput.hiddenLevel5.scenes[0].lightNegativeCaught = false;
   const rejectedRecord = evaluateTakeoverGate(rejectedInput);
   assert.equal(rejectedRecord.approved, false);
   const rejectedSummary = toPublicTakeoverSummary(rejectedRecord, {
@@ -1077,6 +1082,9 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     expectedCommit: rejectedRecord.coreCommit,
   });
   assert.equal(rejectedSummary.approved, false);
+  assert.equal(rejectedSummary.gates.hiddenLevel5.passed, false);
+  assert.equal(rejectedSummary.gates.hiddenLevel5.passedSceneCount, 2);
+  assert.equal(rejectedSummary.gates.hiddenLevel5.negativeControlsCaughtCount, 2);
   assert.equal(rejectedSummary.routing.defaultSource, 'blender');
   assert.equal(rejectedSummary.routing.legacyRole, 'primary');
   assert.throws(() => toPublicTakeoverSummary(rejectedRecord, { asOf: '2028-01-31', allowUntrustedOffline: true }), /早于签发时刻/);
@@ -1096,7 +1104,7 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
   const boardDay28 = buildBoard({ asOf: '2028-02-29', hardSurfaceTakeover: summaryDay28 });
   assert.match(renderBoardHtml(boardDay28), /仅作标准答案机/);
 
-  // 篡改任一门结论、二项拒绝线、速度读数、倒计时天数或把未来签发日塞入早期看板，全部拒收
+  // 篡改任一门结论、同时篡改 hiddenLevel5 + approved + routing 或克隆手拼摘要，buildBoard / renderBoardHtml / appendBoardHistory 全部拒收
   for (const mutate of [
     (s) => { s.approved = false; },
     (s) => { s.routing.comparisonDaysRemaining = 27; },
@@ -1111,12 +1119,49 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     mutate(tampered);
     assert.throws(() => buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: tampered }));
   }
+  // 隐藏场景负对照漏抓的拒签摘要，同时把 hiddenLevel5（含计数）、approved 和 routing 改成过门，仍必拒收
+  const forgedFromRejected = structuredClone(rejectedSummary);
+  forgedFromRejected.gates.hiddenLevel5.passed = true;
+  forgedFromRejected.gates.hiddenLevel5.passedSceneCount = forgedFromRejected.gates.hiddenLevel5.sceneCount;
+  forgedFromRejected.gates.hiddenLevel5.negativeControlsCaughtCount = forgedFromRejected.gates.hiddenLevel5.sceneCount;
+  forgedFromRejected.approved = true;
+  forgedFromRejected.routing = {
+    defaultSource: 'core',
+    takeoverActive: true,
+    parallelComparisonActive: true,
+    comparisonDaysRemaining: 28,
+    legacyRole: 'parallel-comparison',
+  };
+  assert.throws(() => buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: forgedFromRejected }));
   assert.throws(() => buildBoard({ asOf: '2028-01-31', hardSurfaceTakeover: summaryDay0 }));
-  const tamperedBoard = structuredClone(board);
-  tamperedBoard.hardSurfaceTakeover.routing.comparisonDaysRemaining = 99;
-  assert.throws(() => renderBoardHtml(tamperedBoard));
 
-  // 4. board.mjs CLI --takeover-record 端到端（含生产钉摘要/提交号、等号写法、离线开关、软链与冲突拦截）
+  // 落盘反序列化后的看板：未附带可信 takeoverRecord 重验时，renderBoardHtml 与 appendBoardHistory 必拒收；带可信记录与双钉值则可通过，带不匹配记录仍拒收
+  const reloadedBoard = JSON.parse(JSON.stringify(board));
+  assert.throws(() => renderBoardHtml(reloadedBoard), /takeoverRecord/);
+  assert.throws(() => appendBoardHistory([], reloadedBoard), /takeoverRecord/);
+  const reRenderedHtml = renderBoardHtml(reloadedBoard, {
+    takeoverRecord: approvedRecord,
+    takeoverExpectedDigest: approvedRecord.recordDigest,
+    takeoverExpectedCommit: approvedRecord.coreCommit,
+  });
+  assert.equal(reRenderedHtml, html);
+  const reAppendedHist = appendBoardHistory([], reloadedBoard, {
+    takeoverRecord: approvedRecord,
+    takeoverExpectedDigest: approvedRecord.recordDigest,
+    takeoverExpectedCommit: approvedRecord.coreCommit,
+  });
+  assert.equal(reAppendedHist.length, 1);
+
+  const forgedDiskBoard = JSON.parse(JSON.stringify(buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: rejectedSummary })));
+  forgedDiskBoard.hardSurfaceTakeover = forgedFromRejected;
+  assert.throws(() => renderBoardHtml(forgedDiskBoard));
+  assert.throws(() => renderBoardHtml(forgedDiskBoard, {
+    takeoverRecord: rejectedRecord,
+    takeoverExpectedDigest: rejectedRecord.recordDigest,
+    takeoverExpectedCommit: rejectedRecord.coreCommit,
+  }));
+
+  // 4. board.mjs CLI --takeover-record 端到端（含生产钉摘要/提交号、等号写法、离线开关、禁用 --extra.hardSurfaceTakeover、输出碰撞、父目录软链、-- 后零回显）
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'beiming-board-takeover-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const recFile = path.join(dir, 'takeover.json');
@@ -1131,9 +1176,23 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     '--takeover-expected-commit', approvedRecord.coreCommit,
   ]);
   assert.equal(rOk.status, 0, rOk.stderr);
-  const writtenBoard = JSON.parse(fs.readFileSync(path.join(outOk, 'board.json'), 'utf8'));
+  const writtenBoardRaw = fs.readFileSync(path.join(outOk, 'board.json'), 'utf8');
+  const writtenHistoryRaw = fs.readFileSync(path.join(outOk, 'history.json'), 'utf8');
+  const writtenHtmlRaw = fs.readFileSync(path.join(outOk, 'index.html'), 'utf8');
+  const writtenBoard = JSON.parse(writtenBoardRaw);
   assert.deepEqual(writtenBoard.hardSurfaceTakeover, summaryDay0);
-  assert.match(fs.readFileSync(path.join(outOk, 'index.html'), 'utf8'), /已过门（默认走 core）/);
+  assert.match(writtenHtmlRaw, /已过门（默认走 core）/);
+  for (const token of forbiddenTokens) {
+    assert.equal(writtenBoardRaw.includes(token), false, `board.json 不得泄露 ${token}`);
+    assert.equal(writtenHistoryRaw.includes(token), false, `history.json 不得泄露 ${token}`);
+    assert.equal(writtenHtmlRaw.includes(token), false, `index.html 不得泄露 ${token}`);
+  }
+
+  // CLI --extra 不再接受 hardSurfaceTakeover（彻底杜绝绕过记录与双钉值）
+  const extraFile = path.join(dir, 'extra-forged.json');
+  fs.writeFileSync(extraFile, `${JSON.stringify({ hardSurfaceTakeover: forgedFromRejected })}\n`, 'utf8');
+  const rExtra = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-extra'), '--extra', extraFile]);
+  assert.equal(rExtra.status, 2);
 
   // 缺摘要且未开离线开关必拒收
   const rNoPin = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-nopin'), '--takeover-record', recFile]);
@@ -1148,9 +1207,48 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
   const rOrphan = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-orphan'), '--takeover-expected-digest', approvedRecord.recordDigest]);
   assert.equal(rOrphan.status, 2);
 
-  // 软链接管记录必拒收
+  // 末级软链接管记录必拒收
   const symRec = path.join(dir, 'sym-takeover.json');
   fs.symlinkSync(recFile, symRec);
   const rSym = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-sym'), '--takeover-record', symRec, '--takeover-allow-untrusted-offline']);
   assert.equal(rSym.status, 2);
+
+  // 父目录软链指向私有目录（exams-hidden）必拒收
+  const privDir = path.join(dir, 'exams-hidden');
+  fs.mkdirSync(privDir, { recursive: true });
+  const privRec = path.join(privDir, 'takeover.json');
+  fs.writeFileSync(privRec, `${JSON.stringify(approvedRecord, null, 2)}\n`, 'utf8');
+  const linkDir = path.join(dir, 'public-alias');
+  fs.symlinkSync(privDir, linkDir);
+  const rParentSym = runBoard([
+    '--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-parent-sym'),
+    '--takeover-record', path.join(linkDir, 'takeover.json'), '--takeover-allow-untrusted-offline',
+  ]);
+  assert.equal(rParentSym.status, 2);
+
+  // --takeover-record 指向输出目录下的 board.json 时，碰撞拒写并逐字节保留原始记录
+  const collisionDir = path.join(dir, 'collision-out');
+  fs.mkdirSync(collisionDir, { recursive: true });
+  const collisionRec = path.join(collisionDir, 'board.json');
+  const originalRecBytes = `${JSON.stringify(approvedRecord, null, 2)}\n`;
+  fs.writeFileSync(collisionRec, originalRecBytes, 'utf8');
+  const rCollision = runBoard([
+    '--as-of', '2028-02-01', '--out-dir', collisionDir, '--takeover-record', collisionRec,
+    '--takeover-expected-digest', approvedRecord.recordDigest, '--takeover-expected-commit', approvedRecord.coreCommit,
+  ]);
+  assert.equal(rCollision.status, 2);
+  assert.equal(fs.readFileSync(collisionRec, 'utf8'), originalRecBytes);
+
+  // 误把钉值放在 -- 之后（等号与分隔值两种写法），错误日志与 --json 信封均不得回显摘要或提交号
+  for (const extraArgs of [
+    ['--', `--takeover-expected-digest=${approvedRecord.recordDigest}`, `--takeover-expected-commit=${approvedRecord.coreCommit}`],
+    ['--', '--takeover-expected-digest', approvedRecord.recordDigest, '--takeover-expected-commit', approvedRecord.coreCommit],
+  ]) {
+    const rAfterDash = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-dash'), '--json', ...extraArgs]);
+    assert.equal(rAfterDash.status, 2);
+    const combined = `${rAfterDash.stdout}\n${rAfterDash.stderr}`;
+    assert.equal(combined.includes(approvedRecord.recordDigest), false);
+    assert.equal(combined.includes(approvedRecord.recordDigest.slice(7)), false);
+    assert.equal(combined.includes(approvedRecord.coreCommit), false);
+  }
 });

@@ -17,6 +17,7 @@ import {
   NIGHTLY_HASH_ENUM,
   NIGHTLY_POLICY_ENUM,
   NIGHTLY_TOL_ENUM,
+  escapeHtml,
   hasDuplicateJsonKeys,
   hasLocalPath,
   hasPrivateMarker,
@@ -26,11 +27,12 @@ import {
   publishFilesAtomic,
 } from './publish.mjs';
 import { exactBinomialTest } from './blind-suite.mjs';
-import { TAKEOVER_SUMMARY_FORMAT, TAKEOVER_THRESHOLDS, toPublicTakeoverSummary } from './takeover.mjs';
+import { TAKEOVER_SUMMARY_FORMAT, TAKEOVER_THRESHOLDS, isVerifiedTakeoverSummary, toPublicTakeoverSummary } from './takeover.mjs';
 import { scanQuestionLeaks, validateQuestion } from './validate-question.mjs';
 import { parseIsoTimestamp } from './wall.mjs';
 
-export { ALLOWED_RENDERERS };
+export { ALLOWED_RENDERERS, escapeHtml };
+const VERIFIED_BOARD_TAKEOVERS = new WeakSet();
 export const BOARD_FORMAT = 'bench-board/0.1';
 export const UNSUPPORTED_REASON = '这个帧源没有这项能力';
 /** 05 §11：参数汇编的总条数，「参数的验证比例」的分母。 */
@@ -1228,6 +1230,47 @@ function readCoreVsCyclesSnapshot(input, at = '看板的 coreVsCycles') {
   return rebuilt;
 }
 
+function safeOwnPropValue(value, key) {
+  if (value === null || typeof value !== 'object' || types.isProxy(value) || Array.isArray(value)) return undefined;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return undefined;
+  const slot = Object.getOwnPropertyDescriptor(value, key);
+  if (!slot || !slot.enumerable || !Object.hasOwn(slot, 'value')) return undefined;
+  return slot.value;
+}
+
+function readTakeoverVerifyOptions(options, allowedKeys) {
+  if (options === undefined) return null;
+  if (options === null || typeof options !== 'object' || types.isProxy(options) || Array.isArray(options)) bad('options 必须是对象');
+  const proto = Object.getPrototypeOf(options);
+  if (proto !== Object.prototype && proto !== null) bad('options 必须是普通对象');
+  if (Object.getOwnPropertySymbols(options).length) bad('options 不能含 Symbol 键');
+  const slots = Object.getOwnPropertyDescriptors(options);
+  const keys = Object.keys(slots);
+  for (const key of keys) {
+    if (!allowedKeys.includes(key)) bad(`options 含未登记字段 ${key}`);
+    const slot = slots[key];
+    if (!slot || !slot.enumerable || !Object.hasOwn(slot, 'value')) bad(`options/${key} 不是可枚举的数据属性`);
+  }
+  const hasRecord = Object.hasOwn(slots, 'takeoverRecord') && slots.takeoverRecord.value !== undefined;
+  const hasDigest = Object.hasOwn(slots, 'takeoverExpectedDigest') && slots.takeoverExpectedDigest.value !== undefined;
+  const hasCommit = Object.hasOwn(slots, 'takeoverExpectedCommit') && slots.takeoverExpectedCommit.value !== undefined;
+  const hasOffline = Object.hasOwn(slots, 'takeoverAllowUntrustedOffline') && slots.takeoverAllowUntrustedOffline.value !== undefined;
+  if (!hasRecord && (hasDigest || hasCommit || hasOffline)) {
+    bad('takeoverExpectedDigest / takeoverExpectedCommit / takeoverAllowUntrustedOffline 必须配合 takeoverRecord 使用');
+  }
+  if (!hasRecord) return null;
+  if (hasDigest && typeof slots.takeoverExpectedDigest.value !== 'string') bad('takeoverExpectedDigest 必须是字符串');
+  if (hasCommit && typeof slots.takeoverExpectedCommit.value !== 'string') bad('takeoverExpectedCommit 必须是字符串');
+  if (hasOffline && typeof slots.takeoverAllowUntrustedOffline.value !== 'boolean') bad('takeoverAllowUntrustedOffline 必须是布尔值');
+  return {
+    takeoverRecord: slots.takeoverRecord.value,
+    ...(hasDigest ? { expectedDigest: slots.takeoverExpectedDigest.value } : {}),
+    ...(hasCommit ? { expectedCommit: slots.takeoverExpectedCommit.value } : {}),
+    ...(hasOffline ? { allowUntrustedOffline: slots.takeoverAllowUntrustedOffline.value } : {}),
+  };
+}
+
 function readHardSurfaceTakeover(raw, asOf, at) {
   const t = only(obj(raw, at), ['format', 'filmType', 'decidedAt', 'approved', 'routing', 'gates'], at);
   if (t.format !== TAKEOVER_SUMMARY_FORMAT) bad(`${at}/format 必须是 ${TAKEOVER_SUMMARY_FORMAT}`);
@@ -1245,7 +1288,11 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   if (elapsed < 0n) bad(`${at}/decidedAt 晚于看板日期 ${asOf}`, RangeError);
 
   const g = only(obj(t.gates, `${at}/gates`), ['blind', 'speed', 'packParity', 'hiddenLevel5'], `${at}/gates`);
-  const blind = only(obj(g.blind, `${at}/gates/blind`), ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove'], `${at}/gates/blind`);
+  const blind = only(
+    obj(g.blind, `${at}/gates/blind`),
+    ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove', 'negativeCalibrationCaught', 'negativeCalibrationTotal', 'dynamicClipsCount', 'dynamicClipsPassed'],
+    `${at}/gates/blind`,
+  );
   if (typeof blind.passed !== 'boolean') bad(`${at}/gates/blind/passed 必须是布尔值`);
   const effectiveSampleSize = count(blind.effectiveSampleSize, `${at}/gates/blind/effectiveSampleSize`);
   if (effectiveSampleSize < 1 || effectiveSampleSize > TAKEOVER_THRESHOLDS.blindMaxEffectivePairs) bad(`${at}/gates/blind/effectiveSampleSize 超出范围`, RangeError);
@@ -1253,16 +1300,35 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   if (kCritFailAtOrAbove < 1 || kCritFailAtOrAbove > effectiveSampleSize) bad(`${at}/gates/blind/kCritFailAtOrAbove 超出范围`, RangeError);
   const correctCount = count(blind.correctCount, `${at}/gates/blind/correctCount`);
   if (correctCount > effectiveSampleSize) bad(`${at}/gates/blind/correctCount 不能超过样本数`, RangeError);
+  const negativeCalibrationTotal = count(blind.negativeCalibrationTotal, `${at}/gates/blind/negativeCalibrationTotal`);
+  if (negativeCalibrationTotal < 1) bad(`${at}/gates/blind/negativeCalibrationTotal 必须至少为 1`, RangeError);
+  const negativeCalibrationCaught = count(blind.negativeCalibrationCaught, `${at}/gates/blind/negativeCalibrationCaught`);
+  if (negativeCalibrationCaught > negativeCalibrationTotal) bad(`${at}/gates/blind/negativeCalibrationCaught 不能超过总数`, RangeError);
+  const dynamicClipsCount = count(blind.dynamicClipsCount, `${at}/gates/blind/dynamicClipsCount`);
+  if (dynamicClipsCount < 1) bad(`${at}/gates/blind/dynamicClipsCount 必须至少为 1`, RangeError);
+  if (typeof blind.dynamicClipsPassed !== 'boolean') bad(`${at}/gates/blind/dynamicClipsPassed 必须是布尔值`);
   const tail = (s) => exactBinomialTest({ successes: s, trials: effectiveSampleSize, p0: 0.5, alternative: 'greater' }).pValue;
   if (!(tail(kCritFailAtOrAbove) <= TAKEOVER_THRESHOLDS.blindAlpha && tail(kCritFailAtOrAbove - 1) > TAKEOVER_THRESHOLDS.blindAlpha)) {
     bad(`${at}/gates/blind/kCritFailAtOrAbove 与精确二项拒绝线不符`, RangeError);
   }
-  if (blind.passed && (effectiveSampleSize < TAKEOVER_THRESHOLDS.blindMinEffectivePairs || correctCount >= kCritFailAtOrAbove)) {
-    bad(`${at}/gates/blind/passed 与样本数或辨认数矛盾`, RangeError);
+  if (blind.passed && (
+    effectiveSampleSize < TAKEOVER_THRESHOLDS.blindMinEffectivePairs
+    || correctCount >= kCritFailAtOrAbove
+    || negativeCalibrationTotal < TAKEOVER_THRESHOLDS.blindMinNegCalPairs
+    || negativeCalibrationCaught !== negativeCalibrationTotal
+    || dynamicClipsCount < 3
+    || !blind.dynamicClipsPassed
+  )) {
+    bad(`${at}/gates/blind/passed 与盲选读数矛盾`, RangeError);
   }
 
-  const speed = only(obj(g.speed, `${at}/gates/speed`), ['passed', 'steadySecPerFrame', 'packSecPerFrame', 'limitSteadySec', 'limitPackSec'], `${at}/gates/speed`);
+  const speed = only(
+    obj(g.speed, `${at}/gates/speed`),
+    ['passed', 'steadySecPerFrame', 'packSecPerFrame', 'limitSteadySec', 'limitPackSec', 'twoRunBitExact'],
+    `${at}/gates/speed`,
+  );
   if (typeof speed.passed !== 'boolean') bad(`${at}/gates/speed/passed 必须是布尔值`);
+  if (typeof speed.twoRunBitExact !== 'boolean') bad(`${at}/gates/speed/twoRunBitExact 必须是布尔值`);
   const steadySecPerFrame = amount(speed.steadySecPerFrame, `${at}/gates/speed/steadySecPerFrame`);
   if (!(steadySecPerFrame > 0)) bad(`${at}/gates/speed/steadySecPerFrame 必须大于 0`, RangeError);
   const packSecPerFrame = amount(speed.packSecPerFrame, `${at}/gates/speed/packSecPerFrame`);
@@ -1270,26 +1336,48 @@ function readHardSurfaceTakeover(raw, asOf, at) {
     || amount(speed.limitPackSec, `${at}/gates/speed/limitPackSec`) !== TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame) {
     bad(`${at}/gates/speed 门限值与冻结口径不符`, RangeError);
   }
-  if (speed.passed && (steadySecPerFrame > TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame || packSecPerFrame > TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame)) {
-    bad(`${at}/gates/speed/passed 与耗时读数矛盾`, RangeError);
+  const expectedSpeedPassed = steadySecPerFrame <= TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame
+    && packSecPerFrame <= TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame
+    && speed.twoRunBitExact;
+  if (speed.passed !== expectedSpeedPassed) {
+    bad(`${at}/gates/speed/passed 与耗时或双遍一致性读数矛盾`, RangeError);
   }
 
-  const packParity = only(obj(g.packParity, `${at}/gates/packParity`), ['passed', 'sceneCount', 'maxChannelDiff', 'limitDiff'], `${at}/gates/packParity`);
+  const packParity = only(
+    obj(g.packParity, `${at}/gates/packParity`),
+    ['passed', 'sceneCount', 'mismatchCount', 'maxChannelDiff', 'limitDiff'],
+    `${at}/gates/packParity`,
+  );
   if (typeof packParity.passed !== 'boolean') bad(`${at}/gates/packParity/passed 必须是布尔值`);
   const parityScenes = count(packParity.sceneCount, `${at}/gates/packParity/sceneCount`);
   if (parityScenes < TAKEOVER_THRESHOLDS.packParityMinScenes) bad(`${at}/gates/packParity/sceneCount 不足`, RangeError);
+  const mismatchCount = count(packParity.mismatchCount, `${at}/gates/packParity/mismatchCount`);
   const maxChannelDiff = amount(packParity.maxChannelDiff, `${at}/gates/packParity/maxChannelDiff`);
   if (amount(packParity.limitDiff, `${at}/gates/packParity/limitDiff`) !== TAKEOVER_THRESHOLDS.packParityMaxChannelDiff) {
     bad(`${at}/gates/packParity/limitDiff 与冻结口径不符`, RangeError);
   }
-  if (packParity.passed && maxChannelDiff > TAKEOVER_THRESHOLDS.packParityMaxChannelDiff) {
-    bad(`${at}/gates/packParity/passed 与最大通道差矛盾`, RangeError);
+  const expectedParityPassed = mismatchCount === 0 && maxChannelDiff <= TAKEOVER_THRESHOLDS.packParityMaxChannelDiff;
+  if (packParity.passed !== expectedParityPassed) {
+    bad(`${at}/gates/packParity/passed 与失配数或最大通道差矛盾`, RangeError);
   }
 
-  const hiddenLevel5 = only(obj(g.hiddenLevel5, `${at}/gates/hiddenLevel5`), ['passed', 'sceneCount'], `${at}/gates/hiddenLevel5`);
+  const hiddenLevel5 = only(
+    obj(g.hiddenLevel5, `${at}/gates/hiddenLevel5`),
+    ['passed', 'sceneCount', 'passedSceneCount', 'negativeControlsCaughtCount'],
+    `${at}/gates/hiddenLevel5`,
+  );
   if (typeof hiddenLevel5.passed !== 'boolean') bad(`${at}/gates/hiddenLevel5/passed 必须是布尔值`);
   const hiddenScenes = count(hiddenLevel5.sceneCount, `${at}/gates/hiddenLevel5/sceneCount`);
   if (hiddenScenes < TAKEOVER_THRESHOLDS.hiddenMinScenes) bad(`${at}/gates/hiddenLevel5/sceneCount 不足`, RangeError);
+  const passedSceneCount = count(hiddenLevel5.passedSceneCount, `${at}/gates/hiddenLevel5/passedSceneCount`);
+  const negativeControlsCaughtCount = count(hiddenLevel5.negativeControlsCaughtCount, `${at}/gates/hiddenLevel5/negativeControlsCaughtCount`);
+  if (negativeControlsCaughtCount > hiddenScenes || passedSceneCount > negativeControlsCaughtCount) {
+    bad(`${at}/gates/hiddenLevel5 通过场次或负对照计数越界`, RangeError);
+  }
+  const expectedHiddenPassed = passedSceneCount === hiddenScenes && negativeControlsCaughtCount === hiddenScenes;
+  if (hiddenLevel5.passed !== expectedHiddenPassed) {
+    bad(`${at}/gates/hiddenLevel5/passed 与通过场次或负对照计数矛盾`, RangeError);
+  }
 
   const expectedApproved = blind.passed && speed.passed && packParity.passed && hiddenLevel5.passed;
   if (t.approved !== expectedApproved) bad(`${at}/approved 与四道门结果矛盾`, RangeError);
@@ -1320,10 +1408,37 @@ function readHardSurfaceTakeover(raw, asOf, at) {
     approved: expectedApproved,
     routing: expectedRouting,
     gates: {
-      blind: { passed: blind.passed, effectiveSampleSize, correctCount, kCritFailAtOrAbove },
-      speed: { passed: speed.passed, steadySecPerFrame, packSecPerFrame, limitSteadySec: TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame, limitPackSec: TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame },
-      packParity: { passed: packParity.passed, sceneCount: parityScenes, maxChannelDiff, limitDiff: TAKEOVER_THRESHOLDS.packParityMaxChannelDiff },
-      hiddenLevel5: { passed: hiddenLevel5.passed, sceneCount: hiddenScenes },
+      blind: {
+        passed: blind.passed,
+        effectiveSampleSize,
+        correctCount,
+        kCritFailAtOrAbove,
+        negativeCalibrationCaught,
+        negativeCalibrationTotal,
+        dynamicClipsCount,
+        dynamicClipsPassed: blind.dynamicClipsPassed,
+      },
+      speed: {
+        passed: speed.passed,
+        steadySecPerFrame,
+        packSecPerFrame,
+        limitSteadySec: TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame,
+        limitPackSec: TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame,
+        twoRunBitExact: speed.twoRunBitExact,
+      },
+      packParity: {
+        passed: packParity.passed,
+        sceneCount: parityScenes,
+        mismatchCount,
+        maxChannelDiff,
+        limitDiff: TAKEOVER_THRESHOLDS.packParityMaxChannelDiff,
+      },
+      hiddenLevel5: {
+        passed: hiddenLevel5.passed,
+        sceneCount: hiddenScenes,
+        passedSceneCount,
+        negativeControlsCaughtCount,
+      },
     },
   };
 }
@@ -1469,7 +1584,8 @@ function shaped(read) {
   }
 }
 
-function checkBoard(board) {
+function checkBoard(board, takeoverVerify = null) {
+  const rawTakeover = safeOwnPropValue(board, 'hardSurfaceTakeover');
   const b = obj(intake(board, '看板'), '看板');
   if (b.format !== BOARD_FORMAT) bad(`看板的 format 不是 ${BOARD_FORMAT}`);
   day(b.asOf, '看板的 asOf');
@@ -1478,7 +1594,29 @@ function checkBoard(board) {
   }
   if (b.coreFrameShare !== undefined) readCoreFrameShare(b.coreFrameShare, '看板的 coreFrameShare');
   if (b.coreVsCycles !== undefined) readCoreVsCyclesSnapshot(b.coreVsCycles, '看板的 coreVsCycles');
-  if (b.hardSurfaceTakeover !== undefined) readHardSurfaceTakeover(b.hardSurfaceTakeover, b.asOf, '看板的 hardSurfaceTakeover');
+  if (b.hardSurfaceTakeover !== undefined) {
+    const parsed = readHardSurfaceTakeover(b.hardSurfaceTakeover, b.asOf, '看板的 hardSurfaceTakeover');
+    if (takeoverVerify !== null) {
+      let projected;
+      try {
+        projected = toPublicTakeoverSummary(takeoverVerify.takeoverRecord, {
+          asOf: b.asOf,
+          ...(takeoverVerify.expectedDigest !== undefined ? { expectedDigest: takeoverVerify.expectedDigest } : {}),
+          ...(takeoverVerify.expectedCommit !== undefined ? { expectedCommit: takeoverVerify.expectedCommit } : {}),
+          ...(takeoverVerify.allowUntrustedOffline !== undefined ? { allowUntrustedOffline: takeoverVerify.allowUntrustedOffline } : {}),
+        });
+      } catch (e) {
+        bad(`接管记录重验未通过：${safeMsg(e?.message ?? '格式无效')}`, RangeError);
+      }
+      if (!isDeepStrictEqual(parsed, { ...projected })) {
+        bad('看板的 hardSurfaceTakeover 与可信接管记录重算结果不一致', RangeError);
+      }
+    } else if (!VERIFIED_BOARD_TAKEOVERS.has(rawTakeover) && !isVerifiedTakeoverSummary(rawTakeover)) {
+      bad('重渲染或合并含 hardSurfaceTakeover 的落盘看板必须提供可信 takeoverRecord 重新核验');
+    }
+  } else if (takeoverVerify !== null) {
+    bad('看板不含 hardSurfaceTakeover，不能传入 takeoverRecord');
+  }
   if (b.fourIndicators?.controllability?.nightlyRebuild !== undefined) {
     readNightlyRebuild(b.fourIndicators.controllability.nightlyRebuild, '看板的 fourIndicators/controllability/nightlyRebuild');
   }
@@ -1497,6 +1635,7 @@ function checkBoard(board) {
  * 入参不是纯数据、字段不对、带私有内容，都抛 code 为 usage.bad-argument 的 TypeError / RangeError。
  */
 export function buildBoard(inputs) {
+  const rawTakeover = safeOwnPropValue(inputs, 'hardSurfaceTakeover');
   const input = only(obj(intake(inputs, '入参'), '入参'), INPUT_KEYS, '入参');
   const asOf = day(input.asOf, 'asOf');
   const maskHiddenIds = input.maskHiddenIds === undefined ? false : (typeof input.maskHiddenIds === 'boolean' ? input.maskHiddenIds : bad('maskHiddenIds 必须是布尔值'));
@@ -1526,7 +1665,13 @@ export function buildBoard(inputs) {
   const scoreboardMetric = readScoreboardMetric(input.scoreboardMetric);
   const coreFrameShare = readFrameMeta(input.frameMeta);
   const coreVsCycles = input.coreVsCycles === undefined ? null : readCoreVsCycles(input.coreVsCycles);
-  const hardSurfaceTakeover = input.hardSurfaceTakeover === undefined ? null : readHardSurfaceTakeover(input.hardSurfaceTakeover, asOf, '/hardSurfaceTakeover');
+  let hardSurfaceTakeover = null;
+  if (input.hardSurfaceTakeover !== undefined) {
+    if (!isVerifiedTakeoverSummary(rawTakeover)) {
+      bad('hardSurfaceTakeover 必须由 toPublicTakeoverSummary 核验签发记录后生成，不接受手拼或修改后的摘要');
+    }
+    hardSurfaceTakeover = readHardSurfaceTakeover(input.hardSurfaceTakeover, asOf, '/hardSurfaceTakeover');
+  }
   const board = {
     format: BOARD_FORMAT,
     asOf,
@@ -1557,19 +1702,23 @@ export function buildBoard(inputs) {
   const datedIds = new Set(sorted.filter((q) => q.calibration?.updatedAt === asOf).map((q) => idMap.get(q.id) ?? q.id));
   const knownPublicIds = maskHiddenIds ? new Set([...priorPublicIds, ...sorted.filter((q) => !q.hidden).map((q) => q.id)]) : null;
   const normalizedEarlier = maskHiddenIds ? maskHistoryRows(earlier, hiddenIdMap, { knownPublicIds, strict: true }) : earlier;
-  return freezeOut({ ...board, history: upsert(normalizedEarlier, board, datedIds) });
+  const out = freezeOut({ ...board, history: upsert(normalizedEarlier, board, datedIds) });
+  if (out.hardSurfaceTakeover !== undefined) VERIFIED_BOARD_TAKEOVERS.add(out.hardSurfaceTakeover);
+  return out;
 }
 
 /** 把看板当天的摘要行并进历史：同一天覆盖，不同天追加，按日期升序。回新数组（深冻结），不改传入的。 */
 export function appendBoardHistory(history, board, options) {
   const rows = readHistory(intake(history, '历史'), '历史');
-  const checked = checkBoard(board);
+  const takeoverVerify = readTakeoverVerifyOptions(options, [
+    'hiddenIdMap', 'knownPublicIds', 'maskHiddenIds',
+    'takeoverRecord', 'takeoverExpectedDigest', 'takeoverExpectedCommit', 'takeoverAllowUntrustedOffline',
+  ]);
+  const checked = checkBoard(board, takeoverVerify);
   let hiddenIdMap = null;
   let maskMode = false;
   let extraPublicIds = new Set();
   if (options !== undefined) {
-    if (!isObj(options) || types.isProxy(options)) bad('options 必须是对象');
-    only(options, ['hiddenIdMap', 'knownPublicIds', 'maskHiddenIds'], 'options');
     hiddenIdMap = normalizeHiddenIdMap(options.hiddenIdMap);
     extraPublicIds = normalizeKnownPublicIds(options.knownPublicIds);
     if (options.maskHiddenIds !== undefined) {
@@ -1589,15 +1738,6 @@ export function appendBoardHistory(history, board, options) {
 }
 
 /* ---------------- 静态页 ---------------- */
-
-const ESCAPE_MAP = Object.assign(emptyObj(), { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' });
-/** HTML 实体转义：& < > " ' 五个字符；只收原始标量值（零陷阱调用）。 */
-export function escapeHtml(value) {
-  if (value !== null && value !== undefined && typeof value !== 'string' && typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) {
-    bad('escapeHtml 只收字符串、有限数、布尔值或空值');
-  }
-  return String(value).replace(/[&<>"']/g, (ch) => ESCAPE_MAP[ch]);
-}
 
 // 模板里插进去的值一律转义，只有 h 自己拼出来的片段原样放；null、undefined 写成破折号
 class Markup { constructor(html) { this.html = html; } }
@@ -1832,7 +1972,7 @@ ${repeatHtml}
       ['第 8 级盲选', `${takeover.gates.blind.passed ? '通过' : '未通过'}（辨认 ${fmt(takeover.gates.blind.correctCount, 0)} / ${fmt(takeover.gates.blind.effectiveSampleSize, 0)}，拒绝线 ≥ ${fmt(takeover.gates.blind.kCritFailAtOrAbove, 0)}）`],
       ['速度门', `${takeover.gates.speed.passed ? '通过' : '未通过'}（稳态 ${fmt(takeover.gates.speed.steadySecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitSteadySec, 2)}s，打包 ${fmt(takeover.gates.speed.packSecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitPackSec, 2)}s）`],
       ['场景包对拍', `${takeover.gates.packParity.passed ? '通过' : '未通过'}（${fmt(takeover.gates.packParity.sceneCount, 0)} 场景，最大通道差 ${fmt(takeover.gates.packParity.maxChannelDiff, 6)} ≤ ${fmt(takeover.gates.packParity.limitDiff, 4)}）`],
-      ['隐藏场景第 5 级', `${takeover.gates.hiddenLevel5.passed ? '通过' : '未通过'}（${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)} 场，场景名已隐去）`],
+      ['隐藏场景第 5 级', `${takeover.gates.hiddenLevel5.passed ? '通过' : '未通过'}（${fmt(takeover.gates.hiddenLevel5.passedSceneCount, 0)} / ${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)} 场通过，负对照 ${fmt(takeover.gates.hiddenLevel5.negativeControlsCaughtCount, 0)} / ${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)}，场景名已隐去）`],
     ])}</article>
 </div></section>`
     : h``;
@@ -1863,8 +2003,11 @@ ${takeoverSection}<section data-section="core-vs-cycles"><h2>核心对 Cycles</h
 }
 
 /** 离线静态页：一份自包含的 HTML（内联样式，没有脚本、外链和网络资源），动态文字全部转义。入参同样过纯数据与泄露门禁。 */
-export function renderBoardHtml(board) {
-  const checked = checkBoard(board);
+export function renderBoardHtml(board, options) {
+  const takeoverVerify = readTakeoverVerifyOptions(options, [
+    'takeoverRecord', 'takeoverExpectedDigest', 'takeoverExpectedCommit', 'takeoverAllowUntrustedOffline',
+  ]);
+  const checked = checkBoard(board, takeoverVerify);
   return shaped(() => page(checked));
 }
 
@@ -1873,7 +2016,7 @@ export function renderBoardHtml(board) {
 // 做题目录等是做题方能写的地方，里面的 JSON 不当成绩读
 const RUN_PRIVATE_DIRS = new Set(['worktree', 'session', 'tmp', 'transcript', '.git', 'node_modules']);
 const CARD_SKIP_DIRS = new Set(['.git', 'node_modules', 'priors-data']);
-const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'hardSurfaceTakeover'];
+const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasPrivateText(s) ? '<路径已隐去>' : s;
 }
@@ -1926,14 +2069,73 @@ function jsonFilesIn(dir, what, skipDirs = DEFAULT_SKIP_DIRS, readOpts = { scanR
   return found.sort((a, b) => cmp(a.rel, b.rel)).map((entry) => ({ ...entry, ...readJsonFile(entry.abs, what, readOpts) }));
 }
 
+function assertNoOutputCollision(dir, names, protectedInputs) {
+  if (!Array.isArray(protectedInputs) || !protectedInputs.length) return;
+  const resolvedDir = (() => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } })();
+  const norm = (p) => (process.platform === 'win32' || process.platform === 'darwin' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  for (const name of [...names, 'history.json.lock']) {
+    const candidate = path.join(resolvedDir, name);
+    const candNorm = norm(candidate);
+    let candStat = null;
+    try { candStat = fs.lstatSync(candidate); } catch { /* 目标尚未落盘 */ }
+    for (const item of protectedInputs) {
+      const samePath = candNorm === norm(item.realPath);
+      const sameInode = candStat !== null && candStat.dev === item.dev && candStat.ino === item.ino && item.ino !== 0;
+      if (samePath || sameInode) {
+        throw wrong('输入接管记录与看板输出目标指向同一文件，拒绝覆盖原始证据');
+      }
+    }
+  }
+}
+
+function readTakeoverRecordFile(rawPath) {
+  const target = cliPath(rawPath, '接管记录');
+  let realParent;
+  try { realParent = fs.realpathSync(path.dirname(target)); } catch (e) {
+    throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`);
+  }
+  cliPath(realParent, '接管记录');
+  const leaf = path.basename(target);
+  if (!leaf || leaf === '.' || leaf === '..') throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
+  const candidate = path.join(realParent, leaf);
+  let lst;
+  try { lst = fs.lstatSync(candidate); } catch (e) {
+    throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`);
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
+  let fd;
+  try {
+    fd = fs.openSync(candidate, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`);
+  }
+  let st;
+  let raw;
+  try {
+    st = fs.fstatSync(fd);
+    if (!st.isFile()) throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
+    raw = fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  const realPath = fs.realpathSync(candidate);
+  cliPath(realPath, '接管记录');
+  let data;
+  try { data = JSON.parse(raw); } catch { throw wrong(`接管记录 ${shownPath(target)} 不是合法的 JSON`); }
+  if (hasDuplicateJsonKeys(raw)) throw wrong(`接管记录 ${shownPath(target)} 含有重复的 JSON 键`);
+  return { raw, data, realPath, dev: st.dev, ino: st.ino };
+}
+
 // 在同一把锁下读历史、合并当天并发布三份文件。历史最后替换，重试仍能从上次完整的历史恢复。
-function publishBoard(outDir, inputs) {
+function publishBoard(outDir, inputs, { protectedInputs = [] } = {}) {
+  const names = ['board.json', 'index.html', 'history.json'];
+  assertNoOutputCollision(outDir, names, protectedInputs);
   const fresh = buildBoard(inputs);
   fs.mkdirSync(outDir, { recursive: true });
   return withFileLock(path.join(outDir, 'history.json'), (locked) => {
     const history = locked();
     const dir = path.dirname(history);
-    const names = ['board.json', 'index.html', 'history.json'];
+    assertNoOutputCollision(dir, names, protectedInputs);
     const existing = listRegularTargets(dir, names, () => {
       throw wrong('看板输出目标必须是普通文件');
     });
@@ -2164,13 +2366,10 @@ const BUILD = {
         };
       }
     }
+    const protectedInputs = [];
     if (opts['takeover-record']) {
-      if (inputs.hardSurfaceTakeover !== undefined) throw wrong('--takeover-record 与 --extra.hardSurfaceTakeover 不能同时提供');
-      const target = cliPath(opts['takeover-record'], '接管记录');
-      let st;
-      try { st = fs.lstatSync(target); } catch (e) { throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`); }
-      if (!st.isFile()) throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
-      const { raw, data } = readJsonFile(target, '接管记录', { scanRaw: false, rejectDuplicates: true });
+      const { raw, data, realPath, dev, ino } = readTakeoverRecordFile(opts['takeover-record']);
+      protectedInputs.push({ realPath, dev, ino });
       const { overflow, leaks } = inspectRawJsonLeaks(raw);
       if (overflow) throw wrong('接管记录含有超长词元，无法完成泄露扫描');
       const nonHashLeaks = leaks.filter((l) => l.code !== 'bare-sha256');
@@ -2190,7 +2389,7 @@ const BUILD = {
     }
     let board;
     try {
-      board = publishBoard(outDir, inputs);
+      board = publishBoard(outDir, inputs, { protectedInputs });
     } catch (e) {
       if (errCode(e) === 'usage.bad-argument') throw wrong(e.message);
       if (typeof errCode(e) === 'string' && errCode(e).startsWith('contract.')) {
@@ -2225,16 +2424,19 @@ function sanitizeArgv(rawArgv) {
   const redactArg = (arg) => {
     const value = arg.startsWith('--') ? arg.slice(2) : arg;
     const eq = value.indexOf('=');
-    if (shownPath(value) !== value || (eq >= 0 && shownPath(value.slice(eq + 1)) !== value.slice(eq + 1))) {
+    const rhs = eq >= 0 ? value.slice(eq + 1) : value;
+    const sensitive = /sha256:/i.test(value) || /^[0-9a-f]{7,}$/i.test(rhs) || value.startsWith('takeover-expected-');
+    if (sensitive || shownPath(value) !== value || (eq >= 0 && shownPath(rhs) !== rhs)) {
       return arg.startsWith('--') ? '--<已隐去>' : '<已隐去>';
     }
     return arg;
   };
   const out = [];
   let rest = false;
+  let extraPos = 0;
   for (let i = 0; i < rawArgv.length; i += 1) {
     const arg = rawArgv[i];
-    if (rest) { out.push(redactArg(arg)); continue; }
+    if (rest) { out.push(`第${++extraPos}项`); continue; }
     if (arg === '--') { out.push(arg); rest = true; continue; }
     if (i === 0 && arg === 'build') { out.push(arg); continue; }
     if (arg === '-h') { out.push(arg); continue; }
@@ -2252,8 +2454,10 @@ function sanitizeArgv(rawArgv) {
         }
         continue;
       }
+      out.push(redactArg(arg));
+      continue;
     }
-    out.push(redactArg(arg));
+    out.push(`第${++extraPos}项`);
   }
   return out;
 }
