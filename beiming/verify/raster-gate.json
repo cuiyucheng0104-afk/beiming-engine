@@ -8,9 +8,11 @@
       "id": "gate1",
       "name": "样片画风对重登记金标准",
       "targets": {
+        "determinismRunsMin": 2,
         "unitScenes": {
           "scene": "engine/shade/r187-toon-regression.scene.mjs",
           "golden": "engine/shade/r187-toon-regression.golden.json",
+          "reregisterRequired": true,
           "sceneCount": 4,
           "variantCount": 16,
           "scenes": [
@@ -24,7 +26,8 @@
           "work": "beiming-10s",
           "frames": [0, 40, 73, 120, 200, 239],
           "baseline": "beiming/sources/legacy-page/baselines/published-baselines.json",
-          "policy": "docs/style-baselines/POLICY.md"
+          "policy": "docs/style-baselines/POLICY.md",
+          "reregisterRequired": true
         }
       },
       "thresholds": {
@@ -64,7 +67,8 @@
         "width": 1920,
         "height": 1080,
         "fps": 24,
-        "channels": ["color", "objectId", "depth", "normal"]
+        "channels": ["color", "objectId", "depth", "normal"],
+        "orderRunModes": ["sequential", "single", "shuffled"]
       },
       "thresholds": {
         "color": {
@@ -97,6 +101,7 @@
         "pipeline": "beiming/sources/three/fire-breath/pipeline.js",
         "lock": "beiming/sources/three/fire-breath/film.lock",
         "anchor": "beiming/bench/questions/level-4/gates-m4.json",
+        "minFrames": 1,
         "stages": [
           "post.ao",
           "particle.soft",
