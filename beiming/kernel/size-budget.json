@@ -68,7 +68,8 @@
     },
     "beiming/sources": {
       "baselineLines": 398,
-      "maxLines": 500
+      "maxLines": 1200,
+      "reason": "新增执行器注册表与进程外帧源插件驱动（beiming/sources/registry.mjs：注册、握手、JSON-lines 协议、限长读包、请求超时与进程树收尾）、出口模块 index.mjs，以及只依赖 Node.js 的参考插件 ipc-demo-plugin.mjs（单测与一致性套件的进程外样本）"
     },
     "beiming/sources/blender": {
       "baselineLines": 5833,
