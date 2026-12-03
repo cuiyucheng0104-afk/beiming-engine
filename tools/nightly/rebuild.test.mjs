@@ -1729,9 +1729,93 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
   assert.equal(afterBoard.fourIndicators.controllability.nightlyRebuild.ok, true);
   assert.match(fs.readFileSync(path.join(boardDir, 'index.html'), 'utf8'), /已过门（默认走 core）/);
 
-  // 3) CLI 入口解析 --takeover-record + 双钉值，孤立钉值退出 2
+  // 3) --takeover-record 与 --out/report.json、--out/controllability.jsonl.lock、--board-out/history.json.lock 碰撞时全部退出 2 且逐字节保留原记录
+  const origRecBytes = fs.readFileSync(recFile, 'utf8');
+  for (const [label, makeTarget] of [
+    ['out-report', (base) => { const o = path.join(base, 'out'); fs.mkdirSync(o, { recursive: true }); const p = path.join(o, 'report.json'); fs.writeFileSync(p, origRecBytes, 'utf8'); return { outDir: o, boardOutDir: boardDir, recPath: p }; }],
+    ['out-lock', (base) => { const o = path.join(base, 'out'); fs.mkdirSync(o, { recursive: true }); const p = path.join(o, 'controllability.jsonl.lock'); fs.writeFileSync(p, origRecBytes, 'utf8'); fs.utimesSync(p, new Date(0), new Date(0)); return { outDir: o, boardOutDir: boardDir, recPath: p }; }],
+    ['board-lock', (base) => { const o = path.join(base, 'out'); const b = path.join(base, 'board'); fs.mkdirSync(o, { recursive: true }); fs.mkdirSync(b, { recursive: true }); const p = path.join(b, 'history.json.lock'); fs.writeFileSync(p, origRecBytes, 'utf8'); return { outDir: o, boardOutDir: b, recPath: p }; }],
+  ]) {
+    const cDir = path.join(dir, `collision-${label}`);
+    fs.mkdirSync(cDir, { recursive: true });
+    const { outDir: cOut, boardOutDir: cBoard, recPath } = makeTarget(cDir);
+    const st = fs.statSync(recPath);
+    const cRes = await runNightlyRebuild({
+      outDir: cOut,
+      boardOutDir: cBoard,
+      frames: 3,
+      size: [16, 9],
+      date: '2028-02-01',
+      backend: 'mac-metal',
+      includePublished: true,
+      browserOk: false,
+      takeoverRecord: record,
+      takeoverRecordMeta: { realPath: fs.realpathSync(recPath), dev: st.dev, ino: st.ino },
+      takeoverExpectedDigest: record.recordDigest,
+      takeoverExpectedCommit: record.coreCommit,
+      renderLocked: makeSyntheticRenderer(),
+      renderPublishedWork: mockPublishedWork,
+    });
+    assert.equal(cRes.exitCode, 2, `${label} 碰撞应退出 2`);
+    assert.equal(cRes.error.code, 'usage.invalid-takeover-record');
+    assert.equal(fs.readFileSync(recPath, 'utf8'), origRecBytes, `${label} 原始接管记录必须逐字节保留`);
+  }
+
+  // 4) CLI --help 列出接管参数；孤立钉值与碰撞均退出 2；且 parseRebuildArgs 完整解析四个接管参数
+  const rebuildCli = path.join(REPO, 'tools/nightly/rebuild.mjs');
+  const rHelp = spawnSync(process.execPath, [rebuildCli, '--help'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rHelp.status, 0);
+  assert.match(rHelp.stdout, /--takeover-record/);
+  assert.match(rHelp.stdout, /--takeover-expected-digest/);
+  assert.match(rHelp.stdout, /--takeover-expected-commit/);
+  assert.match(rHelp.stdout, /--takeover-allow-untrusted-offline/);
+
   const rOrphanCli = spawnSync(process.execPath, [
-    path.join(REPO, 'tools/nightly/rebuild.mjs'), '--takeover-expected-digest', record.recordDigest,
+    rebuildCli, '--takeover-expected-digest', record.recordDigest,
   ], { encoding: 'utf8', timeout: 30_000 });
   assert.equal(rOrphanCli.status, 2);
+
+  const cliCollisionOut = path.join(dir, 'cli-collision-out');
+  fs.mkdirSync(cliCollisionOut, { recursive: true });
+  const cliCollisionRec = path.join(cliCollisionOut, 'report.json');
+  fs.writeFileSync(cliCollisionRec, origRecBytes, 'utf8');
+  const rCliCollision = spawnSync(process.execPath, [
+    rebuildCli, '--date', '2028-02-01', '--out', cliCollisionOut, '--board-out', boardDir,
+    '--takeover-record', cliCollisionRec,
+    '--takeover-expected-digest', record.recordDigest,
+    '--takeover-expected-commit', record.coreCommit,
+  ], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rCliCollision.status, 2);
+  assert.equal(fs.readFileSync(cliCollisionRec, 'utf8'), origRecBytes);
+
+  const parsedTakeoverOpts = parseRebuildArgs([
+    '--date', '2028-02-01', '--board-out', boardDir,
+    '--takeover-record', recFile,
+    '--takeover-expected-digest', record.recordDigest,
+    '--takeover-expected-commit', record.coreCommit,
+  ]);
+  assert.equal(parsedTakeoverOpts.takeoverRecordFile, path.resolve(recFile));
+  assert.equal(parsedTakeoverOpts.takeoverExpectedDigest, record.recordDigest);
+  assert.equal(parsedTakeoverOpts.takeoverExpectedCommit, record.coreCommit);
+
+  // 5) 本机具备无头浏览器且平台匹配基线时，实跑一次完整 CLI --board-out --takeover-record 端到端合并
+  const { browserOk } = await import(pathToFileURL(path.join(REPO, 'tests', 'ci', 'browser.mjs')).href);
+  const { loadPublishedBaselines } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const wantEnv = loadPublishedBaselines().works.du.env;
+  if (browserOk && process.platform === wantEnv.platform && process.arch === wantEnv.arch) {
+    const cliOut = path.join(dir, 'cli-real-merge-out');
+    const rCliOk = spawnSync(process.execPath, [
+      rebuildCli, '--frames', '1', '--works', 'du', '--date', '2028-02-01',
+      '--out', cliOut, '--board-out', boardDir,
+      '--takeover-record', recFile,
+      '--takeover-expected-digest', record.recordDigest,
+      '--takeover-expected-commit', record.coreCommit,
+      '--json',
+    ], { cwd: REPO, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(rCliOk.status, 0, `CLI 同日合并含接管面板看板应成功：${rCliOk.stderr}`);
+    const cliParsed = JSON.parse(rCliOk.stdout);
+    assert.equal(cliParsed.ok, true);
+    assert.equal(cliParsed.boardPublish.mode, 'in-place-merge');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8')).hardSurfaceTakeover, expectedSummary);
+  }
 });

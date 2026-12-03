@@ -66,6 +66,10 @@ const HELP = `北冥夜间加锁重建与串行流水线核验入口
   --stage-results <文件>        注入上游串行阶段结果 JSON（进入完整流水线模式，阻断属性固定且拒缺项/重复）
   --run-pipeline                进入完整流水线模式，按串行顺序执行 5 阶段（集成测试→小卷→终渲→作品重建→实验室汇总）
   --board-out <目录>            写入独立夜跑看板，或对同日已有完整看板执行无损可控栏合并（跨日完整看板拒覆）
+  --takeover-record <文件>      同日合并含硬表面接管面板的看板时提供可信接管记录（takeover-record/0.1）
+  --takeover-expected-digest <摘要>  接管记录的发布方可信 sha256 摘要（生产必填）
+  --takeover-expected-commit <提交>  接管记录对应的发布提交号（生产必填）
+  --takeover-allow-untrusted-offline  显式允许无双钉值的离线接管演练记录
   --json                        标准输出打印 JSON 报告
   --help, -h                    打印本帮助信息
 
@@ -777,29 +781,58 @@ async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadline
  * - 若目标目录无 board.json 或已有 board.json 显式标注 standaloneNightlyBoard: true，则构建并更新独立夜跑看板；
  * - 其余任意合法看板（含仅有 packParity 等任意业务数据的看板）：同日仅无损原地合并 fourIndicators.controllability（绝不改动 history.json 或其它业务数据），跨日直接拒覆。
  */
+function assertNoTakeoverRecordCollision(dir, names, takeoverRecordMeta) {
+  if (!dir || !takeoverRecordMeta) return;
+  const resolvedDir = (() => { try { return (fs.realpathSync.native ?? fs.realpathSync)(dir); } catch { return path.resolve(dir); } })();
+  const metaNorm = normPath(takeoverRecordMeta.realPath);
+  for (const name of names) {
+    const cand = path.join(resolvedDir, name);
+    let lst = null;
+    try { lst = fs.lstatSync(cand); } catch { /* 尚未落盘 */ }
+    if (lst?.isSymbolicLink() && name.endsWith('.lock')) {
+      throw Object.assign(new Error('锁文件不能为符号链接，拒绝写入或清理'), {
+        code: 'usage.invalid-takeover-record',
+        exitCode: 2,
+      });
+    }
+    let st = lst;
+    if (lst?.isSymbolicLink()) {
+      try { st = fs.statSync(cand); } catch { st = null; }
+    }
+    const samePath = normPath(cand) === metaNorm;
+    const sameInode = st !== null && st.dev === takeoverRecordMeta.dev && st.ino === takeoverRecordMeta.ino && takeoverRecordMeta.ino !== 0;
+    if (samePath || sameInode) {
+      throw Object.assign(new Error('输入接管记录与输出或锁目标指向同一文件，拒绝覆盖或删除原始证据'), {
+        code: 'usage.invalid-takeover-record',
+        exitCode: 2,
+      });
+    }
+  }
+}
+
+const NIGHTLY_OUT_PROTECTED_NAMES = [
+  'report.json',
+  'report.md',
+  'board-controllability.json',
+  'probe-report.json',
+  'probe-report.md',
+  'probe-board-controllability.json',
+  'controllability.jsonl',
+  'controllability.jsonl.lock',
+];
+const BOARD_OUT_PROTECTED_NAMES = ['board.json', 'index.html', 'history.json', 'history.json.lock'];
+
 async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability, takeoverVerify = null, takeoverRecordMeta = null }) {
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
   const { withFileLock } = await loadRepoModule('beiming', 'jobs', 'ledger.mjs');
   const { listRegularTargets, publishFilesAtomic } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  assertNoTakeoverRecordCollision(boardOutDir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
   fs.mkdirSync(boardOutDir, { recursive: true });
   return withFileLock(path.join(boardOutDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
     const allNames = ['board.json', 'index.html', 'history.json'];
-    if (takeoverRecordMeta) {
-      for (const name of [...allNames, 'history.json.lock']) {
-        const cand = path.join(dir, name);
-        let candStat = null;
-        try { candStat = fs.lstatSync(cand); } catch { /* 未落盘 */ }
-        if (normPath(cand) === normPath(takeoverRecordMeta.realPath)
-          || (candStat && !candStat.isSymbolicLink() && candStat.dev === takeoverRecordMeta.dev && candStat.ino === takeoverRecordMeta.ino && takeoverRecordMeta.ino !== 0)) {
-          throw Object.assign(new Error('输入接管记录与看板输出目标指向同一文件，拒绝覆盖原始证据'), {
-            code: 'usage.invalid-takeover-record',
-            exitCode: 2,
-          });
-        }
-      }
-    }
+    assertNoTakeoverRecordCollision(dir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     const existing = listRegularTargets(dir, allNames, () => {
       throw new TypeError('看板输出目标必须是普通文件');
     });
@@ -1007,6 +1040,14 @@ export async function runNightlyRebuild(options = {}) {
     return failReport(2, 'usage.invalid-takeover-record', '--takeover-expected-digest / --takeover-expected-commit / --takeover-allow-untrusted-offline 必须配合 --takeover-record 使用');
   }
   const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
+  if (takeoverRecordMeta) {
+    try {
+      assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+      assertNoTakeoverRecordCollision(options.boardOutDir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    } catch (e) {
+      return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+    }
+  }
 
   // 先校验日期、后端口径、外部阶段结果与预算参数，用法错误直接 exit 2 且绝不覆写已有报告
   let externalStages;
