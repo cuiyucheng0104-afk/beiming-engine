@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   TAKEOVER_SUMMARY_FORMAT, TAKEOVER_THRESHOLDS, evaluateTakeoverGate, renderTakeoverMarkdown, resolveHardSurfaceRenderer,
   toPublicTakeoverSummary, verifyBlindGate, verifyHiddenLevel5Gate, verifyPackParityGate, verifySpeedGate, verifyTakeoverRecord,
@@ -1166,7 +1167,7 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const recFile = path.join(dir, 'takeover.json');
   fs.writeFileSync(recFile, `${JSON.stringify(approvedRecord, null, 2)}\n`, 'utf8');
-  const boardCli = path.join(path.dirname(new URL(import.meta.url).pathname), 'board.mjs');
+  const boardCli = fileURLToPath(new URL('./board.mjs', import.meta.url));
   const runBoard = (args) => spawnSync(process.execPath, [boardCli, 'build', ...args], { encoding: 'utf8', timeout: 30_000 });
 
   const outOk = path.join(dir, 'out-ok');
@@ -1219,7 +1220,7 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
   const privRec = path.join(privDir, 'takeover.json');
   fs.writeFileSync(privRec, `${JSON.stringify(approvedRecord, null, 2)}\n`, 'utf8');
   const linkDir = path.join(dir, 'public-alias');
-  fs.symlinkSync(privDir, linkDir);
+  fs.symlinkSync(privDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
   const rParentSym = runBoard([
     '--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-parent-sym'),
     '--takeover-record', path.join(linkDir, 'takeover.json'), '--takeover-allow-untrusted-offline',
