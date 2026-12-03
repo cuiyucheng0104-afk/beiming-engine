@@ -107,6 +107,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
         markGpuZero(renderer, 'scene');
       } else {
         markGpu(renderer, 'scene');
+        ink.syncSkeletons(scene);
         if (mrtOk && lineOn) {
           const res = ink.renderMrt(scene, camera, ensureSceneMrt);
           if (res.ids) { ids = res.ids; sceneTarget = res.ids.target; }
