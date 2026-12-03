@@ -16,6 +16,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { commandEnvelope, isMain, scanArgv } from '../lib/cli.mjs';
+import { CONTENT_RULES } from '../compliance/lib/patterns.mjs';
 import { readFilmDocument } from '../lib/film-json.mjs';
 import {
   DEFAULT_BASELINES_FILE,
@@ -728,14 +729,34 @@ function normalizeGovernanceSnapshot(raw) {
   };
 }
 
+const GOVERNANCE_COMPLIANCE_RULES = CONTENT_RULES.filter((r) => r.id !== 'comp.fsl-boundary');
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const LOOPBACK_URL_RE = /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
+
 function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks }) {
   const walk = (val) => {
     if (typeof val === 'string') {
-      if (!val.isWellFormed() || hasLocalPath(val)) {
-        throw Object.assign(new Error('治理快照含有非公开本机路径或非法字符，已拒绝写入报告'), {
+      if (!val.isWellFormed() || GOVERNANCE_CTRL_RE.test(val) || hasLocalPath(val)) {
+        throw Object.assign(new Error('治理快照含有非公开本机路径或非法控制字符，已拒绝写入报告'), {
           code: 'usage.invalid-governance-input',
           exitCode: 2,
         });
+      }
+      const plain = val.normalize('NFKC').replace(/\p{Cf}/gu, '');
+      if (LOOPBACK_URL_RE.test(plain)) {
+        throw Object.assign(new Error('治理快照含有本机回环地址，已拒绝写入报告'), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+      for (const rule of GOVERNANCE_COMPLIANCE_RULES) {
+        if (rule.scan(plain, 'nightly-governance.json').length > 0) {
+          throw Object.assign(new Error(`治理快照命中仓库公开合规规则（${rule.id}），已拒绝写入报告`), {
+            code: 'usage.invalid-governance-input',
+            exitCode: 2,
+          });
+        }
       }
       return;
     }
@@ -1174,13 +1195,31 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
   const { withFileLock } = await loadRepoModule('beiming', 'jobs', 'ledger.mjs');
   const { listRegularTargets, publishFilesAtomic } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  let dirSt = null;
+  try { dirSt = fs.lstatSync(boardOutDir); } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+  }
+  if (dirSt && !dirSt.isDirectory()) {
+    throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
+      code: 'usage.invalid-board-out',
+      exitCode: 2,
+    });
+  }
   fs.mkdirSync(boardOutDir, { recursive: true });
   return withFileLock(path.join(boardOutDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
     const allNames = ['board.json', 'index.html', 'history.json'];
     const existing = listRegularTargets(dir, allNames, () => {
-      throw new TypeError('看板输出目标必须是普通文件');
+      throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
     });
     const validatedHistory = existing.includes('history.json')
       ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false })
@@ -1345,9 +1384,42 @@ export async function runNightlyRebuild(options = {}) {
   const runMode = strictPipeline ? 'full-pipeline' : includePublished ? 'published-rebuild' : 'legacy-probe';
   const writeMarkdown = options.writeMarkdown ?? (includePublished || governanceRequested);
   const writeBoardExtra = options.writeBoardExtra ?? (includePublished || governanceRequested);
-  const publicReportPath = outDir
-    ? sanitizePublicPath(path.join(outDir, 'report.json'), REPO)
-    : 'out/nightly-rebuild/report.json';
+  const hasSameDayPublishedReport = (dirPath, targetDate, boardDir) => {
+    if (dirPath) {
+      try {
+        const repFile = path.join(dirPath, 'report.json');
+        const st = fs.lstatSync(repFile);
+        if (st.isFile()) {
+          const prev = JSON.parse(fs.readFileSync(repFile, 'utf8'));
+          if (isPlainObj(prev) && prev.format === NIGHTLY_REBUILD_FORMAT && prev.date === targetDate && isPlainObj(prev.published)) {
+            return true;
+          }
+        }
+      } catch { /* 读取失败不阻断，由正常路径校验 */ }
+    }
+    if (boardDir) {
+      try {
+        const boardFile = path.join(path.resolve(boardDir), 'board.json');
+        const st = fs.lstatSync(boardFile);
+        if (st.isFile()) {
+          const prevBoard = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+          const prevNightly = prevBoard?.fourIndicators?.controllability?.nightlyRebuild;
+          if (isPlainObj(prevBoard) && prevBoard.asOf === targetDate && isPlainObj(prevNightly) && prevNightly.coverage?.mode !== 'probe-only') {
+            return true;
+          }
+        }
+      } catch { /* 读取失败不阻断，由看板发布校验 */ }
+    }
+    return false;
+  };
+  let useProbeOutPrefix = !includePublished && hasSameDayPublishedReport(outDir, date, options.boardOutDir);
+  const reportFileName = (prefix) => `${prefix}report.json`;
+  const reportMdName = (prefix) => `${prefix}report.md`;
+  const reportBcName = (prefix) => `${prefix}board-controllability.json`;
+  const publicReportPathFor = (prefix) => (outDir
+    ? sanitizePublicPath(path.join(outDir, reportFileName(prefix)), REPO)
+    : `out/nightly-rebuild/${reportFileName(prefix)}`);
+  const publicReportPath = publicReportPathFor(useProbeOutPrefix ? 'probe-' : '');
 
   const {
     hasLocalPath,
@@ -1355,10 +1427,11 @@ export async function runNightlyRebuild(options = {}) {
     listRegularTargets,
     publishFilesAtomic,
   } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  const outPrefix0 = useProbeOutPrefix ? 'probe-' : '';
   const outReportNames = [
-    'report.json',
-    ...(writeMarkdown ? ['report.md'] : []),
-    ...(writeBoardExtra ? ['board-controllability.json'] : []),
+    reportFileName(outPrefix0),
+    ...(writeMarkdown ? [reportMdName(outPrefix0)] : []),
+    ...(writeBoardExtra ? [reportBcName(outPrefix0)] : []),
   ];
   const assertSafeOutTargets = (names) => {
     if (!outDir) return [];
@@ -1385,22 +1458,59 @@ export async function runNightlyRebuild(options = {}) {
       });
     });
   };
+  const assertSafeBoardOutTargets = (boardDir) => {
+    if (!boardDir) return;
+    const resolved = path.resolve(boardDir);
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(resolved);
+    } catch (e) {
+      if (e?.code === 'ENOENT') return;
+      throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+    if (!dirStat.isDirectory()) {
+      throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+    listRegularTargets(resolved, ['board.json', 'index.html', 'history.json'], () => {
+      throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    });
+  };
 
   const writeOut = (report) => {
     if (!outDir) return [];
+    if (!includePublished && !useProbeOutPrefix
+      && (report?.boardPublish?.preservedPublishedNightly === true || hasSameDayPublishedReport(outDir, date, options.boardOutDir))) {
+      useProbeOutPrefix = true;
+    }
+    const prefix = useProbeOutPrefix ? 'probe-' : '';
     const safeReport = redactObjectLocalPaths(report);
+    if (useProbeOutPrefix && safeReport.boardControllability?.nightlyRebuild) {
+      safeReport.boardControllability.nightlyRebuild.reportPath = publicReportPathFor('probe-');
+    }
+    const repName = reportFileName(prefix);
+    const mdName = reportMdName(prefix);
+    const bcName = reportBcName(prefix);
     const names = [
-      'report.json',
-      ...(writeMarkdown ? ['report.md'] : []),
-      ...(writeBoardExtra && safeReport.boardControllability ? ['board-controllability.json'] : []),
+      repName,
+      ...(writeMarkdown ? [mdName] : []),
+      ...(writeBoardExtra && safeReport.boardControllability ? [bcName] : []),
     ];
     const existing = assertSafeOutTargets(names);
     fs.mkdirSync(outDir, { recursive: true });
     const contents = {
-      'report.json': `${JSON.stringify(safeReport, null, 2)}\n`,
-      ...(writeMarkdown ? { 'report.md': renderNightlyMarkdownReport(safeReport) } : {}),
+      [repName]: `${JSON.stringify(safeReport, null, 2)}\n`,
+      ...(writeMarkdown ? { [mdName]: renderNightlyMarkdownReport(safeReport) } : {}),
       ...(writeBoardExtra && safeReport.boardControllability
-        ? { 'board-controllability.json': `${JSON.stringify(safeReport.boardControllability, null, 2)}\n` }
+        ? { [bcName]: `${JSON.stringify(safeReport.boardControllability, null, 2)}\n` }
         : {}),
     };
     publishFilesAtomic(outDir, names, contents, { prefix: '.nightly-', existing });
@@ -1503,6 +1613,7 @@ export async function runNightlyRebuild(options = {}) {
     const boardHistory = options.boardOutDir
       ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
       : [];
+    assertSafeBoardOutTargets(options.boardOutDir);
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
       prevReport: options.prevReport ?? null,
