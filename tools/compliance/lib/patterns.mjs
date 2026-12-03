@@ -160,7 +160,7 @@ function scanPrivateNetwork(text) {
 }
 
 // ── 带签名查询串的链接 ──
-const URL_RE = /https?:\/\/[^\s"'<>`\\)\]]+/g;
+const URL_RE = /https?:\/\/[^\s"'<>`\\)\]]+/gi;
 const SIGN_PARAMS = ['OSSAccessKeyId', 'AccessKeyId', 'Signature', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
   'X-Goog-Signature', 'X-Goog-Credential', 'x-oss-signature', 'x-oss-credential', 'X-Tos-Signature', 'X-Tos-Credential',
   'q-signature', 'auth_key'];

@@ -3,7 +3,8 @@
 // 加锁重建回归（同一份片子描述加同一份锁独立重渲两遍，哈希档逐帧逐位相同，容差档守 P8 口径），
 // 外加进看板「可控与可复现」栏的一行记录。帧对象是 { frame, width, height, color, channels?, shot? }。
 import { Buffer } from 'node:buffer';
-import { appendFile, mkdir, open, realpath, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -545,11 +546,7 @@ async function withLockFile(target, job) {
       else await sleep(5 + Math.random() * 20);
     }
   }
-  try {
-    return await job();
-  } finally {
-    await rm(lockPath, { force: true, maxRetries: 3 }); // Windows 上别的进程正探这个文件时删会报 EBUSY、EPERM，重试几次
-  }
+  try { return await job(); } finally { await rm(lockPath, { force: true, maxRetries: 3 }); }
 }
 
 /**
@@ -564,13 +561,14 @@ export async function appendControllabilityRow(filePath, row) {
   if (Buffer.byteLength(line) > MAX_ROW_BYTES) throw badArg(RangeError, `这一行超过 ${MAX_ROW_BYTES} 字节`);
   await mkdir(dirname(filePath), { recursive: true });
   const target = join(await realpath(dirname(filePath)), basename(filePath));
-  const mine = (appendQueues.get(target) ?? Promise.resolve()).then(() => withLockFile(target, () => appendFile(target, line)));
+  const mine = (appendQueues.get(target) ?? Promise.resolve()).then(() => withLockFile(target, async () => {
+    const st = await lstat(target).catch((e) => (e?.code === 'ENOENT' ? null : Promise.reject(e)));
+    if (st && !st.isFile()) throw Object.assign(new Error('controllability 目标必须是普通文件（禁止符号链接）'), { code: 'usage.invalid-out', exitCode: 2 });
+    const fh = await open(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0), 0o666);
+    try { await fh.writeFile(line, 'utf8'); } finally { await fh.close(); }
+  }));
   const tail = mine.catch(() => {});
   appendQueues.set(target, tail);
-  try {
-    await mine;
-  } finally {
-    if (appendQueues.get(target) === tail) appendQueues.delete(target);
-  }
+  try { await mine; } finally { if (appendQueues.get(target) === tail) appendQueues.delete(target); }
   return row;
 }
