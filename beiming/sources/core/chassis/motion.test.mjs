@@ -1,7 +1,8 @@
-// 内核出的 motion 层（core-render render-pack --passes，输出通道契约 5.6，快门角为 0）和解析值对拍：scenepack.mjs 的
+// 内核出的 motion 层（core-render render-pack --passes，输出通道契约 5.6）和解析值对拍：scenepack.mjs 的
 // movingPack 写出已知运动的包（板平移、板旋转、相机移动），测试照场景规格自己求交、照两帧的矩阵自己投影，算出每个像素的
-// motion（第 F + 1 帧的屏幕位置减第 F 帧的；最后一帧向后差分），和层里读出来的比。物体内部（离板边至少 MARGIN 米）的像素
-// 两个分量都要在 TOL 像素以内。只有一帧的包 motion 全 0 在 passes.test.mjs 里查。
+// motion（快门角为 0：第 F + 1 帧的屏幕位置减第 F 帧的，最后一帧向后差分；开着快门：快门关上那一刻的减打开那一刻的，除以快门角 ÷ 360，
+// 两个时刻照时间键契约 5.5 的快门位置），和层里读出来的比。物体内部（离板边至少 MARGIN 米）的像素两个分量都要在 TOL 像素以内。
+// 只有一帧的包 motion 全 0 在 passes.test.mjs 里查。
 // 软件求交（THREERT_HWRT=0）与默认的求交（显卡开得起来硬件求交时就是硬件）各跑一遍。
 // 要渲染程序与显卡：BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败；否则只用编好的那份，没有或渲不出来就跳过。
 import assert from 'node:assert/strict';
@@ -32,20 +33,39 @@ function renderer(t) {
 }
 
 let n = 0;
-/** 渲第 frame 帧、出层，读回 motion 与编号；渲不出来：E2E 时失败，否则返回 null */
-function render(t, bin, pack, frame, mode) {
+/** 渲第 frame 帧、出层，读回 motion 与编号；渲不出来：E2E 时失败，否则返回 null。args 是追加给 render-pack 的参数 */
+function render(t, bin, pack, frame, mode, args = []) {
   const out = path.join(TMP, `r${n++}`);
   const env = { ...process.env };
   delete env.THREERT_MERGED;
   if (mode === 'sw') env.THREERT_HWRT = '0';
   else delete env.THREERT_HWRT;
-  const r = spawnSync(bin, ['render-pack', pack, '--frame', String(frame), '-o', path.join(out, 'out.png'), '--spp', '1', '--width', String(W), '--height', String(H), '--no-denoise', '--passes', out, '--presets', PRESETS], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
+  const r = spawnSync(bin, ['render-pack', pack, '--frame', String(frame), '-o', path.join(out, 'out.png'), '--spp', '1', '--width', String(W), '--height', String(H), '--no-denoise', '--passes', out, '--presets', PRESETS, ...args], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
   if (r.status !== 0) {
     if (!E2E) { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
     assert.fail(r.stderr);
   }
   const read = (f, T) => { const b = fs.readFileSync(path.join(out, f)); return new T(b.buffer, b.byteOffset, b.byteLength / 4); };
   return { motion: read('motion.f32', Float32Array), id: read('objectId.u32', Uint32Array) };
+}
+
+/** 开着快门的解析 motion：第 F 帧的命中点在快门打开、关上两个时刻（帧号可以带小数，spec 照样给出那一刻的矩阵）的屏幕位置之差，
+ *  除以窗口长 w（快门角 ÷ 360）；打开的时刻照快门位置（时间键契约 5.5） */
+function analyticShutter(spec, f, w, position) {
+  const open = f + { start: 0, center: -w / 2, end: -w }[position], close = open + w;
+  const cf = camera(f32s(spec.camera(f)), W, H);
+  const [co, cc] = [camera(spec.camera(open), W, H), camera(spec.camera(close), W, H)];
+  const out = [];
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      const h = hit(cf, objects(spec, f), i, j, MARGIN);
+      if (!h) continue;
+      const at = (k) => (h.id === 1 ? spec.board(k) : IDENTITY);
+      const [a, b] = [screen(co, point(at(open), h.local)), screen(cc, point(at(close), h.local))];
+      out.push({ p: j * W + i, id: h.id, motion: [(b[0] - a[0]) / w, (b[1] - a[1]) / w] });
+    }
+  }
+  return out;
 }
 
 /** 解析的 motion：第 F 帧的命中点在另一帧 G 的屏幕位置，减像素中心；forward 为假时取反（后一帧减前一帧） */
@@ -86,7 +106,36 @@ function compare(got, want, wrong = false) {
   return { max, same, moved, n: want.length };
 }
 
+// 开着快门的几种情形：Cycles 的插值在匀速平移、绕定轴匀速转（每帧转过 0.0632 弧度以上，它走球面插值；转得更慢时它改成四元数线性
+// 插值再归一，和匀速转差 1e-7 弧度的量级）、相机平移加绕定轴转下就是解析的运动。「板旋转」绕两根轴转，插值不是解析的那一个，不在这里比
+const SHUTTER_CASES = {
+  '板平移（含沿视线方向）': CASES['板平移（含沿视线方向）'],
+  '板绕定轴转': { board: k => rotateY(0.3 * k), camera: () => translate(0, 0, 3) },
+  '相机移动并转动': { board: () => IDENTITY, camera: k => mul(translate(0.08 * k, 0.05 * k, 3 - 0.2 * k), rotateY(0.1 * k)) },
+};
+
 for (const mode of ['sw', 'default']) {
+  for (const [name, spec] of Object.entries(SHUTTER_CASES)) {
+    test(`开着快门的 motion 和解析值对拍（${name}，${mode === 'sw' ? '软件求交' : '默认求交'}）：快门 180 度从帧起点打开、以帧起点为中心，360 度在帧起点关上；物体内部在 ${TOL} 像素以内，窗口放错位置的负对照不过`, (t) => {
+      const bin = renderer(t);
+      if (!bin) return;
+      const dir = path.join(TMP, `pack${n++}`);
+      writePack(dir, movingPack({ count: COUNT, ...spec }));
+      for (const [deg, position] of [[180, 'start'], [180, 'center'], [360, 'end']]) {
+        const got = render(t, bin, dir, 1, mode, ['--shutter-angle', String(deg), '--shutter-position', position]);
+        if (!got) return;
+        const want = analyticShutter(spec, 1, deg / 360, position);
+        const r = compare(got, want);
+        t.diagnostic(`快门 ${deg} 度 ${position}：比了 ${r.n} 个像素，动了的 ${r.moved} 个，最大差 ${r.max.toExponential(3)} 像素`);
+        assert.ok(r.n > W * H * 0.5 && r.moved > 1000, `比的像素太少：${r.n}，动了的 ${r.moved}`);
+        assert.ok(r.max <= TOL, `快门 ${deg} 度 ${position} 最大差 ${r.max} 像素，超过 ${TOL}`);
+        // 负对照：窗口放到另一个位置（以帧为中心的拿从帧起点打开的算，别的拿以帧为中心的算）必须对不上
+        const wrong = compare(got, analyticShutter(spec, 1, deg / 360, position === 'center' ? 'start' : 'center'));
+        t.diagnostic(`  窗口放错位置时最大差 ${wrong.max.toExponential(3)} 像素`);
+        assert.ok(wrong.max > 10 * TOL, `窗口放错位置的负对照居然也对得上：${wrong.max}`);
+      }
+    });
+  }
   for (const [name, spec] of Object.entries(CASES)) {
     test(`motion 和解析值对拍（${name}，${mode === 'sw' ? '软件求交' : '默认求交'}）：第 0、1 帧往后差分，最后一帧往前差分；物体内部在 ${TOL} 像素以内，方向取反的负对照不过`, (t) => {
       const bin = renderer(t);

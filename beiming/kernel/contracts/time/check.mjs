@@ -7,6 +7,19 @@ const gcd = (a, b) => (b ? gcd(b, a % b) : a); // 用 BigInt 调：字符串里�
 const sameKey = (k, frame) => k.frame === frame && k.sub === 0;
 /** 这一帧生效的快门角，记录里每帧都写 */
 const angleOf = (rec, fr) => fr.shutterAngleDeg;
+/** 这一帧生效的快门位置，不写等于 start */
+const positionOf = (fr) => fr.shutterPosition ?? 'start';
+/** 采样 s 落不落在第 F 帧、窗口长 w 的快门窗口里（5.5）：按位置直接比 frame 和 sub，照这个运算次序按双精度算，没有容差 */
+const inWindow = (s, F, w, position) => ({
+  start: () => s.frame === F && s.sub < w,
+  center: () => (s.frame === F && s.sub < w / 2) || (s.frame === F - 1 && s.sub >= 1 - w / 2),
+  end: () => s.frame === F - 1 && s.sub >= 1 - w,
+})[position]();
+/** 第 F 帧、窗口长 w、N 个采样里第 i 个的居中分层时刻（T14）：窗口起点加 (i + 0.5) ÷ N × w，落在这一帧之前的写成上一帧的 frame、sub */
+function layered(F, w, position, i, n) {
+  const r = { start: 0, center: -w / 2, end: -w }[position] + ((i + 0.5) / n) * w;
+  return r < 0 ? { frame: F - 1, sub: 1 + r } : { frame: F, sub: r };
+}
 
 /** 把条目按 key 分组，返回摘要不止一种的组的 key */
 function mixedDigests(items, keyOf) {
@@ -59,8 +72,8 @@ const raw = {
       return fr.samples.length === 1 && sameKey(fr.samples[0], fr.frame) ? [] : [`第 ${fr.frame} 帧：快门角是 0，必须只有 sub = 0 一个采样`];
     }
     return fr.samples
-      .filter((s) => s.frame !== fr.frame || s.sub >= angle / 360)
-      .map((s) => `第 ${fr.frame} 帧的采样 (${s.frame}, ${s.sub}) 不在快门窗口里`);
+      .filter((s) => !inWindow(s, fr.frame, angle / 360, positionOf(fr)))
+      .map((s) => `第 ${fr.frame} 帧的采样 (${s.frame}, ${s.sub}) 不在快门窗口里（快门位置 ${positionOf(fr)}）`);
   }),
 
   T6: (rec) => (rec.frames ?? [])
@@ -101,9 +114,13 @@ const raw = {
   T13: (rec) => mixedDigests(rec.rng, (r) => r.name).map((k) => `同名的随机流出了不同的序列：${k}`),
 
   T14: (rec) => (rec.frames ?? []).filter((fr) => fr.accumulation).flatMap((fr) => {
-    const n = fr.samples.length, win = angleOf(rec, fr) / 360;
-    return fr.samples.map((s) => s.sub).sort((a, b) => a - b)
-      .flatMap((sub, i) => (sub === ((i + 0.5) / n) * win ? [] : [`第 ${fr.frame} 帧按相位数的第 ${i} 个采样在 ${sub}，居中分层应该在 ${((i + 0.5) / n) * win}`]));
+    const n = fr.samples.length, win = angleOf(rec, fr) / 360, pos = positionOf(fr);
+    // 从帧起点打开时按相位排、只比相位（落在哪一帧归 T5），和不写快门位置时一样；别的位置按时刻排，帧号与相位都比
+    const time = pos === 'start' ? (s) => s.sub : (s) => s.frame - fr.frame + s.sub;
+    return [...fr.samples].sort((a, b) => time(a) - time(b)).flatMap((s, i) => {
+      const want = layered(fr.frame, win, pos, i, n);
+      return s.sub === want.sub && (pos === 'start' || s.frame === want.frame) ? [] : [`第 ${fr.frame} 帧按时刻数的第 ${i} 个采样在 (${s.frame}, ${s.sub})，居中分层应该在 (${want.frame}, ${want.sub})`];
+    });
   }),
 };
 

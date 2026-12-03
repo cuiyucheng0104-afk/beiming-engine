@@ -9,8 +9,12 @@
 // 读数的均值要在 3 个标准误以内对上解析值，标准误不超过解析值的 1%。每种情形渲 PHASE.length 遍，每遍换种子、把细条挪一个不到
 // 一像素的位置（glow.mjs 的 PHASE，像素格的那一项差进散布）。
 // 负对照：快门以帧为中心打开（Blender 的默认）时重心不挪，必须对不上。
+// 快门位置（时间键契约 5.5）：以帧起点为中心（--shutter-position center）的窗口是 [F − 段长/2, F + 段长/2)，重心不挪；在帧起点关上（end）
+// 的窗口是 [F − 段长, F)，重心逆着运动方向挪半段；渲三帧的包的第 1 帧，窗口前半段取第 0、1 两行插值。负对照：读数当从帧起点打开的看
+// 必须对不上。
 // 另查：和景深同时开时两样的方差相加；同一个种子两遍逐字节相同、换种子不同；快门角 0 与不给快门逐字节相同；不动的场景开着快门与不开逐字节相同；
-// 最后一帧开快门（没有下一行可插值）报 usage.bad-argument；子帧采样数取值。
+// 最后一帧开快门（没有下一行可插值）、第 0 帧以帧起点为中心或在帧起点关上的快门（没有上一行）报 usage.bad-argument，在帧起点关上的快门渲得了最后一帧；
+// 子帧采样数取值。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -44,7 +48,7 @@ function readings(t, bin, specAt, deg, measure, opts = {}) {
   const rows = [];
   for (const [seed, phase] of PHASE.entries()) {
     const dir = pack(specAt(phase));
-    const got = [[], shutter(deg)].map((args) => render(t, bin, dir, scratch(), { width: W, height: H, spp: SPP, seed, args, ...opts }));
+    const got = [[], shutter(deg, ...(opts.more ?? []))].map((args) => render(t, bin, dir, scratch(), { width: W, height: H, spp: SPP, seed, args, ...opts }));
     if (got.includes(null)) return null;
     if (opts.sw) assert.equal(got[1].stats.hwrt, false, '要的是软件求交');
     rows.push(measure(got[0].r, got[1].r));
@@ -83,6 +87,22 @@ for (const sw of [false, true]) {
       if (got) checkAlongX(t, got, SPEED * (deg / 360) * PPM, +1);
     });
   }
+}
+
+for (const [position, along] of [['center', 0], ['end', -1]]) {
+  test(`运动模糊：快门位置 ${position}，匀速平移的细条，快门 180 度：模糊带长不变，重心${along ? '逆着运动方向挪半段' : '不挪'}（从帧起点打开的负对照不过）`, { timeout: 900_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const got = readings(t, bin, ([px]) => ({ count: 3, rect: [-0.01, -0.3, 0.01, 0.3], object: (k) => translate(-0.65 + px / PPM + SPEED * k, 0, -Z), camera: () => IDENTITY }), 180, alongX, { frame: 1, more: ['--shutter-position', position] });
+    if (!got) return;
+    const length = SPEED * 0.5 * PPM;
+    assert.ok(got.length.se <= 0.01 * length, `读数太吵，判不了：标准误 ${got.length.se}`);
+    near(t, '模糊带的长度', got.length, length, '像素');
+    near(t, '重心的位移', got.shift, along * length / 2, '像素');
+    near(t, '亮度总量之比', got.flux, 1, '');
+    // 负对照：当成从帧起点打开的，重心该挪 +段长/2
+    assert.ok(Math.abs(got.shift.mean - length / 2) > 10 * got.shift.se, '负对照（快门从帧起点打开）居然也对得上');
+  });
 }
 
 test('运动模糊：移动的相机，快门 180 度：不动的细条往相机运动的反方向抹开', { timeout: 900_000 }, (t) => {
@@ -169,9 +189,12 @@ test('运动模糊：时间采样带种子（同种子两遍逐字节相同，�
   assert.ok(Math.abs(shift - length / 2) <= length / 8 + 0.05, `4 个时刻的重心位移 ${shift}，窗口中点 ${length / 2}`);
   // 最后一帧没有下一行可插值；参数出值域
   const fail = (args) => spawnSync(bin, ['render-pack', moving, '-o', path.join(scratch(), 'out.png'), '--spp', '4', '--width', '64', '--height', '36', '--no-denoise', '--presets', PRESETS, ...args], { encoding: 'utf8' });
-  for (const args of [['--frame', '1', ...shutter(180)], shutter(361), shutter(-1), shutter(180, '--shutter-samples', '0'), ['--shutter-samples', '2']]) {
+  for (const args of [['--frame', '1', ...shutter(180)], ['--frame', '0', ...shutter(180, '--shutter-position', 'center')], ['--frame', '0', ...shutter(180, '--shutter-position', 'end')], ['--frame', '1', ...shutter(180, '--shutter-position', 'center')], shutter(180, '--shutter-position', 'middle'), shutter(361), shutter(-1), shutter(180, '--shutter-samples', '0'), ['--shutter-samples', '2']]) {
     const r = fail(args);
     assert.notEqual(r.status, 0, args.join(' '));
     assert.equal(JSON.parse(r.stderr.trim().split('\n').at(-1)).error.code, 'usage.bad-argument', `${args.join(' ')}：${r.stderr}`);
   }
+  // 在帧起点关上的快门只要上一行：渲得了最后一帧，统计里记下快门位置
+  const ending = render(t, bin, moving, scratch(), { width: 64, height: 36, spp: 4, frame: 1, args: shutter(180, '--shutter-position', 'end') });
+  assert.deepEqual(ending?.stats.shutter, { angleDeg: 180, steps: 4, position: 'end' });
 });
