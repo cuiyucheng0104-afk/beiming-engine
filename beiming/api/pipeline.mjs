@@ -13,13 +13,16 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { release } from 'node:os';
-import { basename, join, relative, sep } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright-core';
 import { chromeArgs, chromeExecutable, killProcessTreePid, registerManagedPid, unregisterManagedPid } from '../host/page/gpu.mjs';
 import { aggregateL5Votes, filterL5SuggestedPredicates, reviewFailure, validateReview } from './agents.mjs';
 import { assetPaths } from './assets.mjs';
-import { branchFilter, deliver as compDeliver, parseFps, runTool, tools as compTools, verifyDeliveryBundle } from '../comp/index.mjs';
+import {
+  DEFAULT_LOCALITY_GROUP, DEFAULT_MAX_WAN_BYTES, branchFilter, parseFps, runCompWorkerJob, runCompWorkerJobSync, runTool, tools as compTools, verifyDeliveryBundle,
+} from '../comp/index.mjs';
 import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
 import { DEFAULT_STOP_TIMEOUT_MS, startSource as startPage } from '../host/page/host.mjs';
@@ -188,6 +191,7 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
   }
   return {
     renders,
+    activeCount: () => blenders.size + (page ? 1 : 0) + (core ? 1 : 0),
     get: async (source, device = 'auto') => counted(await start(source, device)),
     stop({ timeoutMs = stopLimit } = {}) {
       if (stopPromise) return stopPromise;
@@ -1372,16 +1376,83 @@ export function reviewMaterials({ master, fps, film, outDir }) {
 // ffmpeg 的时限跟着帧数和画幅放宽：每个 1080p 当量帧给 2 秒（算子链在 5090 上 1080p 约 0.14 秒一帧，满载的苹果机上到 1 秒），最少 10 分钟
 export const ffmpegTimeoutMs = (frames, [w, h]) => Math.max(600000, Math.ceil(frames * Math.ceil((w * h) / (1920 * 1080)) * 2000));
 
-/** 六件套：final 档全部帧的 EXR 序列 → comp.deliver */
-export function deliverBundle({ film, lock, records, lutPath, viewChain, outDir }) {
+function artifactRefOf(filePath, mime, localityGroup) {
+  const abs = resolve(filePath);
+  const st = statSync(abs, { throwIfNoEntry: false });
+  if (!st?.isFile()) throw coded('contract.delivery-mismatch', `输入产物不存在：${abs}`);
+  return {
+    uri: pathToFileURL(abs).href,
+    bytes: st.size,
+    ...(mime ? { mime } : {}),
+    ...(localityGroup ? { localityGroup } : {}),
+    localPath: abs,
+  };
+}
+
+/** 构造 comp-job/0.1 清单，将 EXR 帧、锁文件、LUT 与算子链打包为 ArtifactRef 交给独立 comp-worker。 */
+export function buildCompJob({
+  film, lock, records, lutPath, viewChain, outDir,
+  deliveryTier = 'master', encoder = { family: 'ffmpeg-cpu' }, locality, localityGroup, timeoutMs,
+}) {
+  const locGroup = locality?.group ?? localityGroup ?? DEFAULT_LOCALITY_GROUP;
   const frames = {};
   for (const shot of film.shots) {
-    const mine = records.filter((r) => r.shot === shot.id);
+    const mine = records.filter((r) => r.shot === shot.id).sort((a, b) => a.frame - b.frame);
     if (mine.length !== shot.out - shot.in) throw coded('contract.delivery-mismatch', `镜头 ${shot.id} 终渲帧数 ${mine.length}，应为 ${shot.out - shot.in}`);
-    frames[shot.id] = { pattern: join(mine[0].exr, '..', 'l%04d.exr'), start: 0, kind: 'exr', transfer: 'linear' };
+    frames[shot.id] = {
+      pattern: join(mine[0].exr, '..', 'l%04d.exr'),
+      start: 0,
+      kind: 'exr',
+      transfer: 'linear',
+      artifacts: mine.map((r) => artifactRefOf(r.exr, 'image/x-exr', locGroup)),
+    };
   }
-  return compDeliver({ film, events: eventsTable(film), lock, frames, view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chainDir: viewChain.dir } : {}) }, outDir, tier: 'final',
-    timeoutMs: ffmpegTimeoutMs(film.output.frames, film.output.size) });
+  const view = { shaper: VIEW_SHAPER };
+  if (viewChain?.dir) {
+    view.chainDir = resolve(viewChain.dir);
+    if (Array.isArray(viewChain.chain) && viewChain.chain.length > 0) {
+      view.chainArtifacts = viewChain.chain.map(({ file, sha256 }) => ({
+        ...artifactRefOf(join(viewChain.dir, file), undefined, locGroup),
+        name: file,
+        ...(sha256 ? { sha256 } : {}),
+      }));
+    }
+  }
+  if (lutPath && existsSync(lutPath)) view.lut = artifactRefOf(lutPath, 'text/plain', locGroup);
+  return {
+    format: 'comp-job/0.1',
+    deliveryTier,
+    encoder,
+    locality: { group: locGroup, hardAffinity: true, maxWanBytes: DEFAULT_MAX_WAN_BYTES, ...(locality ?? {}) },
+    inputs: {
+      film,
+      events: eventsTable(film),
+      lock: typeof lock === 'string' ? artifactRefOf(lock, 'application/json', locGroup) : lock,
+      frames,
+      view,
+    },
+    output: { outDir },
+    timeoutMs: timeoutMs ?? ffmpegTimeoutMs(film.output.frames, film.output.size),
+  };
+}
+
+/** 六件套：final 档全部帧的 EXR 序列经独立 comp-worker 子进程执行交付；传 signal 或 async=true 时异步执行并支持取消清理。 */
+export function deliverBundle({
+  film, lock, records, lutPath, viewChain, outDir,
+  signal, localityGroup, locality, deliveryTier = 'master', encoder = { family: 'ffmpeg-cpu' }, timeoutMs, async: useAsync = false,
+}) {
+  const job = buildCompJob({ film, lock, records, lutPath, viewChain, outDir, deliveryTier, encoder, locality, localityGroup, timeoutMs });
+  const workerLoc = localityGroup ?? job.locality.group;
+  if (signal !== undefined || useAsync) {
+    return runCompWorkerJob(job, {
+      localityGroup: workerLoc,
+      signal,
+      timeoutMs: job.timeoutMs,
+      onSpawn: (pid) => registerManagedPid(pid, { detached: process.platform !== 'win32' }),
+      onExit: (pid) => unregisterManagedPid(pid),
+    });
+  }
+  return runCompWorkerJobSync(job, { localityGroup: workerLoc, timeoutMs: job.timeoutMs });
 }
 
 /**

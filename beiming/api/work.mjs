@@ -189,7 +189,10 @@ export async function pickView(lock, shots, { chain, lut: lutOf }) {
  * 建这台服务器的重动词。store 是数据目录，library 是卡库，reviewer 是审片适配器（可以是 null），scheduler 不给就用 jobs 的默认调度器。
  * 交回 { submit, submitDelegate, view, wait, cancel, cancelAll, usageSummary, observeQuery, observeSheet, observeMetrics, review }。
  */
-export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint } = {}) {
+export function createWork({
+  store, library, reviewer, scheduler, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint,
+  createSourcePool = sourcePool, runDeliverBundle = deliverBundle,
+} = {}) {
   const queues = new Map();
   const running = new Map();
   const progress = new Map();
@@ -441,7 +444,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     // frames 只数真调了帧源的帧，cachedFrames 数缓存命中的帧
     const acc = { gpuSeconds: 0, frames: 0, cachedFrames: 0, tokens: 0, start: monotonicMs(), costGap: null };
     progress.set(job.id, acc);
-    const pool = sourcePool({
+    const makePool = () => createSourcePool({
       library: typeof library === 'function' ? library() : library,
       workspace: snapshot.dir,
       blenderBin: blenderInfo()?.bin,
@@ -449,6 +452,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       signal,
       stopTimeoutMs: stopLimit,
     });
+    const pool = makePool();
     let outcome, crash, cleanup;
     try {
       const film = JSON.parse(readFileSync(join(snapshot.dir, 'film.json'), 'utf8'));
@@ -469,7 +473,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
         if (lock.assets[`asset:exam-${film.exam}@1`] !== `sha256:${sha256File(examFile)}`) throw new ApiError('env.lock-required', '考题材料与修订锁不一致');
         meta.question = JSON.parse(readFileSync(examFile, 'utf8'));
       }
-      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, acc, film, lock, lockFile, lutPath, viewChain, meta });
+      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, makePool, acc, film, lock, lockFile, lutPath, viewChain, meta });
     } catch (e) {
       crash = true;
       const known = isRegistered(e?.code);
@@ -684,7 +688,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     }),
 
     deliver: handler('deliver', async (cx) => {
-      const { job, step, film, lock, lockFile, snapshot, pool, signal, id, rev, dir, lutPath, viewChain, meta, intermediateDir, acc } = cx;
+      const { job, step, film, lock, lockFile, snapshot, pool, makePool, signal, id, rev, dir, lutPath, viewChain, meta, intermediateDir, acc } = cx;
       for (const source of new Set((film.shots ?? []).map((s) => renderingOf(s).source))) {
         const lockedSource = lock.sources?.[source];
         if (source === 'three') {
@@ -700,23 +704,41 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       }
       const plan = film.shots.map((s) => ({ shot: s.id, frames: span(s.in, s.out) }));
       const { records, cache, versions } = await step('render', () => renderInto(cx, 'final', plan, 'frames'));
-      const bundle = await step('comp', () => deliverBundle({ film, lock: lockFile, records, lutPath, viewChain, outDir: join(dir, 'bundle') }));
+      // 进入独立 comp-worker 前先停止渲染期帧源，确保编码启动时活跃 GPU/浏览器/Blender 帧源数为 0
+      const renderCleanup = await pool.stop({ timeoutMs: effectiveStopMs() });
+      if (!renderCleanup.complete) {
+        acc.costGap ??= renderCleanup.timedOut ? 'cleanup-timeout' : 'cleanup-failed';
+      }
+      signal?.throwIfAborted();
+      const bundle = await step('comp', () => runDeliverBundle({ film, lock: lockFile, records, lutPath, viewChain, outDir: join(dir, 'bundle'), signal }));
       const master = join(bundle.dir, 'master.mp4');
       const l1 = layerL1(film, snapshot.dir, rev, meta.question);
-      // 这一轮全部命中、这一版又过过门的镜头照缓存里的记录用，不起帧源；单独的核验作业（上面的 verify）每次真跑
-      const l2 = await step('l2', async () => {
-        const res = await layerL2({
-          film, lock, filmDir: snapshot.dir, shots: film.shots, records, pool, scratch: join(intermediateDir, 'l2'), signal,
-          onGpu(seconds) { acc.gpuSeconds += seconds; emitCheckpoint(); },
-          onInFlightGpu(seconds, info) {
-            if (Number.isFinite(seconds) && seconds > 0) acc.gpuSeconds += seconds;
-            if (info?.unmetered) acc.costGap ??= info.unmetered;
-            emitCheckpoint();
-          },
-          cache: shotCache(id), versions,
+      // 这一轮全部命中、这一版又过过门的镜头照缓存里的记录用，不起帧源；未命中镜头由独立临时帧源池按需探针并立即释放
+      const l2Pool = makePool();
+      let l2;
+      try {
+        l2 = await step('l2', async () => {
+          const res = await layerL2({
+            film, lock, filmDir: snapshot.dir, shots: film.shots, records, pool: l2Pool, scratch: join(intermediateDir, 'l2'), signal,
+            onGpu(seconds) { acc.gpuSeconds += seconds; emitCheckpoint(); },
+            onInFlightGpu(seconds, info) {
+              if (Number.isFinite(seconds) && seconds > 0) acc.gpuSeconds += seconds;
+              if (info?.unmetered) acc.costGap ??= info.unmetered;
+              emitCheckpoint();
+            },
+            cache: shotCache(id), versions,
+          });
+          return res;
         });
-        return res;
-      });
+      } finally {
+        const l2Cleanup = await l2Pool.stop({ timeoutMs: effectiveStopMs() });
+        if (!l2Cleanup.complete) {
+          acc.costGap ??= l2Cleanup.timedOut ? 'cleanup-timeout' : 'cleanup-failed';
+        }
+        for (const [shotId, count] of Object.entries(l2Pool.renders)) {
+          pool.renders[shotId] = (pool.renders[shotId] ?? 0) + count;
+        }
+      }
       const l3 = await step('l3', async () => layerL3({
         film, question: meta.question, entities: entitiesOf(records),
         measured: { frames: records.map((r) => ({ frame: r.frame, meta: r.meta })), ...(await measureMaster(master)) },

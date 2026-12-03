@@ -1,0 +1,103 @@
+{
+  "format": "comp-job/0.1",
+  "jobId": "cj-minimal-001",
+  "deliveryTier": "master",
+  "encoder": {
+    "family": "ffmpeg-cpu"
+  },
+  "locality": {
+    "group": "local",
+    "hardAffinity": true,
+    "maxWanBytes": 536870912
+  },
+  "inputs": {
+    "film": {
+      "format": "film/3.0",
+      "id": "f_min",
+      "output": {
+        "size": [1280, 720],
+        "fps": "24/1",
+        "frames": 2
+      },
+      "shots": [
+        {
+          "id": "s01",
+          "in": 0,
+          "out": 2,
+          "source": "blender",
+          "host": "cycles",
+          "mode": "cards-data",
+          "colorRef": "scene"
+        }
+      ],
+      "style": {
+        "view": {
+          "scene": "agx-mhc",
+          "display": "srgb"
+        }
+      },
+      "predicates": {
+        "base": ["floor@1"]
+      },
+      "delivery": {
+        "master": "h264-crf14-bt709"
+      }
+    },
+    "events": {
+      "format": "events/0.1",
+      "film": "f_min",
+      "fps": "24/1",
+      "frames": 2,
+      "events": []
+    },
+    "lock": {
+      "uri": "cas://sha256/1111111111111111111111111111111111111111111111111111111111111111",
+      "bytes": 512,
+      "mime": "application/json",
+      "localityGroup": "local",
+      "localPath": "/var/tmp/f_min/film.lock"
+    },
+    "frames": {
+      "s01": {
+        "kind": "exr",
+        "transfer": "linear",
+        "start": 0,
+        "pattern": "/var/tmp/f_min/s01/l%04d.exr",
+        "artifacts": [
+          {
+            "uri": "cas://sha256/2222222222222222222222222222222222222222222222222222222222222222",
+            "bytes": 65536,
+            "mime": "image/x-exr",
+            "localityGroup": "local",
+            "localPath": "/var/tmp/f_min/s01/l0000.exr"
+          },
+          {
+            "uri": "cas://sha256/3333333333333333333333333333333333333333333333333333333333333333",
+            "bytes": 65536,
+            "mime": "image/x-exr",
+            "localityGroup": "local",
+            "localPath": "/var/tmp/f_min/s01/l0001.exr"
+          }
+        ]
+      }
+    },
+    "view": {
+      "lut": {
+        "uri": "file:///var/tmp/f_min/agx.cube",
+        "bytes": 4096,
+        "mime": "text/plain",
+        "localityGroup": "local",
+        "localPath": "/var/tmp/f_min/agx.cube"
+      },
+      "shaper": {
+        "minEv": -10,
+        "maxEv": 6.5,
+        "mid": 0.18
+      }
+    }
+  },
+  "output": {
+    "outDir": "/var/tmp/f_min/bundle"
+  },
+  "timeoutMs": 600000
+}
