@@ -12,6 +12,7 @@ import { contractError, runCli, usageError } from './session/cli.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { normalizeLedgerEntry, summarizeJobLedger, withFileLock } from '../jobs/ledger.mjs';
 import {
+  ALLOWED_RENDERERS,
   NIGHTLY_COVERAGE_MODE_ENUM,
   NIGHTLY_HASH_ENUM,
   NIGHTLY_POLICY_ENUM,
@@ -24,8 +25,12 @@ import {
   listRegularTargets,
   publishFilesAtomic,
 } from './publish.mjs';
+import { exactBinomialTest } from './blind-suite.mjs';
+import { TAKEOVER_SUMMARY_FORMAT, TAKEOVER_THRESHOLDS, toPublicTakeoverSummary } from './takeover.mjs';
 import { scanQuestionLeaks, validateQuestion } from './validate-question.mjs';
+import { parseIsoTimestamp } from './wall.mjs';
 
+export { ALLOWED_RENDERERS };
 export const BOARD_FORMAT = 'bench-board/0.1';
 export const UNSUPPORTED_REASON = '这个帧源没有这项能力';
 /** 05 §11：参数汇编的总条数，「参数的验证比例」的分母。 */
@@ -37,10 +42,14 @@ export const FILM_TYPES = Object.freeze([
   Object.freeze({ id: 'toon', label: '三渲二' }),
   Object.freeze({ id: 'realtime-3d', label: '游戏感实时三维' }),
 ]);
-/** 定稿简报 v2 §4 / meta/0.1：每帧元数据 source.renderer 允许的渲染器集合。 */
-export const ALLOWED_RENDERERS = Object.freeze(['blender', 'three', 'core', 'legacy-page']);
 const FILM_TYPE_IDS = Object.freeze(FILM_TYPES.map((t) => t.id));
 const FILM_TYPE_LABEL = Object.freeze(Object.assign(Object.create(null), Object.fromEntries(FILM_TYPES.map((t) => [t.id, t.label]))));
+const DAY_NS = 86_400_000_000_000n;
+const TAKEOVER_ROLE_LABEL = Object.freeze(Object.assign(Object.create(null), {
+  primary: '主帧源（未接管）',
+  'parallel-comparison': '四周并行对照中',
+  'oracle-only': '仅作标准答案机',
+}));
 const CORE_VS_CYCLES_MAX_LEVEL = 8;
 const CORE_VS_CYCLES_GATE_STATUSES = Object.freeze(['pass', 'fail', 'unset']);
 const BLOCKED_REASON_LABEL = Object.freeze(Object.assign(Object.create(null), { fail: '判红退级', unset: '未定线退级', missing: '缺级阻塞' }));
@@ -54,7 +63,7 @@ const CARD_STATUS = { read: 'read-only', 'read-only': 'read-only', candidate: 'c
 const STATUS_ORDER = ['read-only', 'candidate', 'reproduced', 'verified', 'production-proven'];
 const RULERS = ['noise.residual', 'clip.highlight-ratio', 'alias.edge'];
 const MASKED_HIDDEN_ID_RE = /^hidden-L[1-9]\d*-[1-9]\d*$/;
-const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
+const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'hardSurfaceTakeover', 'maskHiddenIds'];
 
 /* ---------------- 入参门禁 ---------------- */
 
@@ -1219,6 +1228,106 @@ function readCoreVsCyclesSnapshot(input, at = '看板的 coreVsCycles') {
   return rebuilt;
 }
 
+function readHardSurfaceTakeover(raw, asOf, at) {
+  const t = only(obj(raw, at), ['format', 'filmType', 'decidedAt', 'approved', 'routing', 'gates'], at);
+  if (t.format !== TAKEOVER_SUMMARY_FORMAT) bad(`${at}/format 必须是 ${TAKEOVER_SUMMARY_FORMAT}`);
+  if (t.filmType !== TAKEOVER_THRESHOLDS.filmType) bad(`${at}/filmType 必须是 ${TAKEOVER_THRESHOLDS.filmType}`);
+  if (typeof t.approved !== 'boolean') bad(`${at}/approved 必须是布尔值`);
+  let decidedNs;
+  let asOfNs;
+  try {
+    decidedNs = parseIsoTimestamp(t.decidedAt, `${at}/decidedAt`).epochNs;
+    asOfNs = parseIsoTimestamp(`${asOf}T23:59:59.999999999Z`, `${at}/asOf`).epochNs;
+  } catch {
+    bad(`${at}/decidedAt 不是合法的 ISO 时间戳`);
+  }
+  const elapsed = asOfNs - decidedNs;
+  if (elapsed < 0n) bad(`${at}/decidedAt 晚于看板日期 ${asOf}`, RangeError);
+
+  const g = only(obj(t.gates, `${at}/gates`), ['blind', 'speed', 'packParity', 'hiddenLevel5'], `${at}/gates`);
+  const blind = only(obj(g.blind, `${at}/gates/blind`), ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove'], `${at}/gates/blind`);
+  if (typeof blind.passed !== 'boolean') bad(`${at}/gates/blind/passed 必须是布尔值`);
+  const effectiveSampleSize = count(blind.effectiveSampleSize, `${at}/gates/blind/effectiveSampleSize`);
+  if (effectiveSampleSize < 1 || effectiveSampleSize > TAKEOVER_THRESHOLDS.blindMaxEffectivePairs) bad(`${at}/gates/blind/effectiveSampleSize 超出范围`, RangeError);
+  const kCritFailAtOrAbove = count(blind.kCritFailAtOrAbove, `${at}/gates/blind/kCritFailAtOrAbove`);
+  if (kCritFailAtOrAbove < 1 || kCritFailAtOrAbove > effectiveSampleSize) bad(`${at}/gates/blind/kCritFailAtOrAbove 超出范围`, RangeError);
+  const correctCount = count(blind.correctCount, `${at}/gates/blind/correctCount`);
+  if (correctCount > effectiveSampleSize) bad(`${at}/gates/blind/correctCount 不能超过样本数`, RangeError);
+  const tail = (s) => exactBinomialTest({ successes: s, trials: effectiveSampleSize, p0: 0.5, alternative: 'greater' }).pValue;
+  if (!(tail(kCritFailAtOrAbove) <= TAKEOVER_THRESHOLDS.blindAlpha && tail(kCritFailAtOrAbove - 1) > TAKEOVER_THRESHOLDS.blindAlpha)) {
+    bad(`${at}/gates/blind/kCritFailAtOrAbove 与精确二项拒绝线不符`, RangeError);
+  }
+  if (blind.passed && (effectiveSampleSize < TAKEOVER_THRESHOLDS.blindMinEffectivePairs || correctCount >= kCritFailAtOrAbove)) {
+    bad(`${at}/gates/blind/passed 与样本数或辨认数矛盾`, RangeError);
+  }
+
+  const speed = only(obj(g.speed, `${at}/gates/speed`), ['passed', 'steadySecPerFrame', 'packSecPerFrame', 'limitSteadySec', 'limitPackSec'], `${at}/gates/speed`);
+  if (typeof speed.passed !== 'boolean') bad(`${at}/gates/speed/passed 必须是布尔值`);
+  const steadySecPerFrame = amount(speed.steadySecPerFrame, `${at}/gates/speed/steadySecPerFrame`);
+  if (!(steadySecPerFrame > 0)) bad(`${at}/gates/speed/steadySecPerFrame 必须大于 0`, RangeError);
+  const packSecPerFrame = amount(speed.packSecPerFrame, `${at}/gates/speed/packSecPerFrame`);
+  if (amount(speed.limitSteadySec, `${at}/gates/speed/limitSteadySec`) !== TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame
+    || amount(speed.limitPackSec, `${at}/gates/speed/limitPackSec`) !== TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame) {
+    bad(`${at}/gates/speed 门限值与冻结口径不符`, RangeError);
+  }
+  if (speed.passed && (steadySecPerFrame > TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame || packSecPerFrame > TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame)) {
+    bad(`${at}/gates/speed/passed 与耗时读数矛盾`, RangeError);
+  }
+
+  const packParity = only(obj(g.packParity, `${at}/gates/packParity`), ['passed', 'sceneCount', 'maxChannelDiff', 'limitDiff'], `${at}/gates/packParity`);
+  if (typeof packParity.passed !== 'boolean') bad(`${at}/gates/packParity/passed 必须是布尔值`);
+  const parityScenes = count(packParity.sceneCount, `${at}/gates/packParity/sceneCount`);
+  if (parityScenes < TAKEOVER_THRESHOLDS.packParityMinScenes) bad(`${at}/gates/packParity/sceneCount 不足`, RangeError);
+  const maxChannelDiff = amount(packParity.maxChannelDiff, `${at}/gates/packParity/maxChannelDiff`);
+  if (amount(packParity.limitDiff, `${at}/gates/packParity/limitDiff`) !== TAKEOVER_THRESHOLDS.packParityMaxChannelDiff) {
+    bad(`${at}/gates/packParity/limitDiff 与冻结口径不符`, RangeError);
+  }
+  if (packParity.passed && maxChannelDiff > TAKEOVER_THRESHOLDS.packParityMaxChannelDiff) {
+    bad(`${at}/gates/packParity/passed 与最大通道差矛盾`, RangeError);
+  }
+
+  const hiddenLevel5 = only(obj(g.hiddenLevel5, `${at}/gates/hiddenLevel5`), ['passed', 'sceneCount'], `${at}/gates/hiddenLevel5`);
+  if (typeof hiddenLevel5.passed !== 'boolean') bad(`${at}/gates/hiddenLevel5/passed 必须是布尔值`);
+  const hiddenScenes = count(hiddenLevel5.sceneCount, `${at}/gates/hiddenLevel5/sceneCount`);
+  if (hiddenScenes < TAKEOVER_THRESHOLDS.hiddenMinScenes) bad(`${at}/gates/hiddenLevel5/sceneCount 不足`, RangeError);
+
+  const expectedApproved = blind.passed && speed.passed && packParity.passed && hiddenLevel5.passed;
+  if (t.approved !== expectedApproved) bad(`${at}/approved 与四道门结果矛盾`, RangeError);
+
+  const remaining = expectedApproved ? Math.max(0, TAKEOVER_THRESHOLDS.parallelComparisonDays - Number(elapsed / DAY_NS)) : 0;
+  const expectedRouting = expectedApproved
+    ? {
+        defaultSource: 'core',
+        takeoverActive: true,
+        parallelComparisonActive: remaining > 0,
+        comparisonDaysRemaining: remaining,
+        legacyRole: remaining > 0 ? 'parallel-comparison' : 'oracle-only',
+      }
+    : {
+        defaultSource: 'blender',
+        takeoverActive: false,
+        parallelComparisonActive: false,
+        comparisonDaysRemaining: 0,
+        legacyRole: 'primary',
+      };
+  const r = only(obj(t.routing, `${at}/routing`), ['defaultSource', 'takeoverActive', 'parallelComparisonActive', 'comparisonDaysRemaining', 'legacyRole'], `${at}/routing`);
+  if (!isDeepStrictEqual({ ...r }, expectedRouting)) bad(`${at}/routing 与接管状态或并行对照期天数矛盾`, RangeError);
+
+  return {
+    format: TAKEOVER_SUMMARY_FORMAT,
+    filmType: TAKEOVER_THRESHOLDS.filmType,
+    decidedAt: t.decidedAt,
+    approved: expectedApproved,
+    routing: expectedRouting,
+    gates: {
+      blind: { passed: blind.passed, effectiveSampleSize, correctCount, kCritFailAtOrAbove },
+      speed: { passed: speed.passed, steadySecPerFrame, packSecPerFrame, limitSteadySec: TAKEOVER_THRESHOLDS.speedMaxSteadySecPerFrame, limitPackSec: TAKEOVER_THRESHOLDS.speedMaxPackSecPerFrame },
+      packParity: { passed: packParity.passed, sceneCount: parityScenes, maxChannelDiff, limitDiff: TAKEOVER_THRESHOLDS.packParityMaxChannelDiff },
+      hiddenLevel5: { passed: hiddenLevel5.passed, sceneCount: hiddenScenes },
+    },
+  };
+}
+
 /* ---------------- 历史 ---------------- */
 
 function historyRow(board, datedIds, previousPassed) {
@@ -1369,6 +1478,7 @@ function checkBoard(board) {
   }
   if (b.coreFrameShare !== undefined) readCoreFrameShare(b.coreFrameShare, '看板的 coreFrameShare');
   if (b.coreVsCycles !== undefined) readCoreVsCyclesSnapshot(b.coreVsCycles, '看板的 coreVsCycles');
+  if (b.hardSurfaceTakeover !== undefined) readHardSurfaceTakeover(b.hardSurfaceTakeover, b.asOf, '看板的 hardSurfaceTakeover');
   if (b.fourIndicators?.controllability?.nightlyRebuild !== undefined) {
     readNightlyRebuild(b.fourIndicators.controllability.nightlyRebuild, '看板的 fourIndicators/controllability/nightlyRebuild');
   }
@@ -1416,6 +1526,7 @@ export function buildBoard(inputs) {
   const scoreboardMetric = readScoreboardMetric(input.scoreboardMetric);
   const coreFrameShare = readFrameMeta(input.frameMeta);
   const coreVsCycles = input.coreVsCycles === undefined ? null : readCoreVsCycles(input.coreVsCycles);
+  const hardSurfaceTakeover = input.hardSurfaceTakeover === undefined ? null : readHardSurfaceTakeover(input.hardSurfaceTakeover, asOf, '/hardSurfaceTakeover');
   const board = {
     format: BOARD_FORMAT,
     asOf,
@@ -1441,6 +1552,7 @@ export function buildBoard(inputs) {
     calibrationChanges,
     ...(scoreboardMetric ? { scoreboardMetric } : {}),
     ...(coreVsCycles ? { coreVsCycles } : {}),
+    ...(hardSurfaceTakeover ? { hardSurfaceTakeover } : {}),
   };
   const datedIds = new Set(sorted.filter((q) => q.calibration?.updatedAt === asOf).map((q) => idMap.get(q.id) ?? q.id));
   const knownPublicIds = maskHiddenIds ? new Set([...priorPublicIds, ...sorted.filter((q) => !q.hidden).map((q) => q.id)]) : null;
@@ -1705,6 +1817,26 @@ ${repeatHtml}
 <thead><tr><th scope="col">日期</th><th scope="col">计分格</th><th scope="col">总均分</th>${[1, 2, 3, 4, 5].map((n) => h`<th scope="col">${n} 级</th>`)}<th scope="col">无人值守</th><th scope="col">每秒成片墙钟秒</th><th scope="col">复现过及以上</th><th scope="col">量测通过及以上</th><th scope="col">参数验证</th><th scope="col">预期失败题</th><th scope="col">滞留卡</th><th scope="col">校准变更</th></tr></thead>
 <tbody>${board.history.map((row) => h`<tr><th scope="row">${row.asOf}</th><td>${fmt(row.scoredCells, 0)}</td><td>${fmt(row.overallMean)}</td>${[1, 2, 3, 4, 5].map((n) => h`<td>${pct(row.passRateByLevel?.[n])}</td>`)}<td>${pct(row.unattendedRate)}</td><td>${fmt(row.wallSecPerFilmSec, 2)}</td><td>${fmt(row.cardsReproducedOrAbove, 0)}</td><td>${fmt(row.cardsVerifiedOrAbove, 0)}</td><td>${pct(row.priorsVerifiedRatio)}</td><td>${fmt(row.expectedFailQuestions, 0)}</td><td>${fmt(row.staleReproducedCards, 0)}</td><td>${Array.isArray(row.calibrationChanged) && row.calibrationChanged.length ? row.calibrationChanged.join('、') : ''}</td></tr>`)}</tbody></table></div>`;
 
+  const takeover = board.hardSurfaceTakeover === undefined ? null : readHardSurfaceTakeover(board.hardSurfaceTakeover, board.asOf, '看板的 hardSurfaceTakeover');
+  const takeoverSection = takeover
+    ? h`<section data-section="hard-surface-takeover"><h2>硬表面接管门控</h2>
+<div class="cards">
+<article><h3>接管判定与路由</h3>${facts([
+      ['接管结论', takeover.approved ? '已过门（默认走 core）' : '未过门（维持 blender）'],
+      ['签发时刻', takeover.decidedAt],
+      ['默认帧源', takeover.routing.defaultSource],
+      ['旧帧源角色', label(TAKEOVER_ROLE_LABEL, takeover.routing.legacyRole)],
+      ['四周并行对照剩余天数', takeover.routing.takeoverActive ? `${fmt(takeover.routing.comparisonDaysRemaining, 0)} 天` : '—'],
+    ])}</article>
+<article><h3>四道硬门汇总</h3>${facts([
+      ['第 8 级盲选', `${takeover.gates.blind.passed ? '通过' : '未通过'}（辨认 ${fmt(takeover.gates.blind.correctCount, 0)} / ${fmt(takeover.gates.blind.effectiveSampleSize, 0)}，拒绝线 ≥ ${fmt(takeover.gates.blind.kCritFailAtOrAbove, 0)}）`],
+      ['速度门', `${takeover.gates.speed.passed ? '通过' : '未通过'}（稳态 ${fmt(takeover.gates.speed.steadySecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitSteadySec, 2)}s，打包 ${fmt(takeover.gates.speed.packSecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitPackSec, 2)}s）`],
+      ['场景包对拍', `${takeover.gates.packParity.passed ? '通过' : '未通过'}（${fmt(takeover.gates.packParity.sceneCount, 0)} 场景，最大通道差 ${fmt(takeover.gates.packParity.maxChannelDiff, 6)} ≤ ${fmt(takeover.gates.packParity.limitDiff, 4)}）`],
+      ['隐藏场景第 5 级', `${takeover.gates.hiddenLevel5.passed ? '通过' : '未通过'}（${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)} 场，场景名已隐去）`],
+    ])}</article>
+</div></section>`
+    : h``;
+
   return h`<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1719,7 +1851,7 @@ ${repeatHtml}
 <main>
 <section><h2>四个指标</h2>${indicators}</section>
 <section><h2>核心出帧占比</h2>${coreShareHtml}</section>
-<section data-section="core-vs-cycles"><h2>核心对 Cycles</h2>${coreVsCyclesHtml}</section>
+${takeoverSection}<section data-section="core-vs-cycles"><h2>核心对 Cycles</h2>${coreVsCyclesHtml}</section>
 <section><h2>考题 × 帧源 × 做题模型</h2>${grid}</section>
 <section><h2>整合进度</h2>${integration}</section>
 <section><h2>反向指标</h2>${reverseHtml}</section>
@@ -1741,7 +1873,7 @@ export function renderBoardHtml(board) {
 // 做题目录等是做题方能写的地方，里面的 JSON 不当成绩读
 const RUN_PRIVATE_DIRS = new Set(['worktree', 'session', 'tmp', 'transcript', '.git', 'node_modules']);
 const CARD_SKIP_DIRS = new Set(['.git', 'node_modules', 'priors-data']);
-const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
+const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'hardSurfaceTakeover'];
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasPrivateText(s) ? '<路径已隐去>' : s;
 }
@@ -1942,6 +2074,10 @@ const BUILD = {
       priors: { type: 'list', placeholder: '文件,…', desc: '先验表（priors/0.1），可以写几份' },
       'core-vs-cycles': { type: 'string', placeholder: '文件或目录', desc: '核心对 Cycles（G 组与 V19）结果 JSON 文件或目录' },
       'nightly-report': { type: 'string', placeholder: '文件', desc: '每日夜间重建报告 JSON（report.json 或 board-controllability.json）' },
+      'takeover-record': { type: 'string', placeholder: '文件', desc: '硬表面接管记录 JSON（takeover-record/0.1），验签后投影公开摘要' },
+      'takeover-expected-digest': { type: 'string', placeholder: 'sha256:...', desc: '接管记录的发布方可信摘要（生产必填）' },
+      'takeover-expected-commit': { type: 'string', placeholder: 'commit', desc: '接管记录对应的发布提交号（生产必填）' },
+      'takeover-allow-untrusted-offline': { type: 'boolean', desc: '显式允许无外部摘要的离线接管演练记录' },
       extra: { type: 'string', placeholder: '文件', desc: `别处来的数，一个 JSON 对象，键只能是 ${EXTRA_KEYS.join('、')}` },
       'mask-hidden-ids': { type: 'boolean', desc: '将隐藏题原始题号掩码为匿名编号（hidden-L<级>-<序号> / 隐藏题 #<序号>）' },
     },
@@ -2027,6 +2163,30 @@ const BUILD = {
           ...cur,
         };
       }
+    }
+    if (opts['takeover-record']) {
+      if (inputs.hardSurfaceTakeover !== undefined) throw wrong('--takeover-record 与 --extra.hardSurfaceTakeover 不能同时提供');
+      const target = cliPath(opts['takeover-record'], '接管记录');
+      let st;
+      try { st = fs.lstatSync(target); } catch (e) { throw wrong(`读不到接管记录 ${shownPath(target)}（${errCode(e, '读取失败')}）`); }
+      if (!st.isFile()) throw wrong(`接管记录 ${shownPath(target)} 必须是普通文件`);
+      const { raw, data } = readJsonFile(target, '接管记录', { scanRaw: false, rejectDuplicates: true });
+      const { overflow, leaks } = inspectRawJsonLeaks(raw);
+      if (overflow) throw wrong('接管记录含有超长词元，无法完成泄露扫描');
+      const nonHashLeaks = leaks.filter((l) => l.code !== 'bare-sha256');
+      if (nonHashLeaks.length) throw wrong(`接管记录里有私有内容，不生成看板：${nonHashLeaks.slice(0, 8).map((l) => `${l.code}@L${l.line}`).join('，')}`);
+      try {
+        inputs.hardSurfaceTakeover = toPublicTakeoverSummary(data, {
+          asOf: inputs.asOf,
+          ...(opts['takeover-expected-digest'] !== undefined ? { expectedDigest: opts['takeover-expected-digest'] } : {}),
+          ...(opts['takeover-expected-commit'] !== undefined ? { expectedCommit: opts['takeover-expected-commit'] } : {}),
+          ...(opts['takeover-allow-untrusted-offline'] ? { allowUntrustedOffline: true } : {}),
+        });
+      } catch (e) {
+        throw wrong(`接管记录校验未通过：${safeMsg(e?.message ?? '格式无效')}`);
+      }
+    } else if (opts['takeover-expected-digest'] !== undefined || opts['takeover-expected-commit'] !== undefined || opts['takeover-allow-untrusted-offline']) {
+      throw wrong('--takeover-expected-digest / --takeover-expected-commit / --takeover-allow-untrusted-offline 必须配合 --takeover-record 使用');
     }
     let board;
     try {

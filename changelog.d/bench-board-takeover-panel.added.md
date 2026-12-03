@@ -1,0 +1,2 @@
+- 看板（`beiming/bench/board.mjs`）新增可选硬表面接管门控面板（`hardSurfaceTakeover`）及 `--takeover-record` / `--takeover-expected-digest` / `--takeover-expected-commit` / `--takeover-allow-untrusted-offline` 命令行入口；经 `toPublicTakeoverSummary` 离线验签后剥离裸摘要、提交号与隐藏场景名，并在构建与渲染两处重算四门结论及 28 天并行对照期倒计时。
+- `beiming/bench/index.mjs` 补齐硬表面接管校验器与路由接口的统一导出。

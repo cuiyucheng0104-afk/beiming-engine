@@ -26,6 +26,7 @@ export function isSafeRepoRelativePath(value) {
   return true;
 }
 
+export const ALLOWED_RENDERERS = Object.freeze(['blender', 'three', 'core', 'legacy-page']);
 export const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
 export const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
 export const NIGHTLY_POLICY_ENUM = new Set(['alternate-half-nightly', 'full-nightly']);

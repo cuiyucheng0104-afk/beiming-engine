@@ -6,9 +6,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  TAKEOVER_THRESHOLDS, evaluateTakeoverGate, renderTakeoverMarkdown, resolveHardSurfaceRenderer,
-  verifyBlindGate, verifyHiddenLevel5Gate, verifyPackParityGate, verifySpeedGate, verifyTakeoverRecord,
+  TAKEOVER_SUMMARY_FORMAT, TAKEOVER_THRESHOLDS, evaluateTakeoverGate, renderTakeoverMarkdown, resolveHardSurfaceRenderer,
+  toPublicTakeoverSummary, verifyBlindGate, verifyHiddenLevel5Gate, verifyPackParityGate, verifySpeedGate, verifyTakeoverRecord,
 } from './takeover.mjs';
+import * as benchIndex from './index.mjs';
+import { buildBoard, renderBoardHtml } from './board.mjs';
 
 const hash = 'sha256:' + 'a'.repeat(64), otherHash = 'sha256:' + 'b'.repeat(64);
 const decidedAt = '2028-02-01T12:00:00.000000001Z';
@@ -1014,4 +1016,141 @@ test('CLI 实际读写、复验和路由，失败不覆盖原记录或回显输�
     assert.equal(run.status, 4);
     assert.equal(JSON.parse(run.stdout).data, null);
   }
+});
+
+test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端集成及防篡改门禁', (t) => {
+  // 1. index.mjs 完整导出 takeover 公开接口
+  for (const name of [
+    'TAKEOVER_SUMMARY_FORMAT', 'TAKEOVER_THRESHOLDS', 'verifyBlindGate', 'verifySpeedGate',
+    'verifyPackParityGate', 'verifyHiddenLevel5Gate', 'evaluateTakeoverGate', 'verifyTakeoverRecord',
+    'resolveHardSurfaceRenderer', 'renderTakeoverMarkdown', 'toPublicTakeoverSummary',
+  ]) {
+    assert.ok(name in benchIndex, `bench/index.mjs 缺少导出 ${name}`);
+  }
+
+  // 2. 批准记录与未批准记录的公开投影（零裸摘要、零提交号、零隐藏场景名）与 28 天倒计时边界
+  const approvedRecord = evaluateTakeoverGate(fixture());
+  const summaryDay0 = toPublicTakeoverSummary(approvedRecord, {
+    asOf: '2028-02-01',
+    expectedDigest: approvedRecord.recordDigest,
+    expectedCommit: approvedRecord.coreCommit,
+  });
+  assert.equal(summaryDay0.format, TAKEOVER_SUMMARY_FORMAT);
+  assert.equal(summaryDay0.approved, true);
+  assert.deepEqual(summaryDay0.routing, {
+    defaultSource: 'core',
+    takeoverActive: true,
+    parallelComparisonActive: true,
+    comparisonDaysRemaining: 28,
+    legacyRole: 'parallel-comparison',
+  });
+  const summaryJson = JSON.stringify(summaryDay0);
+  assert.equal(summaryJson.includes(approvedRecord.recordDigest), false);
+  assert.equal(summaryJson.includes(approvedRecord.coreCommit), false);
+  for (const scene of approvedRecord.evidence.hiddenLevel5.scenes) {
+    assert.equal(summaryJson.includes(scene.id), false, '公开摘要不得暴露隐藏场景名');
+  }
+
+  // 28 天后自动转为 oracle-only；早于签发日必拒收；生产缺少 expectedDigest/expectedCommit 必拒收
+  const summaryDay28 = toPublicTakeoverSummary(approvedRecord, {
+    asOf: '2028-02-29',
+    expectedDigest: approvedRecord.recordDigest,
+    expectedCommit: approvedRecord.coreCommit,
+  });
+  assert.deepEqual(summaryDay28.routing, {
+    defaultSource: 'core',
+    takeoverActive: true,
+    parallelComparisonActive: false,
+    comparisonDaysRemaining: 0,
+    legacyRole: 'oracle-only',
+  });
+  assert.throws(() => toPublicTakeoverSummary(approvedRecord, { asOf: '2028-01-31', allowUntrustedOffline: true }), /早于签发时刻/);
+  assert.throws(() => toPublicTakeoverSummary(approvedRecord, { asOf: '2028-02-01' }), /expectedDigest/);
+
+  const rejectedInput = fixture();
+  rejectedInput.speed = speedEvidence(4.2, 5, rejectedInput.coreCommit);
+  const rejectedRecord = evaluateTakeoverGate(rejectedInput);
+  assert.equal(rejectedRecord.approved, false);
+  const rejectedSummary = toPublicTakeoverSummary(rejectedRecord, {
+    asOf: '2028-02-01',
+    expectedDigest: rejectedRecord.recordDigest,
+    expectedCommit: rejectedRecord.coreCommit,
+  });
+  assert.equal(rejectedSummary.approved, false);
+  assert.equal(rejectedSummary.routing.defaultSource, 'blender');
+  assert.equal(rejectedSummary.routing.legacyRole, 'primary');
+  assert.throws(() => toPublicTakeoverSummary(rejectedRecord, { asOf: '2028-01-31', allowUntrustedOffline: true }), /早于签发时刻/);
+
+  // 3. 看板纯函数与静态页渲染（含未传时零侵入、传入时渲染面板与全量防篡改门禁）
+  const baseBoard = buildBoard({ asOf: '2028-02-01' });
+  assert.equal(Object.hasOwn(baseBoard, 'hardSurfaceTakeover'), false);
+  assert.doesNotMatch(renderBoardHtml(baseBoard), /data-section="hard-surface-takeover"/);
+
+  const board = buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: summaryDay0 });
+  assert.deepEqual(board.hardSurfaceTakeover, summaryDay0);
+  const html = renderBoardHtml(board);
+  assert.match(html, /data-section="hard-surface-takeover"/);
+  assert.match(html, /已过门（默认走 core）/);
+  assert.match(html, /28 天/);
+
+  const boardDay28 = buildBoard({ asOf: '2028-02-29', hardSurfaceTakeover: summaryDay28 });
+  assert.match(renderBoardHtml(boardDay28), /仅作标准答案机/);
+
+  // 篡改任一门结论、二项拒绝线、速度读数、倒计时天数或把未来签发日塞入早期看板，全部拒收
+  for (const mutate of [
+    (s) => { s.approved = false; },
+    (s) => { s.routing.comparisonDaysRemaining = 27; },
+    (s) => { s.routing.legacyRole = 'oracle-only'; },
+    (s) => { s.gates.blind.kCritFailAtOrAbove = 10; },
+    (s) => { s.gates.blind.correctCount = 25; },
+    (s) => { s.gates.speed.steadySecPerFrame = 3.5; },
+    (s) => { s.gates.packParity.maxChannelDiff = 0.01; },
+    (s) => { s.gates.hiddenLevel5.sceneCount = 2; },
+  ]) {
+    const tampered = structuredClone(summaryDay0);
+    mutate(tampered);
+    assert.throws(() => buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: tampered }));
+  }
+  assert.throws(() => buildBoard({ asOf: '2028-01-31', hardSurfaceTakeover: summaryDay0 }));
+  const tamperedBoard = structuredClone(board);
+  tamperedBoard.hardSurfaceTakeover.routing.comparisonDaysRemaining = 99;
+  assert.throws(() => renderBoardHtml(tamperedBoard));
+
+  // 4. board.mjs CLI --takeover-record 端到端（含生产钉摘要/提交号、等号写法、离线开关、软链与冲突拦截）
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'beiming-board-takeover-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const recFile = path.join(dir, 'takeover.json');
+  fs.writeFileSync(recFile, `${JSON.stringify(approvedRecord, null, 2)}\n`, 'utf8');
+  const boardCli = path.join(path.dirname(new URL(import.meta.url).pathname), 'board.mjs');
+  const runBoard = (args) => spawnSync(process.execPath, [boardCli, 'build', ...args], { encoding: 'utf8', timeout: 30_000 });
+
+  const outOk = path.join(dir, 'out-ok');
+  const rOk = runBoard([
+    '--as-of', '2028-02-01', '--out-dir', outOk, '--takeover-record', recFile,
+    `--takeover-expected-digest=${approvedRecord.recordDigest}`,
+    '--takeover-expected-commit', approvedRecord.coreCommit,
+  ]);
+  assert.equal(rOk.status, 0, rOk.stderr);
+  const writtenBoard = JSON.parse(fs.readFileSync(path.join(outOk, 'board.json'), 'utf8'));
+  assert.deepEqual(writtenBoard.hardSurfaceTakeover, summaryDay0);
+  assert.match(fs.readFileSync(path.join(outOk, 'index.html'), 'utf8'), /已过门（默认走 core）/);
+
+  // 缺摘要且未开离线开关必拒收
+  const rNoPin = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-nopin'), '--takeover-record', recFile]);
+  assert.equal(rNoPin.status, 2);
+
+  // 显式离线开关可通过
+  const outOffline = path.join(dir, 'out-offline');
+  const rOffline = runBoard(['--as-of', '2028-02-01', '--out-dir', outOffline, '--takeover-record', recFile, '--takeover-allow-untrusted-offline']);
+  assert.equal(rOffline.status, 0, rOffline.stderr);
+
+  // 单独传 --takeover-expected-digest 无 --takeover-record 必拒收
+  const rOrphan = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-orphan'), '--takeover-expected-digest', approvedRecord.recordDigest]);
+  assert.equal(rOrphan.status, 2);
+
+  // 软链接管记录必拒收
+  const symRec = path.join(dir, 'sym-takeover.json');
+  fs.symlinkSync(recFile, symRec);
+  const rSym = runBoard(['--as-of', '2028-02-01', '--out-dir', path.join(dir, 'out-sym'), '--takeover-record', symRec, '--takeover-allow-untrusted-offline']);
+  assert.equal(rSym.status, 2);
 });

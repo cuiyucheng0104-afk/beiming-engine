@@ -6,10 +6,10 @@ import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { parseArgs, types } from 'node:util';
+import { isCalendarDate } from '../cards/status.mjs';
 import { CliError, envelope, isMain, sha256 } from '../kernel/cli.mjs';
-import { ALLOWED_RENDERERS } from './board.mjs';
 import { exactBinomialTest } from './blind-suite.mjs';
-import { hasDuplicateJsonKeys, hasPrivateMarker, isSafeRepoRelativePath } from './publish.mjs';
+import { ALLOWED_RENDERERS, hasDuplicateJsonKeys, hasPrivateMarker, isSafeRepoRelativePath } from './publish.mjs';
 import { parseIsoTimestamp } from './wall.mjs';
 
 export const TAKEOVER_THRESHOLDS = frozen({
@@ -27,6 +27,7 @@ export const TAKEOVER_THRESHOLDS = frozen({
 });
 const limits = TAKEOVER_THRESHOLDS;
 const FORMAT = 'takeover-record/0.1';
+export const TAKEOVER_SUMMARY_FORMAT = 'hard-surface-takeover-summary/0.1';
 const DAY_NS = 86_400_000_000_000n;
 const SHA = /^sha256:[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{4,64}$/i;
@@ -456,6 +457,60 @@ export function resolveHardSurfaceRenderer(raw = {}) {
     legacyRole: remaining ? 'parallel-comparison' : 'oracle-only', effectiveSource: explicitSource ?? 'core',
     ...(remaining === 0 && explicitSource === 'blender' ? { legacyOracleOverride: true } : {}),
   };
+}
+
+/** 校验接管记录后投影为不含裸摘要、提交号与隐藏场景名的看板公开摘要。 */
+export function toPublicTakeoverSummary(raw, options = {}) {
+  const optKeys = ['asOf', 'allowUntrustedOffline', ...pins];
+  const opts = snapshot(options, optKeys);
+  fields(opts, ['asOf'], optKeys.filter(k => k !== 'asOf'));
+  const { asOf, allowUntrustedOffline = false, ...expected } = opts;
+  boolean(allowUntrustedOffline, 'allowUntrustedOffline');
+  if (!allowUntrustedOffline) fields(expected, pins);
+  const verified = verifyTakeoverRecord(raw, expected);
+  const effectiveAsOf = typeof asOf === 'string' && isCalendarDate(asOf) ? `${asOf}T23:59:59.999999999Z` : asOf;
+  const elapsed = parseIsoTimestamp(effectiveAsOf, 'asOf').epochNs - parseIsoTimestamp(verified.decidedAt, 'decidedAt').epochNs;
+  if (elapsed < 0n) reject('查询时刻早于签发时刻');
+  const routing = resolveHardSurfaceRenderer({ record: verified, asOf: effectiveAsOf, allowUntrustedOffline: true });
+  const maxChannelDiff = verified.evidence.packParity.scenes.reduce((m, s) => Math.max(m, s.maxChannelDiff), 0);
+  return frozen({
+    format: TAKEOVER_SUMMARY_FORMAT,
+    filmType: verified.filmType,
+    decidedAt: verified.decidedAt,
+    approved: verified.approved,
+    routing: {
+      defaultSource: routing.defaultSource,
+      takeoverActive: routing.takeoverActive,
+      parallelComparisonActive: routing.parallelComparisonActive,
+      comparisonDaysRemaining: routing.comparisonDaysRemaining ?? 0,
+      legacyRole: routing.legacyRole,
+    },
+    gates: {
+      blind: {
+        passed: verified.gates.blind.passed,
+        effectiveSampleSize: verified.evidence.blind.effectiveSampleSize,
+        correctCount: verified.evidence.blind.correctCount,
+        kCritFailAtOrAbove: verified.evidence.blind.kCritFailAtOrAbove,
+      },
+      speed: {
+        passed: verified.gates.speed.passed,
+        steadySecPerFrame: verified.evidence.speed.steadySecPerFrame,
+        packSecPerFrame: verified.evidence.speed.packSecPerFrame,
+        limitSteadySec: limits.speedMaxSteadySecPerFrame,
+        limitPackSec: limits.speedMaxPackSecPerFrame,
+      },
+      packParity: {
+        passed: verified.gates.packParity.passed,
+        sceneCount: verified.evidence.packParity.scenes.length,
+        maxChannelDiff,
+        limitDiff: limits.packParityMaxChannelDiff,
+      },
+      hiddenLevel5: {
+        passed: verified.gates.hiddenLevel5.passed,
+        sceneCount: verified.evidence.hiddenLevel5.scenes.length,
+      },
+    },
+  });
 }
 
 export function renderTakeoverMarkdown(raw) {
