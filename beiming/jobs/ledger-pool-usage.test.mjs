@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -149,7 +149,7 @@ test('A15-28 汇总多池用量：整体、按池、按单位各记条目数、�
   assert.throws(() => jobs.summarizeJobLedger([prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 0, 1e308)] }), prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 0, 1e308)] })]), /poolUsage wallMs 累计 超出可表示的范围/);
 });
 
-test('A15-29: mergeUsage 保留同键多条 poolUsage 且安全跳过非普通对象，jobs/index 统一转出', () => {
+test('A15-29: mergeUsage 保留同键多条 poolUsage 且原样透传非普通对象以保证 fail-closed，jobs/index 统一转出', (t) => {
   assert.equal(jobs.checkPoolUsage, checkPoolUsage);
   assert.equal(jobs.POOL_USAGE_UNITS, POOL_USAGE_UNITS);
   assert.equal(jobs.mergeUsage, mergeUsage);
@@ -158,9 +158,14 @@ test('A15-29: mergeUsage 保留同键多条 poolUsage 且安全跳过非普通�
   const iOld = item('infer', 'remote-a', 'token', 5, 50);
   const iNew1 = item('infer', 'remote-a', 'token', 10, 100);
   const iNew2 = item('infer', 'remote-a', 'token', 20, 200);
-  const merged = mergeUsage(
-    { poolUsage: [g1, g2, iOld, null, 'bad'] },
-    { poolUsage: [iNew1, iNew2, undefined, 42] },
-  );
-  assert.deepEqual(merged.poolUsage, [g1, g2, iNew1, iNew2]);
+  const clean = mergeUsage({ poolUsage: [g1, g2, iOld] }, { poolUsage: [iNew1, iNew2] });
+  assert.deepEqual(clean.poolUsage, [g1, g2, iNew1, iNew2]);
+  // 含非法非对象条目时 mergeUsage 不抛裸空指针且原样保留，交给 prepareSettlement / appendJobLedger 必报错且零落盘
+  const dirty = mergeUsage({ poolUsage: [g1, null, 'bad'] }, { poolUsage: [iNew1, 42] });
+  assert.deepEqual(dirty.poolUsage, [g1, null, 'bad', iNew1, 42]);
+  assert.throws(() => prepareSettlement({ ...base, poolUsage: dirty.poolUsage }), /poolUsage\[1\]/);
+  const dir = tempDir(t);
+  const ledgerPath = join(dir, 'ledger.jsonl');
+  assert.throws(() => jobs.appendJobLedger(ledgerPath, { ...base, poolUsage: dirty.poolUsage }), /poolUsage\[1\]/);
+  assert.equal(existsSync(ledgerPath), false);
 });

@@ -16,6 +16,8 @@ const { lock, outputs, cacheHit, poolUsage } = await client.run(job, { signal })
 - `run(job, { lock?, strictLock = true, adapter?, signal? })`：先按 `computeInferKey` 算请求键；有锁且登记的输出都在 CAS、摘要与字节数都对时直接命中（零外部请求，用量记 0）。否则执行适配器，把产出物化进 CAS，与参考锁核对（`strictLock` 时不符抛 `contract.infer-digest-mismatch`），签发并落新锁。
 - `outputs` 是 `[{ role, ref: { uri: 'cas://sha256/…', bytes, mime? }, bytes }]`；`poolUsage` 是 `job-ledger/0.2` 的条目，池固定 `infer`。
 - 换端点只改 `baseUrl`，引擎代码不动；端点地址来自调用方配置，本组件不读环境变量。
+- 含 `file://` 输入的作业按包含文件指纹的 `storageKey` 落锁，外部显式传入 `lock` 仅校验 `requestKey`/`modelId`/`modelDigest`/`seed`（不重算本地 `file://` 内容指纹）。
+- `file://` 输入读取以 `lstatSync` 拒绝末级符号链接（父目录路径按宿主文件系统解析）。
 
 ## 模块
 

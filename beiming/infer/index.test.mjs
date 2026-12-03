@@ -439,3 +439,33 @@ test('infer 客户端：并发首次 strictLock 双跑漂移不静默覆盖先�
   const stored = cas.getLock(first.requestKey);
   assert.equal(stored.outputs[0].ref.uri, first.outputs[0].ref.uri);
 });
+
+test('infer 客户端：并发首次 strictLock:false 漂移返回漂移明细且 lock 与 outputs 一致', async (t) => {
+  const { cas } = casFixture(t);
+  let releaseSecond;
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+  let count = 0;
+  const adapter = {
+    id: 'race-loose',
+    tasks: ['llm-plan'],
+    accelClass: 'test-class',
+    driverFingerprint: 'race-loose/0',
+    async run() {
+      const turn = ++count;
+      if (turn === 1) return text('winner');
+      await secondGate;
+      return text('drifted');
+    },
+  };
+  const client = createInferClient({ cas, adapters: [adapter] });
+  const job = makeJob();
+  const p1 = client.run(job, { strictLock: false });
+  const p2 = client.run(job, { strictLock: false });
+  const first = await p1;
+  assert.equal(first.outputs[0].bytes.toString(), 'winner');
+  releaseSecond();
+  const second = await p2;
+  assert.ok(Array.isArray(second.drift) && second.drift.length > 0);
+  assert.equal(second.lock.outputs[0].ref.uri, second.outputs[0].ref.uri);
+  assert.equal(cas.getLock(second.requestKey).outputs[0].ref.uri, second.outputs[0].ref.uri);
+});

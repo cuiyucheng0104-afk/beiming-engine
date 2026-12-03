@@ -1,5 +1,6 @@
 // 推理产出的内容寻址缓存（CAS）与内容锁的落盘：字节按 sha256 寻址，内容锁按请求键寻址；写入一律临时文件加 rename，目录链上不许有符号链接。
-// 布局：<casDir>/sha256/<ab>/<hex> 存字节，<casDir>/locks/<ab>/<hex>.json 存内容锁（hex 是请求键的 64 位十六进制）。
+// 布局：<casDir>/sha256/<ab>/<hex> 存字节，<casDir>/locks/<ab>/<hex>.json 存内容锁（无 file:// 输入时 hex 为请求键，含 file:// 输入时为含文件指纹的 storageKey）。
+// 外部显式传入 lock 仅核验 requestKey/modelId/modelDigest/seed，不重算本地 file:// 内容指纹；file:// 输入读取以 lstatSync 拒绝末级符号链接（父目录路径按宿主文件系统解析）。
 // 坏锁（读不出、不合契约、键对不上文件名）按未命中：下次推理成功后重写，与帧缓存的坏帧同口径。
 import fs from 'node:fs';
 import path from 'node:path';

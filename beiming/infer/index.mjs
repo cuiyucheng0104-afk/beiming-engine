@@ -179,7 +179,8 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
           const existing = cas.getLock(requestKey, { storageKey });
           if (existing) {
             drift = verifyInferLock(existing, outputs, { strictLock });
-            finalLock = existing;
+            if (drift.matched) finalLock = existing;
+            else cas.putLock(lock, { storageKey });
           } else {
             cas.putLock(lock, { storageKey });
           }

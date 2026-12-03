@@ -144,7 +144,10 @@ export function mergeUsage(base, update) {
   if (Array.isArray(a.poolUsage) && Array.isArray(b.poolUsage)) {
     const groups = new Map();
     for (const item of a.poolUsage) {
-      if (!isPlainObject(item)) continue;
+      if (!isPlainObject(item)) {
+        groups.set(Symbol(), [item]);
+        continue;
+      }
       const key = poolUsageKey(item);
       const list = groups.get(key);
       if (list) list.push(item);
@@ -152,7 +155,10 @@ export function mergeUsage(base, update) {
     }
     const overridden = new Set();
     for (const item of b.poolUsage) {
-      if (!isPlainObject(item)) continue;
+      if (!isPlainObject(item)) {
+        groups.set(Symbol(), [item]);
+        continue;
+      }
       const key = poolUsageKey(item);
       if (!overridden.has(key)) {
         overridden.add(key);
