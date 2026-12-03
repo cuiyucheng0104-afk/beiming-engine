@@ -13,6 +13,8 @@ import { listManagedEntries, listManagedPids, onManagedPidChange } from '../host
 export const STOP_DEADLINE_MS = 30_000;
 // 主线程接手收尾后汇总、写回执等同步工作的上限：Windows CI 上实测同步写回执最长约 0.4 秒，留足余量；超过仍由看门狗强杀并清理进程树
 export const FINALIZE_BUDGET_MS = 2_000;
+// 看门狗在停机截止后多等这么久仍不见主线程进收尾，才按同步死锁强杀
+export const WATCHDOG_LAG_MS = 200;
 export const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
 
 const EXIT_SIGINT = 130, EXIT_SIGTERM = 143, EXISTING_USAGE_MAX_BYTES = 2 << 20, WATCHDOG_MAX_PIDS = 64;
@@ -227,7 +229,7 @@ function createPrewarmedWatchdog(parentPid = process.pid, { supervisorPid = null
     const sab = new SharedArrayBuffer(16 + WATCHDOG_MAX_PIDS * 8);
     const ctrl = new Int32Array(sab, 0, 2), deadlineView = new BigInt64Array(sab, 8, 1), pidSlots = new Int32Array(sab, 16, WATCHDOG_MAX_PIDS * 2);
     const script = `import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { workerData } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 const { sab, parentPid, supervisorPid, workerDetached, supervisorGraceMs, maxPids } = workerData;
 const ctrl = new Int32Array(sab, 0, 2), dl = new BigInt64Array(sab, 8, 1), slots = new Int32Array(sab, 16, maxPids * 2);
 const readManaged = () => {
@@ -267,6 +269,7 @@ const killTrees = () => {
   try { process.kill(parentPid, 'SIGKILL'); } catch {}
 };
 let orphanDl = null;
+parentPort.postMessage('ready');
 for (;;) {
   const st = Atomics.load(ctrl, 0);
   if (st === 2) break;
@@ -295,7 +298,14 @@ for (;;) {
     });
     worker.on('error', () => {});
     worker.unref();
+    // 工作线程进入守候循环前回报一次就绪；起不来或先退出时给 false，等它的人不会挂住
+    const ready = new Promise((resolve) => {
+      worker.once('message', (m) => resolve(m === 'ready'));
+      worker.once('error', () => resolve(false));
+      worker.once('exit', () => resolve(false));
+    });
     return {
+      ready,
       setManaged(entries) {
         const list = Array.isArray(entries) ? entries.slice(0, WATCHDOG_MAX_PIDS) : [];
         let n = 0;
@@ -322,7 +332,7 @@ for (;;) {
       },
       stop() { Atomics.store(ctrl, 0, 2); Atomics.notify(ctrl, 0, 1); worker.terminate().catch(() => {}); },
     };
-  } catch { return { setManaged() {}, arm() {}, finalizing() {}, stop() {} }; }
+  } catch { return { ready: Promise.resolve(false), setManaged() {}, arm() {}, finalizing() {}, stop() {} }; }
 }
 
 function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, overrideInflightGap = false } = {}) {
@@ -621,7 +631,7 @@ export function installServerShutdown({
       mainTimer = setTimeout(arm, Math.max(1, Math.ceil(leftMs)));
     };
     arm();
-    watchdog.arm(activeDeadlineNs + 200_000_000n);
+    watchdog.arm(activeDeadlineNs + BigInt(WATCHDOG_LAG_MS) * 1_000_000n);
     closeBoundApi(code);
   };
   const onSignal = (sig, explicitCode, { force = false } = {}) => {
@@ -650,6 +660,7 @@ export function installServerShutdown({
 
   return {
     isSignalled: () => signalled,
+    watchdogReady: () => watchdog.ready,
     setApi(nextApi) { boundApi = nextApi; if (signalled && pendingCode !== null) closeBoundApi(pendingCode); },
     abortStartup(gap = 'startup-failed') { if (signalled && pendingCode !== null) { forceExitWithGap(pendingCode, gap); return true; } this.dispose(); return false; },
     dispose() {
