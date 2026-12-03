@@ -216,6 +216,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_PT_BIN` | D 路线（北冥光追） | 路径追踪运行时 `threert-render` 可执行文件的完整路径；版本与 sha256 按 `engine/pathtrace/runtime.lock.json` 核对 | `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`（Windows 下 `.exe`） |
 | `BEIMING_BLENDER` | Blender（帧源 / 标准答案机 / 资产工具） | 指定 Blender 5.2.3 可执行文件的完整路径；版本与 sha256 按 `tools/env/spec.json` 的 `blender` 段核对 | macOS 优先 `/Applications/Blender.app/Contents/MacOS/Blender`，再找 PATH 里的 `blender`；Linux / Windows 找 PATH 里的 `blender` |
 | `BLENDER_BIN` | Blender（帧源 / 标准答案机 / 资产工具） | 装配烘焙工具（`beiming/sources/blender/bake.mjs`）兼容读取的 Blender 可执行路径别名，优先透传为 `BEIMING_BLENDER` | 不设（未设时回退到 `BEIMING_BLENDER` 与系统查找） |
+| `BEIMING_WORLD_ENV_SIZE` | Blender（帧源 / 标准答案机 / 资产工具） | Blender 场景包导出器（`beiming/sources/blender/export_pack.py`）烘焙连线程序化/HDRI 世界环境贴图的默认等距分辨率（如 `1024x512`）；`job.worldEnvSize` 优先 | `1024x512` |
 | `BEIMING_API_URL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 薄壳默认连接的服务地址；`--url` 优先 | `http://127.0.0.1:8080` |
 | `BEIMING_API_TOKEN` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 会话的鉴权令牌；`--token` 优先 | 不设 |
 | `BEIMING_AGENT_ENDPOINT` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环调用的模型接口地址 | 不设 |
@@ -238,7 +239,6 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_CORE_FILM_DUMP` | 北冥核心光追内核（`beiming/sources/core`） | 调试开关：设为文件路径时把读回的原始输出缓冲（小端 f32）写盘，并旁写同名前缀的 `.params` | 不设 |
 | `CARGO_NET_OFFLINE` | 北冥核心光追内核（Cargo） | 设为 `true` 或 `1` 时，`chassis/build.mjs` 调 `cargo` 构建显式附带 `--offline`，禁止访问 crates.io | 不设 |
 | `CXX` | 北冥核心光追内核（C++ 编译器） | 编译 Cycles 对拍参考程序（`beiming/sources/core/fncheck/cycles/build.mjs`）使用的 C++20 编译器 | macOS 为 `clang++`，其余平台为 `g++` |
-| `THREERT_EDIT_RESERVE` | 北冥核心光追内核（ThreeRT） | 硬件光追下可编辑几何体预留增长空间的缩放系数（`0` 表示不预留） | `1.0` |
 | `THREERT_LOOP_GUARD` | 北冥核心光追内核（ThreeRT） | 着色器遍历循环保护步数上限（`0` 关闭，正整数覆写上限） | 软件遍历与浏览器默认 `65536`，桌面硬件光追默认不设 |
 | `THREERT_UNIFORM_TABLES` | 北冥核心光追内核（ThreeRT） | 是否把有界表（纹理页、物体、实例、介质）改放 uniform 缓冲：`1` 开启、`0` 关闭 | Android 开启，其余平台关闭 |
 | `THREERT_TABLE_VIEWS` | 北冥核心光追内核（ThreeRT） | 内核是否按独立缓冲视图绑定七张场景表：`1` 开启、`0` 走整块偏移 | 非合并布局下桌面开启、Android 关闭 |

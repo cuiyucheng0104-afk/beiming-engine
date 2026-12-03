@@ -205,7 +205,7 @@ pub fn proc_object(w: &World, id: u32, m: Mat4, object: u32, materials: &HashMap
 /// A triangle as the hardware traversal's acceleration structures take it: as it is, or, with a vertex that is not
 /// finite, three vertices at the origin. DXR and Vulkan leave a non-finite vertex undefined behaviour (only NaN in x
 /// is defined, as an inactive primitive), and a degenerate triangle is one they define as never hit; the triangle
-/// keeps its index. World positions are finite where they enter (world.rs: geometry checked, `world_matrix` and
+/// keeps its index. 北冥：BLAS 直接从内核的三角形顶点建，lib.rs `prepare` 在硬件求交下拼装顶点时就换。 World positions are finite where they enter (world.rs: geometry checked, `world_matrix` and
 /// `instance_world` place what is not at a point): this is for what overflows on the way (docs/RUNTIME.md "What the
 /// kernel trusts"). Software traversal's tree leaves such a triangle out by itself (bvh.rs `build_tris`).
 pub fn blas_tri(t: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
@@ -383,6 +383,22 @@ pub struct GpuTriAttr {
     pub uv: [f32; 4], // uv1.y, uv2.x, uv2.y, material (bits)
     pub t: [f32; 4],  // tangent (dP/du), w = bitangent sign
     pub x: [f32; 4],  // texture LOD constant 0.5*log2(uv area / world area), object index (bits), a particle's area, its emitter entry + 1 (bits; 0: not light-sampled)
+}
+
+/// 北冥：三角形属性的紧凑存法（records.wgsl `TriAttrCompact`，gpu.rs `compact_attrs`）：三个角的法线，w 依次是材质号、物体号、
+/// 发光表的号加 1（都是位），每个三角形 48 字节。没有贴图、材质函数、不透明粒子的内核只读 `GpuTriAttr` 里的这几样。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuTriAttrCompact {
+    pub n0: [f32; 4],
+    pub n1: [f32; 4],
+    pub n2: [f32; 4],
+}
+
+impl From<&GpuTriAttr> for GpuTriAttrCompact {
+    fn from(a: &GpuTriAttr) -> Self {
+        GpuTriAttrCompact { n0: [a.n0[0], a.n0[1], a.n0[2], a.uv[3]], n1: [a.n1[0], a.n1[1], a.n1[2], a.x[1]], n2: [a.n2[0], a.n2[1], a.n2[2], a.x[3]] }
+    }
 }
 
 /// 北冥：材质记录（pathtrace.wgsl `Material`）是进缓冲的格式，26 个 vec4，总长度冻结：前 18 个是上游的，后 8 个
@@ -641,7 +657,7 @@ pub enum SkyData {
 pub struct Scene {
     pub name: String,
     /// The light tree keeps a slot for emitters added in place (`ltree::build_slotted`): set by the live view for a
-    /// scene whose geometry it can edit (gpu.rs `EditRoom::editable`); offline renders build without it.
+    /// scene whose geometry it can edit; offline renders build without it.
     pub emitter_slot: bool,
     /// 北冥：发光面做不做直接光采样（Cycles 材质的 emission_sampling）。true：发光的三角形进灯的列表（上游的做法）；false：不进，
     /// 只在射线打中时计入（Cycles 的 NONE；灯的列表空着，材质采样打中发光面时权重取 1）。场景包那一路是 false（pack::build）。
@@ -697,7 +713,7 @@ pub struct Scene {
     /// (`object_stride`).
     pub tinted: bool,
     /// Instanced static glTF meshes (model-space triangles, flags, attributes) and their placements. `prepare` appends
-    /// the pool after the flattened triangles (hardware RT) or flattens the instances (software traversal).
+    /// the pool after the flattened triangles (hardware RT) or flattens the instances (software traversal). 北冥：拼完就放掉。
     pub pool_tris: Vec<[Vec3A; 3]>,
     pub pool_attrs: Vec<GpuTriAttr>,
     pub meshes: Vec<InstMesh>,
@@ -2316,7 +2332,8 @@ fn append_arrays(g: &world::Geometry, world: Mat4, mat: u32, flags: u32, per_tri
     let mirrored = world.determinant() < 0.0;
     let p = |i: usize| world.transform_point3(Vec3::new(g.positions[i * 3], g.positions[i * 3 + 1], g.positions[i * 3 + 2]));
     let n = |i: usize| (nm * Vec3::new(g.normals[i * 3], g.normals[i * 3 + 1], g.normals[i * 3 + 2])).normalize_or_zero();
-    let uv = |i: usize| Vec2::new(g.uvs[i * 2], 1.0 - g.uvs[i * 2 + 1]);
+    // 北冥：没有贴图坐标的几何（`uvs` 空）当 (0, 0) 读：与存一份全 0 的逐位相同
+    let uv = |i: usize| if g.uvs.is_empty() { Vec2::new(0.0, 1.0) } else { Vec2::new(g.uvs[i * 2], 1.0 - g.uvs[i * 2 + 1]) };
     tris.reserve(g.indices.len() / 3);
     for (k, t) in g.indices.chunks_exact(3).enumerate() {
         let mat = match per_tri {
@@ -2400,7 +2417,7 @@ mod instance_tests {
     /// placement's swapped vertices, groups' skipped triangles skipped; white where the geometry has none.
     #[test]
     fn tri_colors_follow_the_triangles() {
-        let g = world::Geometry { positions: vec![0.0; 12], normals: vec![0.0; 12], uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0] };
+        let g = world::Geometry { positions: vec![0.0; 12].into(), normals: vec![0.0; 12], uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3].into(), groups: vec![], colors: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0] };
         let (r, gr, half, black) = (0xff0000ffu32, 0xff00ff00u32, 0xffbcbcbcu32, 0xff000000u32);
         assert_eq!(tri_colors(&g, false, None), vec![[r, gr, half], [r, half, black]]);
         assert_eq!(tri_colors(&g, true, None), vec![[r, half, gr], [r, black, half]]);
@@ -2414,10 +2431,10 @@ mod instance_tests {
     #[test]
     fn swapped_corners_match_a_mirrored_flattening() {
         let g = world::Geometry {
-            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.6, 0.0, 0.8, 0.0, 0.6, 0.8],
             uvs: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-            indices: vec![0, 1, 2],
+            indices: vec![0, 1, 2].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -2557,7 +2574,7 @@ mod instance_tests {
     fn instanced_objects_share_one_mesh() {
         let mut w = World::default();
         w.set_material(1, serde_json::from_value(serde_json::json!({ "name": "m", "color": [1, 1, 1], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": false })).unwrap());
-        let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         w.set_geometry(1, g).unwrap();
         w.set_object(2, "copies".into(), None, Kind::Instanced { geometry: 1, procedural: false, materials: vec![1], capacity: 4 }, true, false).unwrap();
         let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();

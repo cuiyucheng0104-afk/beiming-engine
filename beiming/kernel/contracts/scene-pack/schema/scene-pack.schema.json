@@ -272,7 +272,8 @@
       "properties": {
         "color": { "$ref": "#/$defs/rgb" },
         "visibleToCamera": { "type": "boolean" },
-        "volume": { "$ref": "#/$defs/volume" }
+        "volume": { "$ref": "#/$defs/volume" },
+        "env": { "$ref": "#/$defs/worldEnv" }
       }
     },
     "camera": {
@@ -395,6 +396,17 @@
           "then": { "propertyNames": { "enum": ["homogeneous", "kind", "color", "density", "anisotropy"] } }
         }
       ]
+    },
+    "worldEnv": {
+      "description": "等距柱状环境贴图（线性 Rec.709 RGB 32 位浮点，小端无文件头，行主序 [高, 宽, 3]）。存在时替代常量 world.color 作为环境辐射度并开启重要性采样。",
+      "type": "object",
+      "required": ["file", "size"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "$ref": "#/$defs/path", "pattern": "^(?!.*\\\\)(?!.*:)(?!.*//)[^/]+(?:/[^/]+)*\\.f32$" },
+        "size": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 1 } },
+        "strength": { "type": "number", "minimum": 0 }
+      }
     },
     "mixParams": {
       "type": "object",

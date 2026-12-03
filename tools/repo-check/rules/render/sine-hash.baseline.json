@@ -8,6 +8,7 @@
     "beiming/jobs/watchdog.test.mjs": 1,
     "beiming/sources/core/path/src/world.rs": 1,
     "beiming/sources/three/fire-breath/particle-plume.js": 1,
+    "beiming/sources/three/fire-breath/raster-pipeline.mjs": 1,
     "engine/native/math.ts": 1,
     "engine/native/post.ts": 1,
     "engine/overlay/brush.js": 1,
