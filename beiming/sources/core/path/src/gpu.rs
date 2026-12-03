@@ -2139,6 +2139,9 @@ impl Gpu {
         // The vertex colours' bytes on the GPU (the edit room's included).
         timings.push(("vcolor_mb".into(), if scene.gpu_vcolors.is_empty() { 0.0 } else { (scene.gpu_vcolors.len() * 4 + room.tris * 12) as f64 / (1 << 20) as f64 }));
         let b_attrs = buf_room("attrs", bytemuck::cast_slice(&scene.attrs), room.tris * std::mem::size_of::<crate::scene::GpuTriAttr>(), edit);
+        // 北冥：三角形两块缓冲实际分配的字节数（`pack-info --upload` 的显存账）
+        timings.push(("verts_bytes".into(), b_verts.size() as f64));
+        timings.push(("attrs_bytes".into(), b_attrs.size() as f64));
         let b_nodes = buf("nodes", nodes, st);
         // What the triangles hold on the GPU besides their BLASes: vertices (a, b, c), attributes, the software BVH's nodes
         // (ROADMAP § 6 step 2's table: a meshed representation against voxel data).
@@ -2194,6 +2197,7 @@ impl Gpu {
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
         let heap = Heap::filled(d, &parts.map(|p| (p.1.len() + p.2) as u64), |put| parts.iter().for_each(|p| put(p.0, 0, p.1)));
+        timings.push(("instances_bytes".into(), heap.cap(Table::Instances) as f64));
 
         let env_tex = self.env_texture(env);
         let env_view = env_tex.create_view(&Default::default());
@@ -2341,6 +2345,15 @@ impl Gpu {
                 timings.push(("tri_blas_mb".into(), (bytes + vbuf.size()) as f64 / (1 << 20) as f64));
                 let tris: u64 = parts.iter().flatten().map(|p| p.1 as u64 / 3).sum();
                 blas_per_tri = bytes as f64 / tris.max(1) as f64;
+            }
+            // 北冥：显存账：BLAS 的顶点缓冲实际分配的字节数；BLAS、TLAS 与一次建完全部 BLAS 的临时缓冲照这次建的写法问驱动（预建尺寸）
+            timings.push(("blas_verts_bytes".into(), vbuf.size() as f64));
+            let fast_build = groups.iter().enumerate().filter(|g| g.1 .1 > 0).map(|(i, _)| i >= 4).chain(scene.meshes.iter().map(|m| m.deforms));
+            let blas_list: Vec<(Vec<(u32, u32, bool)>, bool)> = parts.iter().cloned().zip(fast_build).collect();
+            if let Some((blas, scratch, tlas)) = accel_bytes(d, &vbuf, 12, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len() + room.records) as u32) {
+                timings.push(("blas_bytes".into(), blas as f64));
+                timings.push(("blas_scratch_bytes".into(), scratch as f64));
+                timings.push(("tlas_bytes".into(), tlas as f64));
             }
             let base = blases.len();
             for (k, inst) in scene.instances.iter().enumerate() {
@@ -3017,6 +3030,43 @@ fn defines_wgsl_fn(code: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// 北冥：照一次上传建加速结构的写法问驱动它们占多少字节（预建尺寸，只问不建）：`blases` 每项是一个三角形 BLAS（各段
+/// (首顶点, 顶点数, 不透明)，与是不是快建），顶点在 `verts` 里、步长 `stride`；`instances` 是 TLAS 的实例上限。返回（BLAS 字节数
+/// 之和，一次建完它们的临时缓冲之和（wgpu 把一次提交里各 BLAS 的临时缓冲排成一块），TLAS 字节数）。苹果显卡（Metal）与 Vulkan
+/// 有，别的后端 None。
+fn accel_bytes(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, bool)], instances: u32) -> Option<(u64, u64, u64)> {
+    #[cfg(target_vendor = "apple")]
+    {
+        return accel_bytes_on::<wgpu::hal::api::Metal>(device, verts, stride, blases, instances);
+    }
+    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    {
+        return accel_bytes_on::<wgpu::hal::api::Vulkan>(device, verts, stride, blases, instances);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (device, verts, stride, blases, instances);
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn accel_bytes_on<A: wgpu::hal::Api>(device: &wgpu::Device, verts: &wgpu::Buffer, stride: u64, blases: &[(Vec<(u32, u32, bool)>, bool)], instances: u32) -> Option<(u64, u64, u64)> {
+    use wgpu::hal::{self, Device as _};
+    let d = unsafe { device.as_hal::<A>() }?;
+    let b = unsafe { verts.as_hal::<A>() }?;
+    let (mut blas, mut scratch) = (0, 0);
+    for (parts, fast_build) in blases {
+        let tris = parts.iter().map(|&(first_vertex, vertex_count, opaque)| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex, vertex_count, vertex_stride: stride, indices: None, transform: None, flags: if opaque { hal::AccelerationStructureGeometryFlags::OPAQUE } else { hal::AccelerationStructureGeometryFlags::empty() } }).collect();
+        let flags = if *fast_build { hal::AccelerationStructureBuildFlags::PREFER_FAST_BUILD } else { hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE };
+        let s = unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries: &hal::AccelerationStructureEntries::Triangles(tris), flags }) };
+        blas += s.acceleration_structure_size;
+        scratch += s.build_scratch_size;
+    }
+    let t = unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries: &hal::AccelerationStructureEntries::Instances(hal::AccelerationStructureInstances { buffer: Some(&*b), offset: 0, count: instances }), flags: hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE }) };
+    Some((blas, scratch, t.acceleration_structure_size))
 }
 
 /// `Gpu::as_sizes` 在一种后端上：设备与缓冲不是这种后端的（`as_hal` 拿不到）时 None。
