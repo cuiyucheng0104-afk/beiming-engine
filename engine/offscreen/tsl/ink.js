@@ -318,6 +318,6 @@ export function createInk({ THREE, TSL, renderer }, { width: LW, height: LH }) {
     idTarget.dispose(); idTarget.depthTexture.dispose(); edge.dispose(); tile0.dispose(); tileH.dispose(); tileReach.dispose(); line.dispose();
   }
 
-  return { render, renderMrt, line, edge, idTarget,
+  return { render, renderMrt, syncSkeletons: idPass.syncSkeletons, line, edge, idTarget,
     get idTexture() { return idTex.value; }, get depthTexture() { return depthTex.value; }, dispose };
 }

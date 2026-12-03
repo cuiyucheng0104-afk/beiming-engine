@@ -78,7 +78,8 @@ export function toonKind({ THREE, TSL }, spec = {}) {
   for (const key of ['pars', 'glsl', 'vars', 'uniforms']) if (k[key]) throw unsupported(`spec.${key}（GLSL 插桩），${k.name}`);
   if (Object.keys(k.shade).length) throw unsupported(`spec.shade 的光照钩子（${Object.keys(k.shade).join('、')}），${k.name}`);
   const { uniform, Fn, float, vec3, vec4, dot, max, clamp, mix, select, smoothstep, pow, exp2, fwidth, normalize,
-    normalView, normalLocal, positionViewDirection, positionGeometry, positionLocal, cameraViewMatrix, diffuseColor, property, attribute, instanceIndex } = TSL;
+    normalView, normalLocal, normalGeometry, positionViewDirection, positionGeometry, positionLocal, cameraViewMatrix, diffuseColor, property, attribute, instanceIndex,
+    skinning, morphReference, instancedMesh } = TSL;
   const shared = k.shared || makeToonShared({ THREE, TSL });
   const L = k.layers;
   const defaults = Object.assign({}, TOON_BASE, ...L.map(l => l.defaults || {}), k.defaults || {});
@@ -179,6 +180,40 @@ export function toonKind({ THREE, TSL }, spec = {}) {
         const v = { THREE, TSL, u, pos: positionLocal.toVar(), normal: normalLocal, inst: float(instanceIndex), noise: N3 };
         o.tsl.vertexBegin(v);
         return v.pos;
+      })();
+      // 阴影遍走独立 ShadowMaterial，不调用 ToonNodeMaterial.setupPosition；这里先将 positionLocal / normalLocal
+      // 重置为可写的未变形几何初值（覆盖 ShadowMaterial 前序变换，避免写入只读顶点输入或二次蒙皮法线），
+      // 再严格镜像主遍顶点顺序（vertexNormal → vertexBegin → morph/蒙皮/实例化 → 末端 positionNode）。
+      mat.castShadowPositionNode = Fn((_, builder) => {
+        const obj = builder?.object;
+        const geo = builder?.geometry;
+        const hasNormal = builder?.hasGeometryAttribute?.('normal') !== false && !!normalGeometry;
+        if (hasNormal) {
+          const nVar = normalGeometry.toVar();
+          if (o.tsl?.vertexNormal) {
+            const vn = { THREE, TSL, u, pos: positionGeometry, normal: nVar, inst: float(instanceIndex), noise: N3 };
+            o.tsl.vertexNormal(vn);
+            normalLocal.assign(vn.normal);
+          } else {
+            normalLocal.assign(nVar);
+          }
+        }
+        const vb = { THREE, TSL, u, pos: positionGeometry.toVar(), normal: hasNormal ? normalLocal : normalLocal.toVar(), inst: float(instanceIndex), noise: N3 };
+        o.tsl.vertexBegin(vb);
+        positionLocal.assign(vb.pos);
+        if (morphReference && geo?.morphAttributes && (geo.morphAttributes.position || geo.morphAttributes.normal || geo.morphAttributes.color)) {
+          morphReference(obj);
+        }
+        if (skinning && obj?.isSkinnedMesh === true) {
+          skinning(obj);
+        }
+        if (instancedMesh && obj?.isInstancedMesh && obj.instanceMatrix?.isInstancedBufferAttribute === true) {
+          instancedMesh(obj);
+        }
+        if (mat.positionNode !== null) {
+          positionLocal.assign(mat.positionNode);
+        }
+        return positionLocal;
       })();
     }
     const aa = k.bandAA, sky = k.skyStepUniform ? u.uSkyStep : float(0.3);
