@@ -38,6 +38,16 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+// 草稿渲染跑到终态再往下：render?wait=30 最多等 30 秒，忙机器上可能还在排队或运行，接着按任务长轮询直到停下，不按墙钟判失败
+async function renderDraftToEnd(api, filmId, wsToken) {
+  const headers = { authorization: `Bearer ${wsToken}`, 'content-type': 'application/json' };
+  let env = await (await fetch(`${api.url}/v1/films/${filmId}/render?wait=30`, { method: 'POST', headers, body: JSON.stringify({ tier: 'draft' }) })).json();
+  while (env.ok && ['queued', 'running'].includes(env.data?.status)) {
+    env = await (await fetch(`${api.url}/v1/jobs/${env.data.job}?wait=30`, { headers })).json();
+  }
+  return env;
+}
+
 test('L5-PAR-1: concurrency 参数校验与 BEIMING_REVIEW_CONCURRENCY 环境变量解析', () => {
   const isBadArg = (err) => err?.code === 'usage.bad-argument';
   const baseCfg = {
@@ -88,32 +98,44 @@ test('L5-PAR-1: concurrency 参数校验与 BEIMING_REVIEW_CONCURRENCY 环境变
 // 9 票的槽位顺序：视角 × 票号，与评审器派票、ballots 排序同一口径
 const PAR_SLOTS = ['composition-readability', 'motion-rhythm', 'look-consistency'].flatMap((p) => [0, 1, 2].map((v) => `${p}:${v}`));
 
-test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，乱序完成仍严格按 slotIndex 保序，全部跑完且结算一致（9 票，不看墙钟）', async () => {
+// 卡住保护只在失败时起作用：有请求挂着、又 20 秒没有新请求到达，才判为卡住并从此全部放行；
+// 只要还在派票（哪怕机器很慢）就重新计时，正常跑完的路径不会经过它
+function stallGuard(onStall) {
+  let timer = null;
+  return {
+    touch(holding) { clearTimeout(timer); timer = holding ? setTimeout(onStall, 20_000) : null; },
+    stop() { clearTimeout(timer); },
+  };
+}
+
+test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，乱序放行仍严格按 slotIndex 保序，全部跑完且逐票结算一致（9 票，不看墙钟）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bm-l5-par-2-'));
   const ledgerPath = join(dir, 'external-ledger.jsonl');
   // 闸门桩服务，不用计时器：在途凑满闸宽（本轮并发数）才放行，每次放行在途里槽位最大的一张；票都到齐后依次放完。
-  // 放行只看槽位，完成顺序因此确定且乱序；评审器凑不满闸宽时闸门不放行，由卡住保护改为全部放行并如实报出
+  // 放行只看槽位，放行顺序因此确定且乱序；评审器凑不满闸宽时闸门不放行，由卡住保护改为全部放行并如实报出
   let gate = null;
   const openGate = (width) => {
-    const held = new Map();
+    const held = [];
     const g = {
-      width, arrived: 0, maxHeld: 0, completed: [], stalled: false,
+      arrived: [], duplicates: [], maxHeld: 0, released: [], stalled: false,
       arrive(tag, respond) {
-        g.arrived++;
-        held.set(tag, respond);
-        g.maxHeld = Math.max(g.maxHeld, held.size);
+        if (g.arrived.includes(tag)) g.duplicates.push(tag);
+        g.arrived.push(tag);
+        held.push({ tag, respond });
+        g.maxHeld = Math.max(g.maxHeld, held.length);
         g.pump();
       },
       pump() {
-        while (held.size > 0 && (g.stalled || held.size >= width || g.arrived === PAR_SLOTS.length)) {
-          const tag = [...held.keys()].sort((a, b) => PAR_SLOTS.indexOf(b) - PAR_SLOTS.indexOf(a))[0];
-          const respond = held.get(tag);
-          held.delete(tag);
-          g.completed.push(tag);
+        while (held.length > 0 && (g.stalled || held.length >= width || g.arrived.length >= PAR_SLOTS.length)) {
+          held.sort((a, b) => PAR_SLOTS.indexOf(a.tag) - PAR_SLOTS.indexOf(b.tag));
+          const { tag, respond } = held.pop();
+          g.released.push(tag);
           respond();
         }
+        g.guard.touch(held.length > 0);
       },
     };
+    g.guard = stallGuard(() => { g.stalled = true; g.pump(); });
     return g;
   };
   const mockVision = createServer(async (req, res) => {
@@ -149,37 +171,42 @@ test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，�
         ledgerPath: path,
         concurrency,
       });
-      // 卡住保护只在失败时起作用：20 秒内没跑完就记下并从此全部放行，正常通过的路径不经过它
-      const guard = setTimeout(() => { gate.stalled = true; gate.pump(); }, 20_000);
       try {
         const res = await reviewer.review({ brief: '并发与保序测试', images: [], film: FILM, filmId: FILM.id });
         return { res, gate, clientMax };
-      } finally { clearTimeout(guard); }
+      } finally { gate.guard.stop(); }
     };
     const order = (r) => r.res.ballots.map((b) => `${b.perspective}:${b.voteIndex}`);
+    const ledgerBySlot = (path) => readFileSync(path, 'utf8').trim().split('\n').map(JSON.parse)
+      .map((x) => [`${x.perspective}:${x.voteIndex}`, x.inputTokens, x.outputTokens])
+      .sort((a, b) => PAR_SLOTS.indexOf(a[0]) - PAR_SLOTS.indexOf(b[0]));
+    const expectedLedger = PAR_SLOTS.map((tag) => [tag, 120, 30]);
 
-    // 串行基线：concurrency 1 时一次只有 1 张在跑，按槽位顺序依次完成
-    const serial = await runReview(1, join(dir, 'serial-ledger.jsonl'));
+    // 串行基线：concurrency 1 时一次只有 1 张在跑，按槽位顺序依次放行
+    const serialLedger = join(dir, 'serial-ledger.jsonl');
+    const serial = await runReview(1, serialLedger);
     assert.equal(serial.gate.stalled, false, '串行基线卡住了');
+    assert.deepEqual(serial.gate.duplicates, [], '同一张票不得重复发出');
     assert.equal(serial.clientMax, 1, 'concurrency: 1 不应并发');
     assert.equal(serial.gate.maxHeld, 1);
-    assert.deepEqual(serial.gate.completed, PAR_SLOTS);
+    assert.deepEqual(serial.gate.released, PAR_SLOTS);
     assert.deepEqual(order(serial), PAR_SLOTS);
+    assert.deepEqual(ledgerBySlot(serialLedger), expectedLedger);
 
     const par = await runReview(3, ledgerPath);
     assert.equal(par.gate.stalled, false, `闸门等不到 3 张同时在跑：客户端同时最多 ${par.clientMax} 张`);
+    assert.deepEqual(par.gate.duplicates, [], '同一张票不得重复发出');
+    assert.deepEqual([...par.gate.arrived].sort((a, b) => PAR_SLOTS.indexOf(a) - PAR_SLOTS.indexOf(b)), PAR_SLOTS, '9 张票各发一次');
     assert.equal(par.clientMax, 3, `同时在跑应恰好到 3 张且从不超过 3 张，实际最多 ${par.clientMax} 张`);
     assert.equal(par.gate.maxHeld, 3);
-    // 每次放行槽位最大的一张：第 2 票最先完成，第 1、0 票留到最后
-    assert.deepEqual(par.gate.completed, [...PAR_SLOTS.slice(2), PAR_SLOTS[1], PAR_SLOTS[0]]);
+    // 每次放行槽位最大的一张：第 2 票最先放行，第 1、0 票留到最后
+    assert.deepEqual(par.gate.released, [...PAR_SLOTS.slice(2), PAR_SLOTS[1], PAR_SLOTS[0]]);
     assert.equal(par.res.ballots.length, 9);
     assert.equal(par.res.invalidBallots.length, 0);
     assert.equal(par.res.executedBallots, 9);
     assert.deepEqual(order(par), PAR_SLOTS, '即使乱序返回，ballots 顺序必须严格按视角×票号升序确定性排列');
     assert.equal(par.res.usage.totalTokens, 9 * 150);
-    const ledgerRows = readFileSync(ledgerPath, 'utf8').trim().split('\n').map(JSON.parse);
-    assert.equal(ledgerRows.length, 9);
-    assert.equal(ledgerRows.reduce((s, x) => s + x.inputTokens + x.outputTokens, 0), 9 * 150);
+    assert.deepEqual(ledgerBySlot(ledgerPath), expectedLedger, '外部账本逐票的输入、输出用量必须与上游一致');
   } finally {
     globalThis.fetch = realFetch;
     await new Promise((r) => mockVision.close(r));
@@ -192,19 +219,34 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
   const ledgerPath = join(dir, 'external-ledger.jsonl');
   let inFlight = 0;
   let maxInFlight = 0;
+  // 场景一的配对闸，不用计时器：首票标定的请求立即应答；之后的第一张请求扣住，等第二张请求同时在途才一起放行，
+  // 确证有租约时真有 2 张请求同时在跑（只占预留、不真发请求的串行退化会卡在这里，由卡住保护放行并如实报出）；其余请求都立即应答
+  let pair = null;
 
   const mockVision = createServer(async (req, res) => {
     await readJsonBody(req);
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
-    await new Promise((r) => setTimeout(r, 35));
-    inFlight--;
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      model: 'vision-lease',
-      choices: [{ message: { content: JSON.stringify({ grade: '好', opinions: [], suggestedPredicates: [] }) } }],
-      usage: { prompt_tokens: 760, completion_tokens: 40 },
-    }));
+    const respond = () => {
+      inFlight--;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'vision-lease',
+        choices: [{ message: { content: JSON.stringify({ grade: '好', opinions: [], suggestedPredicates: [] }) } }],
+        usage: { prompt_tokens: 760, completion_tokens: 40 },
+      }));
+    };
+    if (pair && !pair.done) {
+      pair.arrivals++;
+      if (pair.arrivals === 1) return respond();
+      if (!pair.held) { pair.held = respond; pair.guard.touch(true); return; }
+      pair.done = true;
+      pair.guard.stop();
+      respond();
+      pair.held();
+      return;
+    }
+    respond();
   });
   await new Promise((r) => mockVision.listen(0, '127.0.0.1', r));
 
@@ -269,6 +311,8 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
     // 1) cap=9,500：单票预留 ~3,800、实耗 800（9 票总实耗 7,200 <= 9,500）
     //    首票结算后在途 2 票同时预留 ~7,600 即暂满，下一票必须等在途结算释放后继续，不得提前假停机！
     const lease1 = makeLease(9_500);
+    pair = { arrivals: 0, held: null, done: false, stalled: false };
+    pair.guard = stallGuard(() => { pair.stalled = true; pair.done = true; pair.held?.(); });
     const res1 = await layerL5({
       reviewer,
       brief: '严格预算并发等待结算测试',
@@ -276,20 +320,27 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
       film: FILM,
       filmId: FILM.id,
       budgetCheck: lease1.check,
-    });
+    }).finally(() => pair.guard.stop());
+    assert.equal(pair.stalled, false, '首票标定后等不到第二张请求同时在途：有租约时并发退化成了串行');
     assert.equal(res1.status, 'ok');
     assert.equal(res1.stoppedReason, undefined);
     assert.equal(res1.totalBallots, 9, '在途预留暂满等待结算后，全部 9 票应完成而不假停机');
-    // 并发度按租约里同时在途的预留数判：首票结算后同一轮里额度允许几张就连续预留几张，任何响应回来之前就已占上，与机器快慢无关
+    // 并发度看两处：桩服务同时收到的请求（配对闸保证真实同时在途）与租约里同时在途的预留，都在 2..3
+    assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `期望并发度在 2..3，实际 ${maxInFlight}`);
     assert.ok(lease1.peakActive >= 2 && lease1.peakActive <= 3, `同时在途的预留应在 2..3 张，实际 ${lease1.peakActive}`);
-    assert.ok(maxInFlight <= 3, `桩服务同时收到的请求不得超过 3，实际 ${maxInFlight}`);
     assert.ok(lease1.deniedForTokensCount >= 1, '测试应真实触发至少一次在途预留暂满后等待重试');
     assert.ok(lease1.peakCommitted <= 9_500, `峰值已承诺预留 ${lease1.peakCommitted} 不得越过 cap 9,500`);
     assert.equal(lease1.settled, 9 * 800);
     assert.equal(lease1.active.size, 0, '结束后所有预留必须归零');
+    // 租约结算、返回用量与外部账本三方一致
+    assert.equal(res1.usage.totalTokens, lease1.settled);
+    const ledger1 = readFileSync(ledgerPath, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(ledger1.length, 9);
+    assert.equal(ledger1.reduce((sum, x) => sum + x.inputTokens + x.outputTokens, 0), lease1.settled);
 
     // 2) cap=4,800：真不够全部 9 票（6 票 * 800 = 4,800），绝不超支且 active 归零
     maxInFlight = 0;
+    pair = null;
     const lease2 = makeLease(4_800);
     const res2 = await layerL5({
       reviewer,
@@ -527,11 +578,7 @@ test('L5-PAR-5 [R1-阻断#1]: 默认 POST /review（concurrency=1）3 票预算 
     const filmId = created.data.film;
     const wsToken = created.data.token;
 
-    const renderEnv = await (await fetch(`${api.url}/v1/films/${filmId}/render?wait=30`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${wsToken}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ tier: 'draft' }),
-    })).json();
+    const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
     assert.equal(renderEnv.data.status, 'succeeded');
 
@@ -616,11 +663,7 @@ test('L5-PAR-6 [R1-阻断#2]: concurrency=3 + 预算 31,104 不因在途临时�
     const filmId = created.data.film;
     const wsToken = created.data.token;
 
-    const renderEnv = await (await fetch(`${api.url}/v1/films/${filmId}/render?wait=30`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${wsToken}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ tier: 'draft' }),
-    })).json();
+    const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
 
     const reviewEnv = await (await fetch(`${api.url}/v1/films/${filmId}/review`, {
@@ -677,6 +720,8 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
     const active = new Map();
     let seq = 0;
     let ballot2Checks = 0;
+    let markBallot1Settled;
+    const ballot1Settled = new Promise((r) => { markBallot1Settled = r; });
     const res = await reviewer.review({
       brief: '异步 budgetCheck 过期拒绝重检',
       images: [],
@@ -686,8 +731,8 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
         if (ballotIndex === 2) {
           ballot2Checks++;
           if (ballot2Checks === 1) {
-            // 模拟异步预算服务在第 2 票（index=1）结算前读到满额，等其结算释放后再把过期拒绝交回
-            await new Promise((r) => setTimeout(r, 90));
+            // 模拟异步预算服务在第 2 票（index=1）结算前读到满额，等它真的结算释放后（按结算事件同步，不靠计时）再把过期拒绝交回
+            await ballot1Settled;
             return { ok: false, reason: 'budget.tokens' };
           }
         }
@@ -695,7 +740,7 @@ test('L5-PAR-7 [R1-阻断#3]: 异步 budgetCheck 在途票结算后返回过期�
         active.set(id, 1);
         return {
           ok: true,
-          settle() { active.delete(id); },
+          settle() { active.delete(id); if (ballotIndex === 1) markBallot1Settled(); },
         };
       },
     });
@@ -895,6 +940,8 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
     const ballot2ObservedSpent = [];
     const active = new Map();
     let seq = 0;
+    let markBallot1Settled;
+    const ballot1Settled = new Promise((r) => { markBallot1Settled = r; });
     const res = await reviewer.review({
       brief: 'R2 丙1 异步无 settle 过期授权重检',
       images: [],
@@ -904,8 +951,8 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
         if (ballotIndex === 2) {
           ballot2ObservedSpent.push(spentTokens);
           if (ballot2ObservedSpent.length === 1) {
-            // 第 3 票在 spentTokens=120 且第 2 票在途时开始检查，等第 2 票结算完成（inFlight 归零、spentTokens=240）后才返回无 settle 的 true
-            await new Promise((r) => setTimeout(r, 90));
+            // 第 3 票在 spentTokens=120 且第 2 票在途时开始检查，等第 2 票真的结算完成（spentTokens=240，按结算事件同步，不靠计时）后才返回无 settle 的 true
+            await ballot1Settled;
             return true;
           }
           return spentTokens + 120 <= 240;
@@ -915,7 +962,7 @@ test('L5-PAR-9 [R2-丙1]: 异步无 settle 过期授权在途票结算后必须�
         active.set(id, 1);
         return {
           ok: true,
-          settle() { active.delete(id); },
+          settle() { active.delete(id); if (ballotIndex === 1) markBallot1Settled(); },
         };
       },
     });
@@ -995,11 +1042,7 @@ test('L5-PAR-10 [R2-丙2]: 调度抛出冻结 Error 时通过真实 POST /review
     const filmId = created.data.film;
     const wsToken = created.data.token;
 
-    const renderEnv = await (await fetch(`${api.url}/v1/films/${filmId}/render?wait=30`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${wsToken}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ tier: 'draft' }),
-    })).json();
+    const renderEnv = await renderDraftToEnd(api, filmId, wsToken);
     assert.equal(renderEnv.ok, true);
     assert.equal(renderEnv.data.status, 'succeeded');
 
