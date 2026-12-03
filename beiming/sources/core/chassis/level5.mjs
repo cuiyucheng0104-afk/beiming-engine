@@ -143,8 +143,77 @@ export function renderSeed(bin, packDir, { frame: k, size: [w, h], spp, seed, ov
   return { dir, adapter: s.adapter ?? s.gpu ?? null, seconds };
 }
 
-/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA */
-export function coreLayer(dir, name, n) {
+/** 判定场景包是否满足「分层严格互斥」条件，允许用 color - Σ(lampGroups) 精确派生 lightgroup:world：
+ *  必须同时满足：① 全部灯对相机不可见（visibleToCamera 为假，否则会同时写入 emission 与分灯组）；
+ *  ② 没有任何自发光材质（emission 闭包、emissionStrength>0、节点图输出/包含 emission、或自发光体积）；
+ *  ③ 世界体积无自发光。不满足时返回 { ok: false, reason }，拒绝残差派生以免双扣或误归因。 */
+export function canDeriveWorldLightgroup(pack) {
+  if (!pack || !Array.isArray(pack.lights) || !Array.isArray(pack.materials)) {
+    return { ok: false, reason: '缺少有效的场景包清单（lights / materials），无法证明分层互斥' };
+  }
+  for (const l of pack.lights) {
+    if (l.visibleToCamera) {
+      return { ok: false, reason: `灯 ${l.name} 对相机可见（visibleToCamera=true），会同时计入 emission 与分灯组，分层不互斥` };
+    }
+  }
+  for (const m of pack.materials) {
+    if (m.closure === 'emission') {
+      return { ok: false, reason: `材质 ${m.name} 使用 emission 闭包，自发光会混入 color 而不在分灯组中` };
+    }
+    if ((m.params?.emissionStrength ?? 0) > 0) {
+      return { ok: false, reason: `材质 ${m.name} 含非零 emissionStrength（${m.params.emissionStrength}），自发光会混入 color` };
+    }
+    if (m.graph?.outputs && Object.hasOwn(m.graph.outputs, 'emissionStrength')) {
+      return { ok: false, reason: `材质 ${m.name} 的节点图驱动 emissionStrength，自发光会混入 color` };
+    }
+    if (m.closure === 'graph' && (m.graph?.nodes ?? []).some((nd) => (
+      nd.kind === 'emission'
+      || (nd.emissionStrength ?? 0) > 0
+      || (nd.kind === 'principled' && ((nd.params?.emissionStrength ?? 0) > 0 || Object.hasOwn(nd.inputs ?? {}, 'emissionStrength')))
+    ))) {
+      return { ok: false, reason: `材质 ${m.name} 的闭包节点图含自发光节点，自发光会混入 color` };
+    }
+    if ((m.volume?.emissionStrength ?? 0) > 0) {
+      return { ok: false, reason: `材质 ${m.name} 的体积含非零 emissionStrength，自发光会混入 color` };
+    }
+  }
+  if ((pack.world?.volume?.emissionStrength ?? 0) > 0) {
+    return { ok: false, reason: '世界体积含非零 emissionStrength，自发光会混入 color' };
+  }
+  return { ok: true };
+}
+
+/** 在已证明分层互斥的前提下，按 color - Σ(灯组分层) 派生 lightgroup:world，按各通道的灯组能量消除浮点舍入误差。 */
+export function deriveWorldLightgroup({ color, lampLayers, emission = null, pack }) {
+  const verdict = canDeriveWorldLightgroup(pack);
+  if (!verdict.ok) throw new Error(`lightgroup:world 无法由残差安全派生：${verdict.reason}`);
+  if (emission && !allZero(emission)) {
+    throw new Error('lightgroup:world 无法由残差安全派生：passes/emission.f32 含非零自发光，无法证明与分灯组互斥');
+  }
+  const required = [...new Set(pack.lights.map((l) => `lightgroup:${l.group ?? l.name}`))];
+  const layers = required.map((lg) => {
+    const g = lampLayers instanceof Map ? lampLayers.get(lg) : lampLayers?.[lg];
+    if (!g) throw new Error(`lightgroup:world 残差派生缺少分灯组层 ${lg}`);
+    if (g.length !== color.length) throw new Error(`${lg} 长度 ${g.length} 与 color（${color.length}）不符`);
+    return g;
+  });
+  const world = new Float32Array(color.length);
+  for (let i = 0; i < world.length; i++) {
+    let residual = color[i], sumAbs = 0;
+    for (const layer of layers) {
+      residual -= layer[i];
+      sumAbs += Math.abs(layer[i]);
+    }
+    const tol = sumAbs > 0 ? Math.max(1e-6, 4e-6 * sumAbs) : 0;
+    if (!Number.isFinite(residual) || residual < -tol) throw new Error(`lightgroup:world 分量 ${i} 的残差 ${residual} 无效（舍入容差 ${tol}）`);
+    world[i] = Math.abs(residual) <= tol ? 0 : residual;
+  }
+  return world;
+}
+
+/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。当参考包要求 lightgroup:world 而核心未单独落盘时，
+ *  仅在场景包已证明分层严格互斥（无可见灯、无自发光材质/体积、且 emission.f32 全零）时由 color - Σ(灯组分层) 精确派生，否则显式报错。 */
+export function coreLayer(dir, name, n, worldCtx = null) {
   if (name === 'color') {
     const rgba = readF32(path.join(dir, 'passes', 'color.f32')), rgb = new Float32Array(3 * n);
     if (rgba.length !== 4 * n) throw new Error(`color 层的大小不对：${rgba.length} 个数，要 ${4 * n}`);
@@ -152,7 +221,20 @@ export function coreLayer(dir, name, n) {
     return rgb;
   }
   const file = path.join(dir, 'passes', `${name.replace(':', '-')}.f32`);
-  if (!fs.existsSync(file)) throw new Error(`核心没有出 ${name} 这一层`);
+  if (!fs.existsSync(file)) {
+    if (name === 'lightgroup:world') {
+      if (!worldCtx?.pack) {
+        throw new Error('核心没有出 lightgroup:world 这一层，且缺少场景包清单（pack）无法证明分层互斥');
+      }
+      const color = coreLayer(dir, 'color', n);
+      const emFile = path.join(dir, 'passes', 'emission.f32');
+      const emission = fs.existsSync(emFile) ? readF32(emFile) : null;
+      const required = [...new Set((worldCtx.pack.lights ?? []).map((l) => `lightgroup:${l.group ?? l.name}`))];
+      const lampLayers = Object.fromEntries(required.map((lg) => [lg, coreLayer(dir, lg, n)]));
+      return deriveWorldLightgroup({ color, lampLayers, emission, pack: worldCtx.pack });
+    }
+    throw new Error(`核心没有出 ${name} 这一层`);
+  }
   return readF32(file);
 }
 
@@ -160,6 +242,8 @@ export function coreLayer(dir, name, n) {
  *  写成新的普通文件（原包里的清单若本身是软链接，副本里的那个也是，直接写会写回原包） */
 export function scaledLightsPack(packDir, factor, out) {
   const src = fs.realpathSync(packDir), name = path.basename(packDir);
+  const pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
+  if (Array.isArray(pack.lights) && pack.lights.length === 0) return null;
   // 删旧副本之前先看清它在哪：副本的位置和原包是同一处、或一个在另一个里面，删了就是删原包
   const parent = path.dirname(path.resolve(out));
   fs.mkdirSync(parent, { recursive: true });
@@ -168,7 +252,7 @@ export function scaledLightsPack(packDir, factor, out) {
   if (within(dst, src) || within(src, dst)) throw new Error(`${name} 的副本位置（${out}）和原包重叠：分灯组的负对照不动原包`);
   fs.rmSync(out, { recursive: true, force: true });
   fs.cpSync(src, out, { recursive: true, dereference: true });
-  const file = path.join(out, 'pack.json'), pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
+  const file = path.join(out, 'pack.json');
   // shortcut: 只认功率写在清单 lights[].watts 里的灯；平行光或功率逐帧给的场景包进第 5 级时再补
   if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${name} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
   // 灯表带 watts 列时渲染读的是表里的（场景包契约 5.5），改清单不起作用
@@ -262,9 +346,11 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
     log(`  ${profile} 种子 ${seed}`);
     return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: args ?? coreArgs(ref), dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
   });
+  const packManifest = JSON.parse(fs.readFileSync(path.join(packDir, 'pack.json'), 'utf8'));
+  const worldCtx = { pack: packManifest };
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
-      cores: runs.map((r) => coreLayer(r.dir, name, n)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
+      cores: runs.map((r) => coreLayer(r.dir, name, n, worldCtx)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
       ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure,
     }));
     const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));
@@ -275,6 +361,20 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
       ok: channels.every((c) => c.ok) && percentiles.every((p) => p.pass),
     };
   } finally { for (const r of runs) fs.rmSync(r.dir, { recursive: true, force: true }); }
+}
+
+const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
+
+export function lampPowerNegative(root, bin, g, base, log) {
+  const control = { name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame };
+  const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
+  if (scaled === null) return { ...control, notApplicable: true, caught: null, channels: [] };
+  log(`负对照：${g.pack} ${control.name}，${NEGATIVE_SEEDS.length} 个种子`);
+  const lampSet = new Set(lightGroups(root, g.pack));
+  const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
+    .filter((c) => lampSet.has(c.name))
+    .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
+  return { ...control, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) };
 }
 
 export async function runLevel5({ root, only, negative = true, log = () => {} }) {
@@ -299,21 +399,16 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       const physical = JSON.parse(fs.readFileSync(path.join(root, 'refs', g.refs.physical, 'ref.json'), 'utf8'));
       log(`负对照：${g.pack} 生产参考改用物理参考的设置（不夹取、不滤光泽），${NEGATIVE_SEEDS.length} 个种子`);
       const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, args: coreArgs(physical), welch: false, log });
-      const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
       negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map(brief) });
-      log(`负对照：${g.pack} 每盏灯的功率乘 ${LIGHT_NEGATIVE}，${NEGATIVE_SEEDS.length} 个种子`);
-      const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
       const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles.production.channels;
-      const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
-        .filter((c) => c.name.startsWith('lightgroup:')).map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
-      negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) });
+      negatives.push(lampPowerNegative(root, bin, g, base, log));
     }
   }
   return {
     format: 'beiming.core.level5/2', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
     rows, negatives, missing: lost,
-    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.caught) && (!negative || negatives.length > 0) && !lost.length,
+    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.notApplicable || x.caught) && (!negative || negatives.length > 0) && !lost.length,
   };
 }
 
@@ -347,7 +442,10 @@ export const command = defineCommand({
         ctx.out(`    亮度分位 ${p.percentiles.map((q) => `${q.pass ? '' : '✗'}P${q.p} ${q.core.toPrecision(5)}/${q.ref.toPrecision(5)}（${q.rel === null ? '—' : `${(q.rel * 100).toFixed(2)}%`}）`).join('  ')}`);
       }
     }
-    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+    for (const x of report.negatives) {
+      if (x.notApplicable) ctx.out(`负对照 ${x.pack} ${x.name} 不适用（场景没有灯具）`);
+      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+    }
     for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame} ${m.profile ?? ''}：${m.reason}`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-level5', message: report.missing.length ? `第 5 级有不过的项或漏判（漏 ${report.missing.length} 个）` : '第 5 级有不过的项', hint: `明细见 ${file}` } }) };
