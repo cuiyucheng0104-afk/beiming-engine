@@ -1,0 +1,1 @@
+- 新增核心光栅线三道接管门规范 `beiming/sources/core/RASTER-GATES.md`（覆盖样片画风重登记金标准、带骨骼蒙皮角色镜头与赤龙读深度后期链三道零肉眼硬阈值门、20+2 张光栅卡片 3 波双端并存迁移清单与红队签字纪律），以及机读硬阈值表 `beiming/verify/raster-gate.json`、fail-closed 纯函数校验/判定器 `beiming/verify/raster-gate.mjs`（与 `beiming/bench/questions/level-4/gates-m4.json` 严格双向锚定）和完备正反对照单测 `beiming/verify/raster-gate.test.mjs`。
