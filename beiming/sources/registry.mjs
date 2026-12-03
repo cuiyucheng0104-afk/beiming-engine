@@ -508,6 +508,7 @@ export function createIpcSourceDriver(options) {
    * 回包里的元数据和层引用逐项核过才交出去（写盘、入帧缓存之前）：声明了每帧元数据就要交回普通对象；
    * layers 恰好是这次计划要的那些层；每个层引用的 file 是工作区里的相对路径，真实位置（解掉符号链接）也在工作区里、不是符号链接，
    * shape 是这次出帧的画幅、分量数和通道对得上，文件字节数和 shape 算出来的一样，带了 hash 就要和文件内容的哈希一样。
+   * 只要元数据、一层不交的回包（这次要的就只有 meta）不碰工作区：没有层引用要核，工作区目录还没建出来也照收。
    */
   const frameResult = (caps, result, plan, workspace) => {
     const why = (reason) => broken(`帧源 ${name} 的 render 回包不成形：${reason}`);
@@ -517,8 +518,9 @@ export function createIpcSourceDriver(options) {
     const got = Object.keys(result.layers).sort();
     const expect = [...plan.layers].sort();
     if (got.length !== expect.length || got.some((n, i) => n !== expect[i])) throw why(`layers 是 [${got.join(', ')}]，这次要的是 [${expect.join(', ')}]`);
-    const root = workspaceRoot(workspace);
-    for (const [channel, ref] of Object.entries(result.layers)) {
+    const refs = Object.entries(result.layers);
+    const root = refs.length ? workspaceRoot(workspace) : null;
+    for (const [channel, ref] of refs) {
       if (!plain(ref) || !isRelativeFile(ref.file)) throw why(`${channel} 层的 file 必须是工作区里的相对路径（正斜杠分隔，不带 ..、盘符和冒号），是 ${show(ref?.file)}`);
       const { shape, components } = ref;
       if (!Array.isArray(shape) || shape.length !== 3 || !shape.every((n) => Number.isSafeInteger(n) && n >= 1)) throw why(`${channel} 层的 shape 必须是三个正整数 [高, 宽, 分量数]，是 ${show(shape)}`);

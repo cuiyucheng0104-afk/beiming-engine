@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { computeFrameCacheKey, openShotCache } from '../jobs/index.mjs';
@@ -375,6 +375,69 @@ test('自定义驱动显式给的执行器摘要进缓存键：换一版执行�
   assert.equal(Object.keys(three.runtimeEnv).length, 5);
 });
 
+/** 包一层缓存，记下作废了哪些镜头版本（openShotCache 交回的对象是冻结的：拷一份，只换 invalidateShot） */
+const recordingCache = (dir) => {
+  const real = openShotCache(dir);
+  const invalidated = [];
+  return { invalidated, cache: { ...real, invalidateShot: (entry) => { invalidated.push(entry); return real.invalidateShot(entry); } } };
+};
+
+test('L2 重建缓存键用池里的注册表：登记在 pool.registry 的外部帧源插件，包围盒没过要作废这一版时查得到驱动', { timeout: 60000 }, async (t) => {
+  const dir = join(root, 'l2-registry');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  // 只给 cache、不给 versions 的核验：每个镜头都真跑；这个镜头只有一帧，纯函数门跳过，包围盒没有样本（records 空）→ 作废当前键
+  const shot = { ...extShot, out: 1 };
+  const film = filmOf([shot]);
+  const lock = lockOf(['s01']);
+  const { cache, invalidated } = recordingCache(join(dir, 'deliver', '.shot-cache'));
+  const pool = pipeline.sourcePool({ registry: demoRegistry() });
+  t.after(() => pool.stop());
+  const l2 = await pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: [], pool, scratch: join(dir, 'l2'), cache });
+  assert.equal(l2.ok, false, '没有样本：包围盒核对不过');
+  assert.deepEqual(l2.gates.map((g) => [g.shot, g.status]), [['s01', 'skipped']], '只有一帧：纯函数门跳过');
+  assert.ok(l2.diagnostics.some((d) => /包围盒核对没过/.test(d.message)), JSON.stringify(l2.diagnostics));
+  assert.deepEqual(invalidated.map((e) => [e.shotId, e.tier]), [['s01', 'final']], '作废了这一版终渲档的帧');
+  // 内建注册表里没有这个插件：不带 pool 时照样报 contract.unknown-source（不是裸 TypeError）
+  await assert.rejects(pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: [], scratch: join(dir, 'l2'), cache }), coded('contract.unknown-source'));
+});
+
+test('L2 纯函数门没过要作废这一版：登记在 pool.registry 的外部帧源插件，核验交回诊断而不是报 contract.unknown-source 中止', { timeout: 60000 }, async (t) => {
+  const dir = join(root, 'l2-gate');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  // 每开一次会话，颜色层都不一样的假帧源：顺序、乱序、单独三种出帧次序对不上，纯函数门必不过
+  let opens = 0;
+  const registry = mockRegistry('ext.flaky', {
+    caps: () => ({ id: 'ext.flaky', determinism: 'hash-same-machine', final: { samples: 1 } }),
+    start: () => ({
+      open: async (input, env) => {
+        const n = ++opens;
+        return {
+          render: async (frame) => {
+            mkdirSync(env.workspace, { recursive: true });
+            writeFileSync(join(env.workspace, 'c.f32'), new Float32Array([n, frame, 0, 0]));
+            return { layers: { color: { file: 'c.f32' } } };
+          },
+          close: async () => {},
+        };
+      },
+      stop: async () => OK_STOP,
+    }),
+  });
+  const shot = { ...extShot, source: 'ext.flaky' };
+  const film = filmOf([shot]);
+  const lock = lockOf(['s01']);
+  const { cache, invalidated } = recordingCache(join(dir, 'deliver', '.shot-cache'));
+  const pool = pipeline.sourcePool({ registry });
+  t.after(() => pool.stop());
+  const l2 = await pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: [], pool, scratch: join(dir, 'l2'), cache });
+  assert.deepEqual(l2.gates.map((g) => [g.shot, g.status, g.ok]), [['s01', 'fail', false]], '纯函数门没过');
+  assert.ok(l2.diagnostics.some((d) => /纯函数门没过/.test(d.message)), JSON.stringify(l2.diagnostics));
+  assert.deepEqual(invalidated.map((e) => [e.shotId, e.tier]), [['s01', 'final']], '没过门的这一版当场作废');
+  assert.deepEqual(await pool.stop(), OK_STOP);
+});
+
 test('镜头条目和 renderer 里带的推理锁次序不影响缓存键：同一组锁的两种写法是同一版', () => {
   const registry = demoRegistry();
   const lock = lockOf(['s01']);
@@ -467,4 +530,53 @@ test('外部插件交自定义文件名的层：files 按通道名登记成规�
   }
   assert.deepEqual(await pool.stop(), OK_STOP);
   assert.deepEqual(await hotPool.stop(), OK_STOP);
+});
+
+/** 交分灯组层的外部插件：lightgroup:<名> 的层文件名是它自己定的（子目录里的 lamp.bin） */
+const litRegistry = () => mockRegistry('ext.lit', {
+  caps: () => ({ id: 'ext.lit', determinism: 'hash-same-machine', final: { samples: 1 } }),
+  planRender: () => ({ size: SIZE }),
+  start: () => ({
+    open: async (input, env) => ({
+      render: async (frame) => {
+        const [w, h] = input.output.size;
+        const d = `f${String(frame).padStart(4, '0')}/sub`;
+        const sub = join(env.workspace, d);
+        mkdirSync(sub, { recursive: true });
+        const color = Buffer.alloc(w * h * 16);
+        const files = { color: ['px.bin', color], objectId: ['ids.bin', Buffer.alloc(w * h * 4)], 'lightgroup:key': ['lamp.bin', Buffer.alloc(w * h * 12)] };
+        for (const [, [name, bytes]] of Object.entries(files)) writeFileSync(join(sub, name), bytes);
+        return {
+          meta: { format: 'meta/0.1', shot: input.shot.id, frame, shotFrame: frame, size: [w, h], source: { id: 'ext.lit', tier: 'final' }, hash: { color: `sha256:${sha256(color)}` } },
+          layers: { color: { file: `${d}/px.bin`, shape: [h, w, 4] }, objectId: { file: `${d}/ids.bin`, shape: [h, w, 1] }, 'lightgroup:key': { file: `${d}/lamp.bin`, shape: [h, w, 3] } },
+        };
+      },
+      close: async () => {},
+    }),
+    stop: async () => OK_STOP,
+  }),
+});
+
+test('分灯组层登记成规范名时通道名里的冒号换成连字符：lightgroup-key.f32，规范名当得出文件名', { timeout: 120000 }, async (t) => {
+  const dir = join(root, 'odd-lightgroup');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  const shot = { ...extShot, source: 'ext.lit' };
+  const film = filmOf([shot], { delivery: { layers: ['lightgroup:key'] } });
+  const lock = lockOf(['s01']);
+  const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
+  const outDir = join(dir, 'job-1');
+  // 规范名还原缓存时就是文件名：Windows 的文件名不收冒号，照 core-render write_passes 的写法换成连字符
+  const convert = async (records) => {
+    for (const rec of records) {
+      assert.deepEqual(Object.keys(rec.files).sort(), ['lightgroup-key.f32', 'objectId.u32'], '层文件按通道名登记，冒号换成连字符');
+      assert.ok(Object.keys(rec.files).every((name) => name === basename(name) && !name.includes(':')), '规范名是单段、不带冒号的文件名');
+      assert.equal(real(rec.files['lightgroup-key.f32']), real(join(outDir, 's01', 'layers', 'f0000', 'sub', 'lamp.bin')), '规范名指向插件自己交的那个文件');
+    }
+  };
+  const pool = pipeline.sourcePool({ registry: litRegistry() });
+  t.after(() => pool.stop());
+  const res = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan: [{ shot, frames: [0] }], outDir, pool, cache, convert });
+  assert.deepEqual([res.renderedFrames, res.cachedFrames], [1, 0]);
+  assert.deepEqual(await pool.stop(), OK_STOP);
 });

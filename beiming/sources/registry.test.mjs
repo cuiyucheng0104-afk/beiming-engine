@@ -243,6 +243,17 @@ for await (const line of lines) {
 }
 `);
 
+// render 回包里带层引用、但一个文件都不写（工作区也不建）：用来核「带了层引用才核工作区」
+const NOROOM = helper('noroom', `
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: CAPS });
+  else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } });
+  else if (op === 'render') send({ id, ok: true, result: { meta: { format: 'meta/0.1' }, layers: { color: { file: 'f0000/color.f32', shape: [${SIZE[1]}, ${SIZE[0]}, 4], components: ['R', 'G', 'B', 'A'] } } } });
+  else if (op === 'close') send({ id, ok: true, result: null });
+}
+`);
+
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const coded = (code) => (e) => e?.code === code && !(e instanceof TypeError) && !(e instanceof RangeError) && !(e instanceof SyntaxError);
 const readPids = (name) => { const text = readFileSync(join(root, `${name}.pid`), 'utf8').trim(); return (text.startsWith('[') ? JSON.parse(text) : [Number(text)]).flat(); };
@@ -930,6 +941,27 @@ test('render 回包逐项核过才交出去：meta 必须是对象，层引用�
   }
 });
 
+test('只要元数据的 render 不碰工作区：工作区目录还没建出来也照收；回包里带了层引用才核工作区', { timeout: 60000 }, async (t) => {
+  const workspace = join(real(root), 'never-created');
+  // 一层不交：没有层引用要核，工作区不存在也照收
+  const metaOnly = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [COUNT], caps: CAPS }).start();
+  t.after(() => metaOnly.stop());
+  const session = await metaOnly.open(probeInput(1, 'meta-only'), { tier: 'final', workspace });
+  assert.deepEqual(await session.render(0, {}, ['meta']), { meta: { frame: 0 }, layers: {} }, '只要元数据的回包照收');
+  await session.close();
+  assert.deepEqual(await metaOnly.stop(), OK_STOP);
+  // 带了层引用：工作区不存在照旧拒
+  const withLayers = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [NOROOM], caps: CAPS }).start();
+  t.after(() => withLayers.stop());
+  const layered = await withLayers.open(probeInput(1, 'with-layers'), { tier: 'final', workspace });
+  const error = await layered.render(0, {}, ['color']).then(() => null, (e) => e);
+  assert.equal(error?.code, 'failure.source-worker', error?.message);
+  assert.match(error.message, /工作区 .*不存在/);
+  assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name));
+  await layered.close();
+  assert.deepEqual(await withLayers.stop(), OK_STOP);
+});
+
 test('灯组经真握手出帧：交付的层按具体的灯组名，分量数按输出通道契约 3.1 核', { timeout: 60000 }, async (t) => {
   const lit = { ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': { type: 'f32' } } };
   const capsFile = join(root, 'lit-caps.json');
@@ -986,6 +1018,22 @@ test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁�
   const overridden = await source.open(inputOf({ ...base, host: 'page', mode: 'cards-data', renderer: { source: NAME, host: 'process', mode: 'native-code' } }), { tier: 'final', workspace: root, lock: null });
   assert.equal(overridden.manifest().frames, 3);
   await overridden.close();
+  // 顶层 source 与 renderer.source 不同：元数据的 source.id 是镜头条目顶层的 source（元数据契约 3.5、5.6，M17），renderer 才是真正出帧的执行器
+  const delegated = await source.open(inputOf({ ...base, source: 'three', renderer: { source: NAME, host: 'process', mode: 'native-code' } }), { tier: 'final', workspace: root, lock: null });
+  const delegatedFrame = await delegated.render(0, {}, want);
+  assert.equal(delegatedFrame.meta.source.id, 'three', 'source.id 照镜头条目顶层的 source 填');
+  assert.equal(delegatedFrame.meta.source.renderer, NAME, 'renderer 是真正出帧的执行器');
+  await delegated.close();
+  // 过一遍契约：这一帧的元数据结构合法、不变量都满足；核对记录里 source 写镜头条目顶层的 source 时，M17 不报
+  const check = await loadContracts();
+  const frameReport = check.validate(delegatedFrame.meta);
+  assert.deepEqual(frameReport.schemaErrors, []);
+  assert.deepEqual(Object.entries(frameReport.violations).filter(([, v]) => v.length), [], '这一帧的元数据不变量');
+  const m17 = JSON.parse(readFileSync(new URL('../kernel/contracts/meta/counterexamples/M17-source-id-is-renderer.json', import.meta.url), 'utf8'));
+  assert.ok(check.validate(m17).violations.M17?.length, '反例本身：source.id 写成出帧者的名字，M17 报');
+  // 核对记录的 source 是测试工具自己从片子描述读的镜头条目顶层的 source，metaSourceId 是抄出来的交回值：两者相同，M17 才不报
+  const conforming = { ...m17, source: 'three', renders: m17.renders.map((r) => ({ ...r, metaSourceId: delegatedFrame.meta.source.id })) };
+  assert.deepEqual(check.validate(conforming).violations.M17 ?? [], [], 'source.id 是镜头条目顶层的 source：M17 不报');
   for (const [renderer, code] of [
     [{ source: NAME, host: 'page', mode: 'native-code' }, 'contract.unsupported-mode'],
     [{ source: NAME, host: 'process', mode: 'cards-data' }, 'contract.unsupported-mode'],

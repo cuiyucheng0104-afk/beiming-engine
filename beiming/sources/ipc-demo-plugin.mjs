@@ -16,7 +16,7 @@ import { createInterface } from 'node:readline';
 import { isDeclaredOutput } from '../kernel/contracts/source/check.mjs';
 
 export const NAME = 'ext.full-demo';
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 // 执行器摘要：帧源名加版本的 SHA-256。插件的出帧行为变了就升版本，摘要跟着变，帧缓存不会再命中旧执行器出的帧
 export const EXECUTOR_DIGEST = `sha256:${createHash('sha256').update(`${NAME} executor ${VERSION}`).digest('hex')}`;
 export const CAPS = Object.freeze({
@@ -206,7 +206,8 @@ export function renderFrame(session, frame, opts, want) {
     events: (input.events?.events ?? []).filter((e) => e.frame === global).map((e) => ({ id: e.id, frame: e.frame })),
     texts: [],
     stats: { luma: lumaStats(color), noise: null, tris: 2 * entities.length },
-    source: { id: NAME, renderer: NAME, host: 'process', version: VERSION, tier: env.tier, samples: p.samples },
+    // 元数据契约 3.5、5.6 与不变量 M17：source.id 是镜头条目顶层的 source（宿主照镜头输入填，带了 renderer 也不改写），renderer 才是真正出帧的执行器
+    source: { id: shot.source, renderer: NAME, host: 'process', version: VERSION, tier: env.tier, samples: p.samples },
     timing: { stateMs: Math.round((tRender - t0) * 10) / 10, renderMs: Math.round((tWrite - tRender) * 10) / 10, readbackMs: 0 },
     origin: { host: ['camera', 'entities', 'lights', 'stats', 'source', 'timing'], shot: [], kernel: ['events'] },
     hash: { color: layers.color?.hash ?? null },

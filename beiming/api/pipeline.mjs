@@ -295,9 +295,10 @@ const AUX = { objectId: ['u32', ['id']], depth: ['f32', ['Z']], normal: ['f32', 
 const auxFile = (name) => `${name}.${AUX[name][0]}`;
 /**
  * 一个输出通道在 files 里登记的名字：通道名加类型的扩展名。编号层是 u32，输出通道契约 3.1 登记的其余像素层都是 f32。
+ * 分灯组 lightgroup:<名> 里的冒号换成连字符（照 core-render write_passes 的写法）：这个名字还原缓存时就是文件名，Windows 的文件名不收冒号。
  * 外部帧源插件可以交任意工作区相对路径的层文件（source/CONTRACT.md §3.3），所以按通道名索引而不是照搬插件的文件名。
  */
-const layerFile = (channel) => `${channel}.${AUX[channel]?.[0] ?? 'f32'}`;
+const layerFile = (channel) => `${channel.replaceAll(':', '-')}.${AUX[channel]?.[0] ?? 'f32'}`;
 
 /** 一帧里点名的辅助层 → EXR 的通道 { 'depth.Z': 平面, … }，数就是层文件里的 */
 function auxChannels(rec, names, n) {
@@ -945,8 +946,9 @@ export function layerL1(film, filmDir, rev, question) {
  * 没过 L2 的镜头：这一版的帧和记录当场一起作废（cache.invalidateShot），下一次交付整镜重渲、重新过门；门照记录用的镜头有帧包围盒没过也一样。
  * 单独的核验作业只给 cache、不给 versions：每个镜头都真跑，不读记录、过了也不记；没过同样作废终渲档这一版，再加 records 所在的那一档（tier，核验作业给）。
  * records 里有、shots 没点名的镜头不跑纯函数门，但它的帧包围盒没过时同样作废。两个都不给就只跑门。
+ * registry 是这一层重建缓存键（作废失败版本）用的注册表：省略时用 pool.registry，再省略是内建的；外部帧源插件只有登记在里才查得到。
  */
-export async function layerL2({ film, lock, filmDir, shots, records, pool, scratch, signal, onGpu, onInFlightGpu, cache, versions, tier, engineRoot }) {
+export async function layerL2({ film, lock, filmDir, shots, records, pool, scratch, signal, onGpu, onInFlightGpu, cache, versions, tier, engineRoot, registry = pool?.registry ?? defaultRegistry() }) {
   const diagnostics = [];
   const gates = [];
   const events = eventsTable(film);
@@ -969,7 +971,7 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
   const currentEntry = (shot, t) => {
     let next;
     try {
-      next = buildShotCacheInputs({ film, lock, shot, filmDir, tier: t, events, device: readDevices(cache)[renderingOf(shot).source], engineRoot });
+      next = buildShotCacheInputs({ film, lock, shot, filmDir, tier: t, events, device: readDevices(cache)[renderingOf(shot).source], engineRoot, registry });
     } catch (e) {
       if (isExpectedKeyError(e)) return undefined;
       throw e;
