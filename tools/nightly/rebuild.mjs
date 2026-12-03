@@ -967,8 +967,12 @@ export async function runNightlyRebuild(options = {}) {
     }
   };
   let lastFixedOutDir = null;
-  const writeOut = (report) => {
-    if (!outDir) return [];
+  const prepareFixedOutDir = () => {
+    if (!outDir) return null;
+    if (lastFixedOutDir !== null) {
+      assertNoTakeoverRecordCollision(lastFixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+      return lastFixedOutDir;
+    }
     assertNoTakeoverRecordCollision(resolveFixedOutDir(), NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     try {
       fs.mkdirSync(outDir, { recursive: true });
@@ -984,6 +988,11 @@ export async function runNightlyRebuild(options = {}) {
     const fixedOutDir = resolveFixedOutDir({ strict: true });
     assertNoTakeoverRecordCollision(fixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     lastFixedOutDir = fixedOutDir;
+    return fixedOutDir;
+  };
+  const writeOut = (report) => {
+    if (!outDir) return [];
+    const fixedOutDir = prepareFixedOutDir();
     const safeReport = redactObjectLocalPaths(report);
     const files = [];
     const reportFile = path.join(fixedOutDir, 'report.json');
@@ -1622,6 +1631,18 @@ export async function runNightlyRebuild(options = {}) {
       wallMs: totalWallMs,
     });
 
+    let preparedOutDir = null;
+    if (outDir && takeoverRecordMeta) {
+      try {
+        preparedOutDir = prepareFixedOutDir();
+      } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+        }
+        throw e;
+      }
+    }
+
     let boardPublish = null;
     let finalPass = pass;
     let boardPublishError = null;
@@ -1632,7 +1653,7 @@ export async function runNightlyRebuild(options = {}) {
           boardControllability,
           takeoverVerify,
           takeoverRecordMeta,
-          outDir,
+          outDir: preparedOutDir ?? outDir,
         });
       } catch (e) {
         if (e?.exitCode === 2) {
@@ -1740,7 +1761,7 @@ export async function runNightlyRebuild(options = {}) {
     try {
       outputs = writeOut(redactedReport);
       if (outDir) {
-        const fixedOutDir = lastFixedOutDir ?? resolveFixedOutDir({ strict: true });
+        const fixedOutDir = prepareFixedOutDir();
         assertNoTakeoverRecordCollision(fixedOutDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
         const jsonlFile = path.join(fixedOutDir, 'controllability.jsonl');
         await appendControllabilityRow(jsonlFile, controllabilityRow);

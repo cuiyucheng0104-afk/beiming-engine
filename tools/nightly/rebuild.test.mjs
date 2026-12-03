@@ -1839,7 +1839,7 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
     assert.equal(Buffer.compare(fs.readFileSync(nbRecPath), Buffer.from(origRecBytes, 'utf8')), 0, `${targetName} 原记录必须逐字节保留`);
   }
 
-  // 3d) 运行中删除 --out 软链并留下悬空目标（realpathSync 返回 ENOENT）：严格中止并退出 2，绝不把未解析软链路径传给写盘或追加函数
+  // 3d) 运行中删除 --out 软链并留下悬空目标（含带 --board-out 同日合并场景）：必须在发布看板前中止并返回 exit 2，原看板与原记录均逐字节保留
   const danglingBase = path.join(dir, 'midrun-dangling-out');
   const dSafe = path.join(danglingBase, 'safe-out');
   const dMissing = path.join(danglingBase, 'vanished-dir');
@@ -1847,13 +1847,17 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
   const dOutLink = path.join(danglingBase, 'active-out');
   fs.symlinkSync(dSafe, dOutLink);
   const dRecStat = fs.statSync(recFile);
+  const boardBeforeDangling = fs.readFileSync(path.join(boardDir, 'board.json'));
+  const htmlBeforeDangling = fs.readFileSync(path.join(boardDir, 'index.html'));
   let dSwapped = false;
   const dRes = await runNightlyRebuild({
     outDir: dOutLink,
+    boardOutDir: boardDir,
     frames: 3,
     size: [16, 9],
     date: '2028-02-01',
-    includePublished: false,
+    backend: 'mac-metal',
+    includePublished: true,
     takeoverRecord: record,
     takeoverRecordMeta: { realPath: fs.realpathSync(recFile), dev: dRecStat.dev, ino: dRecStat.ino },
     takeoverExpectedDigest: record.recordDigest,
@@ -1866,10 +1870,13 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
       }
       return baseSynth(...args);
     },
+    renderPublishedWork: mockPublishedWork,
   });
-  assert.equal(dRes.exitCode, 2, '悬空 --out 软链（ENOENT）必须退出 2 中止写盘');
+  assert.equal(dRes.exitCode, 2, '悬空 --out 软链必须早于看板发布退出 2 中止写盘');
   assert.equal(dRes.error.code, 'usage.invalid-takeover-record');
   assert.equal(Buffer.compare(fs.readFileSync(recFile), Buffer.from(origRecBytes, 'utf8')), 0);
+  assert.equal(Buffer.compare(fs.readFileSync(path.join(boardDir, 'board.json')), boardBeforeDangling), 0, '已有 board.json 必须逐字节保留');
+  assert.equal(Buffer.compare(fs.readFileSync(path.join(boardDir, 'index.html')), htmlBeforeDangling), 0, '已有 index.html 必须逐字节保留');
 
   // 4) CLI --help 列出接管参数；孤立钉值与碰撞均退出 2；且 parseRebuildArgs 完整解析四个接管参数
   const rebuildCli = path.join(REPO, 'tools/nightly/rebuild.mjs');
