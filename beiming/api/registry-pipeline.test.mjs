@@ -283,13 +283,14 @@ test('sourcePool.stop() 同一轮并发调用共享同一次执行：驱动的 s
   assert.equal(pool.activeCount(), 0);
 });
 
-test('sourcePool.stop() 期间才起完的帧源照样被停掉：驱动如实报了没清尽，池的结果也如实', { timeout: 60000 }, async () => {
+test('sourcePool.stop() 期间才起完的帧源照样被停掉：第一次没清尽就留在槽里，下一次 stop() 再停一遍直到清尽', { timeout: 60000 }, async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
+  const reports = [{ ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, OK_STOP];
   let stops = 0;
   const pool = pipeline.sourcePool({ registry: mockRegistry('ext.late', { start: async () => {
     await gate;
-    return { stop: async () => { stops += 1; return { ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }; } };
+    return { stop: async () => { stops += 1; return reports.shift(); } };
   } }) });
   const pending = pool.get('ext.late');
   const stopping = pool.stop();
@@ -297,6 +298,32 @@ test('sourcePool.stop() 期间才起完的帧源照样被停掉：驱动如实�
   await assert.rejects(pending, coded('signal.sigterm'));
   assert.deepEqual(await stopping, { ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, '迟到的清理没清尽：如实报');
   assert.equal(stops, 1);
+  assert.equal(pool.activeCount(), 1, '没清尽的迟到句柄留在槽里，等下一次 stop() 补扫');
+  assert.deepEqual(await pool.stop(), OK_STOP, '补扫清尽之后如实报清尽');
+  assert.equal(stops, 2, '没清尽的那个又停了一遍');
+  assert.equal(pool.activeCount(), 0);
+  assert.deepEqual(await pool.stop(), OK_STOP, '清尽之后幂等');
+  assert.equal(stops, 2, '幂等的那次不再调驱动的 stop');
+});
+
+test('sourcePool.stop() 等不到迟到的启动就超时：那一轮如实报没等到，迟到起完的帧源自己停一次，没清尽的留给下一次 stop()', { timeout: 60000 }, async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const reports = [{ ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, OK_STOP];
+  let stops = 0;
+  const pool = pipeline.sourcePool({ registry: mockRegistry('ext.later', { start: async () => {
+    await gate;
+    return { stop: async () => { stops += 1; return reports.shift(); } };
+  } }) });
+  const pending = pool.get('ext.later');
+  assert.deepEqual(await pool.stop({ timeoutMs: 50 }), { ok: false, complete: false, timedOut: true, errors: ['source-start-timeout'] }, '没等到启动：如实报');
+  assert.equal(stops, 0, '还没起完，没有可停的');
+  release();
+  await assert.rejects(pending, coded('signal.sigterm'));
+  assert.equal(stops, 1, '没有进行中的那一轮：迟到起完的帧源自己停了一次');
+  assert.equal(pool.activeCount(), 1, '没清尽的留在槽里');
+  assert.deepEqual(await pool.stop(), OK_STOP, '补扫清尽之后如实报清尽');
+  assert.equal(stops, 2);
   assert.equal(pool.activeCount(), 0);
 });
 
@@ -360,4 +387,84 @@ test('镜头条目和 renderer 里带的推理锁次序不影响缓存键：同�
   assert.equal(keyOf(inputsOf(rendererOf([CAS, other]))), keyOf(inputsOf(rendererOf([other, CAS]))), 'renderer 里的锁反序：同一个键');
   // 显式传的那一组本来就在键里排过序
   assert.equal(keyOf(inputsOf({}, { inferLocks: [CAS, other] })), keyOf(inputsOf({}, { inferLocks: [other, CAS] })));
+});
+
+/** 外部插件可以交任意工作区相对路径的层文件（source/CONTRACT.md §3.3）：这里全用子目录里的自定义名字 */
+const oddRegistry = () => mockRegistry('ext.odd', {
+  caps: () => ({ id: 'ext.odd', determinism: 'hash-same-machine', final: { samples: 1 } }),
+  planRender: () => ({ size: SIZE }),
+  start: () => ({
+    open: async (input, env) => ({
+      render: async (frame) => {
+        const [w, h] = input.output.size;
+        const color = Buffer.alloc(w * h * 16);
+        color.writeFloatLE(frame + 1, 0);
+        const ids = Buffer.alloc(w * h * 4);
+        ids.writeUInt32LE(frame + 1, 0);
+        const depth = Buffer.alloc(w * h * 4);
+        depth.writeFloatLE(0.5 + frame, 0);
+        mkdirSync(join(env.workspace, `f${String(frame).padStart(4, '0')}`, 'c'), { recursive: true });
+        mkdirSync(join(env.workspace, `f${String(frame).padStart(4, '0')}`, 'sub'), { recursive: true });
+        const frameDir = join(env.workspace, `f${String(frame).padStart(4, '0')}`);
+        writeFileSync(join(frameDir, 'c', 'px.bin'), color);
+        writeFileSync(join(frameDir, 'sub', 'ids.bin'), ids);
+        writeFileSync(join(frameDir, 'sub', 'z.bin'), depth);
+        return {
+          meta: { format: 'meta/0.1', shot: input.shot.id, frame, shotFrame: frame, size: [w, h], source: { id: 'ext.odd', tier: 'final' }, hash: { color: `sha256:${sha256(color)}` } },
+          layers: { color: { file: `f${String(frame).padStart(4, '0')}/c/px.bin`, shape: [h, w, 4] }, objectId: { file: `f${String(frame).padStart(4, '0')}/sub/ids.bin`, shape: [h, w, 1] }, depth: { file: `f${String(frame).padStart(4, '0')}/sub/z.bin`, shape: [h, w, 1] } },
+        };
+      },
+      close: async () => {},
+    }),
+    stop: async () => OK_STOP,
+  }),
+});
+
+test('外部插件交自定义文件名的层：files 按通道名登记成规范名，转换、写帧缓存、二次命中还原全链路通', { timeout: 120000 }, async (t) => {
+  const dir = join(root, 'odd-names');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  const shot = { ...extShot, source: 'ext.odd' };
+  const film = filmOf([shot], { delivery: { layers: ['depth'] } });
+  const lock = lockOf(['s01']);
+  const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
+  const plan = [{ shot, frames: [0, 1] }];
+  // 转换那一步和 auxChannels 一样只认规范名：depth.f32、objectId.u32
+  const convert = async (records) => {
+    for (const rec of records) {
+      assert.deepEqual(Object.keys(rec.files).sort(), ['depth.f32', 'objectId.u32'], '层文件按通道名登记');
+      assert.equal(readFileSync(rec.files['depth.f32']).byteLength, SIZE[0] * SIZE[1] * 4);
+      assert.equal(readFileSync(rec.files['objectId.u32']).byteLength, SIZE[0] * SIZE[1] * 4);
+    }
+  };
+
+  const pool = pipeline.sourcePool({ registry: oddRegistry() });
+  t.after(() => pool.stop());
+  const outDir = join(dir, 'job-1');
+  const cold = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan, outDir, pool, cache, convert });
+  assert.deepEqual([cold.renderedFrames, cold.cachedFrames], [2, 0]);
+  for (const rec of cold.records) {
+    const frameDir = join(outDir, 's01', 'layers', `f${String(rec.frame).padStart(4, '0')}`);
+    assert.equal(real(rec.files['depth.f32']), real(join(frameDir, 'sub', 'z.bin')), '规范名指向插件自己交的那个文件');
+    assert.equal(real(rec.files['objectId.u32']), real(join(frameDir, 'sub', 'ids.bin')));
+    assert.equal(real(rec.color), real(join(frameDir, 'c', 'px.bin')));
+  }
+  const coldDepth = cold.records.map((rec) => readFileSync(rec.files['depth.f32']));
+
+  // 二次渲染：全命中，层按规范名还原
+  const hotPool = pipeline.sourcePool({ registry: oddRegistry() });
+  t.after(() => hotPool.stop());
+  const outDir2 = join(dir, 'job-2');
+  const hot = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan, outDir: outDir2, pool: hotPool, cache, convert });
+  assert.deepEqual([hot.renderedFrames, hot.cachedFrames], [0, 2], '二次全部命中');
+  assert.equal(hotPool.activeCount(), 0, '全命中不起帧源');
+  assert.ok(hot.records.every((r) => r.cached === true));
+  for (const [i, rec] of hot.records.entries()) {
+    const sub = join(outDir2, 's01', 'layers', `cache-f${String(rec.frame).padStart(4, '0')}`);
+    assert.equal(real(rec.files['depth.f32']), real(join(sub, 'depth.f32')));
+    assert.equal(real(rec.files['objectId.u32']), real(join(sub, 'objectId.u32')));
+    assert.equal(sha256(readFileSync(rec.files['depth.f32'])), sha256(coldDepth[i]), '还原的深度层和真渲的逐字节一样');
+  }
+  assert.deepEqual(await pool.stop(), OK_STOP);
+  assert.deepEqual(await hotPool.stop(), OK_STOP);
 });

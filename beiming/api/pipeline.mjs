@@ -95,19 +95,38 @@ async function raceMonotonic(promise, deadlineMs) {
  * renders 是 { 镜头: 次数 }：这个池开出的会话的 render 每调一次记一次（终渲、补渲、L2 的探针都算），一次没调的镜头不出现。
  * budget 是核心作业声明的预算（api/work.mjs 准入过的）：核心帧源照它的 maxWallMs 收 core-render 的进程，不给不限时。
  * stop 受单调时钟上限约束，返回 { ok, complete, timedOut, errors }，便于上层如实标注不完整清理。
+ * 池停了之后才起完的帧源照样停掉；没清尽的（不管是一开始就在池里的，还是迟到才起完的）留在池里，下一次 stop() 再停一遍，清尽之前每次 stop() 的结果都只是那一轮的。
  */
 export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, registry = defaultRegistry() } = {}) {
-  const slots = new Map(); // 槽（blender:<device> 或帧源名）→ 起好的帧源
+  const slots = new Map(); // 槽（blender:<device> 或帧源名）→ 起好的帧源；没清尽的也留在这里，等下一次 stop()
   const starting = new Map(); // 槽 → 起进程中的 promise（并发的 get 共用一次启动）
   const renders = {};
   const inFlight = new Set();
   const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
   let stopped = false;
-  let stopPromise = null;
+  let stopTask = null; // 进行中的那一轮 stop()：同一轮并发的调用共享它
+  let stopResult = null; // 算出来、可以直接交回的结果：池里没有没清尽的帧源时才留作下一次 stop() 的答案
   let launchCleanupIncomplete = false;
   let launchCleanupTimedOut = false;
   const launchErrors = [];
   const stopOne = (src, timeoutMs) => Promise.resolve().then(() => src.stop({ timeoutMs }));
+  /**
+   * 停一个帧源，结果归一成 { ok, complete, timedOut, errors }：到 deadline 还没落定按超时，抛错按失败，
+   * 交回结构化结果的照原样透传（stopReport，没交的按清尽算）
+   */
+  const stopOnce = async (src, timeoutMs, deadline = monotonicMs() + timeoutMs) => {
+    const p = stopOne(src, timeoutMs);
+    const res = await raceMonotonic(p, deadline);
+    if (res.timedOut) {
+      p.catch(() => {});
+      return { ok: false, complete: false, timedOut: true, errors: ['source-stop-timeout'] };
+    }
+    if (!res.ok) {
+      const timedOut = Boolean(res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.'));
+      return { ok: false, complete: false, timedOut, errors: [String(res.error?.message ?? res.error ?? 'source-stop-failed')] };
+    }
+    return stopReport(res.value);
+  };
   const counted = (src) => ({
     async open(input, env, ...rest) {
       const session = await src.open(input, env, ...rest);
@@ -119,34 +138,18 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
       return session;
     },
   });
-  const trackLaunch = (promise, onLateStop) => {
+  const trackLaunch = (promise, slot) => {
     const wrapped = promise.then(
       async (src) => {
-        if (stopped || signal?.aborted) {
-          const deadline = monotonicMs() + stopLimit;
-          const p = stopOne(src, stopLimit);
-          const res = await raceMonotonic(p, deadline);
-          if (res.timedOut) {
-            p.catch(() => {});
-            launchCleanupIncomplete = true;
-            launchCleanupTimedOut = true;
-            launchErrors.push('late-source-stop-timeout');
-          } else if (!res.ok) {
-            launchCleanupIncomplete = true;
-            if (res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
-            launchErrors.push(String(res.error?.message ?? res.error ?? 'late-source-stop-failed'));
-          } else {
-            // 驱动没抛错，但如实报了没清尽（complete: false / timedOut / errors）：不能当成功
-            const report = stopReport(res.value);
-            if (!report.ok) {
-              launchCleanupIncomplete = true;
-              if (report.timedOut) launchCleanupTimedOut = true;
-              launchErrors.push(...report.errors);
-            }
-          }
-          throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
+        if (!stopped && !signal?.aborted) return src;
+        // 池停了之后才起完：没有进行中的 stop() 轮次时自己停一次；没清尽的句柄留在槽里，下一次 stop() 再停一遍
+        if (!stopTask) {
+          const report = await stopOnce(src, stopLimit);
+          if (report.ok) throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
         }
-        return src;
+        slots.set(slot, src);
+        stopResult = null;
+        throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
       },
       (err) => {
         if (err?.cleanupIncomplete) {
@@ -160,7 +163,6 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
     const settled = wrapped.then(() => {}, () => {});
     inFlight.add(settled);
     settled.finally(() => inFlight.delete(settled));
-    if (onLateStop) wrapped.catch(() => {});
     return wrapped;
   };
   // 照帧源的类型给驱动的 start 传它要的：内建的三个在这里组参数，外部帧源插件的驱动自己管怎么起
@@ -191,7 +193,7 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
     const slot = source === 'blender' ? `blender:${device}` : source;
     if (slots.has(slot)) return slots.get(slot);
     if (!starting.has(slot)) {
-      const p = trackLaunch(Promise.resolve().then(() => launch(source, driver, device)))
+      const p = trackLaunch(Promise.resolve().then(() => launch(source, driver, device)), slot)
         .then(
           (src) => { slots.set(slot, src); return src; },
           (e) => {
@@ -211,9 +213,10 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
     activeCount: () => slots.size,
     get: async (source, device = 'auto') => counted(await start(source, device)),
     stop({ timeoutMs = stopLimit } = {}) {
-      if (stopPromise) return stopPromise;
+      if (stopResult) return stopResult;
+      if (stopTask) return stopTask;
       stopped = true;
-      stopPromise = (async () => {
+      const round = (async () => {
         const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : stopLimit;
         const deadline = monotonicMs() + limit;
         const errors = [];
@@ -227,25 +230,14 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
           }
         }
 
-        // 没清尽的帧源留在槽里：这一轮不算完，下次 stop() 再停一遍
+        // 这一轮要停的是此刻槽里的全部（没清尽的、迟到才起完的都在里面）；之后才落定的句柄留给下一轮
         const targets = [...slots.entries()];
-        slots.clear();
+        for (const [slot] of targets) slots.delete(slot);
 
         const results = await Promise.all(targets.map(async ([slot, src]) => {
           const left = Math.max(1, deadline - monotonicMs());
           const grace = left > 120 ? Math.max(50, Math.floor(left * 0.6)) : left;
-          const p = stopOne(src, grace);
-          const res = await raceMonotonic(p, deadline);
-          if (res.timedOut) {
-            p.catch(() => {});
-            return { slot, src, report: { ok: false, complete: false, timedOut: true, errors: ['source-stop-timeout'] } };
-          }
-          if (!res.ok) {
-            const timedOut = Boolean(res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.'));
-            return { slot, src, report: { ok: false, complete: false, timedOut, errors: [String(res.error?.message ?? res.error ?? 'source-stop-failed')] } };
-          }
-          // 驱动如实交回的结构化结果（没清尽）照原样透传，不能吞成成功
-          return { slot, src, report: stopReport(res.value) };
+          return { slot, src, report: await stopOnce(src, grace, deadline) };
         }));
 
         for (const r of results) {
@@ -253,16 +245,21 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
           errors.push(...r.report.errors);
           if (!r.report.ok) slots.set(r.slot, r.src);
         }
+        // 这一轮开始之后才落定、没轮到停的迟到句柄：如实报没清尽
+        if (slots.size > results.filter((r) => !r.report.ok).length) errors.push('source-stop-incomplete');
         if (launchCleanupIncomplete) {
           if (launchCleanupTimedOut) timedOut = true;
           errors.push(...launchErrors);
         }
         const ok = errors.length === 0 && !timedOut && !launchCleanupIncomplete;
-        // 还有没清尽的帧源：这一轮的结果不是最终结果，下次 stop() 会再停一遍
-        if (slots.size > 0) stopPromise = null;
         return { ok, complete: ok, timedOut, errors };
       })();
-      return stopPromise;
+      // 还有没清尽的帧源或还在起的帧源：这一轮的结果不是最终结果，下次 stop() 会再停一遍
+      stopTask = round.then(
+        (result) => { stopTask = null; if (slots.size === 0 && inFlight.size === 0) stopResult = result; return result; },
+        (err) => { stopTask = null; throw err; },
+      );
+      return stopTask;
     },
   };
 }
@@ -296,6 +293,11 @@ function planar(buf, w, h, paperLinear = null) {
 // 能随帧落盘的辅助层：层文件的类型和分量（输出通道契约 3.1；两个帧源的编号层都不带覆盖率）
 const AUX = { objectId: ['u32', ['id']], depth: ['f32', ['Z']], normal: ['f32', ['X', 'Y', 'Z']] };
 const auxFile = (name) => `${name}.${AUX[name][0]}`;
+/**
+ * 一个输出通道在 files 里登记的名字：通道名加类型的扩展名。编号层是 u32，输出通道契约 3.1 登记的其余像素层都是 f32。
+ * 外部帧源插件可以交任意工作区相对路径的层文件（source/CONTRACT.md §3.3），所以按通道名索引而不是照搬插件的文件名。
+ */
+const layerFile = (channel) => `${channel}.${AUX[channel]?.[0] ?? 'f32'}`;
 
 /** 一帧里点名的辅助层 → EXR 的通道 { 'depth.Z': 平面, … }，数就是层文件里的 */
 function auxChannels(rec, names, n) {
@@ -651,7 +653,7 @@ const floatsOf = (buf) => new Float32Array(buf.buffer.slice(buf.byteOffset, buf.
 /**
  * 渲一批帧。plan：[{ shot, frames: [全片帧号] }]。交回 { records, gpuSeconds, renderedFrames, cachedFrames, shots, versions }。
  * records 每项 { frame, shot, meta, metaPath, color, objectId, files, shape, exr, png }（路径是绝对路径），从缓存来的多一个 cached: true；
- * files 是这一帧颜色层之外的文件 { 文件名: 路径 }：辅助层，加上场景参考通路帧源另交的 frame.exr、objectId2x.u32。
+ * files 是这一帧颜色层之外的文件 { 规范文件名: 路径 }：辅助层按通道名登记成规范名（objectId.u32、depth.f32 …，插件自己交的文件名只当路径用），加上场景参考通路帧源另交的 frame.exr、objectId2x.u32。
  * 帧源要交的层见 layersOf：终渲档带上 delivery.layers 点名的通道，帧源交不出的通道由帧源报 contract.unsupported-output。
  * gpuSeconds 是帧源 render 调用的耗时之和（单调时钟），帧源在显卡上出帧（全仓库同一口径，见 engine/render/README.md「显卡秒的口径」）；renderedFrames 只数真调了帧源的帧，cachedFrames 数缓存命中的帧，
  * shots 是每个镜头的 { shot, renderedFrames, cachedFrames, seam? }；
@@ -778,7 +780,13 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       const metaPath = join(dir, `f${pad(frame)}.meta.json`);
       writeFileSync(metaPath, jsonBytes(r.meta));
       const { color, ...others } = r.layers;
-      const files = Object.fromEntries([...Object.values(others), r.exr, r.objectId2x].filter(Boolean).map((l) => [basename(l.file), join(dir, 'layers', l.file)]));
+      // 层文件按通道名登记成规范名（objectId.u32、depth.f32 …）：插件交的文件名是它自己的事（可以是子目录里的任意名字），
+      // 转换（auxChannels）、写缓存与还原缓存只认规范名
+      const files = Object.fromEntries([
+        ...Object.entries(others).map(([channel, l]) => [layerFile(channel), join(dir, 'layers', l.file)]),
+        ...(r.exr ? [['frame.exr', join(dir, 'layers', r.exr.file)]] : []),
+        ...(r.objectId2x ? [['objectId2x.u32', join(dir, 'layers', r.objectId2x.file)]] : []),
+      ]);
       const rec = { frame, shot: shot.id, meta: r.meta, metaPath, color: join(dir, 'layers', color.file), objectId: join(dir, 'layers', r.layers.objectId.file), files, shape: color.shape };
       live.set(frame, rec);
       return rec;
