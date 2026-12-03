@@ -469,6 +469,32 @@ test('r187 builds the full pass graph and each ablation without an adapter; rest
   } finally { f.dispose(); }
 });
 
+for (const [label, cam, options, skyDepth] of [
+  ['registered anisotropy', camera(), {volumetric:{anisotropy:0.45}}, 0.5*160/(0.5+1e-5*(160-0.5))],
+  ['zero-near orthographic camera', new THREE.OrthographicCamera(-2,2,2,-2,0,100), {}, (1-1e-5)*100],
+]) test('built-in weather renders the first frame with ' + label, () => {
+  const {renderer} = buildRenderer(), draw = renderer.render, builders = [];
+  const build = renderer.backend.createNodeBuilder.bind(renderer.backend);
+  renderer.backend.createNodeBuilder = (...args) => {
+    const builder = build(...args);
+    builders.push(builder);
+    return builder;
+  };
+  renderer.render = (object, camera) => object.traverse(mesh => { if (mesh.isMesh) draw(mesh,camera); });
+  const pipeline = createRasterPipeline({THREE,width:16,height:16,renderer,params:options});
+  try {
+    const passes = pipeline.render({scene:new THREE.Scene(),camera:cam,frame:2790});
+    assert.equal(builders.at(-1).object.name,'post.grade-cl');
+    assert.equal(passes.finalSrgb.texture.type,THREE.UnsignedByteType);
+    const march = builders.find(b => b.fragmentShader.includes('for (') && b.uniforms.fragment.some(u => u.value===skyDepth));
+    assert.ok(march,'volumetric march uses the projection-specific sky cutoff');
+    if (options.volumetric) {
+      const sun = new THREE.Vector3(0.558,0.423,0.714).normalize();
+      assert.ok(march.uniforms.fragment.some(u => u.value?.isVector3 && u.value.distanceTo(sun)<1e-12));
+    }
+  } finally { pipeline.dispose(); }
+});
+
 test('bottom-up scratch follows the output size and format and restores the host on blit failure', () => {
   const {renderer} = buildRenderer(), sampler = glDepthSampler(THREE,{});
   const host = new THREE.RenderTarget(2,2), dest = new THREE.RenderTarget(13,7,{type:THREE.HalfFloatType});

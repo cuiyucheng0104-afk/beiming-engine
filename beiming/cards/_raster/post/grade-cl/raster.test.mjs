@@ -95,6 +95,31 @@ test('ACES matrices, exposure, split tone, contrast, vignette and gamma follow t
   }
 });
 
+test('dither modes use fractional time at negative and integer timestamps', async t => {
+  async function check(grade) {
+    for (const ditherMode of ['none','triangular','hash']) {
+      const at = time => grade({ditherMode,time,grain:0.018});
+      // These times and their phases are exactly representable in the WGSL f32 uniform.
+      const zero = await at(0), fraction = await at(0.75);
+      assert.deepEqual(await at(-0.25),fraction);
+      assert.deepEqual(await at(-1),zero);
+      assert.deepEqual(await at(47),zero);
+      assert.equal(maxError(zero,fraction)>0,ditherMode!=='none');
+    }
+  }
+  await check(p => evaluateGrade({color:image},p,size));
+  await t.test('WGSL readback', t => withGpu(t,async renderer => {
+    const pass = create({THREE}), src = texture(image,width,height), dst = hdrTarget(THREE,width,height);
+    try {
+      await check(p => {
+        pass.setState(p);
+        pass.render(renderer,src,dst);
+        return read(renderer,dst);
+      });
+    } finally { pass.dispose(); src.dispose(); dst.dispose(); }
+  }));
+});
+
 test('radial red and blue offsets match analytic bilinear sampling on a horizontal ramp', () => {
   const w = 65, h = 9, color = pixels(w,h,(x,y,c) => c === 3 ? 1 : x/64);
   const p = {...params,caBase:0.05,bloom:0,shadowTint:[0,0,0],highlightTint:[0,0,0]};
@@ -130,10 +155,11 @@ test('invalid updates leave all uniforms untouched and valid updates reuse the n
   const {renderer,shaders} = buildRenderer(), dst = hdrTarget(THREE,width,height), src = texture(image,width,height);
   pass.setState({time:46.6});
   assert.equal(u.time.value,46.6);
+  u.time.setName('ditherTime');
   pass.render(renderer,src,dst);
   assert.match(shaders[0],/textureLoad/);
   assert.match(shaders[0],/smoothstep\(/);
-  assert.match(shaders[0],/fract\(/);
+  assert.match(shaders[0],/fract\(\s*object\.ditherTime\s*\)/);
   const blackLayout = pass.object.material.customProgramCacheKey();
   pass.setLayers({bloom:src});
   pass.render(renderer,src,dst);

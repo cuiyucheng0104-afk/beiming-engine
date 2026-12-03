@@ -202,10 +202,16 @@ export function createRasterPipeline({ THREE = WebGPU, width, height, device, re
               weather ??= own(createWeather(THREE, { scene: new THREE.Scene(), railPoint }));
               state = weather.frame(r, width, time);
               state.clouds.texture.flipY = true;
+              // The volume pass normalizes the direction reconstructed from the cloud projection.
+              const [x, z] = state.clouds.slope;
+              state.sunDirection = [x, 1, z];
             }
             light = state.lightColor.map(v => v * st.shaft);
             const { near, far } = camera;
-            volume.setFrame({ ...state, camera, lightColor: light, skyDepth: near * far / (near + 0.00001 * (far - near)) });
+            const skyDepth = camera.isOrthographicCamera
+              ? near + (1 - 0.00001) * (far - near)
+              : near * far / (near + 0.00001 * (far - near));
+            volume.setFrame({ ...state, camera, lightColor: light, skyDepth });
             const target = flash.value ? (lit ??= half()) : beauty;
             passes.shaft = volume.render(r, { camera, color: base.texture, depth: depth.texture, target });
             if (target !== beauty) finishBeauty.render(r, target.texture, beauty);
@@ -257,8 +263,11 @@ function lockedOverlay({THREE,size}, soft, deviceDepth) {
   const view = p => T.cameraViewMatrix.mul(T.vec4(p,1)), proj = T.cameraProjectionMatrix;
   const device = T.texture(deviceDepth).load(T.ivec2(T.screenCoordinate)).setUpdateMatrix(false).r;
   const near = T.cameraNear, far = T.cameraFar;
-  const meters = near.mul(far).div(T.select(proj.element(2).z.greaterThan(0),
+  const ortho = proj.element(3).w.equal(1), reversed = proj.element(2).z.greaterThan(0);
+  const linearDepth = near.add(T.select(reversed, device.oneMinus(), device).mul(far.sub(near)));
+  const perspectiveDepth = near.mul(far).div(T.select(reversed,
     near.add(device.mul(far.sub(near))),far.sub(device.mul(far.sub(near)))));
+  const meters = T.select(ortho, linearDepth, perspectiveDepth);
   const noise = T.wgsl(`
     fn hash2(p:vec2f)->f32 { var q=fract(p.xyx*vec3f(.1031,.1030,.0973)); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
     fn noise2(p:vec2f)->f32 { let i=floor(p); var f=fract(p); f=f*f*(3.-2.*f);
@@ -333,7 +342,7 @@ function lockedOverlay({THREE,size}, soft, deviceDepth) {
     }),THREE);
     mesh.material.setupPremultipliedAlpha = (_builder,output)=>output;
   }
-  const air = airLayers(THREE,scene,time,meters,size);
+  const air = airLayers(THREE,scene,time,meters,ortho,size);
   let disposed = false;
   return {
     render(r,camera,frame,sub,plume) {
@@ -355,7 +364,7 @@ function lockedOverlay({THREE,size}, soft, deviceDepth) {
 
 // Rain and valley mist share the opaque depth but retain their locked blend modes
 // and positions in the transparent draw order (mist, smoke, rain, fire, embers, ribbon, tip).
-function airLayers(THREE,scene,time,meters,size) {
+function airLayers(THREE,scene,time,meters,ortho,size) {
   const T = THREE.TSL, screen = T.vec2(...size), pos = T.positionGeometry.xy;
   const view = p=>T.cameraViewMatrix.mul(T.vec4(p,1)), proj = T.cameraProjectionMatrix;
   const lamp = T.uniform(new THREE.Vector3()), intensity = T.uniform(0), tint = T.uniform(new THREE.Vector3());
@@ -383,7 +392,8 @@ function airLayers(THREE,scene,time,meters,size) {
   const rainVertex = clip.add(T.vec4(T.vec2(tangent.y.negate(),tangent.x).mul(pos.x).mul(pixels.max(1)).mul(2).div(screen).mul(clip.w),0,0));
   const drop = T.varying(pos.add(.5)), energy = T.varying(pixels.min(1).mul(seed.w.pow(6).mul(.7).add(.15)));
   const alpha = drop.x.mul(2).sub(1).abs().oneMinus().mul(drop.y.mul(3.14159).sin()).mul(energy);
-  add('rain',9127,16000,2,rainVertex,T.vec4(.31,.39,.60,alpha.mul(T.float(T.varying(clip.w).lessThanEqual(meters)))),THREE.AdditiveBlending);
+  const rainDepth = T.select(ortho,T.mix(a.z,b.z,pos.y.add(.5)).negate(),clip.w);
+  add('rain',9127,16000,2,rainVertex,T.vec4(.31,.39,.60,alpha.mul(T.float(T.varying(rainDepth).lessThanEqual(meters)))),THREE.AdditiveBlending);
   const bank = T.instanceIndex.lessThan(21), site = T.instanceIndex.mod(3);
   const shoulder = T.select(site.equal(0),T.vec3(-45,90,-96),T.select(site.equal(1),T.vec3(-18,60,-54),T.vec3(10,60,-66)));
   const center = T.select(bank,shoulder.add(T.vec3(seed.x.sub(time.mul(.033)).fract().sub(.5).mul(42),
