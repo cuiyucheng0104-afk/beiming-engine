@@ -952,20 +952,38 @@ export async function runNightlyRebuild(options = {}) {
     : 'out/nightly-rebuild/report.json';
 
   const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
-  const resolveFixedOutDir = () => {
+  const resolveFixedOutDir = ({ strict = false } = {}) => {
     if (!outDir) return null;
     try {
       return (fs.realpathSync.native ?? fs.realpathSync)(outDir);
-    } catch {
+    } catch (e) {
+      if (strict && takeoverRecordMeta) {
+        throw Object.assign(new Error(`无法固定解析输出目录真实路径（${e?.code ?? e?.name ?? 'ENOENT'}），已中止写盘以保护原接管记录`), {
+          code: 'usage.invalid-takeover-record',
+          exitCode: 2,
+        });
+      }
       return path.resolve(outDir);
     }
   };
+  let lastFixedOutDir = null;
   const writeOut = (report) => {
     if (!outDir) return [];
     assertNoTakeoverRecordCollision(resolveFixedOutDir(), NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
-    fs.mkdirSync(outDir, { recursive: true });
-    const fixedOutDir = resolveFixedOutDir();
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+    } catch (e) {
+      if (takeoverRecordMeta) {
+        throw Object.assign(new Error(`无法准备输出目录（${e?.code ?? e?.name ?? 'error'}），已中止写盘以保护原接管记录`), {
+          code: 'usage.invalid-takeover-record',
+          exitCode: 2,
+        });
+      }
+      throw e;
+    }
+    const fixedOutDir = resolveFixedOutDir({ strict: true });
     assertNoTakeoverRecordCollision(fixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    lastFixedOutDir = fixedOutDir;
     const safeReport = redactObjectLocalPaths(report);
     const files = [];
     const reportFile = path.join(fixedOutDir, 'report.json');
@@ -1722,7 +1740,7 @@ export async function runNightlyRebuild(options = {}) {
     try {
       outputs = writeOut(redactedReport);
       if (outDir) {
-        const fixedOutDir = resolveFixedOutDir();
+        const fixedOutDir = lastFixedOutDir ?? resolveFixedOutDir({ strict: true });
         assertNoTakeoverRecordCollision(fixedOutDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
         const jsonlFile = path.join(fixedOutDir, 'controllability.jsonl');
         await appendControllabilityRow(jsonlFile, controllabilityRow);
