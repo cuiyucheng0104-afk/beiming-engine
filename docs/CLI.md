@@ -109,6 +109,7 @@
 | `new` | `tools/new-film.mjs` | 治理骨架 | 已接入（支持 `--backend webgpu` 生成 A/C 同源离屏作品，D12） |
 | `check:repo` | `tools/repo-check.mjs` | 治理骨架 | 已接入 |
 | `check:fence` | `tools/check-fence.mjs` | 治理骨架 | 已接入（改动围栏硬门禁：自 `--base` 以来已提交、未提交、未跟踪的改动都要在 `--fence` 内、`--forbidden` 外；围栏越界、碰 forbidden、围栏没填或契约写法不对、零改动、有 assume-unchanged / skip-worktree 隐藏改动退出 4，git 执行失败退出 1；不接进 `check`，PR 作者自检用） |
+| `check:pre-push` | `tools/pre-push-check.mjs` | 治理骨架 | 已接入（推送前 3 秒硬包：架构守卫、CI 分流单测、暂存区合规扫描、暂存 `.mjs` 的 eslint、轨道策略并行跑，任一条不过、子进程超预算被终止或总耗时超 3000ms 退出 4；CI 分流单测的 `skipped` 必须是 0；规范见 [dev-pre-push-and-gpu-smoke.md](dev-pre-push-and-gpu-smoke.md)） |
 | `plan:check`、`plan:next` | `tools/work-plan.mjs --check`、`--ready` | 治理骨架 | 已接入 |
 | `setup` | `tools/env/setup.mjs` | 环境 | 已接入 |
 | `standalone:build` | `tools/standalone/build.mjs` | 离线单文件演示 | 已接入 |
