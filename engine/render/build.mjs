@@ -134,6 +134,23 @@ const isWithinDir = (target, dir) => {
   const r = path.relative(path.resolve(dir), path.resolve(target));
   return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
 };
+function dialogueRecordingHashes(ctx, dlgFile) {
+  if (!hasFile(dlgFile) || ctx.film.raw?.audio?.dialogue === false) return null;
+  let doc;
+  try { doc = JSON.parse(fs.readFileSync(dlgFile, 'utf8')); } catch { return null; }
+  const items = Array.isArray(doc?.lines) ? doc.lines : (Array.isArray(doc?.entries) ? doc.entries : []);
+  const baseDir = path.dirname(dlgFile);
+  const byRel = new Map();
+  for (const ln of items) {
+    const raw = typeof ln?.audio === 'string' ? ln.audio.trim() : '';
+    if (!raw) continue;
+    const abs = path.resolve(baseDir, raw);
+    const rel = path.relative(baseDir, abs).split(path.sep).join('/');
+    if (!byRel.has(rel)) byRel.set(rel, hasFile(abs) ? ctx.fileHash(abs) : null);
+  }
+  if (!byRel.size) return null;
+  return Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
 const abortErrorOf = ctx => {
   const r = ctx?.signal?.reason;
   if (r instanceof Error) return r;
@@ -289,6 +306,7 @@ export const mix = {
       timeline: hasFile(ctx.art?.timeline) ? ctx.fileHash(ctx.art.timeline) : null,
       kinematics: hasFile(ctx.art?.kinematics) ? ctx.fileHash(ctx.art.kinematics) : null,
       dialogue: hasFile(dlgFile) && ctx.film.raw?.audio?.dialogue !== false ? ctx.fileHash(dlgFile) : null,
+      dialogueRecordings: dialogueRecordingHashes(ctx, dlgFile),
       dialogueProvider: useDlg && ctx.kind === 'animatic' ? 'synthetic' : null,
       python: ctx.tools?.python || null,
       samples: process.env.BEIMING_SAMPLES || null,

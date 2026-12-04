@@ -14,6 +14,14 @@ import { fileHash, hashJson, hashTree } from '../../tools/film/lib/repo.mjs';
 import { Legacy } from '../../tools/film/lib/legacy.mjs';
 
 const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'bm-pipe-par-'));
+const defer = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+function awaitHandshake(promise, label, guardMs = 5000) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`handshake timeout: ${label}`)), guardMs); timer.unref?.(); }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 function sleep(ms, signal = null) {
   return new Promise((resolve, reject) => {
@@ -129,6 +137,26 @@ test('1. Audio Cache Key Isolation (mix@3 + audio.lock.json)：改视觉文件�
     fs.writeFileSync(path.join(filmDir, 'audio', 'helper.py'), 'GAIN = 0.5\n');
     assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'run-5b', rawFilm, { art: art() })), k5);
 
+    // dialogue.json 引用 audio/ 外的录音文件：替换录音内容必须改变 mix.key 并触发重混，畸形 JSON 不崩溃
+    fs.mkdirSync(path.join(filmDir, 'recordings'), { recursive: true });
+    const recFile = path.join(filmDir, 'recordings', 'take.wav');
+    fs.writeFileSync(recFile, 'RIFF-TAKE-1');
+    fs.writeFileSync(path.join(filmDir, 'dialogue.json'), JSON.stringify({
+      schema: 'beiming.dialogue/1', speakers: { narrator: { provider: 'synthetic' } },
+      lines: [{ id: 'L1', speaker: 'narrator', text: '测试台词', at: 0, audio: 'recordings/take.wav' }],
+    }) + '\n');
+    const ctxDlg1 = makeCtx(root, filmDir, outRoot, 'run-dlg-1', rawFilm, { art: art() }), kDlg1 = buildMix.key(ctxDlg1);
+    await runSteps(ctxDlg1, [mixStep]);
+    assert.deepEqual([ctxDlg1.steps[0].status, mixRuns], ['done', 5]);
+    fs.writeFileSync(recFile, 'RIFF-TAKE-2-RETAKE');
+    const ctxDlg2 = makeCtx(root, filmDir, outRoot, 'run-dlg-2', rawFilm, { art: art() }), kDlg2 = buildMix.key(ctxDlg2);
+    assert.notEqual(kDlg2, kDlg1, '替换 dialogue.json 引用的外部录音必须使 mix.key 失效');
+    await runSteps(ctxDlg2, [mixStep]);
+    assert.deepEqual([ctxDlg2.steps[0].status, mixRuns], ['done', 6]);
+    fs.writeFileSync(path.join(filmDir, 'dialogue.json'), '{ malformed json');
+    assert.equal(typeof buildMix.key(makeCtx(root, filmDir, outRoot, 'run-dlg-bad', rawFilm, { art: art() })), 'string');
+    fs.rmSync(path.join(filmDir, 'dialogue.json'));
+
     // 验证 mix.run 透传 BEIMING_AUDIO_LOCK 与 signal
     const ac = new AbortController();
     let seenLockEnv = null, seenSignal = null;
@@ -152,7 +180,7 @@ test('1. Audio Cache Key Isolation (mix@3 + audio.lock.json)：改视觉文件�
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('2. Fork-Join Parallel Pipeline：A/C 与 D 路线拓扑标注无回归，真并行显著省时且保持规范步骤序', async () => {
+test('2. Fork-Join Parallel Pipeline：A/C 与 D 路线拓扑标注无回归，双支路因果握手证明真并行且保持规范步骤序', async () => {
   assert.deepEqual(stepIds(pageSteps({ kind: 'build' })), ['probe', 'mix', 'cuecheck', 'video', 'mux']);
   assert.deepEqual(stepIds(pageSteps({ kind: 'animatic' })), ['probe', 'mix', 'video', 'preview']);
   assert.deepEqual(stepIds(pathtraceSteps({ kind: 'build' })), ['preflight', 'bundle', 'mix', 'cuecheck', 'pathtrace', 'mux']);
@@ -166,46 +194,54 @@ test('2. Fork-Join Parallel Pipeline：A/C 与 D 路线拓扑标注无回归，�
     const filmDir = path.join(root, 'films', 'demo'), outRoot = path.join(root, 'out');
     fs.mkdirSync(filmDir, { recursive: true });
     const ctx = makeCtx(root, filmDir, outRoot, 'run-par', {});
-    const ev = {}, tBase = performance.now(), mark = n => { ev[n] = performance.now() - tBase; };
+    const mixEntered = defer(), videoEntered = defer(), trace = [];
     const steps = [
-      { id: 'probe', title: 'probe', async run() { mark('probeStart'); await sleep(15); mark('probeEnd'); return {}; } },
-      { id: 'mix', title: 'mix', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { mark('mixStart'); assert.equal(c.currentStep, 'mix'); await sleep(200, c.signal); c.art.mix = 'mix.wav'; mark('mixEnd'); return {}; } },
-      { id: 'cuecheck', title: 'cuecheck', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { mark('cueStart'); assert.equal(c.art.mix, 'mix.wav'); assert.equal(c.currentStep, 'cuecheck'); await sleep(80, c.signal); mark('cueEnd'); return {}; } },
-      { id: 'video', title: 'video', parallelGroup: 'audio-video', parallelBranch: 'video', async run(c) { mark('videoStart'); assert.equal(c.currentStep, 'video'); await sleep(280, c.signal); c.gpu = 'MockGPU'; c.art.video = 'video.mp4'; mark('videoEnd'); return {}; } },
-      { id: 'mux', title: 'mux', async run(c) { mark('muxStart'); assert.equal(c.art.mix, 'mix.wav'); assert.equal(c.art.video, 'video.mp4'); mark('muxEnd'); return {}; } },
+      { id: 'probe', title: 'probe', async run() { trace.push('probe'); return {}; } },
+      { id: 'mix', title: 'mix', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { assert.equal(c.currentStep, 'mix'); trace.push('mix:enter'); mixEntered.resolve(); await awaitHandshake(videoEntered.promise, 'videoEntered'); c.art.mix = 'mix.wav'; trace.push('mix:exit'); return {}; } },
+      { id: 'cuecheck', title: 'cuecheck', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { assert.equal(c.art.mix, 'mix.wav'); assert.equal(c.currentStep, 'cuecheck'); trace.push('cuecheck'); return {}; } },
+      { id: 'video', title: 'video', parallelGroup: 'audio-video', parallelBranch: 'video', async run(c) { assert.equal(c.currentStep, 'video'); trace.push('video:enter'); videoEntered.resolve(); await awaitHandshake(mixEntered.promise, 'mixEntered'); c.gpu = 'MockGPU'; c.art.video = 'video.mp4'; trace.push('video:exit'); return {}; } },
+      { id: 'mux', title: 'mux', async run(c) { assert.equal(c.art.mix, 'mix.wav'); assert.equal(c.art.video, 'video.mp4'); trace.push('mux'); return {}; } },
     ];
-    const t0 = performance.now();
     const res = await runSteps(ctx, steps);
-    const wallMs = performance.now() - t0;
     assert.equal(res.complete, true);
-    assert.ok(wallMs < 420, `并发壁钟应 < 420ms，实测 ${wallMs.toFixed(1)}ms`);
     assert.deepEqual(ctx.steps.map(s => s.id), ['probe', 'mix', 'cuecheck', 'video', 'mux']);
-    assert.ok(ctx.timing.parallelSavedSeconds > 0);
+    assert.ok(typeof ctx.timing.parallelSavedSeconds === 'number' && ctx.timing.parallelSavedSeconds >= 0);
     assert.equal(ctx.gpu, 'MockGPU');
-    assert.ok(ev.cueStart >= ev.mixEnd - 1 && ev.videoStart < ev.mixEnd && ev.muxStart >= Math.max(ev.cueEnd, ev.videoEnd) - 1);
+    assert.ok(trace[0] === 'probe' && trace.at(-1) === 'mux');
+    assert.ok(trace.indexOf('mix:enter') < trace.indexOf('video:exit') && trace.indexOf('video:enter') < trace.indexOf('mix:exit') && trace.indexOf('mix:exit') < trace.indexOf('cuecheck'));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('3. Fail-Fast Cooperative Cancellation：cuecheck 在 100ms 失败立刻早停 2000ms video 并抛出原始错误，mux 不执行', async () => {
+test('3. Fail-Fast Cooperative Cancellation：cuecheck 失败因果触发 video 中止监听并抛出原始错误，mux 不执行', async () => {
   const root = mkTmp();
   try {
     const filmDir = path.join(root, 'films', 'demo'), outRoot = path.join(root, 'out');
     fs.mkdirSync(filmDir, { recursive: true });
     const ctx = makeCtx(root, filmDir, outRoot, 'run-abort', {});
-    let videoAborted = false, muxRan = false;
+    const videoEntered = defer();
+    let videoSignal = null, abortListenerFired = false, videoFinishedNormalWork = false, muxRan = false;
     const cueErr = new FilmError(EXIT.CONTRACT, 'cuecheck-failed', '声画拍点核对不通过（CUECHECK FAIL）');
     const steps = [
       { id: 'probe', title: 'probe', async run() { return {}; } },
-      { id: 'mix', title: 'mix', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { await sleep(10, c.signal); return {}; } },
-      { id: 'cuecheck', title: 'cuecheck', parallelGroup: 'audio-video', parallelBranch: 'audio', async run(c) { await sleep(90, c.signal); throw cueErr; } },
-      { id: 'video', title: 'video', parallelGroup: 'audio-video', parallelBranch: 'video', async run(c) { try { await sleep(2000, c.signal); } catch (e) { videoAborted = Boolean(c.signal?.aborted); throw e; } return {}; } },
+      { id: 'mix', title: 'mix', parallelGroup: 'audio-video', parallelBranch: 'audio', async run() { await awaitHandshake(videoEntered.promise, 'videoEntered'); return {}; } },
+      { id: 'cuecheck', title: 'cuecheck', parallelGroup: 'audio-video', parallelBranch: 'audio', async run() { throw cueErr; } },
+      { id: 'video', title: 'video', parallelGroup: 'audio-video', parallelBranch: 'video', async run(c) {
+        videoSignal = c.signal;
+        await awaitHandshake(new Promise((_resolve, reject) => {
+          const onAbort = () => { abortListenerFired = true; reject(c.signal.reason || new Error('aborted')); };
+          if (c.signal?.aborted) return onAbort();
+          c.signal?.addEventListener('abort', onAbort, { once: true });
+          videoEntered.resolve();
+        }), 'videoAbort');
+        videoFinishedNormalWork = true;
+        return {};
+      } },
       { id: 'mux', title: 'mux', async run() { muxRan = true; return {}; } },
     ];
-    const t0 = performance.now();
     await assert.rejects(() => runSteps(ctx, steps), err => err === cueErr && err.exitCode === EXIT.CONTRACT && err.short === 'cuecheck-failed');
-    const wallMs = performance.now() - t0;
-    assert.equal(videoAborted, true);
-    assert.ok(wallMs < 500, `早停壁钟应 < 500ms，实测 ${wallMs.toFixed(1)}ms`);
+    assert.equal(videoSignal?.aborted, true);
+    assert.equal(abortListenerFired, true);
+    assert.equal(videoFinishedNormalWork, false);
     assert.equal(muxRan, false);
     assert.equal(ctx.currentStep, 'cuecheck');
     assert.deepEqual(ctx.steps.map(s => s.id), ['probe', 'mix', 'cuecheck']);
