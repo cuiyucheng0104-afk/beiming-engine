@@ -206,9 +206,9 @@ export function isValidBudgetSample(report) {
   if (!b.withinBudget && !b.deadlineExceeded && !(b.actualWallSec > b.maxWallSec)) return false;
   if ((!b.withinBudget || b.deadlineExceeded) && (report.ok !== false || report.exitCode !== 1)) return false;
 
-  const hasDeadlineAlert = report.error?.code === 'nightly.budget-deadline-exceeded'
-    || report.published?.deadlineExceeded === true
+  const hasExplicitDeadlineAlert = report.error?.code === 'nightly.budget-deadline-exceeded'
     || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-deadline-exceeded'));
+  const hasAnyDeadlineSignal = hasExplicitDeadlineAlert || report.published?.deadlineExceeded === true;
   const hasOverBudgetAlert = report.error?.code === 'nightly.budget-exceeded'
     || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-exceeded'));
 
@@ -220,20 +220,20 @@ export function isValidBudgetSample(report) {
     if (report.published.ok === true && Array.isArray(report.published.works)
       && report.published.works.some((w) => isPlainObj(w) && w.ok === false)) return false;
   }
-  if (b.withinBudget && (hasDeadlineAlert || hasOverBudgetAlert)) return false;
-  if (!b.deadlineExceeded && hasDeadlineAlert) return false;
+  if (b.withinBudget && (hasAnyDeadlineSignal || hasOverBudgetAlert)) return false;
+  if (!b.deadlineExceeded && hasAnyDeadlineSignal) return false;
   if (b.deadlineExceeded && hasOverBudgetAlert) return false;
   if (b.deadlineExceeded) {
-    // 按 rebuild.mjs 生产截止时间口径（maxWallSec*1000 - min(30s, 5%)）校验最低耗时，并要求具备超时告警证据
+    // 严格按 rebuild.mjs 生产截止时间公式（maxWallSec*1000 - min(30s, 5%)）校验 wallMs，且必须具备显式截止告警或错误码
     const budgetLimitMs = b.maxWallSec * 1000;
     const flushReserveMs = Math.min(30_000, Math.floor(budgetLimitMs * 0.05));
     const minDeadlineMs = Math.max(1, budgetLimitMs - flushReserveMs);
-    const meetsDeadlineFloor = report.wallMs + 5 >= minDeadlineMs;
+    const meetsDeadlineFloor = report.wallMs >= minDeadlineMs;
     const validDeadlineEvidence = b.withinBudget === false
       && report.ok === false
       && report.exitCode === 1
       && meetsDeadlineFloor
-      && hasDeadlineAlert;
+      && hasExplicitDeadlineAlert;
     if (!validDeadlineEvidence) return false;
   }
   if (!b.withinBudget && !b.deadlineExceeded) {

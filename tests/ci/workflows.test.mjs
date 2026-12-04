@@ -908,7 +908,7 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.ok(prepStep && typeof prepStep.run === 'string', 'nightly-rebuild 缺 id: prep 日期与远端缓存键选择步骤');
   assert.equal(prepStep.env?.GITHUB_REF, '${{ github.ref }}', 'prep 步骤需传入完整 GITHUB_REF 隔离同名分支与标签');
   assert.match(prepStep.run, /NIGHTLY_DATE="\$\(node tools\/nightly\/ci-workflow\.mjs read-date --file out\/exam\/nightly-date\.txt\)"/);
-  assert.match(prepStep.run, /RESTORE_KEY="\$\(node tools\/nightly\/ci-workflow\.mjs select-prev-cache-key --current-date "\$NIGHTLY_DATE" \|\| true\)"/);
+  assert.match(prepStep.run, /case "\$\{GITHUB_REF:-\}" in[\s\S]*refs\/heads\/\*\|refs\/tags\/\*\)[\s\S]*RESTORE_KEY="\$\(node tools\/nightly\/ci-workflow\.mjs select-prev-cache-key --current-date "\$NIGHTLY_DATE" \|\| true\)"/);
   const cacheRestoreStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/restore@'));
   const cacheSaveStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/save@'));
   assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 按精确键恢复 .nightly-state 预算缓存');
@@ -925,7 +925,16 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.equal(nightlyRunStep.env?.RESTORE_KEY, '${{ steps.prep.outputs.restore_key }}', 'nightly 步骤需接收期望恢复键');
   assert.equal(nightlyRunStep.env?.MATCHED_CACHE_KEY, '${{ steps.restore_cache.outputs.cache-matched-key }}', 'nightly 步骤需核对实际命中缓存键');
   const activeNightlyLines = nightlyRunStep.run.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n');
-  assert.match(activeNightlyLines, /\[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \][\s\S]*rm -rf \.nightly-state/, '非精确命中缓存键时必须立即清除 .nightly-state，退出读写路径');
+  const cleanMatch = /if \[ -n "\$\{RESTORE_KEY:-\}" \] && \[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \]; then\n\s+echo[^\n]*\n\s+rm -rf \.nightly-state\n\s*fi/.exec(activeNightlyLines);
+  assert.ok(cleanMatch, '非精确命中缓存键时必须立即清除 .nightly-state，退出读写路径');
+  const setPipeIdx = activeNightlyLines.indexOf('set -euo pipefail');
+  const cleanIdx = cleanMatch.index;
+  const nightlyNpmCiIdx = activeNightlyLines.indexOf('\nnpm ci\n') >= 0 ? activeNightlyLines.indexOf('\nnpm ci\n') : activeNightlyLines.search(/^\s*npm ci\s*$/m);
+  const checkPrevIdx = activeNightlyLines.indexOf('ci-workflow.mjs check-prev-cache');
+  const rebuildCmdIdx = activeNightlyLines.indexOf('node tools/nightly/rebuild.mjs');
+  assert.ok(setPipeIdx >= 0 && cleanIdx > setPipeIdx, '非精确命中缓存清理须紧跟 set -euo pipefail');
+  assert.ok(nightlyNpmCiIdx > cleanIdx, '非精确命中缓存清理必须早于 npm ci');
+  assert.ok(checkPrevIdx > cleanIdx && rebuildCmdIdx > cleanIdx, '非精确命中缓存清理必须早于缓存读取与 rebuild.mjs');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);
   assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs check-prev-cache --file \.nightly-state\/prev-report\.json --current-date "\$NIGHTLY_DATE"/, '恢复历史缓存前需经共享校验并核对采集日期');

@@ -216,7 +216,12 @@ jobs:
           set -euo pipefail
           NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
           echo "nightly_date=$NIGHTLY_DATE" >> "$GITHUB_OUTPUT"
-          RESTORE_KEY="$(node tools/nightly/ci-workflow.mjs select-prev-cache-key --current-date "$NIGHTLY_DATE" || true)"
+          RESTORE_KEY=""
+          case "${GITHUB_REF:-}" in
+            refs/heads/*|refs/tags/*)
+              RESTORE_KEY="$(node tools/nightly/ci-workflow.mjs select-prev-cache-key --current-date "$NIGHTLY_DATE" || true)"
+              ;;
+          esac
           echo "restore_key=$RESTORE_KEY" >> "$GITHUB_OUTPUT"
       - id: restore_cache
         name: 恢复不晚于本次采集日的最新夜间预算状态（v2 隔离前缀 + 精确键恢复，防旧工作流与未来日期抢占）
@@ -240,11 +245,11 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          npm ci
           if [ -n "${RESTORE_KEY:-}" ] && [ "${MATCHED_CACHE_KEY:-}" != "$RESTORE_KEY" ]; then
             echo "::warning::缓存命中键与期望精确键不一致，清除非精确命中的 .nightly-state 目录"
             rm -rf .nightly-state
           fi
+          npm ci
           node tools/nightly/ci-workflow.mjs preflight-git
           node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()
