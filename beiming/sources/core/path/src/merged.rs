@@ -249,11 +249,12 @@ mod tests {
             ("FILM_AUX_DATA", gpu::FILM_AUX_DATA),
             ("FILM_AUX_NORMAL", gpu::FILM_AUX_NORMAL),
             ("FILM_AUX_HIT", gpu::FILM_AUX_HIT),
+            ("FILM_AUX_PRIM", gpu::FILM_AUX_PRIM),
             ("FILM_FIXED", gpu::FILM_FIXED),
         ] {
             assert_eq!(constant(&m, name), value, "{name}");
         }
-        assert_eq!([gpu::FILM_COMBINED, gpu::FILM_DENOISE_ALBEDO, gpu::FILM_DENOISE_NORMAL, gpu::FILM_LEGACY_VARIANCE, gpu::FILM_LEGACY_EMIT, gpu::FILM_LEGACY_SPEC, gpu::FILM_AUX_DATA, gpu::FILM_AUX_NORMAL, gpu::FILM_AUX_HIT, gpu::FILM_FIXED], [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
+        assert_eq!([gpu::FILM_COMBINED, gpu::FILM_DENOISE_ALBEDO, gpu::FILM_DENOISE_NORMAL, gpu::FILM_LEGACY_VARIANCE, gpu::FILM_LEGACY_EMIT, gpu::FILM_LEGACY_SPEC, gpu::FILM_AUX_DATA, gpu::FILM_AUX_NORMAL, gpu::FILM_AUX_HIT, gpu::FILM_AUX_PRIM, gpu::FILM_FIXED], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         // 北冥：光路通道那一块只在编译开关 light_passes 的变体里，各格的位置两侧逐个相同；它排在固定部分后面、灯组前面
         let (lp, _) = parse(&kernel_wgsl(&kernel_template(), &KernelVariant { light_passes: true, ..KernelVariant::new(false, Default::default(), 0) }));
         for (name, value) in [

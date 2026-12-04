@@ -107,7 +107,7 @@ const FILM_AUX_DATA: u32 = 6u;        // 辅助样本覆盖写一次：x 深度�
 const FILM_AUX_NORMAL: u32 = 7u;      // 辅助样本覆盖写一次：xyz 法线（相机空间，长度 1）。已定义
 const FILM_AUX_HIT: u32 = 8u;         // 辅助样本覆盖写一次：xyz 命中点（世界坐标），w 物体表下标加 1（存成浮点数值；没打到：0）。
                                       // 宿主拿它求 motion（main.rs `write_passes`）。已落地
-                                      // 第 9 格预留
+const FILM_AUX_PRIM: u32 = 9u;        // 北冥：辅助样本覆盖写一次：x、y 命中的三角形（内核的全局号）的低 16 位与高 16 位（存成浮点数值），zw 0；没打到：全 0
 const FILM_FIXED: u32 = 10u;          // 固定部分的长度。只用来与 Rust 一侧对数；内核读的是 P.film.film_lightgroup_first
 
 // 「不属于任何灯组」的槽位
@@ -176,6 +176,7 @@ struct AuxSample {
     motion: vec2<f32>,              // 运动矢量
     normal: vec3<f32>,              // 法线（相机空间，长度 1）；没打到：0
     hit: vec4<f32>,                 // 北冥：xyz 命中点（世界坐标），w 物体表下标加 1；没打到：全 0
+    prim: u32,                      // 北冥：命中的三角形（内核的全局号，`Hit.tri`），宿主拿它找变形网格的三角形；没打到：0
 };
 
 // 写辅助样本。辅助那一趟调度（入口 aux_sample，integrator.wgsl）调它。
@@ -185,6 +186,8 @@ fn film_write_aux(aux: AuxSample) {
     film[b + FILM_AUX_DATA] = vec4<f32>(aux.depth, f32(aux.object_id), aux.motion);
     film[b + FILM_AUX_NORMAL] = vec4<f32>(aux.normal, 0.0);
     film[b + FILM_AUX_HIT] = aux.hit;
+    // 三角形号拆成两个 16 位的数存成浮点数值：整个 32 位的号直接当浮点数存，大于 2^24 的号就不准了
+    film[b + FILM_AUX_PRIM] = vec4<f32>(f32(aux.prim & 0xffffu), f32(aux.prim >> 16u), 0.0, 0.0);
 }
 
 // ------------------------------------------------------------------------------------------------

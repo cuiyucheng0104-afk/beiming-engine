@@ -201,5 +201,12 @@
       "SP19"
     ],
     "why": "灯 rim1 的链接写成 kit*：通配必须写成前缀加 .*"
+  },
+  {
+    "file": "SP8-deform-wrong-count.json",
+    "violates": [
+      "SP8"
+    ],
+    "why": "布料网格的变形表只有 23 帧，包是 24 帧：变形表的第一维必须等于 frames.count"
   }
 ]

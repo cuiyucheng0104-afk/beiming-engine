@@ -51,7 +51,8 @@ export function glb(meshes) {
 
 /**
  * 写出一个包。spec：{ manifest, meshes（同 glb 的输入，次序同 manifest.geometry.meshes）, rows（实例表的行，[网格, 材质, 实体, 镜像]）,
- * tables: { instances, camera, lights }（每张表按行主序摊平的数）, layout?（文件放在哪里照的清单，默认就是 manifest）}。
+ * tables: { instances, camera, lights }（每张表按行主序摊平的数）, deform?（网格下标 → 它的变形表按行主序摊平的数，清单里那个网格要有
+ * deform）, layout?（文件放在哪里照的清单，默认就是 manifest）}。
  * 返回包里每个文件的 { path, bytes }，按路径排序。
  */
 export function writePack(dir, spec) {
@@ -64,6 +65,7 @@ export function writePack(dir, spec) {
     [m.frames.instances.file, f32(spec.tables.instances)],
     [m.frames.camera.file, f32(spec.tables.camera)],
     [m.frames.lights.file, f32(spec.tables.lights)],
+    ...Object.entries(spec.deform ?? {}).map(([i, rows]) => [m.geometry.meshes[i].deform.file, f32(rows)]),
   ]);
   fs.rmSync(dir, { recursive: true, force: true });
   for (const [p, b] of files) {
@@ -88,6 +90,18 @@ export function ramp(name = 'ramp') {
 export function floor(name = 'floor') {
   return { name, positions: [-2, 0, 2, 2, 0, 2, 2, 0, -2, -2, 0, -2], normals: [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], indices: [0, 1, 2, 0, 2, 3] };
 }
+
+/** 平板网格（法线 +z）照仿射矩阵 d 变形之后，变形表的一帧：每个顶点 [位置, 每角法线]。法线乘左上 3×3 的逆转置（板的法线是 +z，
+ *  只用到前两列的叉积），再归一化 */
+function deformRows(m, d) {
+  const at = (p) => [0, 1, 2].map(c => d[c] * p[0] + d[4 + c] * p[1] + d[8 + c] * p[2] + d[12 + c]);
+  const cof = [d[1] * d[6] - d[2] * d[5], d[2] * d[4] - d[0] * d[6], d[0] * d[5] - d[1] * d[4]];
+  const l = Math.hypot(...cof);
+  return Array.from({ length: m.positions.length / 3 }, (_, v) => [...at(m.positions.slice(v * 3, v * 3 + 3)), ...cof.map(x => x / l)]).flat();
+}
+
+/** 网格 m 的变形表（count 帧）在清单里的写法 */
+const deformTable = (m, count) => ({ file: `frames/deform-${m.name}.f32`, shape: [count, m.positions.length / 3, 6], fields: ['position', 'cornerNormal'] });
 
 const SOURCE = { exporter: 'chassis/scenepack@0.1', blender: '5.2.3', sha256: '0'.repeat(64) };
 const UNITS = { meter: 1, up: 'Y', hand: 'right' };
@@ -211,10 +225,11 @@ export function platesPack({ worldVisible = true } = {}) {
 /**
  * 会动的板（motion 的解析对拍用），count 帧。实体 1 是板：网格自己的坐标里 z = 0 上 2·MOVING.board m 见方、正面朝 +z，
  * 第 k 帧的实例矩阵是 board(k)；实体 2 是墙：z = MOVING.wallAt 上 2·MOVING.wall m 见方，不动。相机第 k 帧的矩阵是 camera(k)，
- * fovY 是 MOVING.fovY。测试照这几个数自己求交、自己投影。
+ * fovY 是 MOVING.fovY。给了 deform 时板的网格逐帧变形（场景包契约 5.13）：第 k 帧四个顶点是 deform(k)（仿射矩阵）乘原来的顶点，
+ * 每角法线跟着变（逆转置）。测试照这几个数自己求交、自己投影：变形的板就是实例矩阵 board(k) × deform(k) 的不变形的板。
  */
 export const MOVING = { board: 0.6, wall: 10, wallAt: -2, fovY: 0.6 };
-export function movingPack({ count, board, camera }) {
+export function movingPack({ count, board, camera, deform }) {
   const square = (name, half, z) => ({ name, positions: [-half, -half, z, half, -half, z, half, half, z, -half, half, z], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] });
   const meshes = [square('board', MOVING.board, 0), square('wall', MOVING.wall, MOVING.wallAt)];
   const rows = [[0, 0, 1, 0], [1, 0, 2, 0]];
@@ -223,7 +238,7 @@ export function movingPack({ count, board, camera }) {
     format: 'scene-pack/0.1',
     id: 'pack:chassis-moving@1',
     units: UNITS,
-    geometry: { file: 'geometry.glb', meshes: meshes.map(mesh) },
+    geometry: { file: 'geometry.glb', meshes: meshes.map((m, i) => (i === 0 && deform ? { ...mesh(m), deform: deformTable(m, count) } : mesh(m))) },
     instances: { file: 'instances.u32', shape: [2, 4], names: ['board', 'wall'], class: ['part', 'part'] },
     materials: [{ name: 'matte', closure: 'surface', params: { baseColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 1 } }],
     lights: [{ name: 'key', type: 'area-rect', size: [1, 1], watts: 30, color: [1, 1, 1], visibleToCamera: false }],
@@ -244,23 +259,25 @@ export function movingPack({ count, board, camera }) {
       camera: frames.flatMap(k => [...camera(k), MOVING.fovY]),
       lights: frames.flatMap(() => translate(0, 0, 2)),
     },
+    ...(deform ? { deform: { 0: frames.flatMap(k => deformRows(meshes[0], deform(k))) } } : {}),
   };
 }
 
 /**
  * 黑底上一块自发光的矩形（景深与运动模糊的解析测试用），count 帧。网格自己的坐标里 z = 0 上的矩形 rect = [x0, y0, x1, y1]（米），
  * 第 k 帧的实例矩阵是 object(k)，相机矩阵是 camera(k)、fovY 是 GLOW.fovY；给了 dof = { focusDist, fstop, sensorHeight } 时相机表带
- * 景深两列。背景全黑、灯的功率是 0：画面上只有相机直接看到的自发光（辐亮度 1），没打到的样本恰好是 0。
+ * 景深两列；给了 deform 时矩形的网格逐帧变形，第 k 帧顶点是 deform(k)（仿射矩阵）乘原来的。背景全黑、灯的功率是 0：画面上只有相机
+ * 直接看到的自发光（辐亮度 1），没打到的样本恰好是 0。
  */
 export const GLOW = { fovY: 0.6 };
-export function glowPack({ count = 1, rect: [x0, y0, x1, y1], object = () => IDENTITY, camera, dof }) {
+export function glowPack({ count = 1, rect: [x0, y0, x1, y1], object = () => IDENTITY, camera, dof, deform }) {
   const meshes = [{ name: 'glow', positions: [x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] }];
   const frames = Array.from({ length: count }, (_, k) => k);
   const manifest = {
     format: 'scene-pack/0.1',
     id: 'pack:chassis-glow@1',
     units: UNITS,
-    geometry: { file: 'geometry.glb', meshes: meshes.map(mesh) },
+    geometry: { file: 'geometry.glb', meshes: meshes.map(m => (deform ? { ...mesh(m), deform: deformTable(m, count) } : mesh(m))) },
     instances: { file: 'instances.u32', shape: [1, 4], names: ['glow'], class: ['part'] },
     materials: [{ name: 'glow', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 1, 1], emissionStrength: 1 } }],
     lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
@@ -281,6 +298,7 @@ export function glowPack({ count = 1, rect: [x0, y0, x1, y1], object = () => IDE
       camera: frames.flatMap(k => [...camera(k), GLOW.fovY, ...(dof ? [dof.focusDist, dof.fstop] : [])]),
       lights: frames.flatMap(() => translate(0, 5, 0)),
     },
+    ...(deform ? { deform: { 0: frames.flatMap(k => deformRows(meshes[0], deform(k))) } } : {}),
   };
 }
 

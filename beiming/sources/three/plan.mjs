@@ -55,7 +55,7 @@ const box = (v, name, keys) => {
   if (!snap) throw bad(`${name} ${why}，给的是 ${show(v)}`);
   return snap;
 };
-const OPT_KEYS = ['scale', 'samples', 'shutter'], SHUTTER_KEYS = ['angle', 'angleDeg', 'samples'];
+const OPT_KEYS = ['scale', 'samples', 'shutter'], SHUTTER_KEYS = ['angle', 'angleDeg', 'samples', 'position'];
 const used = (v) => (Array.isArray(v) ? v.length > 0 : v !== null && typeof v === 'object' && Object.keys(v).length > 0);
 
 /** 声明过的输出：outputs 里出现并且取值不是 false；lightgroup:<名> 看 lightgroup:* 这个键 */
@@ -141,7 +141,7 @@ export function parseShutterArgs(argv) {
 
 /**
  * 一次 render 的计划。shot 是镜头条目，size 是画幅 [宽, 高]，locked 是 planOpen 的返回值。
- * 返回 { angleDeg, shutterSamples, subs, size, pixelSamples, auxSub, layers, aux, renderOpts }：layers 是这次要交的像素输出，aux 是里面有没有辅助层，
+ * 返回 { angleDeg, position, shutterSamples, subs, size, pixelSamples, auxSub, layers, aux, renderOpts }：layers 是这次要交的像素输出，aux 是里面有没有辅助层，
  * renderOpts 是判过的 opts 的纯数据快照（只有调用方写了的键），页面宿主拿它而不是调用方的原对象进页面。
  * 取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
  */
@@ -158,6 +158,9 @@ export function planRender(caps, shot, size, tier, opts = {}, want, locked = {})
   const shutterSamples = given(optShutter, 'samples') ?? locked.shutterSamples ?? given(shotShutter, 'samples') ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
   if (!Number.isInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
+  // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start
+  const position = given(optShutter, 'position') ?? given(shotShutter, 'position') ?? 'start';
+  if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
 
   const preset = shot.tiers?.[tier] ?? {};
   const scale = given(o, 'scale') ?? preset.scale ?? caps[tier].scale;
@@ -169,8 +172,10 @@ export function planRender(caps, shot, size, tier, opts = {}, want, locked = {})
 
   return {
     angleDeg,
+    position,
     shutterSamples,
-    subs: shutterSubs(angleDeg, shutterSamples),
+    // 子帧相位相对这一帧的起点；以帧起点为中心、在帧起点关上的快门有负的，落在上一帧（render 照这个算，第 0 帧报错）
+    subs: shutterSubs(angleDeg, shutterSamples, position),
     size: [Math.max(1, Math.round(size[0] * scale)), Math.max(1, Math.round(size[1] * scale))],
     pixelSamples,
     // 辅助层和元数据固定取 sub = 0（快门窗口 [f, f + angleDeg / 360) 的起点），不累积

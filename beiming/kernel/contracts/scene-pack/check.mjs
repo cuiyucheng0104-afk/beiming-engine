@@ -4,7 +4,7 @@
 
 // 抄自 CONTRACT.md 3.5 的节点登记表、3.8 的列登记表
 const NODES = new Set(['bevel', 'ao', 'smoothstep', 'mix']);
-const WIDTH = { mat16: 16, fovY: 1, focusDist: 1, fstop: 1, watts: 1 };
+const WIDTH = { mat16: 16, fovY: 1, focusDist: 1, fstop: 1, watts: 1, position: 3, cornerNormal: 3 };
 
 const packOf = (obj) => (obj?.format === 'scene-pack/0.1' ? obj : obj?.format === 'scene-pack-check/0.1' ? obj.pack : null);
 const onPack = (fn) => (obj) => { const p = packOf(obj); return p ? fn(p, obj) : []; };
@@ -15,9 +15,13 @@ const det3 = (m) => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] -
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-/** 场景包清单里登记过的 file 字段的值：3.3、3.4、3.6（world.env）、3.8。ext 里的键不算引用 */
+/** 网格的变形表（3.3 deform），带着它是第几个网格 */
+const deforms = (pack) => pack.geometry.meshes.flatMap((m, i) => (m.deform ? [[i, m.deform]] : []));
+
+/** 场景包清单里登记过的 file 字段的值：3.3（含网格的 deform）、3.4、3.6（world.env）、3.8。ext 里的键不算引用 */
 const fileRefs = (pack) => [
   pack.geometry.file,
+  ...deforms(pack).map(([, t]) => t.file),
   pack.instances.file,
   ...(pack.world?.env?.file ? [pack.world.env.file] : []),
   ...['instances', 'camera', 'lights', 'materials'].flatMap((k) => (pack.frames[k] ? [pack.frames[k].file] : [])),
@@ -122,6 +126,11 @@ export const checks = {
       if (!sameList(fr[k].shape, w)) out.push(`frames.${k} 的 shape 是 ${JSON.stringify(fr[k].shape)}，必须是 ${JSON.stringify(w)}`);
     }
     if (fr.materials && fr.materials.shape[0] !== fr.count) out.push(`frames.materials 的第一维是 ${fr.materials.shape[0]}，帧数是 ${fr.count}`);
+    // 变形表的第二维是几何文件里的顶点数，清单里没有，这里不比
+    for (const [i, t] of deforms(pack)) {
+      const w = width(t);
+      if (t.shape.length !== 3 || t.shape[0] !== fr.count || t.shape[2] !== w) out.push(`geometry.meshes[${i}].deform 的 shape 是 ${JSON.stringify(t.shape)}，必须是 [${fr.count}, 顶点数, ${w}]`);
+    }
     const env = pack.world?.env;
     if (env && env.strength !== undefined && (typeof env.strength !== 'number' || !Number.isFinite(env.strength) || env.strength < 0)) {
       out.push(`world.env.strength 是 ${String(env.strength)}，必须是有限非负数`);
@@ -130,7 +139,7 @@ export const checks = {
     if (rows && rows.length !== n) out.push(`解出来的实例表有 ${rows.length} 行，实例数是 ${n}`);
     if (obj.format === 'scene-pack-check/0.1' && obj.files) {
       const bytes = new Map(obj.files.map((f) => [f.path, f.bytes]));
-      for (const t of [ins, fr.instances, fr.camera, fr.lights, fr.materials].filter(Boolean)) {
+      for (const t of [ins, fr.instances, fr.camera, fr.lights, fr.materials, ...deforms(pack).map(([, d]) => d)].filter(Boolean)) {
         const b = t.shape.reduce((s, v) => s * v, 1) * 4;
         if (bytes.has(t.file) && bytes.get(t.file) !== b) out.push(`${t.file} 是 ${bytes.get(t.file)} 字节，照 shape 必须是 ${b}`);
       }

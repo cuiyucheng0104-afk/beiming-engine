@@ -237,7 +237,7 @@
           "type": "object",
           "required": ["angleDeg"],
           "additionalProperties": false,
-          "properties": { "angleDeg": { "type": "number", "minimum": 0, "maximum": 360 }, "samples": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } }
+          "properties": { "angleDeg": { "type": "number", "minimum": 0, "maximum": 360 }, "samples": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "position": { "enum": ["start", "center", "end"] } }
         },
         "tiers": {
           "type": "object",

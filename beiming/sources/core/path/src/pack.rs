@@ -641,6 +641,7 @@ fn field_width(f: &str) -> Option<usize> {
     match f {
         "mat16" => Some(16),
         "fovY" | "focusDist" | "fstop" | "watts" => Some(1),
+        "position" | "cornerNormal" => Some(3),
         _ => None,
     }
 }
@@ -728,6 +729,9 @@ pub struct Pack {
     pub frames_instances: Table,
     pub frames_camera: Table,
     pub frames_lights: Table,
+    /// 北冥：每个网格（与 `meshes` 同次序）的变形表（场景包契约 3.3 `geometry.meshes[].deform`、5.13）：第 k 帧第 i 行是几何文件里
+    /// 这个网格第 i 个顶点在第 k 帧起点的位置与每角法线；没有这张表的网格不变形。
+    pub deform: Vec<Option<Table>>,
     /// 北冥：开着快门渲的这一帧里每行实例在快门窗口里动不动（`rows_in_motion`）；不开快门时空的。动的那一行的网格只被它用时
     /// 也不把法线烘进世界空间（`kernel_geometry`）。
     pub in_motion: Vec<bool>,
@@ -774,11 +778,11 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
     if ms.is_empty() {
         return Err(bad("geometry.meshes", "至少要有 1 项"));
     }
-    let mut meshes = vec![];
+    let (mut meshes, mut deform) = (vec![], vec![]);
     for (i, m) in ms.iter().enumerate() {
         let at = idx("geometry.meshes", i);
         let o = object(m, &at)?;
-        only(o, &at, &["name", "tris", "attrs"])?;
+        only(o, &at, &["name", "tris", "attrs", "deform"])?;
         let name = nonempty(need(o, &at, "name")?, &join(&at, "name"))?;
         let tris = integer(need(o, &at, "tris")?, &join(&at, "tris"), 1)? as usize;
         let attrs = array(need(o, &at, "attrs")?, &join(&at, "attrs"))?;
@@ -796,6 +800,13 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
             }
         }
         meshes.push(Mesh { name: name.to_string(), tris });
+        let d = o.get("deform").map(|t| table(t, &join(&at, "deform"))).transpose()?;
+        if let Some(t) = &d {
+            if t.fields != ["position", "cornerNormal"] {
+                return Err(bad(&join(&at, "deform.fields"), "必须正好是 [\"position\", \"cornerNormal\"]"));
+            }
+        }
+        deform.push(d);
     }
     unique(meshes.iter().enumerate().map(|(i, m)| (i, m.name.as_str())), "geometry.meshes", "网格名")?;
 
@@ -928,6 +939,12 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
             return Err(bad(at, format!("是 {:?}，照清单必须是 {w:?}（SP8）", t.shape)));
         }
     }
+    // 变形表的第二维是几何文件里的顶点数，读几何文件时（`load`）再对
+    for (i, t) in deform.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t))) {
+        if t.shape.len() != 3 || t.shape[0] != count || t.shape[2] != t.width() {
+            return Err(bad(&join(&idx("geometry.meshes", i), "deform.shape"), format!("是 {:?}，照清单必须是 [{count}, 顶点数, {}]（SP8）", t.shape, t.width())));
+        }
+    }
 
     // dynamic
     if let Some(d) = top.get("dynamic") {
@@ -1001,6 +1018,7 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         frames_instances,
         frames_camera,
         frames_lights,
+        deform,
         in_motion: vec![],
     })
 }
@@ -1764,6 +1782,31 @@ pub fn load(dir: &Path) -> R<Pack> {
     p.geometry = geometry;
     p.zero_normals = zero;
 
+    // 变形表（可选）：第二维对几何文件里这个网格的顶点数；单张与三张每帧状态表一起计入上限
+    let mut total: u64 = sizes.iter().sum();
+    for i in 0..p.deform.len() {
+        let verts = p.geometry[i].positions.len() / 3;
+        let Some(t) = p.deform[i].as_mut() else { continue };
+        let at = join(&idx("geometry.meshes", i), "deform");
+        if t.shape[1] != verts {
+            return Err(bad(&join(&at, "shape"), format!("第二维是 {}，几何文件里网格 {} 有 {verts} 个顶点（SP8）", t.shape[1], p.meshes[i].name)));
+        }
+        let want = bytes_of(&t.shape, &join(&at, "shape"))?;
+        total += want;
+        if want > FILE_MAX || total > TABLES_MAX {
+            return Err(bad(&join(&at, "shape"), format!("照 shape 是 {want} 字节，单张上限 {FILE_MAX}、各表合计上限 {TABLES_MAX}")));
+        }
+        let raw = read_file(&root, &t.file.clone(), &join(&at, "file"), Some(want))?;
+        t.data = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if let Some(k) = t.data.iter().position(|x| !x.is_finite()) {
+            return Err(bad(&join(&at, "file"), format!("{} 的第 {k} 个数是 {}，表里不得有 NaN 与无穷", t.file, t.data[k])));
+        }
+        // 每角法线长度是 1（契约 3.8）：32 位浮点归一化过的差不到 1e-4，零向量与没归一化的拒收
+        if let Some(j) = t.data.chunks_exact(6).position(|v| (v[3..].iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt() - 1.0).abs() > 1e-4) {
+            return Err(bad(&join(&at, "file"), format!("{} 第 {} 帧第 {} 个顶点的每角法线 {:?} 长度不是 1", t.file, j / verts, j % verts, &t.data[j * 6 + 3..j * 6 + 6])));
+        }
+    }
+
     // 等距柱状环境贴图（可选 world.env）
     if let Some(spec) = p.world_env_spec.clone() {
         p.world_env = Some(Arc::new(load_world_env(&root, &spec)?));
@@ -2198,8 +2241,13 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
         .iter()
         .enumerate()
         .map(|(gi, g)| {
-            // 北冥：顶点与下标共享包里的那一份（`Arc`），只有法线每帧另算一份
+            // 北冥：顶点与下标共享包里的那一份（`Arc`），只有法线每帧另算一份；变形的网格位置与法线取变形表第 k 帧那一行
             let mut g = world::Geometry { positions: g.positions.clone(), normals: g.normals.clone(), uvs: g.uvs.clone(), indices: g.indices.clone(), groups: g.groups.clone(), colors: g.colors.clone() };
+            if let Some(t) = p.deform.get(gi).and_then(Option::as_ref) {
+                let rows = &t.data[t.frame_range(k)];
+                g.positions = rows.chunks_exact(6).flat_map(|v| [v[0], v[1], v[2]]).collect();
+                g.normals = rows.chunks_exact(6).flat_map(|v| [v[3], v[4], v[5]]).collect();
+            }
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
@@ -2245,6 +2293,7 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
     for (i, g) in kernel_geometry(p, k).into_iter().enumerate() {
         w.set_geometry(1 + i as u32, g)?;
     }
+    w.deforming_geometry = p.deform.iter().enumerate().filter(|(_, t)| t.is_some()).map(|(i, _)| 1 + i as u32).collect();
     for (i, m) in p.materials.iter().enumerate() {
         let (c, metalness, roughness, emissive, emissive_intensity) = match m.closure {
             Closure::Surface => (
@@ -2532,8 +2581,14 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         if drawn {
             let m = p.frames_instances.row(k, i);
             let md: Vec<f64> = m.iter().map(|x| *x as f64).collect();
+            // 带变形表的网格取这一帧变形之后的顶点（契约 5.13），和内核建场景用的同一份
+            let deformed = p.deform.get(r[0] as usize).and_then(Option::as_ref).map(|t| &t.data[t.frame_range(k)]);
             let world_p = |v: u32| {
-                let q = [g.positions[v as usize * 3] as f64, g.positions[v as usize * 3 + 1] as f64, g.positions[v as usize * 3 + 2] as f64];
+                let v = v as usize;
+                let q = match deformed {
+                    Some(d) => [d[v * 6] as f64, d[v * 6 + 1] as f64, d[v * 6 + 2] as f64],
+                    None => [g.positions[v * 3] as f64, g.positions[v * 3 + 1] as f64, g.positions[v * 3 + 2] as f64],
+                };
                 [0, 1, 2].map(|c| md[c] * q[0] + md[4 + c] * q[1] + md[8 + c] * q[2] + md[12 + c])
             };
             for (t, ix) in g.indices.chunks_exact(3).enumerate() {
@@ -2796,11 +2851,14 @@ fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
 /// - t 是 0、两行逐位相同的不插值，原样用第 k 行的：不动的东西和不开快门时逐位相同。
 /// - 相邻两行有一行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
 /// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
+/// - 变形网格的顶点（变形表，场景包契约 5.13）：位置在相邻两行之间线性插值，每角法线线性插值后归一化（`deform_rows`），同 Cycles
+///   变形运动模糊在两个关键时刻之间的取法（kernel/geom/motion_triangle.h）。
 /// - 要读的行包里没有（第 0 帧之前、最后一帧之后），报 `usage.bad-argument`。
 /// - 要插值的矩阵拆了再合回不到原样（`cycles_transform::recomposes`），报 `contract.unsupported-input`。
 /// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
 pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
-    moment_rows(p, k, t)?;
+    let rows = moment_rows(p, k, t)?;
+    let verts: Vec<(usize, Vec<f32>)> = rows.map_or(vec![], |(a, b, s)| p.deform.iter().enumerate().filter_map(|(i, d)| Some((i, deform_rows(d.as_ref()?, a, b, s)))).collect());
     let mats = (0..p.rows.len()).map(|i| Ok(instance_at(p, k, i, t)?.f32())).collect::<Result<Vec<_>>>()?;
     let cam = camera_at(p, k, t)?.f32();
     let (ri, rc) = (p.frames_instances.frame_range(k), p.frames_camera.frame_range(k));
@@ -2810,10 +2868,55 @@ pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option
     }
     let at: usize = p.frames_camera.fields.iter().take_while(|f| *f != "mat16").filter_map(|f| field_width(f)).sum();
     p.frames_camera.data[rc.start + at..][..16].copy_from_slice(&cam.to_cols_array());
+    let saved_verts: Vec<(usize, Vec<f32>)> = verts
+        .into_iter()
+        .map(|(i, v)| {
+            let d = p.deform[i].as_mut().expect("有变形表的网格");
+            let r = d.frame_range(k);
+            let old = d.data[r.clone()].to_vec();
+            d.data[r].copy_from_slice(&v);
+            (i, old)
+        })
+        .collect();
     let built = build(p, k, size, preset, presets, overrides);
     p.frames_instances.data[ri].copy_from_slice(&saved.0);
     p.frames_camera.data[rc].copy_from_slice(&saved.1);
+    for (i, old) in saved_verts {
+        let d = p.deform[i].as_mut().expect("有变形表的网格");
+        let r = d.frame_range(k);
+        d.data[r].copy_from_slice(&old);
+    }
     built
+}
+
+/// 北冥：变形表在第 `a`、`b` 两行之间 `s` 处（[0, 1]）的一整帧：位置线性插值，每角法线线性插值后归一化（长度是 0 的留 0，建场景时
+/// 退成面法线）；s 是 0 或 1 时原样取那一行。32 位浮点，给颜色样本的场景；motion 层用双精度的 `deform_verts`。
+fn deform_rows(t: &Table, a: usize, b: usize, s: f64) -> Vec<f32> {
+    let (ra, rb) = (&t.data[t.frame_range(a)], &t.data[t.frame_range(b)]);
+    if s == 0.0 || s == 1.0 {
+        return if s == 0.0 { ra } else { rb }.to_vec();
+    }
+    let s = s as f32;
+    ra.chunks_exact(6)
+        .zip(rb.chunks_exact(6))
+        .flat_map(|(x, y)| {
+            let l = |c: usize| x[c] + (y[c] - x[c]) * s;
+            let n = Vec3::new(l(3), l(4), l(5)).normalize_or_zero();
+            [l(0), l(1), l(2), n.x, n.y, n.z]
+        })
+        .collect()
+}
+
+/// 北冥：变形网格在第 `k` 帧起点之后 `t` 帧那一刻的顶点（网格自己的坐标，双精度）：t 是 0 就是第 k 行，否则在相邻两行之间线性插值
+/// （行照 `moment_rows`）。motion 层用。
+fn deform_verts(p: &Pack, d: &Table, k: usize, t: f64) -> Result<Arc<Vec<glam::DVec3>>> {
+    let row = |f: usize| d.data[d.frame_range(f)].chunks_exact(6).map(|v| glam::DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64)).collect::<Vec<_>>();
+    Ok(Arc::new(match moment_rows(p, k, t)? {
+        None => row(k),
+        Some((a, _, s)) if s == 0.0 => row(a),
+        Some((_, b, s)) if s == 1.0 => row(b),
+        Some((a, b, s)) => row(a).into_iter().zip(row(b)).map(|(x, y)| x + (y - x) * s).collect(),
+    }))
 }
 
 /// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。快门角为 0（`shutter` 是 None）：另一帧取第 k + 1 帧，第 k 帧是最后一帧时
@@ -2822,6 +2925,8 @@ pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option
 /// 样本的快门取（`instance_at`、`camera_at`，插值用双精度的同一种），fovY 照 `fov_at`，两个屏幕位置之差除以快门角 ÷ 360；相邻行
 /// 被隐藏的实例和颜色一样整个窗口取第 k 行，只剩相机的运动，端点正好落在它被隐藏的那一帧时和整帧差分一样写 0。每个这一帧画出来的实例行：它在内核物体表里的下标 → 命中点到两个时刻
 /// 的刚体变换（快门角为 0 时另一帧里被隐藏的是 None，motion 写 0，见 `motion::rigid`）；两行落到同一个物体上时分不出命中的是哪一行，报错。
+/// 网格有变形表的行另记它的网格在辅助样本那一刻与两个时刻的顶点（`motion::Deform`，双精度的 `deform_verts`），两个时刻的实例矩阵
+/// 照 `instance_at` 取。
 pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Option<(f64, ShutterPosition)>) -> Result<Option<crate::motion::Step>> {
     let aspect = size.0 as f64 / size.1.max(1) as f64;
     let cam = |m: glam::DMat4, fov: f64| crate::motion::Cam::new(m, fov, aspect);
@@ -2854,7 +2959,71 @@ pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Opt
             (cam(p.camera_matrix(k).as_dmat4(), fov_at(p, k, 0.0)?), cam(p.camera_matrix(g).as_dmat4(), fov_at(p, g, 0.0)?), g > k, None)
         }
     };
-    Ok(Some(crate::motion::Step { here, there, forward, window, objects }))
+    // 两个时刻相对第 k 帧起点的帧数：快门打开、关上；快门角为 0 时 here 是命中点原样，there 是另一帧
+    let (ta, tb) = match shutter {
+        Some((w, position)) => (Some(position.open(w)), position.open(w) + w),
+        None => (None, if forward { 1.0 } else { -1.0 }),
+    };
+    let mut verts: HashMap<(usize, u64), Arc<Vec<glam::DVec3>>> = HashMap::new();
+    let mut deform = HashMap::new();
+    for (o, row) in drawn() {
+        let gi = p.rows[row][0] as usize;
+        let Some(d) = p.deform.get(gi).and_then(Option::as_ref) else { continue };
+        let mut at = |t: f64| -> Result<Arc<Vec<glam::DVec3>>> {
+            if let Some(v) = verts.get(&(gi, t.to_bits())) {
+                return Ok(v.clone());
+            }
+            let v = deform_verts(p, d, k, t)?;
+            verts.insert((gi, t.to_bits()), v.clone());
+            Ok(v)
+        };
+        let here = (p.instance_matrix(k, row).as_dmat4().inverse(), at(0.0)?);
+        let a = match ta {
+            Some(t) => Some((instance_at(p, k, row, t)?.f64(), at(t)?)),
+            None => None,
+        };
+        let b = (instance_at(p, k, row, tb)?.f64(), at(tb)?);
+        deform.insert(o, crate::motion::Deform { row, indices: p.geometry[gi].indices.clone(), here, at: (a, b) });
+    }
+    Ok(Some(crate::motion::Step { here, there, forward, window, objects, deform }))
+}
+
+/// 北冥：变形网格的 motion 要从辅助样本命中的三角形（`FILM_AUX_PRIM`，内核的全局号）找回它是几何文件里这个网格的第几个三角形。
+/// 内核的三角形先是平铺的（遍历的次序），后是实例共用的网格池（硬件求交才有）；建场景时网格里的三角形照几何文件的次序排
+/// （场景包一个实例一个材质，不按材质分开），平铺的按实例一段（`Scene::tri_nodes`，名字是「实体名#行号」）。
+pub struct DeformTris {
+    pool_first: u32,
+    /// 硬件求交：变形网格的实例（物体表下标）→ 它的网格在池里的首个三角形（全局号）与个数。
+    pool: HashMap<u32, (u32, u32)>,
+    /// 平铺的变形网格：（首、尾，建场景时的次序），按首排好。
+    flat: Vec<(u32, u32)>,
+    /// 遍历的次序 → 建场景时的次序（`Prepared::tri_order`）；没有平铺的变形网格时空的。
+    order: Vec<u32>,
+}
+
+impl DeformTris {
+    /// 准备好（`prepare`）之后的场景里，`rows`（网格有变形表的实例行）的三角形在哪。
+    pub fn new(rows: &std::collections::HashSet<usize>, sc: &scene::Scene, prep: &crate::Prepared) -> DeformTris {
+        let row_of = |name: &str| name.rsplit_once('#').and_then(|(_, r)| r.parse::<usize>().ok()).filter(|r| rows.contains(r));
+        let pool_first = prep.groups.iter().sum::<usize>() as u32;
+        let pool = sc.instances.iter().filter(|i| row_of(&i.name).is_some()).filter_map(|i| sc.meshes.get(i.mesh as usize).map(|m| (i.object, (pool_first + m.first, m.count)))).collect();
+        let mut flat: Vec<(u32, u32)> = sc.tri_nodes.iter().filter(|(n, _, _)| row_of(n).is_some()).map(|&(_, a, b)| (a, b)).collect();
+        flat.sort_unstable();
+        let order = if flat.is_empty() { vec![] } else { prep.tri_order.clone() };
+        DeformTris { pool_first, pool, flat, order }
+    }
+
+    /// 物体 `object` 上的全局三角形 `tri` 是它的网格的第几个三角形；不是变形网格的三角形时 None。
+    pub fn locate(&self, object: u32, tri: u32) -> Option<usize> {
+        if tri >= self.pool_first {
+            let &(first, count) = self.pool.get(&object)?;
+            return (first..first + count).contains(&tri).then(|| (tri - first) as usize);
+        }
+        let i = *self.order.get(tri as usize)?;
+        let k = self.flat.partition_point(|&(a, _)| a <= i).checked_sub(1)?;
+        let (a, b) = self.flat[k];
+        (i < b).then(|| (i - a) as usize)
+    }
 }
 
 // ------------------------------------------------------------------------------------------ 统计与核对记录
@@ -3765,6 +3934,21 @@ mod tests {
         assert_eq!(check_tables(&pack(0, true)).unwrap_err().at, "instances.file");
     }
 
+    /// 核对记录的 raw 照这一帧变形之后的顶点算（SP7、契约 5.13）：第 1、2 帧变形把板绕 x 轴翻过来半圈，raw 跟着翻，和内核用的几何法线
+    /// 同向；拿几何文件里的顶点算 raw 时这里点积是负的，SP7 会把没镜像的行错判成取反了。
+    #[test]
+    fn normal_probes_follow_the_deformed_vertices() {
+        let p = deforming(2, |_| glam::DMat4::IDENTITY, |k, v| if k == 0.0 { (v, Vec3::Z) } else { (Vec3::new(v.x, -v.y, -v.z), -Vec3::Z) });
+        for k in 0..3 {
+            let b = build(&p, k, (64, 32), None, &presets(), None).unwrap();
+            for x in b.placed.iter().filter(|x| x.drawn) {
+                let (_, raw, used) = x.probe.unwrap();
+                let d: f64 = (0..3).map(|c| raw[c] * used[c]).sum();
+                assert!(if p.rows[x.row][3] == 1 { d < 0.0 } else { d > 0.0 }, "第 {k} 帧第 {} 行：used·raw = {d}", x.row);
+            }
+        }
+    }
+
     #[test]
     fn zero_scale_rows_are_not_drawn() {
         let mut p = pack(0, false);
@@ -4183,6 +4367,209 @@ mod tests {
         assert_eq!(attrs(&mut p, -0.25), attrs(&mut p, 0.25), "动的不烘，两个时刻相同");
     }
 
+    /// 三帧的包（`three_frames`），网格换成 n × n 格的板（模型空间 [0, 1]²、z = 0、法线 +z），加变形表：第 k 帧顶点 v 的位置与
+    /// 每角法线是 `shape(k, v)`。两行实例共用这个网格，都变形。
+    fn deforming(n: usize, moving: impl Fn(f64) -> glam::DMat4, shape: impl Fn(f64, Vec3) -> (Vec3, Vec3)) -> Pack {
+        let mut p = three_frames(moving);
+        let (mut verts, mut idx) = (vec![], vec![]);
+        for i in 0..=n {
+            for j in 0..=n {
+                verts.push(Vec3::new(i as f32 / n as f32, j as f32 / n as f32, 0.0));
+            }
+        }
+        let v = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+        for i in 0..n {
+            for j in 0..n {
+                idx.extend([v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        p.meshes[0].tris = idx.len() / 3;
+        p.geometry[0] = world::Geometry { positions: verts.iter().flat_map(|v| v.to_array()).collect::<Vec<f32>>().into(), normals: [0.0, 0.0, 1.0].repeat(verts.len()), uvs: vec![], indices: idx.into(), groups: vec![], colors: vec![] };
+        let mut data = vec![];
+        for k in 0..3 {
+            for &x in &verts {
+                let (q, m) = shape(f64::from(k), x);
+                data.extend([q.x, q.y, q.z, m.x, m.y, m.z]);
+            }
+        }
+        p.deform = vec![Some(Table { file: "f/d.f32".into(), shape: vec![3, verts.len(), 6], fields: vec!["position".into(), "cornerNormal".into()], data })];
+        p
+    }
+
+    /// 板沿 x 随 y 斜切、整体往 z 鼓（第 k 帧斜切 0.1k、鼓 0.05k），法线跟着斜：位置与法线都随帧变。
+    fn shear(k: f64, v: Vec3) -> (Vec3, Vec3) {
+        let s = 0.1 * k as f32;
+        (Vec3::new(v.x + s * v.y, v.y, 0.05 * k as f32 * (1.0 + v.x)), Vec3::new(-0.05 * k as f32, -0.03 * k as f32, 1.0).normalize())
+    }
+
+    /// 变形表（场景包契约 3.3 `deform`、5.13）：清单里列错、形状不对报在那张表上；读包时第二维对几何文件里的顶点数，表里有非有限的数
+    /// 报在文件上；读进来的就是文件里的数。
+    #[test]
+    fn deform_tables_are_read_and_checked() {
+        let table = |shape: serde_json::Value, fields: serde_json::Value| json!({ "file": "f/d.f32", "shape": shape, "fields": fields });
+        let with = |t: serde_json::Value| {
+            let mut v = manifest();
+            v["geometry"]["meshes"][0]["deform"] = t;
+            v
+        };
+        let at = |v: &Value| parse_manifest(v).map(|_| ()).unwrap_err().at;
+        assert!(parse_manifest(&with(table(json!([1, 3, 6]), json!(["position", "cornerNormal"])))).is_ok());
+        assert_eq!(at(&with(table(json!([1, 3, 6]), json!(["cornerNormal", "position"])))), "geometry.meshes[0].deform.fields");
+        assert_eq!(at(&with(table(json!([2, 3, 6]), json!(["position", "cornerNormal"])))), "geometry.meshes[0].deform.shape");
+        assert_eq!(at(&with(table(json!([1, 18]), json!(["position", "cornerNormal"])))), "geometry.meshes[0].deform.shape");
+        let p = pack(0, false);
+        let write = |name: &str, shape: serde_json::Value, rows: &[f32]| {
+            let d = scratch(name);
+            std::fs::write(d.join("pack.json"), serde_json::to_vec(&with(table(shape, json!(["position", "cornerNormal"])))).unwrap()).unwrap();
+            std::fs::write(d.join("i.u32"), [0u32, 0, 1, 0, 0, 0, 2, 0].map(|x| x.to_le_bytes()).concat()).unwrap();
+            std::fs::write(d.join("f/i.f32"), f32_bytes(&p.frames_instances.data)).unwrap();
+            std::fs::write(d.join("f/c.f32"), f32_bytes(&p.frames_camera.data)).unwrap();
+            std::fs::write(d.join("f/l.f32"), f32_bytes(&p.frames_lights.data)).unwrap();
+            std::fs::write(d.join("g.glb"), glb(2)).unwrap();
+            std::fs::write(d.join("f/d.f32"), f32_bytes(rows)).unwrap();
+            d
+        };
+        // 三个顶点：位置随便取，每角法线是单位向量
+        let rows: Vec<f32> = (0..3).flat_map(|v| [v as f32 * 0.1, 0.2, -0.3 * v as f32, 0.6, 0.0, -0.8]).collect();
+        let d = write("deform-ok", json!([1, 3, 6]), &rows);
+        assert_eq!(load(&d).unwrap().deform[0].as_ref().map(|t| t.data.clone()), Some(rows.clone()));
+        std::fs::remove_dir_all(&d).unwrap();
+        let d = write("deform-verts", json!([1, 4, 6]), &[rows.clone(), vec![0.0; 6]].concat());
+        assert_eq!(load(&d).unwrap_err().at, "geometry.meshes[0].deform.shape");
+        std::fs::remove_dir_all(&d).unwrap();
+        let mut bad = rows.clone();
+        bad[7] = f32::NAN;
+        let d = write("deform-nan", json!([1, 3, 6]), &bad);
+        assert_eq!(load(&d).unwrap_err().at, "geometry.meshes[0].deform.file");
+        std::fs::remove_dir_all(&d).unwrap();
+        // 每角法线是零向量、没归一化：报在文件上，说是第几帧第几个顶点
+        for (name, n) in [("deform-zero-normal", [0.0, 0.0, 0.0]), ("deform-long-normal", [0.0, 0.0, 1.001])] {
+            let mut bad = rows.clone();
+            bad[6 + 3..6 + 6].copy_from_slice(&n);
+            let d = write(name, json!([1, 3, 6]), &bad);
+            let e = load(&d).unwrap_err();
+            assert_eq!(e.at, "geometry.meshes[0].deform.file");
+            assert!(e.message.contains("第 0 帧第 1 个顶点"), "{}", e.message);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// 变形的网格每一帧用变形表那一行的顶点，快门里的时刻取相邻两行之间线性插值的；它在内核里标成变形（`InstMesh::deforms`，BLAS
+    /// 快建、快门里各步只重建它）。
+    #[test]
+    fn a_deforming_mesh_takes_its_frames_vertices() {
+        let p = &mut deforming(3, |k| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.0, 0.0)), shear);
+        let pool = |b: &Built| {
+            let mesh = b.scene.retained.instanced(row_id(1)).unwrap().mesh.unwrap() as usize;
+            let m = b.scene.meshes[mesh];
+            assert!(m.deforms);
+            b.scene.pool_tris[m.first as usize..(m.first + m.count) as usize].to_vec()
+        };
+        let g = p.geometry[0].clone();
+        let want = |at: &dyn Fn(Vec3) -> Vec3| g.indices.iter().map(|&i| at(Vec3::from_slice(&g.positions[i as usize * 3..]))).collect::<Vec<_>>();
+        let flat = |t: Vec<[Vec3A; 3]>| t.into_iter().flatten().map(Vec3::from).collect::<Vec<_>>();
+        let b = build(p, 1, (64, 32), None, &presets(), None).unwrap();
+        assert_eq!(flat(pool(&b)), want(&|v| shear(1.0, v).0));
+        let half = flat(pool(&build_at(p, 1, 0.5, (64, 32), None, &presets(), None).unwrap()));
+        let lerp = want(&|v| shear(1.0, v).0.lerp(shear(2.0, v).0, 0.5));
+        assert!(half.iter().zip(&lerp).all(|(a, b)| (*a - *b).abs().max_element() < 1e-6), "快门里的时刻在相邻两行之间线性插值");
+        assert_eq!(flat(pool(&build(p, 1, (64, 32), None, &presets(), None).unwrap())), want(&|v| shear(1.0, v).0), "换回原样");
+        // 没有变形表的网格照旧不标
+        p.deform = vec![None];
+        let b = build(p, 1, (64, 32), None, &presets(), None).unwrap();
+        assert!(!b.scene.meshes[b.scene.retained.instanced(row_id(1)).unwrap().mesh.unwrap() as usize].deforms);
+    }
+
+    /// 变形网格的 motion（输出通道契约 5.6）：命中点跟着命中三角形的三个顶点走，在另一时刻取同一个重心坐标的点，再用那一刻的实例
+    /// 矩阵变过去；整帧差分与快门两个时刻都照解析值（命中点是单精度的，差在 1e-4 像素以内）。拿刚体的式子算（只跟着矩阵走）差得开。
+    #[test]
+    fn motion_follows_the_deforming_triangle() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k);
+        let p = &mut deforming(3, moving, shear);
+        let size = (640u32, 320u32);
+        let b = build(p, 1, size, None, &presets(), None).unwrap();
+        let o = b.placed[1].object.unwrap();
+        let tri = |k: f64, t: usize| [0, 1, 2].map(|c| shear(k, Vec3::from_slice(&p.geometry[0].positions[p.geometry[0].indices[t * 3 + c] as usize * 3..])).0.as_dvec3());
+        let lerp = |a: [glam::DVec3; 3], b: [glam::DVec3; 3], s: f64| [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * s);
+        let cam = |m: glam::DMat4| crate::motion::Cam::new(m, f64::from(p.frames_camera.data[16]), 2.0);
+        let screen = |m: glam::DMat4, x: glam::DVec3| cam(m).screen(x, size.0, size.1).unwrap();
+        let cam_m = p.camera_matrix(1).as_dmat4();
+        for (t, l) in [(0usize, [0.2, 0.3, 0.5]), (7, [0.6, 0.1, 0.3]), (17, [1.0 / 3.0; 3])] {
+            let at = |q: [glam::DVec3; 3]| q[0] * l[0] + q[1] * l[1] + q[2] * l[2];
+            let x = moving(1.0).transform_point3(at(tri(1.0, t))).as_vec3();
+            let hit = [x.x, x.y, x.z, (o + 1) as f32];
+            let read = |shutter| motion_step(p, 1, size, &b, shutter).unwrap().unwrap().motion_prim(hit, 99, size.0, size.1, &|obj, prim| (obj == o && prim == 99).then_some(t)).unwrap();
+            // 整帧差分：第 2 帧同一个重心坐标的点，减命中点
+            let want = screen(cam_m, moving(2.0).transform_point3(at(tri(2.0, t)))) - screen(cam_m, x.as_dvec3());
+            let got = read(None);
+            assert!((f64::from(got[0]) - want.x).abs() < 1e-4 && (f64::from(got[1]) - want.y).abs() < 1e-4 && want.length() > 1.0, "整帧差分 {got:?} 对 {want:?}");
+            // 快门 180 度从帧起点打开：关上那一刻是第 1、2 两行正中，顶点线性插值，矩阵照颜色样本的插值
+            let close = instance_at(p, 1, 1, 0.5).unwrap().f64().transform_point3(at(lerp(tri(1.0, t), tri(2.0, t), 0.5)));
+            let want = (screen(camera_at(p, 1, 0.5).unwrap().f64(), close) - screen(cam_m, x.as_dvec3())) / 0.5;
+            let got = read(Some((0.5, ShutterPosition::Start)));
+            assert!((f64::from(got[0]) - want.x).abs() < 1e-4 && (f64::from(got[1]) - want.y).abs() < 1e-4, "快门 {got:?} 对 {want:?}");
+            // 只跟着矩阵走的刚体式子差得开
+            let mut s = motion_step(p, 1, size, &b, None).unwrap().unwrap();
+            s.deform.clear();
+            let rigid = s.motion(hit, size.0, size.1).unwrap();
+            let want = screen(cam_m, moving(2.0).transform_point3(at(tri(2.0, t)))) - screen(cam_m, x.as_dvec3());
+            assert!((f64::from(rigid[0]) - want.x).abs().max((f64::from(rigid[1]) - want.y).abs()) > 0.1, "刚体 {rigid:?} 对 {want:?}");
+        }
+        // 找不到命中的三角形：报错，不编一个数
+        let x = moving(1.0).transform_point3(tri(1.0, 0)[0]).as_vec3();
+        assert!(motion_step(p, 1, size, &b, None).unwrap().unwrap().motion_prim([x.x, x.y, x.z, (o + 1) as f32], 0, size.0, size.1, &|_, _| None).is_err());
+    }
+
+    /// 从内核的三角形（全局号）找回网格里的三角形（`DeformTris`）：硬件求交（实例共用网格池）、软件求交（实例摊平）、镜像件（摊平时
+    /// 换了绕序）、建场景时就摊平的（玻璃一类）都对：找回的三角形在这一帧的顶点照实例矩阵变过去，就是内核里那个三角形的三个顶点。
+    #[test]
+    fn deform_tris_find_the_mesh_triangles() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0));
+        for (hwrt, mirror, glass) in [(true, false, false), (false, false, false), (true, true, false), (false, true, false), (true, false, true)] {
+            let p = &mut deforming(3, moving, shear);
+            if mirror {
+                p.rows[1][3] = 1;
+                for k in 0..3usize {
+                    let m = moving(k as f64).as_mat4() * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+                    p.frames_instances.data[(k * 2 + 1) * 16..][..16].copy_from_slice(&m.to_cols_array());
+                }
+            }
+            if glass {
+                p.materials[0].closure = Closure::Glass;
+            }
+            let Built { scene: mut sc, placed } = build(p, 1, (64, 32), None, &presets(), None).unwrap();
+            let prep = crate::prepare_as(hwrt, &mut sc, &mut vec![]);
+            let tris = DeformTris::new(&HashSet::from([0, 1]), &sc, &prep);
+            let pool_first: usize = prep.groups.iter().sum();
+            let corners = |t: usize| [0, 1, 2].map(|c| Vec3::from_slice(&prep.tri_verts[t * 3 + c][..3]));
+            let want = |row: usize, t: usize| {
+                let m = p.instance_matrix(1, row);
+                let mut v = [0, 1, 2].map(|c| m.transform_point3(shear(1.0, Vec3::from_slice(&p.geometry[0].positions[p.geometry[0].indices[t * 3 + c] as usize * 3..])).0).to_array());
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v
+            };
+            let mut seen = 0;
+            for k in 0..prep.tri_verts.len() / 3 {
+                // 平铺的三角形在世界坐标里，物体从属性里读；池里的在模型坐标里，用它的每个实例各查一遍
+                let cands: Vec<(u32, Mat4)> = if k < pool_first {
+                    vec![(sc.attrs[k].x[1].to_bits(), Mat4::IDENTITY)]
+                } else {
+                    sc.instances.iter().filter(|i| { let m = sc.meshes[i.mesh as usize]; (pool_first + m.first as usize..pool_first + (m.first + m.count) as usize).contains(&k) }).map(|i| (i.object, i.world)).collect()
+                };
+                for (object, w) in cands {
+                    let row = placed.iter().find(|x| x.object == Some(object)).unwrap().row;
+                    let t = tris.locate(object, k as u32).unwrap_or_else(|| panic!("{hwrt} {mirror} {glass}：三角形 {k}（物体 {object}）找不回来"));
+                    let mut got = corners(k).map(|v| w.transform_point3(v).to_array());
+                    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let e = want(row, t);
+                    assert!(got.iter().flatten().zip(e.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-5), "{hwrt} {mirror} {glass}：三角形 {k} 找成了第 {t} 个：{got:?} 对 {e:?}");
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 2 * p.meshes[0].tris, "{hwrt} {mirror} {glass}：两行的三角形都找过");
+        }
+    }
+
     /// 快门的各步原位改（gpu.rs `update_shutter_step`）与每步整份重传逐字节相同（要显卡，没有就跳过）：第 1 行在快门里匀速平移并
     /// 转动，八个样本分四步，中间两步故意让三角形属性不同、整份重传，之后接着和重传的那一份比、原位改。软件求交摊平的三角形挪了，
     /// 每步照旧整份重传。
@@ -4239,6 +4626,51 @@ mod tests {
         assert!(fast == full, "原位改与整份重传的颜色应逐字节相同");
         // 第 0、3 步原位改，第 1、2 步整份重传（软件求交摊平的三角形挪了，每步都重传）
         assert_eq!((in_place, none), (Some(if g.hwrt { 2.0 } else { 0.0 }), Some(0.0)));
+    }
+
+    /// 快门里只有网格在变形（两行实例都不动）：各步原位改（重写变形那一段三角形、只新建它的 BLAS）与每步整份重传逐字节相同，
+    /// 硬件求交时各步都原位改（要显卡，没有就跳过）；软件求交摊平的三角形变了，每步整份重传。变形确实进了画面：去掉变形表画面就不同。
+    #[test]
+    fn deforming_steps_updated_in_place_render_as_full_uploads() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let still = |_: f64| glam::DMat4::from_translation(glam::DVec3::new(0.6, -0.4, 0.0));
+        let (spp, steps, size) = (8u32, 4u32, (64u32, 32u32));
+        let render = |keyed: bool, deform: bool| {
+            let mut p = deforming(8, still, shear);
+            if !deform {
+                p.deform = vec![None];
+            }
+            let mut sc = build(&p, 1, size, None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let mut up = g.upload(&sc, &g.film_buffer(size.0, size.1, &prep.params.film).unwrap(), &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut vec![]).unwrap();
+            let (mut sc, mut prep) = (sc, prep);
+            if keyed {
+                up.shutter = Some(crate::gpu::ShutterCopy::take(&mut sc, &mut prep));
+            }
+            let mut i = 0u32;
+            let mut next = || -> Result<Option<crate::gpu::ShutterStep>> {
+                if i == steps {
+                    return Ok(None);
+                }
+                let mut sc = build_at(&mut p, 1, (f64::from(i) + 0.5) / f64::from(steps) * 0.5, size, None, &presets(), None)?.scene;
+                let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+                let params = prep.params;
+                i += 1;
+                Ok(Some(crate::gpu::ShutterStep { scene: sc, prep, params, samples: spp / steps }))
+            };
+            let mut timings = vec![];
+            let color = g.render_uploaded(&mut up, size.0, size.1, prep.params, spp, false, &mut timings, Some(&mut next)).unwrap().color;
+            (bytemuck::cast_slice::<_, u8>(&color).to_vec(), timings.iter().find(|t| t.0 == "shutter_in_place").map(|t| t.1))
+        };
+        let (fast, in_place) = render(true, true);
+        let (full, none) = render(false, true);
+        assert!(bytemuck::cast_slice::<_, f32>(&fast).iter().any(|c| *c > 0.0), "画面是黑的，比不出东西");
+        assert!(fast == full, "原位改与整份重传的颜色应逐字节相同");
+        assert_eq!((in_place, none), (Some(if g.hwrt { f64::from(steps) } else { 0.0 }), Some(0.0)));
+        assert!(render(true, false).0 != fast, "去掉变形表画面应当不同");
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。

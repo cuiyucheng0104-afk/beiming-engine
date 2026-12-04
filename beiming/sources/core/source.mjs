@@ -154,12 +154,15 @@ const table = (dir, file) => {
   return file.endsWith('.u32') ? new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4) : new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
 };
 
-/** GLB 里每个网格的顶点位置（全部图元的 POSITION 摊平成 [x, y, z, …]）。内核读过、校验过这个文件，这里不再查 */
-function meshPositions(file) {
+/**
+ * 清单里每个网格（names 照清单的次序）在 GLB 里的顶点位置（全部图元的 POSITION 摊平成 [x, y, z, …]）。和内核一样按名字找网格，
+ * 不按 GLB 里的次序。内核读过、校验过这个文件（名字正好对上一个网格），这里不再查
+ */
+function meshPositions(file, names) {
   const b = readFileSync(file);
   const jsonLen = b.readUInt32LE(12), json = JSON.parse(b.toString('utf8', 20, 20 + jsonLen));
   const bin = 20 + jsonLen + 8;
-  return json.meshes.map((m) => m.primitives.flatMap((p) => {
+  return names.map((name) => json.meshes.find((m) => m.name === name).primitives.flatMap((p) => {
     const acc = json.accessors[p.attributes.POSITION], view = json.bufferViews[acc.bufferView];
     const start = bin + (view.byteOffset ?? 0) + (acc.byteOffset ?? 0), stride = view.byteStride ?? 12;
     return Array.from({ length: acc.count * 3 }, (_, i) => b.readFloatLE(start + Math.floor(i / 3) * stride + (i % 3) * 4));
@@ -172,7 +175,7 @@ export const packDir = (filmDir, entry) => {
   return basename(p) === 'pack.json' ? dirname(p) : p;
 };
 
-/** 读进场景包里元数据要的几样：清单、实例表、每帧的实例矩阵与相机行、每个网格的顶点 */
+/** 读进场景包里元数据要的几样：清单、实例表、每帧的实例矩阵与相机行、每个网格的顶点，带变形表的网格另有它（场景包契约 5.13） */
 function loadPack(dir) {
   const m = JSON.parse(readFileSync(join(dir, 'pack.json'), 'utf8'));
   const rows = table(dir, m.instances.file);
@@ -185,22 +188,29 @@ function loadPack(dir) {
     rows: Array.from({ length: m.instances.shape[0] }, (_, i) => ({ mesh: rows[i * 4], entity: rows[i * 4 + 2], name: m.instances.names[i], class: m.instances.class[i] })),
     instances: table(dir, m.frames.instances.file),
     camera: table(dir, cam.file), camCols: col, camWidth: w,
-    meshes: meshPositions(join(dir, m.geometry.file)),
+    meshes: meshPositions(join(dir, m.geometry.file), m.geometry.meshes.map((g) => g.name)),
+    deform: m.geometry.meshes.map((g) => g.deform && table(dir, g.deform.file)),
   };
 }
 
 const det3 = (a) => a[0] * (a[5] * a[10] - a[9] * a[6]) - a[4] * (a[1] * a[10] - a[9] * a[2]) + a[8] * (a[1] * a[6] - a[5] * a[2]);
 const apply = (a, x, y, z) => [a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]];
 
-/** 第 k 帧每个实体画出来的顶点（世界坐标）：{ 实体名: { id, class, points } }。照内核的规矩，左上 3×3 行列式为 0 的行这一帧不画 */
+/**
+ * 第 k 帧每个实体画出来的顶点（世界坐标）：{ 实体名: { id, class, points } }。照内核的规矩，左上 3×3 行列式为 0 的行这一帧不画；
+ * 带变形表的网格取表里第 k 帧的位置（每个顶点 6 个数，前 3 个是位置）
+ */
 function entityPoints(pack, k) {
   const out = {}, n = pack.rows.length;
   pack.rows.forEach((r, i) => {
     const a = Array.from(pack.instances.subarray((k * n + i) * 16, (k * n + i + 1) * 16));
     if (Math.abs(det3(a)) <= 1e-30) return;
     const e = (out[r.name] ??= { id: r.entity, class: r.class, points: [] });
-    const v = pack.meshes[r.mesh];
-    for (let j = 0; j < v.length; j += 3) e.points.push(apply(a, v[j], v[j + 1], v[j + 2]));
+    const v = pack.meshes[r.mesh], d = pack.deform[r.mesh], count = v.length / 3;
+    for (let j = 0; j < count; j++) {
+      const [x, y, z] = d ? d.subarray((k * count + j) * 6, (k * count + j) * 6 + 3) : v.slice(j * 3, j * 3 + 3);
+      e.points.push(apply(a, x, y, z));
+    }
   });
   return out;
 }
@@ -224,7 +234,7 @@ function cameraAt(pack, k, size) {
 // ------------------------------------------------------------------------------------------------ 一次 render 的计划
 
 /**
- * 交不出的请求报带码的错：要的输出没声明 → contract.unsupported-output；快门参数出值域 → usage.bad-argument；
+ * 交不出的请求报带码的错：要的输出没声明 → contract.unsupported-output；快门参数出值域（含快门位置不是 start、center、end）→ usage.bad-argument；
  * 快门角 0 配多个子帧 → contract.shutter-conflict；子帧采样数比每像素采样数多 → contract.unsupported-option；采样数、缩放出值域 → usage.bad-argument。
  * 取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
  * 子帧采样数（快门窗口里取几个时刻）哪里都没写时不定：内核每个颜色样本取一个时刻（原生运动模糊，同 Cycles 逐样本取时刻），shutterSamples 不出现。
@@ -237,6 +247,9 @@ export function planRender(c, shot, size, tier, opts, want, locked) {
   const o = opts ?? {}, mine = o.shutter ?? {}, theirs = record(shot.shutter) ? shot.shutter : {};
   const angleDeg = mine.angleDeg ?? theirs.angleDeg ?? 0;
   const shutterSamples = mine.samples ?? locked.shutterSamples ?? theirs.samples;
+  // 快门位置（时间键契约 5.5、帧源接口契约 5.9）：这次调用 → 镜头条目，都没写是从帧起点打开
+  const position = mine.position ?? theirs.position ?? 'start';
+  if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须在 [0, 360] 度，给的是 ${show(angleDeg)}`);
   if (shutterSamples !== undefined && (!Number.isInteger(shutterSamples) || shutterSamples < 1)) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
@@ -249,6 +262,7 @@ export function planRender(c, shot, size, tier, opts, want, locked) {
   if (angleDeg > 0 && shutterSamples > samples) throw new SourceError('contract.unsupported-option', `子帧采样数 ${shutterSamples} 比每像素采样数 ${samples} 多，内核每个时刻至少要一个颜色样本`);
   return {
     angleDeg,
+    position,
     ...(angleDeg > 0 && shutterSamples !== undefined ? { shutterSamples } : {}),
     samples,
     size: [Math.max(1, Math.round(size[0] * scale)), Math.max(1, Math.round(size[1] * scale))],
@@ -376,6 +390,8 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
         live();
         planFrame(frames, f);
         const plan = planRender(CAPS, shot, output.size, env.tier, opts, want, locked);
+        // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（帧源接口契约 5.13）：只要元数据也报错，不挪回镜头之内
+        if (f === 0 && plan.angleDeg > 0 && plan.position !== 'start') throw bad(`快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         const t0 = performance.now();
         const { camera, view, proj } = cameraAt(pack, f, plan.size);
         const ents = Object.entries(entityPoints(pack, f)).map(([name, e]) => {
@@ -392,7 +408,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
           ({ stats: res } = await request({
             op: 'render-pack', pack: dir, frame: f, spp: plan.samples, width: w, height: h, seed: locked.seed,
             denoise: false, out: join(out, 'preview.png'), passes: out, lightPaths: plan.layers.some((n) => LIGHT_PATHS.includes(n)),
-            ...(plan.angleDeg > 0 ? { shutterAngle: plan.angleDeg, shutterSamples: plan.shutterSamples } : {}),
+            ...(plan.angleDeg > 0 ? { shutterAngle: plan.angleDeg, shutterSamples: plan.shutterSamples, ...(plan.position !== 'start' ? { shutterPosition: plan.position } : {}) } : {}),
           }));
           for (const name of plan.layers) {
             const [file, components] = LAYERS[name];

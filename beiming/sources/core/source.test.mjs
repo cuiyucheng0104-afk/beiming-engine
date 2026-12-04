@@ -13,10 +13,11 @@ import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { processIsAlive } from '../../jobs/watchdog.mjs';
+import { boxOfIds, iou } from '../../kernel/conformance/compare.mjs';
 import { loadContracts } from '../../kernel/contracts/validate.mjs';
 import { caps } from './caps.mjs';
 import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
-import { movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
+import { IDENTITY, MOVING, glb, movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
 import { runProbe } from './probe.mjs';
 import { admitBudget, planRender, startSource } from './source.mjs';
 
@@ -99,6 +100,12 @@ test('生效的快门照这次调用 → 锁文件 → 镜头条目取，交给�
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 0 } }, ['color'], {})), 'usage.bad-argument');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 25 } }, ['color'], {})), 'contract.unsupported-option', '时刻比草稿档的 24 个样本多，交不出');
   assert.equal(planRender(c, shot, [64, 36], 'draft', { shutter: { angleDeg: 90, samples: 24 } }, ['color'], {}).shutterSamples, 24);
+  // 快门位置：这次调用 → 镜头条目，都没写是 start；不是三个词之一报 usage.bad-argument
+  assert.equal(plan(shot, { shutter: { angleDeg: 90, samples: 3 } }).position, 'start');
+  assert.equal(plan(shotOf('pack', { shutter: { angleDeg: 180, position: 'center' } }), {}).position, 'center');
+  assert.equal(plan(shotOf('pack', { shutter: { angleDeg: 180, position: 'center' } }), { shutter: { angleDeg: 90, samples: 2, position: 'end' } }).position, 'end');
+  assert.equal(plan(shotOf('pack', { shutter: { angleDeg: 180, position: 'center' } }), { shutter: { angleDeg: 90, samples: 2 } }).position, 'center', '这次调用没写位置时照镜头条目的');
+  assert.equal(code(() => plan(shot, { shutter: { angleDeg: 90, samples: 2, position: 'middle' } })), 'usage.bad-argument');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', {}, ['color', 'lightgroup:key'], {})), 'contract.unsupported-output');
   assert.equal(code(() => planRender(c, shot, [64, 36], 'draft', { scale: 2 }, ['color'], {})), 'usage.bad-argument');
   assert.deepEqual(planRender(c, shot, [64, 36], 'draft', {}, ['color'], {}).size, [32, 18], '草稿档默认缩放 0.5');
@@ -176,6 +183,33 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
   await s.close();
 });
 
+test('变形的板经帧源出帧：元数据的包围盒与场景查询照这一帧的变形顶点（场景包契约 5.13），和编号层对得上；GLB 里网格的次序与清单不同也按名字对', async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('deform');
+  // 实例矩阵不动，第 1 帧板的四个顶点沿 x 挪 0.9 m：大半落在几何文件里那块板的包围盒之外
+  const spec = movingPack({ count: 2, board: () => IDENTITY, camera: () => translate(0, 0, 3), deform: (k) => translate(0.9 * k, 0, 0) });
+  // GLB 里网格的次序和清单反着，墙多一个没用到的顶点（两个网格顶点数不同）：内核按名字找网格，帧源也得按名字
+  spec.meshes[1] = { ...spec.meshes[1], positions: [...spec.meshes[1].positions, 0, 0, MOVING.wallAt], normals: [...spec.meshes[1].normals, 0, 0, 1] };
+  writePack(dir, spec);
+  fs.writeFileSync(path.join(dir, spec.manifest.geometry.file), glb([...spec.meshes].reverse()));
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  const [w, h] = [64, 36], env = envOf(), input = inputOf(dir, [w, h], { out: 2, tiers: { draft: { samples: 4, scale: 1 } } });
+  const s = await src.open(input, env);
+  const r = await rendered(t, s, 1, {}, ['meta', 'color', 'objectId']);
+  if (!r) return;
+  const b = fs.readFileSync(path.join(env.workspace, r.layers.objectId.file));
+  const ids = new Uint32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+  const board = r.meta.entities.find((e) => e.name === 'board');
+  const fromIds = boxOfIds(w, h, ids, [board.id]);
+  assert.ok(fromIds, '编号层里看得到板');
+  assert.ok(iou(fromIds, board.bbox2d) >= 0.95, `元数据的包围盒 ${board.bbox2d} 对编号层的 ${fromIds}`);
+  // 场景查询：第 1 帧板的 x 范围是 [-0.6 + 0.9, 0.6 + 0.9]
+  const { items: [q] } = await s.query(1, { kind: 'bbox3d', of: ['board'] });
+  assert.ok(Math.abs(q.at[0] - 0.3) < 1e-6 && Math.abs(q.at[3] - 1.5) < 1e-6, `场景查询的 x 范围 ${q.at[0]}..${q.at[3]}`);
+});
+
 test('开着快门经帧源出一帧：快门交给内核，颜色与 motion 层和直接调渲染程序出的逐字节相同；元数据记生效的快门角，层引用与核对记录过帧源接口契约', async (t) => {
   const bin = renderer(t);
   if (!bin) return;
@@ -201,6 +235,18 @@ test('开着快门经帧源出一帧：快门交给内核，颜色与 motion 层
   assert.equal(shotLevel.meta.camera.shutterAngleDeg, 180);
   assert.notEqual(shotLevel.layers.color.hash, r.layers.color.hash, '子帧采样数不同，画面应不同');
   assert.equal(await codeOf(s.render(2, {}, ['color'])), 'usage.bad-argument');
+  // 快门位置交给内核：以帧起点为中心与直接调渲染程序带 --shutter-position center 的逐字节相同、与从帧起点打开的不同；以帧起点为中心的
+  // 快门渲第 0 帧窗口伸到镜头之前，报 usage.bad-argument
+  const centered = await rendered(t, s, 1, { shutter: { angleDeg: 180, samples: 4, position: 'center' } }, ['color', 'motion']);
+  if (!centered) return;
+  const out2 = fresh('direct-center');
+  const direct2 = spawnSync(bin, ['render-pack', dir, '--frame', '1', '--spp', '8', '--width', String(w), '--height', String(h), '--no-denoise', '-o', path.join(out2, 'o.png'), '--passes', out2, '--presets', PRESETS, '--shutter-angle', '180', '--shutter-samples', '4', '--shutter-position', 'center'], { env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'THREERT_HWRT')), THREERT_SEED: '7' }, encoding: 'utf8' });
+  assert.equal(direct2.status, 0, direct2.stderr);
+  for (const name of ['color', 'motion']) assert.equal(centered.layers[name].hash, sha(path.join(out2, `${name}.f32`)), `以帧起点为中心的 ${name} 层和直接调渲染程序的不同`);
+  assert.notEqual(centered.layers.color.hash, r.layers.color.hash, '快门位置不同，画面应不同');
+  assert.equal(await codeOf(s.render(0, { shutter: { angleDeg: 180, samples: 4, position: 'center' } }, ['color'])), 'usage.bad-argument');
+  // 只要元数据（不调内核）也一样报错
+  assert.equal(await codeOf(s.render(0, { shutter: { angleDeg: 180, samples: 1, position: 'end' } }, ['meta'])), 'usage.bad-argument');
   const layerRefs = Object.entries(r.layers).map(([output, ref]) => {
     const file = path.join(env.workspace, ref.file);
     return { output, shape: ref.shape, hash: ref.hash, fileHash: sha(file), fileBytes: fs.statSync(file).size };

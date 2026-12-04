@@ -27,7 +27,7 @@ import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
 import { DEFAULT_STOP_TIMEOUT_MS, startSource as startPage } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
-import { eventsTable, renderingOf, shotInput, shutterSubs } from '../kernel/eval/index.mjs';
+import { eventsTable, renderingOf, shotInput, shotShutterAt, shutterSubs } from '../kernel/eval/index.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYdif, deliverSpec, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
 import { caps as blenderCaps } from '../sources/blender/caps.mjs';
 import { caps as coreCaps } from '../sources/core/caps.mjs';
@@ -536,6 +536,8 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
   const tracks = r.tracks ?? shot.tracks;
   const samples = r.tiers?.[tier]?.samples ?? shot.tiers?.[tier]?.samples;
   const shutter = r.shutter ?? shot.shutter ?? {};
+  const angleDeg = shutter.angleDeg ?? shutter.angle ?? 0, shutterSamples = lock.shots?.[shot.id]?.shutterSamples ?? shutter.samples ?? 1, position = shutter.position ?? 'start';
+  const first = shotShutterAt(angleDeg, position, 0);
   return {
     shot,
     events: events.events,
@@ -554,13 +556,21 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
     tier,
     samples: Number.isSafeInteger(samples) && samples > 0 ? samples : caps[tier].samples,
     size: film.output.size,
-    subs: shutterSubs(shutter.angleDeg ?? shutter.angle ?? 0, lock.shots?.[shot.id]?.shutterSamples ?? shutter.samples ?? 1),
+    subs: shutterSubs(angleDeg, shutterSamples, position),
+    // 快门位置是 center、end 的镜头，第一帧的窗口截到镜头之内（shotShutterAt），这一帧的子帧相位另记
+    ...(first ? { firstSubs: shutterSubs(first.angleDeg, first.samples ?? shutterSamples, first.position) } : {}),
     layers: layersOf(film, tier),
   };
 }
 
 /** buildShotCacheInputs 的结果加镜头局部帧号 → 这一帧的缓存条目 */
-const entryFrom = ({ determinism, tier, samples, size, subs, layers, ...five }, frame) => computeFrameCacheKey({ ...five, renderSpec: { tier, samples, size, frame, subs, layers } });
+const entryFrom = ({ determinism, tier, samples, size, subs, firstSubs, layers, ...five }, frame) => computeFrameCacheKey({ ...five, renderSpec: { tier, samples, size, frame, subs: frame === 0 && firstSubs ? firstSubs : subs, layers } });
+/** 出片链渲镜头第 f 帧（局部帧号）时给帧源的 RenderOpts：镜头第一帧的快门窗口截到镜头之内（shotShutterAt），别的帧照镜头的快门 */
+function frameOpts(shot, f) {
+  const shutter = renderingOf(shot).shutter ?? shot.shutter ?? {};
+  const cut = shotShutterAt(shutter.angleDeg ?? shutter.angle ?? 0, shutter.position ?? 'start', f);
+  return cut ? { shutter: cut } : {};
+}
 // 页面帧源的场景参考镜头每帧另交的文件（sources/three/source.js：出了颜色就有 frame.exr，要了编号层就有宽高各两倍的 objectId2x）→ 每像素字节数，null 是不定长
 const NATIVE = { 'frame.exr': null, 'objectId2x.u32': 16 };
 /**
@@ -687,7 +697,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       const t0 = monotonicMs();
       let r;
       try {
-        r = await session.render(frame - shot.in, {}, [...want, 'meta'], ...threeSig);
+        r = await session.render(frame - shot.in, frameOpts(shot, frame - shot.in), [...want, 'meta'], ...threeSig);
       } catch (e) {
         const elapsed = Math.max(0, monotonicMs() - t0);
         if (signal?.aborted) {
@@ -995,7 +1005,7 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
             const t0 = monotonicMs();
             let r;
             try {
-              r = await s.render(frame - shot.in, {}, ['color'], ...threeSig);
+              r = await s.render(frame - shot.in, frameOpts(shot, frame - shot.in), ['color'], ...threeSig);
             } catch (e) {
               const elapsed = Math.max(0, monotonicMs() - t0);
               if (signal?.aborted) {
