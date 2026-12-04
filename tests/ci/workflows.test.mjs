@@ -1,4 +1,4 @@
-// .github/workflows 的 ci.yml、release.yml、conformance-5090.yml 与 .github/dependabot.yml 的静态核对（逐行扫描，不依赖 YAML 库）：
+// .github/workflows 的 ci.yml、release.yml、conformance-5090.yml、cache-cleanup.yml 与 .github/dependabot.yml 的静态与行为核对：
 // actions 固定到 40 位提交哈希并注明版本、每个 job 有时限、run 里不直接展开外部输入（防脚本注入）、
 // 引用的仓库脚本都存在、必需的 job 都在、dependabot 覆盖 npm / pip（仅 tests/ci）/ GitHub Actions。
 import test from 'node:test';
@@ -12,7 +12,12 @@ import { REPO } from './helpers.mjs';
 import { planCi, splitBeiming, WINDOWS_LEGS } from './shards.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
-const WORKFLOWS = ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/conformance-5090.yml'];
+const WORKFLOWS = [
+  '.github/workflows/ci.yml',
+  '.github/workflows/release.yml',
+  '.github/workflows/conformance-5090.yml',
+  '.github/workflows/cache-cleanup.yml',
+];
 // 三个矩阵与三个汇总门要核对的各路都不手写在 ci.yml 里，统一取 filter 的分片计划（表在 tests/ci/shards.mjs）
 const FULL = planCi({ full: true });
 
@@ -618,24 +623,28 @@ test('ci.yml：render 与 unit-matrix 的运行器路由默认关闭、可按仓
     for (const [name, expr, output] of ROUTED) assert.deepEqual(evalRunsOn(expr, output, value), want, `${output}=${JSON.stringify(value)} 时 ${name} 应跑在 ${JSON.stringify(want)}`);
   }
 
-  // 浏览器安装分两条互斥分支：apt / --with-deps 四步只面向 GitHub 托管 runner（托管上与拆分前等价），自托管容器另走无 sudo 的一步
+  // 浏览器与字体缓存及 apt / --with-deps 仅面向 GitHub 托管 runner（托管上与拆分前等价），自托管容器跳过云端缓存并优先复用镜像预装浏览器
   const steps = parsed.jobs.render.steps;
   // Playwright 浏览器缓存键带 runner.environment：托管与自托管的基础镜像不同，不共用同一份浏览器缓存
   const pwCache = steps.find(s => s.name === '缓存 Playwright 浏览器');
   assert.equal(pwCache?.with?.key, PLAYWRIGHT_CACHE_KEY, 'Playwright 缓存键要按 runner.os 与 runner.environment 分键');
   const hostedOnly = steps.filter(s => s.if === HOSTED_ONLY_IF);
   assert.deepEqual(hostedOnly.map(s => s.name), [
+    '缓存字体',
+    '缓存 Playwright 浏览器',
     '记下 runner 镜像版本（apt 缓存键）',
     '准备 apt 下载缓存目录',
     '缓存 apt 包（Chromium 的系统依赖）',
     '安装 headless shell（playwright-core 锁定版本自带的那一版）与系统依赖',
-  ], 'apt 缓存与系统依赖四步都要带 runner.environment != \'self-hosted\'');
+  ], '字体/Playwright 云端缓存与 apt 系统依赖步骤都要带 runner.environment != \'self-hosted\'');
   assert.ok(hostedOnly.some(s => s.run?.includes('--with-deps')), '--with-deps 安装步骤必须排除自托管');
   const isolatedOnly = steps.filter(s => s.if === ISOLATED_ONLY_IF);
   assert.equal(isolatedOnly.length, 1, 'render 恰有一步只面向自托管隔离容器');
   const [isolated] = isolatedOnly;
   assert.equal(steps[steps.findIndex(s => s.run?.includes('--with-deps')) + 1], isolated, '自托管安装步骤要紧跟在托管的 --with-deps 安装步骤之后');
-  assert.equal(isolated.run.trim(), './node_modules/.bin/playwright-core install chromium-headless-shell');
+  assert.match(isolated.run, /CI_PREBAKED_PLAYWRIGHT_DIR:-\/opt\/ci-cache\/ms-playwright/, '自托管安装步骤需优先复用镜像预装 Playwright 目录');
+  assert.match(isolated.run, /chromium_headless_shell-\*/, '自托管安装步骤需按 revision 检测预装 chromium_headless_shell-*');
+  assert.match(isolated.run, /\.\/node_modules\/\.bin\/playwright-core install chromium-headless-shell\s*$/, '自托管安装步骤末尾需调用 playwright-core install chromium-headless-shell');
   assert.doesNotMatch(`${isolated.name}\n${isolated.run}`, /\bsudo\b|--with-deps|\bapt(?:-get)?\b/, '自托管隔离容器无 sudo、/etc/apt 只读：只装 headless shell，系统依赖由镜像预装');
   // 任何要 sudo、--with-deps 或写 /etc/apt 的步骤都必须明确排除自托管
   for (const s of steps) {
@@ -1280,4 +1289,343 @@ test('lint 依赖按哈希固定：每个版本只出现一次，且带多平台
   const pins = [...text.matchAll(/^([A-Za-z0-9_.-]+)==([\w.]+)/gm)];
   assert.ok(pins.length >= 1);
   assert.ok((text.match(/--hash=sha256:[0-9a-f]{64}/g) || []).length >= 6, 'linux / macOS / Windows 的 wheel 都要有哈希');
+});
+
+// 按 GitHub Actions 表达式语义求值（拒绝 JS 三元 ?:；!= / == 不分大小写，'' 为 falsy，与 && / || 短路语义一致）
+function evalGhaRunnerEnvExpr(template, environment) {
+  const m = /^\$\{\{\s*([\s\S]+?)\s*\}\}$/.exec(String(template ?? ''));
+  assert.ok(m, `应为 \${{ ... }} 表达式，实际为 ${JSON.stringify(template)}`);
+  assert.doesNotMatch(m[1], /\?[^?]*:/, `GitHub Actions 表达式不支持三元运算符 ?:：${JSON.stringify(template)}`);
+  const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const js = m[1]
+    .replace(/([^\s]+)\s*!=\s*('[^']*')/g, '!eq($1, $2)')
+    .replace(/([^\s]+)\s*==\s*('[^']*')/g, 'eq($1, $2)');
+  return new Function('runner', 'eq', `return (${js});`)({ environment }, eq);
+}
+
+test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保持零回归；render 自托管优先复用预装 Playwright 且不影响 unit-matrix', () => {
+  const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  // 负向自检：误写 `== 'self-hosted' && '' || 'npm'` 会落回 'npm'；误写 JS 三元 ?: 必抛错
+  assert.equal(evalGhaRunnerEnvExpr("${{ runner.environment == 'self-hosted' && '' || 'npm' }}", 'self-hosted'), 'npm');
+  assert.throws(() => evalGhaRunnerEnvExpr("${{ runner.environment != 'self-hosted' ? 'npm' : '' }}", 'self-hosted'), /三元/);
+
+  for (const jobName of ['unit-matrix', 'render']) {
+    const steps = parsed.jobs[jobName].steps;
+    const setupNode = steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+    const setupPy = steps.find(s => String(s.uses).startsWith('actions/setup-python@'));
+    assert.ok(setupNode && setupPy, `${jobName} 需包含 setup-node 与 setup-python`);
+    assert.equal(evalGhaRunnerEnvExpr(setupNode.with?.cache, 'self-hosted'), '', `${jobName} 自托管 setup-node 不得读写 npm 云端缓存`);
+    assert.equal(evalGhaRunnerEnvExpr(setupNode.with?.cache, 'github-hosted'), 'npm', `${jobName} 托管 setup-node 保持 cache: npm`);
+    assert.strictEqual(evalGhaRunnerEnvExpr(setupNode.with?.['package-manager-cache'], 'self-hosted'), false, `${jobName} 自托管 setup-node 须显式禁用 package-manager-cache`);
+    assert.strictEqual(evalGhaRunnerEnvExpr(setupNode.with?.['package-manager-cache'], 'github-hosted'), true, `${jobName} 托管 setup-node 保持 package-manager-cache 启用`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.cache, 'self-hosted'), '', `${jobName} 自托管 setup-python 不得读写 pip 云端缓存`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.cache, 'github-hosted'), 'pip', `${jobName} 托管 setup-python 保持 cache: pip`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.['cache-dependency-path'], 'self-hosted'), '', `${jobName} 自托管 setup-python 清空 cache-dependency-path`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.['cache-dependency-path'], 'github-hosted'), 'requirements*', `${jobName} 托管 setup-python 保持 cache-dependency-path`);
+  }
+
+  // render 中所有 actions/cache 步骤均须排除 self-hosted
+  const renderSteps = parsed.jobs.render.steps;
+  const renderCaches = renderSteps.filter(s => String(s.uses).startsWith('actions/cache'));
+  assert.deepEqual(renderCaches.map(s => s.name), [
+    '缓存 FFmpeg',
+    '缓存字体',
+    '缓存 Playwright 浏览器',
+    '缓存 apt 包（Chromium 的系统依赖）',
+  ]);
+  assert.equal(renderCaches[0].if, "runner.environment != 'self-hosted'", '缓存 FFmpeg 需排除自托管');
+  for (const s of renderCaches.slice(1)) {
+    assert.equal(s.if, HOSTED_ONLY_IF, `${s.name} 需限定 matrix.setup_browser && runner.environment != 'self-hosted'`);
+  }
+
+  // 托管专属作业保持云端缓存不变；unit-matrix 保持无浏览器
+  for (const k of ['unit-node24', 'check', 'env-smoke-matrix', 'windows-paths-matrix']) {
+    const sn = parsed.jobs[k].steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+    assert.equal(sn?.with?.cache, 'npm', `${k} 托管作业应保持 cache: npm`);
+  }
+  for (const k of ['unit-node24', 'check', 'windows-paths-matrix']) {
+    const sp = parsed.jobs[k].steps.find(s => String(s.uses).startsWith('actions/setup-python@'));
+    assert.equal(sp?.with?.cache, 'pip', `${k} 托管作业应保持 cache: pip`);
+  }
+  assert.doesNotMatch(JSON.stringify(parsed.jobs['unit-matrix'].steps), /playwright|ms-playwright|CI_PREBAKED_PLAYWRIGHT_DIR/, 'unit-matrix 必须保持无浏览器');
+
+  // POSIX 真实执行 render 自托管 headless shell 步骤：尊重 PLAYWRIGHT_BROWSERS_PATH / XDG_CACHE_HOME、按 revision 增量复用只读预装目录、同版本不覆盖、旧版本不阻断
+  if (process.platform !== 'win32') {
+    const isolatedStep = renderSteps.find(s => s.if === ISOLATED_ONLY_IF);
+    assert.ok(isolatedStep?.run, 'render 缺少自托管 headless shell 步骤');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-prebaked-pw-'));
+    const prebaked = path.join(tmp, 'prebaked');
+    const prebakedRev = path.join(prebaked, 'chromium_headless_shell-1161');
+    try {
+      const ws = path.join(tmp, 'ws');
+      const binDir = path.join(ws, 'node_modules', '.bin');
+      const logFile = path.join(tmp, 'pw-calls.log');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'playwright-core'), `#!/bin/sh\necho "$*" >> "${logFile}"\n`, { mode: 0o755 });
+
+      fs.mkdirSync(prebakedRev, { recursive: true });
+      fs.writeFileSync(path.join(prebakedRev, 'marker.txt'), 'prebaked\n');
+      fs.chmodSync(prebakedRev, 0o555);
+      fs.chmodSync(prebaked, 0o555);
+
+      const runStep = (homeDir, prebakedDir, extraEnv = {}) => {
+        const env = { ...process.env, HOME: homeDir, CI_PREBAKED_PLAYWRIGHT_DIR: prebakedDir };
+        delete env.PLAYWRIGHT_BROWSERS_PATH;
+        delete env.XDG_CACHE_HOME;
+        Object.assign(env, extraEnv);
+        return spawnSync('bash', ['-c', isolatedStep.run], { cwd: ws, env, encoding: 'utf8' });
+      };
+
+      // 1) 目标为空且预装目录只读存在 → 复制且目标可写
+      const home1 = path.join(tmp, 'home1');
+      fs.mkdirSync(home1, { recursive: true });
+      const r1 = runStep(home1, prebaked);
+      assert.equal(r1.status, 0, `预装目录复制应成功：${r1.stdout} ${r1.stderr}`);
+      assert.equal(fs.readFileSync(path.join(home1, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'marker.txt'), 'utf8'), 'prebaked\n');
+      fs.writeFileSync(path.join(home1, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'write-check.txt'), 'ok');
+
+      // 2) 目标已有同 revision → 不覆盖；目标仅有旧 revision（9999）→ 仍复制缺失的 1161 且保留旧目录
+      const homeSame = path.join(tmp, 'home-same');
+      const sameRev = path.join(homeSame, '.cache', 'ms-playwright', 'chromium_headless_shell-1161');
+      fs.mkdirSync(sameRev, { recursive: true });
+      fs.writeFileSync(path.join(sameRev, 'marker.txt'), 'existing\n');
+      assert.equal(runStep(homeSame, prebaked).status, 0);
+      assert.equal(fs.readFileSync(path.join(sameRev, 'marker.txt'), 'utf8'), 'existing\n', '已有同 revision 不得覆盖');
+
+      const homeStale = path.join(tmp, 'home-stale');
+      fs.mkdirSync(path.join(homeStale, '.cache', 'ms-playwright', 'chromium_headless_shell-9999'), { recursive: true });
+      assert.equal(runStep(homeStale, prebaked).status, 0);
+      assert.equal(fs.readFileSync(path.join(homeStale, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'marker.txt'), 'utf8'), 'prebaked\n', '旧 revision 不得阻断复制锁定 revision');
+      assert.equal(fs.existsSync(path.join(homeStale, '.cache', 'ms-playwright', 'chromium_headless_shell-9999')), true);
+
+      // 3) 尊重 PLAYWRIGHT_BROWSERS_PATH / XDG_CACHE_HOME，且 PLAYWRIGHT_BROWSERS_PATH=0 跳过复制
+      const homeEnv = path.join(tmp, 'home-env');
+      const customPw = path.join(tmp, 'custom-pw');
+      const customXdg = path.join(tmp, 'custom-xdg');
+      fs.mkdirSync(homeEnv, { recursive: true });
+      assert.equal(runStep(homeEnv, prebaked, { PLAYWRIGHT_BROWSERS_PATH: customPw }).status, 0);
+      assert.equal(fs.readFileSync(path.join(customPw, 'chromium_headless_shell-1161', 'marker.txt'), 'utf8'), 'prebaked\n');
+      assert.equal(fs.existsSync(path.join(homeEnv, '.cache', 'ms-playwright')), false);
+
+      assert.equal(runStep(homeEnv, prebaked, { XDG_CACHE_HOME: customXdg }).status, 0);
+      assert.equal(fs.readFileSync(path.join(customXdg, 'ms-playwright', 'chromium_headless_shell-1161', 'marker.txt'), 'utf8'), 'prebaked\n');
+
+      assert.equal(runStep(homeEnv, prebaked, { PLAYWRIGHT_BROWSERS_PATH: '0' }).status, 0);
+      assert.equal(fs.existsSync(path.join(homeEnv, '.cache', 'ms-playwright')), false);
+
+      // 4) 预装目录不存在 → 优雅回退到 playwright-core install
+      const homeMiss = path.join(tmp, 'home-miss');
+      fs.mkdirSync(homeMiss, { recursive: true });
+      assert.equal(runStep(homeMiss, path.join(tmp, 'missing-prebaked')).status, 0);
+      assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 7, '所有场景均应调用 playwright-core install');
+    } finally {
+      if (fs.existsSync(prebaked)) fs.chmodSync(prebaked, 0o755);
+      if (fs.existsSync(prebakedRev)) fs.chmodSync(prebakedRev, 0o755);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('conformance-5090.yml：自托管作业（conformance-5090 与 nightly-rebuild）不得启用 setup-node 云端缓存（含 package-manager-cache: false），托管 exam 保持 cache: npm', () => {
+  const parsed = parseYaml(read('.github/workflows/conformance-5090.yml'), { strict: true, uniqueKeys: true });
+  const nodeStepOf = job => job.steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+  assert.equal(parsed.jobs.exam['runs-on'], 'ubuntu-24.04');
+  assert.equal(nodeStepOf(parsed.jobs.exam)?.with?.cache, 'npm', '托管 exam 保持 cache: npm');
+  assert.equal(nodeStepOf(parsed.jobs.exam)?.with?.['package-manager-cache'], undefined, '托管 exam 保持默认 package-manager-cache');
+  for (const jobName of ['conformance-5090', 'nightly-rebuild']) {
+    assert.ok(Array.isArray(parsed.jobs[jobName]['runs-on']) && parsed.jobs[jobName]['runs-on'].includes('self-hosted'));
+    const sn = nodeStepOf(parsed.jobs[jobName]);
+    assert.ok(sn, `${jobName} 需保留 setup-node`);
+    assert.equal(sn.with?.cache, undefined, `${jobName} 自托管运行器不得启用 setup-node cache: npm`);
+    assert.strictEqual(sn.with?.['package-manager-cache'], false, `${jobName} 自托管运行器须显式设置 package-manager-cache: false`);
+  }
+});
+
+test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限经 gh api -i 精确状态码与手动分页清理缓存；真实模拟执行覆盖正负向全部边界', () => {
+  const text = read('.github/workflows/cache-cleanup.yml');
+  const parsed = parseYaml(text, { strict: true, uniqueKeys: true });
+  assert.deepEqual(parsed.on, { pull_request: { types: ['closed'] } }, '仅在 pull_request closed 触发');
+  assert.deepEqual(parsed.permissions, { actions: 'write' }, '最小权限：仅允许 actions: write');
+  assert.deepEqual(parsed.concurrency, {
+    group: 'cache-cleanup-${{ github.event.pull_request.number }}',
+    'cancel-in-progress': false,
+  }, 'concurrency 须按 PR 编号分组且不取消进行中清理');
+  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /contents:\s*write|write-all|actions\/checkout/, '不得申请 contents: write 或调用 actions/checkout');
+
+  const jobNames = Object.keys(parsed.jobs ?? {});
+  assert.deepEqual(jobNames, ['cleanup']);
+  const job = parsed.jobs.cleanup;
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  assert.equal(job['timeout-minutes'], 5);
+  assert.equal(job.if, 'github.event.pull_request.head.repo.full_name == github.repository', '必须有 fail-closed 同仓 PR 守卫');
+  assert.equal(job.steps.length, 1);
+  assert.ok(job.steps.every(s => !s.uses), '零 uses 步骤（零检出）');
+
+  const [step] = job.steps;
+  assert.deepEqual(step.env, {
+    GH_TOKEN: '${{ github.token }}',
+    REPO_FULL_NAME: '${{ github.repository }}',
+    PR_NUMBER: '${{ github.event.pull_request.number }}',
+  }, '外部上下文须全经 env 传入且不遮蔽平台保留 GITHUB_* 变量');
+  assert.doesNotMatch(step.run, /\$\{\{/, 'run 脚本内禁止出现任何 ${{ ... }} 展开');
+  assert.doesNotMatch(step.run, /\bdeclare\s+-[a-zA-Z]*A\b/, 'run 脚本须兼容 macOS 系统 Bash 3.2，禁止使用 Bash 4+ 关联数组 declare -A');
+  assert.doesNotMatch(step.run, /--paginate/, '禁止依赖 --paginate，须手动分页校验每页状态与 .actions_caches 数组');
+  assert.doesNotMatch(step.run, /\bjq\b/, 'run 脚本不得依赖外部 jq，须用内置 node 解析 JSON');
+  assert.match(step.run, /\bgh api -i\b/, '须使用 gh api -i 解析真实 HTTP 状态码');
+
+  if (process.platform === 'win32') return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-cache-cleanup-'));
+  try {
+    const emptyDir = path.join(tmp, 'empty-cwd');
+    const mockBin = path.join(tmp, 'mock-bin');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    fs.mkdirSync(mockBin, { recursive: true });
+    // 阻断外部 jq：确保无 jq 环境也能全量通过
+    fs.writeFileSync(path.join(mockBin, 'jq'), '#!/bin/sh\necho "jq must not be called" >&2\nexit 99\n', { mode: 0o755 });
+    // mock gh CLI：校验 -i，按 fixture 文件输出真实 HTTP 状态行 + 空行 + JSON 响应体
+    fs.writeFileSync(path.join(mockBin, 'gh'), `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$MOCK_GH_LOG"
+case " $* " in
+  *" -i "*) ;;
+  *) echo "missing -i flag: $*" >&2; exit 2 ;;
+esac
+case " $* " in
+  *" -X GET "*)
+    page="$(printf '%s' "$*" | sed -n 's/.*[?&]page=\\([0-9][0-9]*\\).*/\\1/p')"
+    f="$MOCK_CASE_DIR/get-\${page:-1}.resp"
+    [ -f "$f" ] || f="$MOCK_CASE_DIR/get.resp"
+    cat "$f"
+    if [ -f "$f.err" ]; then cat "$f.err" >&2; fi
+    rc=0; [ -f "$f.rc" ] && rc="$(cat "$f.rc")"
+    exit "$rc"
+    ;;
+  *" -X DELETE "*)
+    last=""
+    for arg in "$@"; do last="$arg"; done
+    id="\${last##*/}"
+    f="$MOCK_CASE_DIR/del-\${id}.resp"
+    [ -f "$f" ] || f="$MOCK_CASE_DIR/del.resp"
+    if [ -f "$f" ]; then
+      cat "$f"
+      if [ -f "$f.err" ]; then cat "$f.err" >&2; fi
+      rc=0; [ -f "$f.rc" ] && rc="$(cat "$f.rc")"
+      exit "$rc"
+    fi
+    printf 'HTTP/2.0 204 No Content\\r\\n\\r\\n'
+    exit 0
+    ;;
+  *) echo "unexpected gh args: $*" >&2; exit 2 ;;
+esac
+`, { mode: 0o755 });
+
+    const httpResp = (status, body = '', prefix = '') => `${prefix}HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n${body}`;
+    const cachesJson = ids => JSON.stringify({ total_count: ids.length, actions_caches: ids.map(id => ({ id })) });
+    const runCase = (name, fixtures = {}, overrides = {}) => {
+      const caseDir = path.join(tmp, `case-${name}`);
+      fs.mkdirSync(caseDir, { recursive: true });
+      for (const [k, v] of Object.entries(fixtures)) fs.writeFileSync(path.join(caseDir, k), String(v));
+      const logFile = path.join(caseDir, 'gh.log');
+      const env = {
+        PATH: `${mockBin}:${path.dirname(process.execPath)}:${process.env.PATH || ''}`,
+        GH_TOKEN: 'mock-token',
+        REPO_FULL_NAME: 'owner/repo',
+        PR_NUMBER: '42',
+        MOCK_GH_LOG: logFile,
+        MOCK_CASE_DIR: caseDir,
+        ...overrides,
+      };
+      const r = spawnSync('bash', ['-c', step.run], { cwd: emptyDir, env, encoding: 'utf8' });
+      const calls = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
+      return { ...r, calls };
+    };
+
+    // 1) 多条缓存（含重复 ID、子串 ID 101/10、100 Continue 预响应头）与第二组 PR 编号 107（零硬编码）
+    const rMulti = runCase('multi', { 'get-1.resp': httpResp('200 OK', cachesJson([101, 102, 101, 10]), 'HTTP/1.1 100 Continue\r\n\r\n') });
+    assert.equal(rMulti.status, 0, `多条缓存应成功删除：${rMulti.stdout} ${rMulti.stderr}`);
+    assert.deepEqual(rMulti.calls, [
+      'api -i -X GET /repos/owner/repo/actions/caches?ref=refs%2Fpull%2F42%2Fmerge&per_page=100&page=1',
+      'api -i -X DELETE /repos/owner/repo/actions/caches/101',
+      'api -i -X DELETE /repos/owner/repo/actions/caches/102',
+      'api -i -X DELETE /repos/owner/repo/actions/caches/10',
+    ]);
+    assert.match(rMulti.stdout, /deleted=3, skipped_404=0/);
+
+    const rPr107 = runCase('pr-107', { 'get-1.resp': httpResp('200 OK', cachesJson([501])) }, { PR_NUMBER: '107' });
+    assert.equal(rPr107.status, 0, `PR 107 应正常清理：${rPr107.stdout} ${rPr107.stderr}`);
+    assert.equal(rPr107.calls[0], 'api -i -X GET /repos/owner/repo/actions/caches?ref=refs%2Fpull%2F107%2Fmerge&per_page=100&page=1');
+    assert.match(rPr107.stdout, /PR #107 .*deleted=1, skipped_404=0/);
+
+    // 2) 空缓存列表与真实跨页分页（第 1 页 100 条 + 第 2 页 2 条含跨页重复）
+    const rEmpty = runCase('empty', { 'get-1.resp': httpResp('200 OK', cachesJson([])) });
+    assert.equal(rEmpty.status, 0);
+    assert.equal(rEmpty.calls.length, 1);
+
+    const page1Ids = Array.from({ length: 100 }, (_, i) => 1000 + i);
+    const rPaged = runCase('paged-ok', {
+      'get-1.resp': httpResp('200 OK', cachesJson(page1Ids)),
+      'get-2.resp': httpResp('200 OK', cachesJson([1000, 2001])),
+    });
+    assert.equal(rPaged.status, 0, `双页分页应全部删除：${rPaged.stdout} ${rPaged.stderr}`);
+    assert.equal(rPaged.calls.length, 103, '2 次 GET + 101 次去重 DELETE');
+    assert.match(rPaged.stdout, /deleted=101, skipped_404=0/);
+
+    // 3) 删除遇到精确 HTTP 404 与首页 GET 精确 HTTP 404 → 优雅跳过
+    const rDel404 = runCase('del-404', {
+      'get-1.resp': httpResp('200 OK', cachesJson([101, 102, 103])),
+      'del-102.resp': httpResp('404 Not Found', '{"message":"Not Found"}'),
+      'del-102.resp.err': 'gh: Not Found (HTTP 404)\n',
+      'del-102.resp.rc': '1',
+    });
+    assert.equal(rDel404.status, 0, `DELETE 404 不得误红：${rDel404.stdout} ${rDel404.stderr}`);
+    assert.match(rDel404.stdout, /deleted=2, skipped_404=1/);
+
+    const rList404 = runCase('list-404', {
+      'get-1.resp': httpResp('404 Not Found', '{"message":"Not Found"}'),
+      'get-1.resp.err': 'gh: Not Found (HTTP 404)\n',
+      'get-1.resp.rc': '1',
+    });
+    assert.equal(rList404.status, 0, `首页 GET 404 不得误红：${rList404.stdout} ${rList404.stderr}`);
+    assert.equal(rList404.calls.length, 1);
+
+    // 4) 负向 fail-closed：非 404 响应体/stderr 含 "HTTP 404"、缺/错 actions_caches、分页第 2 页 404、非法 ID、无状态头均必拒且零 DELETE（单条 DELETE 403 除外）
+    for (const [tag, fixtures, wantCalls] of [
+      ['get-503-body-404', { 'get-1.resp': httpResp('503 Service Unavailable', '{"message":"upstream returned HTTP 404"}'), 'get-1.resp.err': 'gh: upstream returned HTTP 404 (HTTP 503)\n', 'get-1.resp.rc': '1' }, 1],
+      ['del-403-body-404', { 'get-1.resp': httpResp('200 OK', cachesJson([101])), 'del-101.resp': httpResp('403 Forbidden', '{"message":"HTTP 404"}'), 'del-101.resp.err': 'gh: HTTP 404 (HTTP 403)\n', 'del-101.resp.rc': '1' }, 2],
+      ['missing-array', { 'get-1.resp': httpResp('200 OK', '{"total_count":3}') }, 1],
+      ['non-array', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":"bad"}') }, 1],
+      ['paged-p2-404', { 'get-1.resp': httpResp('200 OK', cachesJson(page1Ids)), 'get-2.resp': httpResp('404 Not Found', '{"message":"Not Found"}'), 'get-2.resp.err': 'gh: Not Found (HTTP 404)\n', 'get-2.resp.rc': '1' }, 2],
+      ['bad-id', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":"not-a-number"}]}') }, 1],
+      ['bad-id-float', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":1.5}]}') }, 1],
+      ['bad-id-neg', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":-1}]}') }, 1],
+      ['bad-id-bool', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":true}]}') }, 1],
+      ['bad-item-null', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[null]}') }, 1],
+      ['bad-json', { 'get-1.resp': httpResp('200 OK', '{broken') }, 1],
+      ['no-http-header', { 'get-1.resp': 'network error HTTP 404\n', 'get-1.resp.err': 'HTTP 404\n', 'get-1.resp.rc': '1' }, 1],
+    ]) {
+      const rNeg = runCase(tag, fixtures);
+      assert.equal(rNeg.status, 1, `${tag} 必须 fail-closed 退出 1：${rNeg.stdout} ${rNeg.stderr}`);
+      assert.equal(rNeg.calls.length, wantCalls, `${tag} 调用次数不符（不得误发额外 DELETE）`);
+      assert.match(rNeg.stderr, /::error::/, `${tag} 必须输出 ::error::`);
+    }
+
+    // 5) 负向 fail-closed：非法 PR 编号、非法仓库名（含 . / .. 路径段）必拒且零 gh 调用
+    for (const [tag, extra] of [
+      ['empty-pr', { PR_NUMBER: '' }],
+      ['zero-pr', { PR_NUMBER: '0' }],
+      ['bad-pr', { PR_NUMBER: '42/../main' }],
+      ['bad-repo', { REPO_FULL_NAME: 'invalid' }],
+      ['dotdot-owner', { REPO_FULL_NAME: '../evil' }],
+      ['dotdot-repo', { REPO_FULL_NAME: 'owner/..' }],
+      ['dot-owner', { REPO_FULL_NAME: './repo' }],
+      ['dot-repo', { REPO_FULL_NAME: 'owner/.' }],
+    ]) {
+      const rBad = runCase(tag, {}, extra);
+      assert.equal(rBad.status, 1, `${tag} 必须 fail-closed 退出 1`);
+      assert.equal(rBad.calls.length, 0, `${tag} 不得发起任何 gh api 调用`);
+      assert.match(rBad.stderr, /::error::/);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

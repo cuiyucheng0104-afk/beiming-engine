@@ -1,0 +1,178 @@
+# 北冥仓库 · PR 关闭自动清理云端缓存：仅同仓 PR 关闭（合并或取消）后清理该 PR 作用域（refs/pull/<N>/merge）的全部 Actions 缓存。
+# 零检出（不调用 actions/checkout）、最小权限（仅 actions: write）、外部上下文全经 env 传入；
+# 经 gh api -i 精确解析最终 HTTP 状态码并手动分页校验 .actions_caches 数组：首页 404 / 空列表 / 删除并发 404 优雅跳过，其余错误严格失败（fail-closed）。
+name: cache-cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: cleanup
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 清理已关闭 PR 的云端缓存（refs/pull/<N>/merge）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          repo_val="${REPO_FULL_NAME:-}"
+          repo_owner="${repo_val%%/*}"
+          repo_name="${repo_val#*/}"
+          if ! [[ "$repo_val" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+            || [ "$repo_owner" = "." ] || [ "$repo_owner" = ".." ] \
+            || [ "$repo_name" = "." ] || [ "$repo_name" = ".." ] \
+            || ! [[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::缺少有效的仓库名或 PR 编号（REPO_FULL_NAME=${REPO_FULL_NAME:-}, PR_NUMBER=${PR_NUMBER:-}）" >&2
+            exit 1
+          fi
+
+          REF="refs/pull/${PR_NUMBER}/merge"
+          echo "检查并清理 PR 缓存：${REPO_FULL_NAME} (${REF})"
+
+          tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cache-cleanup.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          resp_file="$tmp_dir/resp"
+          body_file="$tmp_dir/body"
+          err_file="$tmp_dir/err"
+          nl=$'\n'
+          cr=$'\r'
+
+          parse_http_resp() {
+            : > "$2"
+            awk -v body_out="$2" '
+              function is_status(s) { return s ~ /^HTTP\/[0-9]+(\.[0-9]+)?[ \t]+[0-9][0-9][0-9]([ \t]|$)/ }
+              function get_code(s,   a) { split(s, a, /[ \t]+/); return a[2] }
+              BEGIN { state = 0; code = "" }
+              {
+                raw = $0; line = raw; sub(/\r$/, "", line)
+                if (state == 0) {
+                  if (!is_status(line)) { code = ""; exit }
+                  code = get_code(line); state = 1; next
+                }
+                if (state == 1) {
+                  if (line == "") { state = (code ~ /^[13][0-9][0-9]$/) ? 2 : 3; next }
+                  if (is_status(line)) code = get_code(line)
+                  next
+                }
+                if (state == 2) {
+                  if (is_status(line)) { code = get_code(line); state = 1; next }
+                  state = 3
+                }
+                if (state == 3) print raw > body_out
+              }
+              END {
+                if (state == 3 || (state == 2 && code ~ /^[13][0-9][0-9]$/) || (state == 1 && code == "204")) print code
+              }
+            ' "$1"
+          }
+
+          all_ids=""
+          seen=" "
+          page=1
+          while :; do
+            endpoint="/repos/${REPO_FULL_NAME}/actions/caches?ref=refs%2Fpull%2F${PR_NUMBER}%2Fmerge&per_page=100&page=${page}"
+            gh_rc=0
+            gh api -i -X GET "$endpoint" >"$resp_file" 2>"$err_file" || gh_rc=$?
+            http_status="$(parse_http_resp "$resp_file" "$body_file")"
+
+            if [ "$http_status" = "404" ]; then
+              if [ "$page" -eq 1 ] && [ -z "$all_ids" ]; then
+                echo "未找到 ${REF} 缓存（HTTP 404），跳过清理"
+                exit 0
+              fi
+              echo "::error::分页查询 ${REF} 第 ${page} 页缓存返回 HTTP 404（已收集部分缓存，拒绝不完整清理）" >&2
+              exit 1
+            fi
+            if [ "$gh_rc" -ne 0 ] || [ "$http_status" != "200" ]; then
+              echo "::error::查询 ${REF} 第 ${page} 页缓存失败（HTTP ${http_status:-unknown}, rc=${gh_rc}）：$(cat "$err_file")" >&2
+              exit 1
+            fi
+
+            if ! page_meta="$(node -e '
+              const fs = require("fs");
+              try {
+                const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                if (!d || typeof d !== "object" || Array.isArray(d) || !Array.isArray(d.actions_caches)) throw new Error("invalid actions_caches payload");
+                const out = [String(d.actions_caches.length)];
+                for (const item of d.actions_caches) {
+                  if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.id !== "number" || !Number.isSafeInteger(item.id) || item.id < 0) throw new Error("invalid cache id");
+                  out.push(String(item.id));
+                }
+                process.stdout.write(out.join("\n") + "\n");
+              } catch (e) { console.error(e && e.message || e); process.exit(1); }
+            ' -- "$body_file" 2>"$err_file")"; then
+              echo "::error::解析 ${REF} 第 ${page} 页缓存列表失败：$(cat "$err_file")" >&2
+              exit 1
+            fi
+
+            page_count=""
+            while IFS= read -r raw_line; do
+              line="${raw_line%$cr}"
+              if [ -z "$page_count" ]; then
+                page_count="$line"
+                continue
+              fi
+              if ! [[ "$line" =~ ^[0-9]+$ ]]; then
+                echo "::error::缓存 ID 非法：${line}" >&2
+                exit 1
+              fi
+              case "$seen" in
+                *" ${line} "*) continue ;;
+              esac
+              seen="${seen}${line} "
+              all_ids="${all_ids:+${all_ids}${nl}}${line}"
+            done <<< "$page_meta"
+
+            if ! [[ "$page_count" =~ ^[0-9]+$ ]] || [ "$page_count" -lt 100 ]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+
+          if [ -z "$all_ids" ]; then
+            echo "没有需要清理的缓存（${REF}）"
+            exit 0
+          fi
+
+          deleted=0
+          skipped_404=0
+          while IFS= read -r cache_id; do
+            [ -n "$cache_id" ] || continue
+            gh_rc=0
+            gh api -i -X DELETE "/repos/${REPO_FULL_NAME}/actions/caches/${cache_id}" >"$resp_file" 2>"$err_file" || gh_rc=$?
+            http_status="$(parse_http_resp "$resp_file" "$body_file")"
+            case "$http_status" in
+              2[0-9][0-9])
+                if [ "$gh_rc" -ne 0 ]; then
+                  echo "::error::删除缓存 #${cache_id} 异常（HTTP ${http_status}, rc=${gh_rc}）：$(cat "$err_file")" >&2
+                  exit 1
+                fi
+                deleted=$((deleted + 1))
+                echo "已删除缓存 #${cache_id}"
+                ;;
+              404)
+                skipped_404=$((skipped_404 + 1))
+                echo "缓存 #${cache_id} 已不存在（HTTP 404），跳过"
+                ;;
+              *)
+                echo "::error::删除缓存 #${cache_id} 失败（HTTP ${http_status:-unknown}, rc=${gh_rc}）：$(cat "$err_file")" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$all_ids"
+
+          echo "PR #${PR_NUMBER} 缓存清理完成：deleted=${deleted}, skipped_404=${skipped_404}"

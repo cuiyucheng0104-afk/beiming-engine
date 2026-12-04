@@ -190,13 +190,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements*
+          cache: ${{ runner.environment != 'self-hosted' && 'pip' || '' }}
+          cache-dependency-path: ${{ runner.environment != 'self-hosted' && 'requirements*' || '' }}
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 安装 Python 依赖（有 requirements.lock 时按哈希装）
@@ -388,13 +389,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements*
+          cache: ${{ runner.environment != 'self-hosted' && 'pip' || '' }}
+          cache-dependency-path: ${{ runner.environment != 'self-hosted' && 'requirements*' || '' }}
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 安装 Python 依赖（有 requirements.lock 时按哈希装）
@@ -402,6 +404,7 @@ jobs:
           if [ -f requirements.lock ]; then python -m pip install --require-hashes -r requirements.lock
           else python -m pip install -r requirements.txt; fi
       - name: 缓存 FFmpeg
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/beiming-ffmpeg
@@ -421,7 +424,7 @@ jobs:
           "$dir/bin/ffmpeg" -hide_banner -version | head -n 1
       # A 路线的字体子集要锁定的 OFL 原始字体（约 24 MB，进 .cache/fonts，不进 git）；fetch.mjs 逐字节核对 sha256
       - name: 缓存字体
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/fonts
@@ -432,9 +435,9 @@ jobs:
       - name: 生成 WonderX 字体子集
         if: matrix.part == 'tests-rest' || matrix.part == 'tests-render-env' || matrix.part == 'tests-engine'
         run: node tools/fonts/subset.mjs films/wonderx-m0
-      # 缓存键带 runner.environment：GitHub 托管与自托管容器的基础镜像不同，不共用同一份浏览器缓存
+      # 缓存键带 runner.environment：GitHub 托管与自托管容器的基础镜像不同，不共用同一份浏览器缓存；自托管改用镜像预装缓存，跳过云端读写
       - name: 缓存 Playwright 浏览器
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
@@ -462,7 +465,34 @@ jobs:
         run: ./node_modules/.bin/playwright-core install --with-deps chromium-headless-shell
       - name: 安装 headless shell（自托管隔离容器，系统依赖已由镜像预装）
         if: matrix.setup_browser && runner.environment == 'self-hosted'
-        run: ./node_modules/.bin/playwright-core install chromium-headless-shell
+        run: |
+          set -euo pipefail
+          prebaked="${CI_PREBAKED_PLAYWRIGHT_DIR:-/opt/ci-cache/ms-playwright}"
+          if [ "${PLAYWRIGHT_BROWSERS_PATH:-}" != "0" ] && [ -d "$prebaked" ]; then
+            target="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
+            copied=0
+            for rev_dir in "$prebaked"/chromium_headless_shell-*; do
+              [ -d "$rev_dir" ] || continue
+              rev_name="$(basename "$rev_dir")"
+              if [ ! -d "$target/$rev_name" ]; then
+                mkdir -p "$target"
+                cp -a "$rev_dir" "$target/$rev_name"
+                chmod -R u+w "$target/$rev_name"
+                copied=1
+              fi
+            done
+            if [ "$copied" -eq 1 ]; then
+              for extra in "$prebaked"/.links "$prebaked"/ffmpeg-*; do
+                [ -e "$extra" ] || continue
+                extra_name="$(basename "$extra")"
+                if [ ! -e "$target/$extra_name" ]; then
+                  cp -a "$extra" "$target/$extra_name"
+                  chmod -R u+w "$target/$extra_name"
+                fi
+              done
+            fi
+          fi
+          ./node_modules/.bin/playwright-core install chromium-headless-shell
       - name: 生成 WonderX Phase 2 字体子集
         if: matrix.part == 'tests-rest' || matrix.part == 'tests-render-env' || matrix.part == 'tests-engine'
         env:
