@@ -530,6 +530,7 @@ test('ci.yml：unit-node24 与 render 的各路和 smoke 并行且互不拖累�
   assert.match(find(/playwright-core install --with-deps chromium-headless-shell/), /if: matrix\.setup_browser\b/);
   assert.match(find(/node tools\/fonts\/fetch\.mjs/), /if: matrix\.setup_browser\b/);
   assert.match(find(/node tests\/ci\/smoke-render\.mjs/), /if: matrix\.part == 'smoke'/);
+  assert.match(find(/node tests\/ci\/smoke-render\.mjs/), /node tests\/ci\/smoke-render\.mjs --parallel 2\b/, 'render (smoke) 须显式启用 --parallel 2 并发冒烟');
   assert.match(find(/name: smoke-render\n/), /matrix\.part == 'smoke'/, 'smoke-render 产物（release.yml 下载）只能由 smoke 一路上传，名字不能撞');
   assert.match(find(/name: golden-capture-linux-swiftshader/), /matrix\.part == 'smoke'/);
   assert.match(find(/name: render-\$\{\{ matrix\.part \}\}\n/), /startsWith\(matrix\.part, 'tests'\)/, '各片测试报告各用自己的产物名，不撞');
@@ -1363,9 +1364,17 @@ test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保�
       fs.mkdirSync(binDir, { recursive: true });
       fs.writeFileSync(path.join(binDir, 'playwright-core'), `#!/bin/sh\necho "$*" >> "${logFile}"\n`, { mode: 0o755 });
 
+      const prebakedFfmpeg = path.join(prebaked, 'ffmpeg-1010');
+      const prebakedLinks = path.join(prebaked, '.links');
       fs.mkdirSync(prebakedRev, { recursive: true });
       fs.writeFileSync(path.join(prebakedRev, 'marker.txt'), 'prebaked\n');
+      fs.mkdirSync(prebakedFfmpeg, { recursive: true });
+      fs.writeFileSync(path.join(prebakedFfmpeg, 'ffmpeg'), 'prebaked-ff\n');
+      fs.mkdirSync(prebakedLinks, { recursive: true });
+      fs.writeFileSync(path.join(prebakedLinks, 'link.txt'), 'prebaked-link\n');
       fs.chmodSync(prebakedRev, 0o555);
+      fs.chmodSync(prebakedFfmpeg, 0o555);
+      fs.chmodSync(prebakedLinks, 0o555);
       fs.chmodSync(prebaked, 0o555);
 
       const runStep = (homeDir, prebakedDir, extraEnv = {}) => {
@@ -1382,15 +1391,22 @@ test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保�
       const r1 = runStep(home1, prebaked);
       assert.equal(r1.status, 0, `预装目录复制应成功：${r1.stdout} ${r1.stderr}`);
       assert.equal(fs.readFileSync(path.join(home1, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'marker.txt'), 'utf8'), 'prebaked\n');
+      assert.equal(fs.readFileSync(path.join(home1, '.cache', 'ms-playwright', 'ffmpeg-1010', 'ffmpeg'), 'utf8'), 'prebaked-ff\n');
+      assert.equal(fs.readFileSync(path.join(home1, '.cache', 'ms-playwright', '.links', 'link.txt'), 'utf8'), 'prebaked-link\n');
       fs.writeFileSync(path.join(home1, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'write-check.txt'), 'ok');
 
-      // 2) 目标已有同 revision → 不覆盖；目标仅有旧 revision（9999）→ 仍复制缺失的 1161 且保留旧目录
+      // 2) 目标已有同 revision 但缺 ffmpeg-* / .links → 不覆盖浏览器，同时独立补齐缺失的 ffmpeg-* 与 .links
       const homeSame = path.join(tmp, 'home-same');
       const sameRev = path.join(homeSame, '.cache', 'ms-playwright', 'chromium_headless_shell-1161');
       fs.mkdirSync(sameRev, { recursive: true });
       fs.writeFileSync(path.join(sameRev, 'marker.txt'), 'existing\n');
       assert.equal(runStep(homeSame, prebaked).status, 0);
       assert.equal(fs.readFileSync(path.join(sameRev, 'marker.txt'), 'utf8'), 'existing\n', '已有同 revision 不得覆盖');
+      assert.equal(fs.readFileSync(path.join(homeSame, '.cache', 'ms-playwright', 'ffmpeg-1010', 'ffmpeg'), 'utf8'), 'prebaked-ff\n', '已有同 revision 缺 ffmpeg-* 时必须独立补齐');
+      assert.equal(fs.readFileSync(path.join(homeSame, '.cache', 'ms-playwright', '.links', 'link.txt'), 'utf8'), 'prebaked-link\n', '已有同 revision 缺 .links 时必须独立补齐');
+      fs.writeFileSync(path.join(homeSame, '.cache', 'ms-playwright', 'ffmpeg-1010', 'ffmpeg'), 'custom-ff\n');
+      assert.equal(runStep(homeSame, prebaked).status, 0);
+      assert.equal(fs.readFileSync(path.join(homeSame, '.cache', 'ms-playwright', 'ffmpeg-1010', 'ffmpeg'), 'utf8'), 'custom-ff\n', '已有同版本 ffmpeg-* 不得覆盖');
 
       const homeStale = path.join(tmp, 'home-stale');
       fs.mkdirSync(path.join(homeStale, '.cache', 'ms-playwright', 'chromium_headless_shell-9999'), { recursive: true });
@@ -1417,10 +1433,12 @@ test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保�
       const homeMiss = path.join(tmp, 'home-miss');
       fs.mkdirSync(homeMiss, { recursive: true });
       assert.equal(runStep(homeMiss, path.join(tmp, 'missing-prebaked')).status, 0);
-      assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 7, '所有场景均应调用 playwright-core install');
+      assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 8, '所有场景均应调用 playwright-core install');
     } finally {
       if (fs.existsSync(prebaked)) fs.chmodSync(prebaked, 0o755);
-      if (fs.existsSync(prebakedRev)) fs.chmodSync(prebakedRev, 0o755);
+      for (const d of [prebakedRev, path.join(prebaked, 'ffmpeg-1010'), path.join(prebaked, '.links')]) {
+        if (fs.existsSync(d)) fs.chmodSync(d, 0o755);
+      }
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
@@ -1519,7 +1537,8 @@ case " $* " in
 esac
 `, { mode: 0o755 });
 
-    const httpResp = (status, body = '', prefix = '') => `${prefix}HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n${body}`;
+    const httpResp = (status, body = '', prefix = '', extraHeaders = '') => `${prefix}HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n${extraHeaders}\r\n${body}`;
+    const nextLinkHdr = (nextPage, pr = 42) => `Link: <https://api.github.com/repos/owner/repo/actions/caches?ref=refs%2Fpull%2F${pr}%2Fmerge&per_page=100&page=${nextPage}>; rel="next", <https://api.github.com/repos/owner/repo/actions/caches?ref=refs%2Fpull%2F${pr}%2Fmerge&per_page=100&page=${nextPage}>; rel="last"\r\n`;
     const cachesJson = ids => JSON.stringify({ total_count: ids.length, actions_caches: ids.map(id => ({ id })) });
     const runCase = (name, fixtures = {}, overrides = {}) => {
       const caseDir = path.join(tmp, `case-${name}`);
@@ -1556,19 +1575,42 @@ esac
     assert.equal(rPr107.calls[0], 'api -i -X GET /repos/owner/repo/actions/caches?ref=refs%2Fpull%2F107%2Fmerge&per_page=100&page=1');
     assert.match(rPr107.stdout, /PR #107 .*deleted=1, skipped_404=0/);
 
-    // 2) 空缓存列表与真实跨页分页（第 1 页 100 条 + 第 2 页 2 条含跨页重复）
+    // 2) 空缓存列表与真实跨页分页（按 Link rel="next" 推进：第 1 页带 rel="next"，第 2 页无 rel="next"；整百末页无 rel="next" 不多发 GET）
     const rEmpty = runCase('empty', { 'get-1.resp': httpResp('200 OK', cachesJson([])) });
     assert.equal(rEmpty.status, 0);
     assert.equal(rEmpty.calls.length, 1);
 
     const page1Ids = Array.from({ length: 100 }, (_, i) => 1000 + i);
     const rPaged = runCase('paged-ok', {
-      'get-1.resp': httpResp('200 OK', cachesJson(page1Ids)),
-      'get-2.resp': httpResp('200 OK', cachesJson([1000, 2001])),
+      'get-1.resp': httpResp('200 OK', cachesJson(page1Ids), '', nextLinkHdr(2)),
+      'get-2.resp': httpResp('200 OK', cachesJson([1000, 2001]), '', 'Link: <https://api.github.com/repos/owner/repo/actions/caches?page=1>; rel="prev"\r\n'),
     });
     assert.equal(rPaged.status, 0, `双页分页应全部删除：${rPaged.stdout} ${rPaged.stderr}`);
     assert.equal(rPaged.calls.length, 103, '2 次 GET + 101 次去重 DELETE');
     assert.match(rPaged.stdout, /deleted=101, skipped_404=0/);
+
+    // 整百末页无 rel="next"（含无 Link、仅 prev/first、假 rel="next-page" / title 内含 rel=next、100 Continue 预响应头夹带 Link）：绝不多发第 2 次 GET
+    for (const [tag, prefix, hdrs] of [
+      ['exact-100-no-link', '', ''],
+      ['exact-100-prev-only', '', 'Link: <https://api.github.com/repos/owner/repo/actions/caches?page=1>; rel="prev", <https://api.github.com/repos/owner/repo/actions/caches?page=1>; rel="first"\r\n'],
+      ['exact-100-tricky-link', '', 'Link: <https://api.github.com/x?rel=next>; title="a, b; rel=next"; rel="next-page"\r\n'],
+      ['exact-100-interim-link', 'HTTP/1.1 100 Continue\r\nLink: <https://api.github.com/x?page=2>; rel="next"\r\n\r\n', ''],
+    ]) {
+      const rStop = runCase(tag, { 'get-1.resp': httpResp('200 OK', cachesJson(page1Ids), prefix, hdrs) });
+      assert.equal(rStop.status, 0, `${tag} 整百末页应正常收尾：${rStop.stdout} ${rStop.stderr}`);
+      assert.equal(rStop.calls.filter(c => c.includes(' -X GET ')).length, 1, `${tag} 无 rel="next" 时不得多发第 2 次 GET`);
+      assert.equal(rStop.calls.length, 101, `${tag} 应为 1 次 GET + 100 次 DELETE`);
+    }
+
+    // 小写 link 与不带引号 / 多值 rel="foo next" 也能正常翻页（即使不足 100 条）
+    const rShortNext = runCase('short-rel-next', {
+      'get-1.resp': httpResp('200 OK', cachesJson([301]), '', 'link: <https://api.github.com/x?page=2>; rel="foo next"\r\n'),
+      'get-2.resp': httpResp('200 OK', cachesJson([302]), '', 'link: <https://api.github.com/x?page=3>; rel=NEXT\r\n'),
+      'get-3.resp': httpResp('200 OK', cachesJson([303])),
+    });
+    assert.equal(rShortNext.status, 0, `小写/多值 Link rel=next 应完整翻页：${rShortNext.stdout} ${rShortNext.stderr}`);
+    assert.equal(rShortNext.calls.filter(c => c.includes(' -X GET ')).length, 3);
+    assert.match(rShortNext.stdout, /deleted=3, skipped_404=0/);
 
     // 3) 删除遇到精确 HTTP 404 与首页 GET 精确 HTTP 404 → 优雅跳过
     const rDel404 = runCase('del-404', {
@@ -1594,7 +1636,11 @@ esac
       ['del-403-body-404', { 'get-1.resp': httpResp('200 OK', cachesJson([101])), 'del-101.resp': httpResp('403 Forbidden', '{"message":"HTTP 404"}'), 'del-101.resp.err': 'gh: HTTP 404 (HTTP 403)\n', 'del-101.resp.rc': '1' }, 2],
       ['missing-array', { 'get-1.resp': httpResp('200 OK', '{"total_count":3}') }, 1],
       ['non-array', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":"bad"}') }, 1],
-      ['paged-p2-404', { 'get-1.resp': httpResp('200 OK', cachesJson(page1Ids)), 'get-2.resp': httpResp('404 Not Found', '{"message":"Not Found"}'), 'get-2.resp.err': 'gh: Not Found (HTTP 404)\n', 'get-2.resp.rc': '1' }, 2],
+      ['paged-p2-404', { 'get-1.resp': httpResp('200 OK', cachesJson(page1Ids), '', nextLinkHdr(2)), 'get-2.resp': httpResp('404 Not Found', '{"message":"Not Found"}'), 'get-2.resp.err': 'gh: Not Found (HTTP 404)\n', 'get-2.resp.rc': '1' }, 2],
+      // RFC 9110 状态帧边界：无 Location 终态 307 响应正文首行含 HTTP/2.0 404，以及 state=1 头块夹带 HTTP/2.0 404，均必须 fail-closed 退出 1（绝不误判为 404 跳过）
+      ['get-307-body-http404', { 'get-1.resp': 'HTTP/2.0 307 Temporary Redirect\r\nContent-Type: text/plain\r\n\r\nHTTP/2.0 404 Not Found\r\n\r\n', 'get-1.resp.err': 'gh: Temporary Redirect (HTTP 307)\n', 'get-1.resp.rc': '1' }, 1],
+      ['del-307-body-http404', { 'get-1.resp': httpResp('200 OK', cachesJson([101])), 'del-101.resp': 'HTTP/2.0 307 Temporary Redirect\r\nContent-Type: text/plain\r\n\r\nHTTP/2.0 404 Not Found\r\n\r\n', 'del-101.resp.err': 'gh: Temporary Redirect (HTTP 307)\n', 'del-101.resp.rc': '1' }, 2],
+      ['get-500-hdr-http404', { 'get-1.resp': 'HTTP/2.0 500 Internal Server Error\r\nHTTP/2.0 404 Not Found\r\n\r\n{}', 'get-1.resp.err': 'gh: Internal Server Error (HTTP 500)\n', 'get-1.resp.rc': '1' }, 1],
       ['bad-id', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":"not-a-number"}]}') }, 1],
       ['bad-id-float', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":1.5}]}') }, 1],
       ['bad-id-neg', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":-1}]}') }, 1],
@@ -1627,5 +1673,98 @@ esac
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ci.yml：fetch-depth 精确白名单——filter / check / windows-paths (core) 严格为 0，其余非历史依赖分片为 1', () => {
+  const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  const checkoutOf = jobName => {
+    const step = parsed.jobs[jobName].steps.find(s => String(s.uses).startsWith('actions/checkout@'));
+    assert.ok(step, `${jobName} 缺少 actions/checkout 步骤`);
+    return step;
+  };
+  const evalMatrixPartExpr = (template, part) => {
+    const m = /^\$\{\{\s*([\s\S]+?)\s*\}\}$/.exec(String(template ?? ''));
+    assert.ok(m, `应为 \${{ ... }} 表达式，实际为 ${JSON.stringify(template)}`);
+    assert.doesNotMatch(m[1], /\?[^?]*:/, `GitHub Actions 表达式不支持三元运算符 ?:：${JSON.stringify(template)}`);
+    const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+    const js = m[1]
+      .replace(/([^\s]+)\s*!=\s*('[^']*')/g, '!eq($1, $2)')
+      .replace(/([^\s]+)\s*==\s*('[^']*')/g, 'eq($1, $2)');
+    return new Function('matrix', 'eq', `return (${js});`)({ part }, eq);
+  };
+  // 负向自检：在 GHA / JS 短路语义里 0 为 falsy，误写 `== 'core' && 0 || 1` 会落回 1
+  assert.equal(evalMatrixPartExpr("${{ matrix.part == 'core' && 0 || 1 }}", 'core'), 1);
+
+  for (const jobName of ['filter', 'check']) {
+    assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 0, `${jobName} 依赖完整历史，fetch-depth 必须严格为 0`);
+  }
+  for (const jobName of ['unit-matrix', 'unit-node24', 'render', 'env-smoke-matrix']) {
+    assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 1, `${jobName} 零 git 历史依赖，fetch-depth 应为 1`);
+  }
+  const winDepth = checkoutOf('windows-paths-matrix').with?.['fetch-depth'];
+  assert.strictEqual(evalMatrixPartExpr(winDepth, 'core'), 0, 'windows-paths (core) 需完整历史，fetch-depth 必须求值为 0');
+  for (const leg of FULL.windows.filter(l => l.part !== 'core')) {
+    assert.strictEqual(evalMatrixPartExpr(winDepth, leg.part), 1, `windows-paths (${leg.part}) 仅跑测试，fetch-depth 应求值为 1`);
+  }
+});
+
+test('ci.yml：env-smoke-matrix 的 Linux 与 Windows 复用按 sha256 键控的 FFmpeg 缓存，命中跳过下载仍核对可执行文件', () => {
+  const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  const renderSteps = parsed.jobs.render.steps;
+  const renderFfmpegCache = renderSteps.find(s => s.name === '缓存 FFmpeg');
+  const envSteps = parsed.jobs['env-smoke-matrix'].steps;
+
+  const linuxCache = envSteps.find(s => s.name === '缓存 FFmpeg（Linux）');
+  const linuxInstall = envSteps.find(s => s.name === '安装 FFmpeg（Linux）');
+  assert.ok(linuxCache && linuxInstall, 'env-smoke-matrix 缺少 Linux FFmpeg 缓存或安装步骤');
+  assert.equal(linuxCache.if, "runner.os == 'Linux'");
+  assert.equal(linuxCache.with?.path, renderFfmpegCache.with?.path, 'Linux FFmpeg 缓存路径须与 render 一致');
+  assert.equal(linuxCache.with?.key, renderFfmpegCache.with?.key, 'Linux FFmpeg 缓存键须与 render 一致');
+  assert.equal(linuxCache.with?.key, 'ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}');
+  assert.match(linuxInstall.run, /sha256sum -c -/, 'Linux FFmpeg 缓存未命中时须校验 sha256');
+  assert.match(linuxInstall.run, /ffprobe/, 'Linux FFmpeg 须同时核对 ffmpeg 与 ffprobe 可执行');
+
+  const winCache = envSteps.find(s => s.name === '缓存 FFmpeg（Windows）');
+  const winInstall = envSteps.find(s => s.name === '安装 FFmpeg（Windows）');
+  assert.ok(winCache && winInstall, 'env-smoke-matrix 缺少 Windows FFmpeg 缓存或安装步骤');
+  assert.equal(winCache.if, "runner.os == 'Windows'");
+  assert.equal(winCache.with?.path, '~/AppData/Local/beiming-ffmpeg');
+  assert.equal(winCache.with?.key, 'ffmpeg-win64-${{ env.FFMPEG_WIN_SHA256 }}');
+  assert.match(winInstall.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, 'Windows FFmpeg 缓存未命中时须校验 sha256');
+  assert.match(winInstall.run, /ffprobe\.exe/, 'Windows FFmpeg 须同时核对 ffmpeg.exe 与 ffprobe.exe');
+  assert.match(winInstall.run, /-hide_banner -version/, 'Windows FFmpeg 缓存命中后仍须核对可执行文件');
+
+  if (process.platform !== 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-env-ffmpeg-'));
+    try {
+      const fakeHome = path.join(tmp, 'home');
+      const binDir = path.join(fakeHome, '.cache', 'beiming-ffmpeg', 'bin');
+      const mockTools = path.join(tmp, 'mock-tools');
+      const ghPath = path.join(tmp, 'github_path.txt');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(mockTools, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'ffmpeg'), '#!/bin/sh\necho "ffmpeg version 8.1-cached"\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(binDir, 'ffprobe'), '#!/bin/sh\necho "ffprobe version 8.1-cached"\n', { mode: 0o755 });
+      // 阻断 curl：证明缓存命中时绝不重复下载
+      fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\necho "curl must not be called on cache hit" >&2\nexit 99\n', { mode: 0o755 });
+      const rHit = spawnSync('bash', ['-c', linuxInstall.run], {
+        cwd: tmp,
+        env: {
+          PATH: `${mockTools}:${process.env.PATH || ''}`,
+          HOME: fakeHome,
+          RUNNER_TEMP: tmp,
+          GITHUB_PATH: ghPath,
+          FFMPEG_URL: 'https://invalid.example/ffmpeg.tar.xz',
+          FFMPEG_SHA256: '0'.repeat(64),
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(rHit.status, 0, `Linux FFmpeg 缓存命中应零下载并通过校验：${rHit.stdout} ${rHit.stderr}`);
+      assert.match(rHit.stdout, /ffmpeg version 8\.1-cached/);
+      assert.equal(fs.readFileSync(ghPath, 'utf8').trim(), binDir);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   }
 });
