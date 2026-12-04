@@ -172,7 +172,7 @@ export const packDir = (filmDir, entry) => {
   return basename(p) === 'pack.json' ? dirname(p) : p;
 };
 
-/** 读进场景包里元数据要的几样：清单、实例表、每帧的实例矩阵与相机行、每个网格的顶点 */
+/** 读进场景包里元数据要的几样：清单、实例表、每帧的实例矩阵与相机行、每个网格的顶点，带变形表的网格另有它（场景包契约 5.13） */
 function loadPack(dir) {
   const m = JSON.parse(readFileSync(join(dir, 'pack.json'), 'utf8'));
   const rows = table(dir, m.instances.file);
@@ -186,21 +186,28 @@ function loadPack(dir) {
     instances: table(dir, m.frames.instances.file),
     camera: table(dir, cam.file), camCols: col, camWidth: w,
     meshes: meshPositions(join(dir, m.geometry.file)),
+    deform: m.geometry.meshes.map((g) => g.deform && table(dir, g.deform.file)),
   };
 }
 
 const det3 = (a) => a[0] * (a[5] * a[10] - a[9] * a[6]) - a[4] * (a[1] * a[10] - a[9] * a[2]) + a[8] * (a[1] * a[6] - a[5] * a[2]);
 const apply = (a, x, y, z) => [a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]];
 
-/** 第 k 帧每个实体画出来的顶点（世界坐标）：{ 实体名: { id, class, points } }。照内核的规矩，左上 3×3 行列式为 0 的行这一帧不画 */
+/**
+ * 第 k 帧每个实体画出来的顶点（世界坐标）：{ 实体名: { id, class, points } }。照内核的规矩，左上 3×3 行列式为 0 的行这一帧不画；
+ * 带变形表的网格取表里第 k 帧的位置（每个顶点 6 个数，前 3 个是位置）
+ */
 function entityPoints(pack, k) {
   const out = {}, n = pack.rows.length;
   pack.rows.forEach((r, i) => {
     const a = Array.from(pack.instances.subarray((k * n + i) * 16, (k * n + i + 1) * 16));
     if (Math.abs(det3(a)) <= 1e-30) return;
     const e = (out[r.name] ??= { id: r.entity, class: r.class, points: [] });
-    const v = pack.meshes[r.mesh];
-    for (let j = 0; j < v.length; j += 3) e.points.push(apply(a, v[j], v[j + 1], v[j + 2]));
+    const v = pack.meshes[r.mesh], d = pack.deform[r.mesh], count = v.length / 3;
+    for (let j = 0; j < count; j++) {
+      const [x, y, z] = d ? d.subarray((k * count + j) * 6, (k * count + j) * 6 + 3) : v.slice(j * 3, j * 3 + 3);
+      e.points.push(apply(a, x, y, z));
+    }
   });
   return out;
 }
@@ -380,6 +387,8 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
         live();
         planFrame(frames, f);
         const plan = planRender(CAPS, shot, output.size, env.tier, opts, want, locked);
+        // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（帧源接口契约 5.13）：只要元数据也报错，不挪回镜头之内
+        if (f === 0 && plan.angleDeg > 0 && plan.position !== 'start') throw bad(`快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         const t0 = performance.now();
         const { camera, view, proj } = cameraAt(pack, f, plan.size);
         const ents = Object.entries(entityPoints(pack, f)).map(([name, e]) => {

@@ -110,14 +110,17 @@ test('快门位置（时间键契约 5.5）：以帧起点为中心的子帧落�
     const session = await createThreeSource({ THREE, host }).open(shot, 'final', { seed: 1 });
     await session.render(1, { shutter: { angleDeg: 180, samples: 2, position: 'center' } }, ['color']);
     const centered = applied.splice(0);
-    let code = null;
-    try { await session.render(0, { shutter: { angleDeg: 180, samples: 2, position: 'center' } }, ['color']); } catch (e) { code = e.code; }
+    const codes = [];
+    for (const shutter of [{ angleDeg: 180, samples: 2, position: 'center' }, { angleDeg: 180, samples: 1, position: 'center' }]) {
+      try { await session.render(0, { shutter }, ['color']); codes.push(null); } catch (e) { codes.push(e.code); }
+    }
     await session.close();
-    return { centered, code, after: applied };
+    return { centered, codes, after: applied };
   }));
   if (!r) return;
   assert.deepEqual(r.centered.slice(0, 2), [[0, 0.875], [1, 0.125]]);
-  assert.equal(r.code, 'usage.bad-argument');
+  // 只取一个子帧时相位正好是 0，窗口照样伸到镜头之前
+  assert.deepEqual(r.codes, ['usage.bad-argument', 'usage.bad-argument']);
   assert.deepEqual(r.after, [], '报错之前没碰场景');
 });
 

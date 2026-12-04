@@ -285,7 +285,7 @@ export async function open(input, env, { driver = pageDriver, signal, stopTimeou
       const frame = shot.in + f;
       // 子帧相位相对这一帧的起点，负的落在上一帧；镜头第一帧的窗口伸到镜头之前时报错（时间键契约 5.5、T4），不挪回镜头之内
       const subs = shutterSubs(angleDeg, subN, position);
-      if (f === 0 && subs.some((s) => s < 0)) throw bad(`快门位置是 ${position} 时第 0 帧的快门窗口伸到镜头之前`);
+      if (f === 0 && angleDeg > 0 && position !== 'start') throw bad(`快门位置是 ${position} 时第 0 帧的快门窗口伸到镜头之前`);
       // 可选精确时刻（给基线的非整数帧采样点复核用）：只能落在本帧区间 [frame/fps, (frame+1)/fps) 内，且只取一个子帧
       const exact = opts.timeSec;
       if (exact !== undefined) {

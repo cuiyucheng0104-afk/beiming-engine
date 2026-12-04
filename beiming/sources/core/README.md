@@ -111,7 +111,7 @@ await s.close(); await src.stop();
 
 - `source.renderer` 是 `core`，`host` 是 `offscreen`，`version` 是内核源码的内容摘要（`chassis/build.mjs` 的 `sourceKey`，编好的程序按它命名）。服务端签的锁（`api/runtime.mjs` 的 `lockContext`）里 `sources.core.version` 记的就是这个摘要，`scenePacks` 记每个核心镜头的场景包哈希（场景包契约 5.7；镜头写了 `renderer` 时取它的 `entry`，包里有符号链接就不签，报 `env.lock-required`），带这份锁 `open` 照常。帧源契约 3.4 的表里 core 的 `version` 写的是锁文件锁定的提交号，和这个摘要不是一种东西，待契约定用哪一个。
 - 相机：`world` 是场景包相机表的 `mat16`，`proj` 照每帧元数据契约 5.1 从 `fovY`、清单的 `near`、`far` 和输出尺寸算；相机表带景深两列时带 `focusDist`、`fstop`、`sensorHeightM`。
-- 实体：这一帧画出来的实体（实例矩阵左上 3×3 行列式不为 0）逐顶点投影，算 `bbox2d`、`bbox3d`、`pxArea`、`depth`（算式与页面宿主共用 `../../host/page/measure.js`，同样不做近裁剪面的裁剪：跨到相机后面的实体 `bbox2d` 不对）。`visible` 写 `null`（场景包里没有角色）。
+- 实体：这一帧画出来的实体（实例矩阵左上 3×3 行列式不为 0）逐顶点投影（带变形表的网格取变形表这一帧的顶点，和内核画的同一份；场景查询也是），算 `bbox2d`、`bbox3d`、`pxArea`、`depth`（算式与页面宿主共用 `../../host/page/measure.js`，同样不做近裁剪面的裁剪：跨到相机后面的实体 `bbox2d` 不对）。`visible` 写 `null`（场景包里没有角色）。
 - `lights`、`stats.noise` 写 `null`，在能力声明的 `metaNull` 里；`texts` 是空数组。
 - 镜头种子照实写进 `seed`，也就是内核采样用的种子（每次随 `render-pack` 请求传 `seed`，外层环境里的 `THREERT_SEED`、`THREERT_HWRT` 不传下去）。
 

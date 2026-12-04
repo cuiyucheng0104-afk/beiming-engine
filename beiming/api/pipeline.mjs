@@ -554,7 +554,7 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
     tier,
     samples: Number.isSafeInteger(samples) && samples > 0 ? samples : caps[tier].samples,
     size: film.output.size,
-    subs: shutterSubs(shutter.angleDeg ?? shutter.angle ?? 0, lock.shots?.[shot.id]?.shutterSamples ?? shutter.samples ?? 1),
+    subs: shutterSubs(shutter.angleDeg ?? shutter.angle ?? 0, lock.shots?.[shot.id]?.shutterSamples ?? shutter.samples ?? 1, shutter.position ?? 'start'),
     layers: layersOf(film, tier),
   };
 }

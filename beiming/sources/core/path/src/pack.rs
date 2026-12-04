@@ -1801,6 +1801,10 @@ pub fn load(dir: &Path) -> R<Pack> {
         if let Some(k) = t.data.iter().position(|x| !x.is_finite()) {
             return Err(bad(&join(&at, "file"), format!("{} 的第 {k} 个数是 {}，表里不得有 NaN 与无穷", t.file, t.data[k])));
         }
+        // 每角法线长度是 1（契约 3.8）：32 位浮点归一化过的差不到 1e-4，零向量与没归一化的拒收
+        if let Some(j) = t.data.chunks_exact(6).position(|v| (v[3..].iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt() - 1.0).abs() > 1e-4) {
+            return Err(bad(&join(&at, "file"), format!("{} 第 {} 帧第 {} 个顶点的每角法线 {:?} 长度不是 1", t.file, j / verts, j % verts, &t.data[j * 6 + 3..j * 6 + 6])));
+        }
     }
 
     // 等距柱状环境贴图（可选 world.env）
@@ -2577,8 +2581,14 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         if drawn {
             let m = p.frames_instances.row(k, i);
             let md: Vec<f64> = m.iter().map(|x| *x as f64).collect();
+            // 带变形表的网格取这一帧变形之后的顶点（契约 5.13），和内核建场景用的同一份
+            let deformed = p.deform.get(r[0] as usize).and_then(Option::as_ref).map(|t| &t.data[t.frame_range(k)]);
             let world_p = |v: u32| {
-                let q = [g.positions[v as usize * 3] as f64, g.positions[v as usize * 3 + 1] as f64, g.positions[v as usize * 3 + 2] as f64];
+                let v = v as usize;
+                let q = match deformed {
+                    Some(d) => [d[v * 6] as f64, d[v * 6 + 1] as f64, d[v * 6 + 2] as f64],
+                    None => [g.positions[v * 3] as f64, g.positions[v * 3 + 1] as f64, g.positions[v * 3 + 2] as f64],
+                };
                 [0, 1, 2].map(|c| md[c] * q[0] + md[4 + c] * q[1] + md[8 + c] * q[2] + md[12 + c])
             };
             for (t, ix) in g.indices.chunks_exact(3).enumerate() {
@@ -3924,6 +3934,21 @@ mod tests {
         assert_eq!(check_tables(&pack(0, true)).unwrap_err().at, "instances.file");
     }
 
+    /// 核对记录的 raw 照这一帧变形之后的顶点算（SP7、契约 5.13）：第 1、2 帧变形把板绕 x 轴翻过来半圈，raw 跟着翻，和内核用的几何法线
+    /// 同向；拿几何文件里的顶点算 raw 时这里点积是负的，SP7 会把没镜像的行错判成取反了。
+    #[test]
+    fn normal_probes_follow_the_deformed_vertices() {
+        let p = deforming(2, |_| glam::DMat4::IDENTITY, |k, v| if k == 0.0 { (v, Vec3::Z) } else { (Vec3::new(v.x, -v.y, -v.z), -Vec3::Z) });
+        for k in 0..3 {
+            let b = build(&p, k, (64, 32), None, &presets(), None).unwrap();
+            for x in b.placed.iter().filter(|x| x.drawn) {
+                let (_, raw, used) = x.probe.unwrap();
+                let d: f64 = (0..3).map(|c| raw[c] * used[c]).sum();
+                assert!(if p.rows[x.row][3] == 1 { d < 0.0 } else { d > 0.0 }, "第 {k} 帧第 {} 行：used·raw = {d}", x.row);
+            }
+        }
+    }
+
     #[test]
     fn zero_scale_rows_are_not_drawn() {
         let mut p = pack(0, false);
@@ -4404,7 +4429,8 @@ mod tests {
             std::fs::write(d.join("f/d.f32"), f32_bytes(rows)).unwrap();
             d
         };
-        let rows: Vec<f32> = (0..18).map(|x| x as f32 * 0.1).collect();
+        // 三个顶点：位置随便取，每角法线是单位向量
+        let rows: Vec<f32> = (0..3).flat_map(|v| [v as f32 * 0.1, 0.2, -0.3 * v as f32, 0.6, 0.0, -0.8]).collect();
         let d = write("deform-ok", json!([1, 3, 6]), &rows);
         assert_eq!(load(&d).unwrap().deform[0].as_ref().map(|t| t.data.clone()), Some(rows.clone()));
         std::fs::remove_dir_all(&d).unwrap();
@@ -4416,6 +4442,16 @@ mod tests {
         let d = write("deform-nan", json!([1, 3, 6]), &bad);
         assert_eq!(load(&d).unwrap_err().at, "geometry.meshes[0].deform.file");
         std::fs::remove_dir_all(&d).unwrap();
+        // 每角法线是零向量、没归一化：报在文件上，说是第几帧第几个顶点
+        for (name, n) in [("deform-zero-normal", [0.0, 0.0, 0.0]), ("deform-long-normal", [0.0, 0.0, 1.001])] {
+            let mut bad = rows.clone();
+            bad[6 + 3..6 + 6].copy_from_slice(&n);
+            let d = write(name, json!([1, 3, 6]), &bad);
+            let e = load(&d).unwrap_err();
+            assert_eq!(e.at, "geometry.meshes[0].deform.file");
+            assert!(e.message.contains("第 0 帧第 1 个顶点"), "{}", e.message);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     /// 变形的网格每一帧用变形表那一行的顶点，快门里的时刻取相邻两行之间线性插值的；它在内核里标成变形（`InstMesh::deforms`，BLAS

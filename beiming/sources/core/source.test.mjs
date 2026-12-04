@@ -13,10 +13,11 @@ import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { processIsAlive } from '../../jobs/watchdog.mjs';
+import { boxOfIds, iou } from '../../kernel/conformance/compare.mjs';
 import { loadContracts } from '../../kernel/contracts/validate.mjs';
 import { caps } from './caps.mjs';
 import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
-import { movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
+import { IDENTITY, movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
 import { runProbe } from './probe.mjs';
 import { admitBudget, planRender, startSource } from './source.mjs';
 
@@ -182,6 +183,29 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
   await s.close();
 });
 
+test('变形的板经帧源出帧：元数据的包围盒与场景查询照这一帧的变形顶点（场景包契约 5.13），和编号层对得上', async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('deform');
+  // 实例矩阵不动，第 1 帧板的四个顶点沿 x 挪 0.9 m：大半落在几何文件里那块板的包围盒之外
+  writePack(dir, movingPack({ count: 2, board: () => IDENTITY, camera: () => translate(0, 0, 3), deform: (k) => translate(0.9 * k, 0, 0) }));
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  const [w, h] = [64, 36], env = envOf(), input = inputOf(dir, [w, h], { out: 2, tiers: { draft: { samples: 4, scale: 1 } } });
+  const s = await src.open(input, env);
+  const r = await rendered(t, s, 1, {}, ['meta', 'color', 'objectId']);
+  if (!r) return;
+  const b = fs.readFileSync(path.join(env.workspace, r.layers.objectId.file));
+  const ids = new Uint32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
+  const board = r.meta.entities.find((e) => e.name === 'board');
+  const fromIds = boxOfIds(w, h, ids, [board.id]);
+  assert.ok(fromIds, '编号层里看得到板');
+  assert.ok(iou(fromIds, board.bbox2d) >= 0.95, `元数据的包围盒 ${board.bbox2d} 对编号层的 ${fromIds}`);
+  // 场景查询：第 1 帧板的 x 范围是 [-0.6 + 0.9, 0.6 + 0.9]
+  const { items: [q] } = await s.query(1, { kind: 'bbox3d', of: ['board'] });
+  assert.ok(Math.abs(q.at[0] - 0.3) < 1e-6 && Math.abs(q.at[3] - 1.5) < 1e-6, `场景查询的 x 范围 ${q.at[0]}..${q.at[3]}`);
+});
+
 test('开着快门经帧源出一帧：快门交给内核，颜色与 motion 层和直接调渲染程序出的逐字节相同；元数据记生效的快门角，层引用与核对记录过帧源接口契约', async (t) => {
   const bin = renderer(t);
   if (!bin) return;
@@ -217,6 +241,8 @@ test('开着快门经帧源出一帧：快门交给内核，颜色与 motion 层
   for (const name of ['color', 'motion']) assert.equal(centered.layers[name].hash, sha(path.join(out2, `${name}.f32`)), `以帧起点为中心的 ${name} 层和直接调渲染程序的不同`);
   assert.notEqual(centered.layers.color.hash, r.layers.color.hash, '快门位置不同，画面应不同');
   assert.equal(await codeOf(s.render(0, { shutter: { angleDeg: 180, samples: 4, position: 'center' } }, ['color'])), 'usage.bad-argument');
+  // 只要元数据（不调内核）也一样报错
+  assert.equal(await codeOf(s.render(0, { shutter: { angleDeg: 180, samples: 1, position: 'end' } }, ['meta'])), 'usage.bad-argument');
   const layerRefs = Object.entries(r.layers).map(([output, ref]) => {
     const file = path.join(env.workspace, ref.file);
     return { output, shape: ref.shape, hash: ref.hash, fileHash: sha(file), fileBytes: fs.statSync(file).size };

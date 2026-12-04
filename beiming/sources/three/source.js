@@ -355,7 +355,7 @@ export function createThreeSource({ THREE, host }) {
         planFrame(manifest.frames, f);
         const plan = planRender(CAPS, shot, loaded.size, tier, opts, want, locked);
         // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（时间键契约 5.5、T4）：报错，不把窗口挪回镜头之内出帧
-        if (f === 0 && plan.subs.some((s) => s < 0)) throw new SourceError('usage.bad-argument', `快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
+        if (f === 0 && plan.angleDeg > 0 && plan.position !== 'start') throw new SourceError('usage.bad-argument', `快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         const timing = { stateMs: 0, renderMs: 0, readbackMs: 0 };
         const timed = (key, fn) => { const t0 = host.now(); const v = fn(); timing[key] += host.now() - t0; return v; };
         const layers = {};
