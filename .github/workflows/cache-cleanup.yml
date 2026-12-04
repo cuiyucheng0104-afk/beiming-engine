@@ -1,0 +1,87 @@
+# 北冥仓库 · PR 关闭自动清理云端缓存：仅同仓 PR 关闭（合并或取消）后清理该 PR 作用域（refs/pull/<N>/merge）的全部 Actions 缓存。
+# 零检出（不调用 actions/checkout）、最小权限（仅 actions: write）、外部上下文全经 env 传入；
+# 并发驱逐导致的 404 或空列表优雅跳过，其余接口错误（403 / 5xx 等）严格失败（fail-closed）。
+name: cache-cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cache-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: cleanup
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 清理已关闭 PR 的云端缓存（refs/pull/<N>/merge）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${REPO_FULL_NAME:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || ! [[ "${PR_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::缺少有效的仓库名或 PR 编号（REPO_FULL_NAME=${REPO_FULL_NAME:-}, PR_NUMBER=${PR_NUMBER:-}）" >&2
+            exit 1
+          fi
+
+          REF="refs/pull/${PR_NUMBER}/merge"
+          LIST_ENDPOINT="/repos/${REPO_FULL_NAME}/actions/caches?ref=refs%2Fpull%2F${PR_NUMBER}%2Fmerge&per_page=100"
+          echo "检查并清理 PR 缓存：${REPO_FULL_NAME} (${REF})"
+
+          list_err="$(mktemp)"
+          trap 'rm -f "$list_err"' EXIT
+
+          if ! cache_ids="$(gh api --paginate -X GET "$LIST_ENDPOINT" --jq '.actions_caches[]?.id' 2>"$list_err")"; then
+            err_msg="$(cat "$list_err")"
+            combined="${err_msg}"$'\n'"${cache_ids}"
+            if grep -qE 'HTTP 404|404 Not Found|"status":[[:space:]]*"404"' <<< "$combined"; then
+              echo "未找到 ${REF} 缓存（404），跳过清理"
+              exit 0
+            fi
+            echo "::error::查询 ${REF} 缓存列表失败：${err_msg:-$cache_ids}" >&2
+            exit 1
+          fi
+
+          if [ -z "${cache_ids}" ]; then
+            echo "没有需要清理的缓存（${REF}）"
+            exit 0
+          fi
+
+          deleted=0
+          skipped_404=0
+          declare -A seen=()
+          while IFS= read -r raw_id; do
+            cache_id="${raw_id%$'\r'}"
+            [ -n "$cache_id" ] || continue
+            if ! [[ "$cache_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::缓存 ID 非法：${cache_id}" >&2
+              exit 1
+            fi
+            if [ -n "${seen[$cache_id]+x}" ]; then
+              continue
+            fi
+            seen[$cache_id]=1
+            del_out=""
+            if del_out="$(gh api -X DELETE "/repos/${REPO_FULL_NAME}/actions/caches/${cache_id}" 2>&1)"; then
+              deleted=$((deleted + 1))
+              echo "已删除缓存 #${cache_id}"
+            elif grep -qE 'HTTP 404|404 Not Found|"status":[[:space:]]*"404"' <<< "$del_out"; then
+              skipped_404=$((skipped_404 + 1))
+              echo "缓存 #${cache_id} 已不存在（404），跳过"
+            else
+              echo "::error::删除缓存 #${cache_id} 失败：${del_out}" >&2
+              exit 1
+            fi
+          done <<< "$cache_ids"
+
+          echo "PR #${PR_NUMBER} 缓存清理完成：deleted=${deleted}, skipped_404=${skipped_404}"

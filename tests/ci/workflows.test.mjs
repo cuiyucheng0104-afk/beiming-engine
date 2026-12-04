@@ -1,4 +1,4 @@
-// .github/workflows 的 ci.yml、release.yml、conformance-5090.yml 与 .github/dependabot.yml 的静态核对（逐行扫描，不依赖 YAML 库）：
+// .github/workflows 的 ci.yml、release.yml、conformance-5090.yml、cache-cleanup.yml 与 .github/dependabot.yml 的静态与行为核对：
 // actions 固定到 40 位提交哈希并注明版本、每个 job 有时限、run 里不直接展开外部输入（防脚本注入）、
 // 引用的仓库脚本都存在、必需的 job 都在、dependabot 覆盖 npm / pip（仅 tests/ci）/ GitHub Actions。
 import test from 'node:test';
@@ -12,7 +12,12 @@ import { REPO } from './helpers.mjs';
 import { planCi, splitBeiming, WINDOWS_LEGS } from './shards.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
-const WORKFLOWS = ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/conformance-5090.yml'];
+const WORKFLOWS = [
+  '.github/workflows/ci.yml',
+  '.github/workflows/release.yml',
+  '.github/workflows/conformance-5090.yml',
+  '.github/workflows/cache-cleanup.yml',
+];
 // 三个矩阵与三个汇总门要核对的各路都不手写在 ci.yml 里，统一取 filter 的分片计划（表在 tests/ci/shards.mjs）
 const FULL = planCi({ full: true });
 
@@ -618,24 +623,28 @@ test('ci.yml：render 与 unit-matrix 的运行器路由默认关闭、可按仓
     for (const [name, expr, output] of ROUTED) assert.deepEqual(evalRunsOn(expr, output, value), want, `${output}=${JSON.stringify(value)} 时 ${name} 应跑在 ${JSON.stringify(want)}`);
   }
 
-  // 浏览器安装分两条互斥分支：apt / --with-deps 四步只面向 GitHub 托管 runner（托管上与拆分前等价），自托管容器另走无 sudo 的一步
+  // 浏览器与字体缓存及 apt / --with-deps 仅面向 GitHub 托管 runner（托管上与拆分前等价），自托管容器跳过云端缓存并优先复用镜像预装浏览器
   const steps = parsed.jobs.render.steps;
   // Playwright 浏览器缓存键带 runner.environment：托管与自托管的基础镜像不同，不共用同一份浏览器缓存
   const pwCache = steps.find(s => s.name === '缓存 Playwright 浏览器');
   assert.equal(pwCache?.with?.key, PLAYWRIGHT_CACHE_KEY, 'Playwright 缓存键要按 runner.os 与 runner.environment 分键');
   const hostedOnly = steps.filter(s => s.if === HOSTED_ONLY_IF);
   assert.deepEqual(hostedOnly.map(s => s.name), [
+    '缓存字体',
+    '缓存 Playwright 浏览器',
     '记下 runner 镜像版本（apt 缓存键）',
     '准备 apt 下载缓存目录',
     '缓存 apt 包（Chromium 的系统依赖）',
     '安装 headless shell（playwright-core 锁定版本自带的那一版）与系统依赖',
-  ], 'apt 缓存与系统依赖四步都要带 runner.environment != \'self-hosted\'');
+  ], '字体/Playwright 云端缓存与 apt 系统依赖步骤都要带 runner.environment != \'self-hosted\'');
   assert.ok(hostedOnly.some(s => s.run?.includes('--with-deps')), '--with-deps 安装步骤必须排除自托管');
   const isolatedOnly = steps.filter(s => s.if === ISOLATED_ONLY_IF);
   assert.equal(isolatedOnly.length, 1, 'render 恰有一步只面向自托管隔离容器');
   const [isolated] = isolatedOnly;
   assert.equal(steps[steps.findIndex(s => s.run?.includes('--with-deps')) + 1], isolated, '自托管安装步骤要紧跟在托管的 --with-deps 安装步骤之后');
-  assert.equal(isolated.run.trim(), './node_modules/.bin/playwright-core install chromium-headless-shell');
+  assert.match(isolated.run, /CI_PREBAKED_PLAYWRIGHT_DIR:-\/opt\/ci-cache\/ms-playwright/, '自托管安装步骤需优先复用镜像预装 Playwright 目录');
+  assert.match(isolated.run, /chromium_headless_shell\*/, '自托管安装步骤需检测目标目录是否已有 chromium_headless_shell*');
+  assert.match(isolated.run, /\.\/node_modules\/\.bin\/playwright-core install chromium-headless-shell\s*$/, '自托管安装步骤末尾需调用 playwright-core install chromium-headless-shell');
   assert.doesNotMatch(`${isolated.name}\n${isolated.run}`, /\bsudo\b|--with-deps|\bapt(?:-get)?\b/, '自托管隔离容器无 sudo、/etc/apt 只读：只装 headless shell，系统依赖由镜像预装');
   // 任何要 sudo、--with-deps 或写 /etc/apt 的步骤都必须明确排除自托管
   for (const s of steps) {
@@ -1280,4 +1289,264 @@ test('lint 依赖按哈希固定：每个版本只出现一次，且带多平台
   const pins = [...text.matchAll(/^([A-Za-z0-9_.-]+)==([\w.]+)/gm)];
   assert.ok(pins.length >= 1);
   assert.ok((text.match(/--hash=sha256:[0-9a-f]{64}/g) || []).length >= 6, 'linux / macOS / Windows 的 wheel 都要有哈希');
+});
+
+// 按 GitHub Actions 表达式语义求值（!= / == 不分大小写，'' 为 falsy，与 && / || 短路语义一致）
+function evalGhaRunnerEnvExpr(template, environment) {
+  const m = /^\$\{\{\s*([\s\S]+?)\s*\}\}$/.exec(String(template ?? ''));
+  assert.ok(m, `应为 \${{ ... }} 表达式，实际为 ${JSON.stringify(template)}`);
+  const eq = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+  const js = m[1]
+    .replace(/([^\s]+)\s*!=\s*('[^']*')/g, '!eq($1, $2)')
+    .replace(/([^\s]+)\s*==\s*('[^']*')/g, 'eq($1, $2)');
+  return new Function('runner', 'eq', `return (${js});`)({ environment }, eq);
+}
+
+test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保持零回归；render 自托管优先复用预装 Playwright 且不影响 unit-matrix', () => {
+  const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  // 负向自检：若误写成 `runner.environment == 'self-hosted' && '' || 'npm'`，因为 '' 为 falsy 会始终落回 'npm'
+  assert.equal(evalGhaRunnerEnvExpr("${{ runner.environment == 'self-hosted' && '' || 'npm' }}", 'self-hosted'), 'npm');
+
+  for (const jobName of ['unit-matrix', 'render']) {
+    const steps = parsed.jobs[jobName].steps;
+    const setupNode = steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+    const setupPy = steps.find(s => String(s.uses).startsWith('actions/setup-python@'));
+    assert.ok(setupNode && setupPy, `${jobName} 需包含 setup-node 与 setup-python`);
+    assert.equal(evalGhaRunnerEnvExpr(setupNode.with?.cache, 'self-hosted'), '', `${jobName} 自托管 setup-node 不得读写 npm 云端缓存`);
+    assert.equal(evalGhaRunnerEnvExpr(setupNode.with?.cache, 'github-hosted'), 'npm', `${jobName} 托管 setup-node 保持 cache: npm`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.cache, 'self-hosted'), '', `${jobName} 自托管 setup-python 不得读写 pip 云端缓存`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.cache, 'github-hosted'), 'pip', `${jobName} 托管 setup-python 保持 cache: pip`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.['cache-dependency-path'], 'self-hosted'), '', `${jobName} 自托管 setup-python 清空 cache-dependency-path`);
+    assert.equal(evalGhaRunnerEnvExpr(setupPy.with?.['cache-dependency-path'], 'github-hosted'), 'requirements*', `${jobName} 托管 setup-python 保持 cache-dependency-path`);
+  }
+
+  // render 中所有 actions/cache 步骤均须排除 self-hosted
+  const renderSteps = parsed.jobs.render.steps;
+  const renderCaches = renderSteps.filter(s => String(s.uses).startsWith('actions/cache'));
+  assert.deepEqual(renderCaches.map(s => s.name), [
+    '缓存 FFmpeg',
+    '缓存字体',
+    '缓存 Playwright 浏览器',
+    '缓存 apt 包（Chromium 的系统依赖）',
+  ]);
+  assert.equal(renderCaches[0].if, "runner.environment != 'self-hosted'", '缓存 FFmpeg 需排除自托管');
+  for (const s of renderCaches.slice(1)) {
+    assert.equal(s.if, HOSTED_ONLY_IF, `${s.name} 需限定 matrix.setup_browser && runner.environment != 'self-hosted'`);
+  }
+
+  // 托管专属作业保持云端缓存不变；unit-matrix 保持无浏览器
+  for (const k of ['unit-node24', 'check', 'env-smoke-matrix', 'windows-paths-matrix']) {
+    const sn = parsed.jobs[k].steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+    assert.equal(sn?.with?.cache, 'npm', `${k} 托管作业应保持 cache: npm`);
+  }
+  for (const k of ['unit-node24', 'check', 'windows-paths-matrix']) {
+    const sp = parsed.jobs[k].steps.find(s => String(s.uses).startsWith('actions/setup-python@'));
+    assert.equal(sp?.with?.cache, 'pip', `${k} 托管作业应保持 cache: pip`);
+  }
+  assert.doesNotMatch(JSON.stringify(parsed.jobs['unit-matrix'].steps), /playwright|ms-playwright|CI_PREBAKED_PLAYWRIGHT_DIR/, 'unit-matrix 必须保持无浏览器');
+
+  // POSIX 真实执行 render 自托管 headless shell 步骤：复用只读预装目录、已有缓存不覆盖、缺预装目录回退安装
+  if (process.platform !== 'win32') {
+    const isolatedStep = renderSteps.find(s => s.if === ISOLATED_ONLY_IF);
+    assert.ok(isolatedStep?.run, 'render 缺少自托管 headless shell 步骤');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-prebaked-pw-'));
+    try {
+      const ws = path.join(tmp, 'ws');
+      const binDir = path.join(ws, 'node_modules', '.bin');
+      const logFile = path.join(tmp, 'pw-calls.log');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'playwright-core'), `#!/bin/sh\necho "$*" >> "${logFile}"\n`, { mode: 0o755 });
+
+      const prebaked = path.join(tmp, 'prebaked');
+      fs.mkdirSync(path.join(prebaked, 'chromium_headless_shell-1161'), { recursive: true });
+      fs.writeFileSync(path.join(prebaked, 'chromium_headless_shell-1161', 'marker.txt'), 'prebaked\n');
+      fs.chmodSync(path.join(prebaked, 'chromium_headless_shell-1161'), 0o555);
+      fs.chmodSync(prebaked, 0o555);
+
+      const runStep = (homeDir, prebakedDir) => spawnSync('bash', ['-c', isolatedStep.run], {
+        cwd: ws,
+        env: { ...process.env, HOME: homeDir, CI_PREBAKED_PLAYWRIGHT_DIR: prebakedDir },
+        encoding: 'utf8',
+      });
+
+      // 1) 目标为空且预装目录只读存在 → 复制且目标可写
+      const home1 = path.join(tmp, 'home1');
+      fs.mkdirSync(home1, { recursive: true });
+      const r1 = runStep(home1, prebaked);
+      assert.equal(r1.status, 0, `预装目录复制应成功：${r1.stdout} ${r1.stderr}`);
+      const copiedMarker = path.join(home1, '.cache', 'ms-playwright', 'chromium_headless_shell-1161', 'marker.txt');
+      assert.equal(fs.readFileSync(copiedMarker, 'utf8'), 'prebaked\n');
+      fs.writeFileSync(path.join(home1, '.cache', 'ms-playwright', 'write-check.txt'), 'ok');
+
+      // 2) 目标已有 chromium_headless_shell* → 不覆盖不复制
+      const home2 = path.join(tmp, 'home2');
+      fs.mkdirSync(path.join(home2, '.cache', 'ms-playwright', 'chromium_headless_shell-9999'), { recursive: true });
+      const r2 = runStep(home2, prebaked);
+      assert.equal(r2.status, 0, `已有缓存时应跳过复制并正常退出：${r2.stdout} ${r2.stderr}`);
+      assert.equal(fs.existsSync(path.join(home2, '.cache', 'ms-playwright', 'chromium_headless_shell-1161')), false);
+
+      // 3) 预装目录不存在 → 优雅回退到 playwright-core install
+      const home3 = path.join(tmp, 'home3');
+      fs.mkdirSync(home3, { recursive: true });
+      const r3 = runStep(home3, path.join(tmp, 'missing-prebaked'));
+      assert.equal(r3.status, 0, `缺预装目录时应优雅回退：${r3.stdout} ${r3.stderr}`);
+      assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 3, '三种场景均应调用 playwright-core install');
+
+      fs.chmodSync(prebaked, 0o755);
+      fs.chmodSync(path.join(prebaked, 'chromium_headless_shell-1161'), 0o755);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('conformance-5090.yml：自托管作业（conformance-5090 与 nightly-rebuild）不得配置 setup-node cache: npm，托管 exam 保持 cache: npm', () => {
+  const parsed = parseYaml(read('.github/workflows/conformance-5090.yml'), { strict: true, uniqueKeys: true });
+  const nodeStepOf = job => job.steps.find(s => String(s.uses).startsWith('actions/setup-node@'));
+  assert.equal(parsed.jobs.exam['runs-on'], 'ubuntu-24.04');
+  assert.equal(nodeStepOf(parsed.jobs.exam)?.with?.cache, 'npm', '托管 exam 保持 cache: npm');
+  for (const jobName of ['conformance-5090', 'nightly-rebuild']) {
+    assert.ok(Array.isArray(parsed.jobs[jobName]['runs-on']) && parsed.jobs[jobName]['runs-on'].includes('self-hosted'));
+    const sn = nodeStepOf(parsed.jobs[jobName]);
+    assert.ok(sn, `${jobName} 需保留 setup-node`);
+    assert.equal(sn.with?.cache, undefined, `${jobName} 自托管运行器不得启用 setup-node cache: npm`);
+  }
+});
+
+test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限清理 refs/pull/<N>/merge 全部缓存；真实模拟空目录执行覆盖多条缓存、空列表、并发 404 与负向失败不吞错', () => {
+  const text = read('.github/workflows/cache-cleanup.yml');
+  const parsed = parseYaml(text, { strict: true, uniqueKeys: true });
+  assert.deepEqual(parsed.on?.pull_request?.types, ['closed'], '仅在 pull_request closed 触发');
+  assert.deepEqual(parsed.permissions, { actions: 'write' }, '最小权限：仅允许 actions: write');
+  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /contents:\s*write|write-all|actions\/checkout/, '不得申请 contents: write 或调用 actions/checkout');
+
+  const jobNames = Object.keys(parsed.jobs ?? {});
+  assert.deepEqual(jobNames, ['cleanup']);
+  const job = parsed.jobs.cleanup;
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  assert.equal(job['timeout-minutes'], 5);
+  assert.equal(job.if, 'github.event.pull_request.head.repo.full_name == github.repository', '必须有 fail-closed 同仓 PR 守卫');
+  assert.equal(job.steps.length, 1);
+  assert.ok(job.steps.every(s => !s.uses), '零 uses 步骤（零检出）');
+
+  const [step] = job.steps;
+  assert.deepEqual(step.env, {
+    GH_TOKEN: '${{ github.token }}',
+    REPO_FULL_NAME: '${{ github.repository }}',
+    PR_NUMBER: '${{ github.event.pull_request.number }}',
+  }, '外部上下文须全经 env 传入且不遮蔽平台保留 GITHUB_* 变量');
+  assert.doesNotMatch(step.run, /\$\{\{/, 'run 脚本内禁止出现任何 ${{ ... }} 展开');
+
+  if (process.platform === 'win32') return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-cache-cleanup-'));
+  try {
+    const emptyDir = path.join(tmp, 'empty-cwd');
+    const mockBin = path.join(tmp, 'mock-bin');
+    fs.mkdirSync(emptyDir, { recursive: true });
+    fs.mkdirSync(mockBin, { recursive: true });
+    // mock gh CLI：记录完整调用参数，并按环境变量模拟 GET 列表、DELETE 204/404/非404 失败
+    fs.writeFileSync(path.join(mockBin, 'gh'), `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$MOCK_GH_LOG"
+case " $* " in
+  *" -X GET "*)
+    if [ -n "\${MOCK_LIST_ERR:-}" ]; then
+      printf '%s\\n' "$MOCK_LIST_ERR" >&2
+      exit 1
+    fi
+    if [ -n "\${MOCK_LIST_IDS:-}" ]; then
+      printf '%s\\n' "$MOCK_LIST_IDS"
+    fi
+    exit 0
+    ;;
+  *" -X DELETE "*)
+    id="\${4##*/}"
+    if [ -n "\${MOCK_DELETE_404_ID:-}" ] && [ "$id" = "$MOCK_DELETE_404_ID" ]; then
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    fi
+    if [ -n "\${MOCK_DELETE_ERR:-}" ]; then
+      printf '%s\\n' "$MOCK_DELETE_ERR" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    echo "unexpected gh args: $*" >&2
+    exit 2
+    ;;
+esac
+`, { mode: 0o755 });
+
+    const runCase = (name, overrides = {}) => {
+      const logFile = path.join(tmp, `${name}.log`);
+      const env = {
+        PATH: `${mockBin}:${process.env.PATH || ''}`,
+        GH_TOKEN: 'mock-token',
+        REPO_FULL_NAME: 'owner/repo',
+        PR_NUMBER: '42',
+        MOCK_GH_LOG: logFile,
+        ...overrides,
+      };
+      const r = spawnSync('bash', ['-c', step.run], { cwd: emptyDir, env, encoding: 'utf8' });
+      const calls = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean) : [];
+      return { ...r, calls };
+    };
+
+    // 1) 多条缓存（含跨页重复 ID 去重）→ 逐条删除并返回 0
+    const rMulti = runCase('multi', { MOCK_LIST_IDS: '101\n102\n101\n103' });
+    assert.equal(rMulti.status, 0, `多条缓存应成功删除：${rMulti.stdout} ${rMulti.stderr}`);
+    assert.equal(rMulti.calls.length, 4, '1 次分页 GET + 3 次去重 DELETE');
+    assert.match(rMulti.calls[0], /--paginate -X GET \/repos\/owner\/repo\/actions\/caches\?ref=refs%2Fpull%2F42%2Fmerge&per_page=100/);
+    assert.deepEqual(rMulti.calls.slice(1), [
+      'api -X DELETE /repos/owner/repo/actions/caches/101',
+      'api -X DELETE /repos/owner/repo/actions/caches/102',
+      'api -X DELETE /repos/owner/repo/actions/caches/103',
+    ]);
+    assert.match(rMulti.stdout, /deleted=3, skipped_404=0/);
+
+    // 2) 空缓存列表 → 零删除、优雅返回 0
+    const rEmpty = runCase('empty', { MOCK_LIST_IDS: '' });
+    assert.equal(rEmpty.status, 0, `空列表应优雅跳过：${rEmpty.stdout} ${rEmpty.stderr}`);
+    assert.equal(rEmpty.calls.length, 1, '空列表只查一次，不发 DELETE');
+
+    // 3) 删除遇到并发 404 → 跳过该条并继续删除其余缓存，返回 0
+    const rDel404 = runCase('del-404', { MOCK_LIST_IDS: '101\n102\n103', MOCK_DELETE_404_ID: '102' });
+    assert.equal(rDel404.status, 0, `DELETE 404 不得误红：${rDel404.stdout} ${rDel404.stderr}`);
+    assert.equal(rDel404.calls.length, 4);
+    assert.match(rDel404.stdout, /deleted=2, skipped_404=1/);
+
+    // 4) GET 列表返回 404 → 优雅跳过，返回 0
+    const rList404 = runCase('list-404', { MOCK_LIST_ERR: 'gh: Not Found (HTTP 404)' });
+    assert.equal(rList404.status, 0, `GET 404 不得误红：${rList404.stdout} ${rList404.stderr}`);
+    assert.equal(rList404.calls.length, 1);
+
+    // 5) 负向 fail-closed：GET 500 / DELETE 403 不得被吞，必须退出 1 并输出 ::error::
+    const rList500 = runCase('list-500', { MOCK_LIST_ERR: 'gh: Internal Server Error (HTTP 500)' });
+    assert.equal(rList500.status, 1, 'GET 500 必须失败');
+    assert.match(rList500.stderr, /::error::/);
+
+    const rDel403 = runCase('del-403', { MOCK_LIST_IDS: '101', MOCK_DELETE_ERR: 'gh: Resource not accessible by integration (HTTP 403)' });
+    assert.equal(rDel403.status, 1, 'DELETE 403 必须失败');
+    assert.match(rDel403.stderr, /::error::/);
+
+    // 6) 负向 fail-closed：非法 PR 编号、非法仓库名、非数字缓存 ID 必拒
+    for (const [tag, extra] of [
+      ['empty-pr', { PR_NUMBER: '' }],
+      ['zero-pr', { PR_NUMBER: '0' }],
+      ['bad-pr', { PR_NUMBER: '42/../main' }],
+      ['bad-repo', { REPO_FULL_NAME: 'invalid' }],
+    ]) {
+      const rBad = runCase(tag, extra);
+      assert.equal(rBad.status, 1, `${tag} 必须 fail-closed 退出 1`);
+      assert.equal(rBad.calls.length, 0, `${tag} 不得发起任何 gh api 调用`);
+      assert.match(rBad.stderr, /::error::/);
+    }
+    const rBadId = runCase('bad-id', { MOCK_LIST_IDS: 'not-a-number' });
+    assert.equal(rBadId.status, 1, '非数字缓存 ID 必须 fail-closed 退出 1');
+    assert.equal(rBadId.calls.length, 1, '非数字缓存 ID 不得发起 DELETE');
+    assert.match(rBadId.stderr, /::error::/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
