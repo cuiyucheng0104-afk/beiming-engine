@@ -408,11 +408,11 @@ class LifecycleTest(Base):
         inbox.put(json.dumps({'op': 'gen', 'id': 2, **JOB}) + '\n')               # 命中缓存：不拉起
         wait_for(lambda ls: any(x.get('id') == 2 for x in ls))
         self.assertEqual((len(self.workers), probe.call_count), (1, 1))
-        inbox.put(json.dumps({'op': 'gen', 'id': 3, **dict(JOB, seed=8)}) + '\n')  # 新请求：重新过显存守门再拉起
-        wait_for(lambda ls: any(x.get('id') == 3 for x in ls))
+        inbox.put(json.dumps({'op': 'gen', 'id': 3, **dict(JOB, seed=8)}) + '\n')  # 新请求：重新过显存守门再拉起；status 紧挨着排进队列，
+        inbox.put(json.dumps({'op': 'status', 'id': 4}) + '\n')                     # 两条请求之间才不会插入一次合法的空闲卸载
+        got = wait_for(lambda ls: any(x.get('id') == 3 for x in ls) and any(x.get('id') == 4 for x in ls))
         self.assertEqual((len(self.workers), probe.call_count), (2, 2))
-        inbox.put(json.dumps({'op': 'status', 'id': 4}) + '\n')
-        self.assertTrue(wait_for(lambda ls: any(x.get('id') == 4 for x in ls))[-1]['workerAlive'])
+        self.assertTrue(next(x for x in got if x.get('id') == 4)['workerAlive'])
         inbox.put(json.dumps({'op': 'shutdown', 'id': 5}) + '\n')
         t.join(20)
         self.assertFalse(t.is_alive())
