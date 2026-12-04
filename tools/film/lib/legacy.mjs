@@ -39,9 +39,13 @@ export class Legacy {
 
   place(p, src) {
     this.protect(p);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.rmSync(p, { recursive: true, force: true });
-    fs.copyFileSync(src, p);
+    const dir = path.dirname(p);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `.${path.basename(p)}.place-${process.pid}-${++this.n}`);
+    try {
+      fs.copyFileSync(src, tmp);
+      try { fs.renameSync(tmp, p); } catch { fs.rmSync(p, { recursive: true, force: true }); fs.copyFileSync(tmp, p); }
+    } finally { fs.rmSync(tmp, { force: true }); }
   }
 
   restore() {

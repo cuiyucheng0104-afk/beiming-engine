@@ -277,10 +277,15 @@ async function runServeJobs(ctx, rt, presetsDir, jobs, label, { usageFile = null
     }
   };
 
+  if (ctx.signal?.aborted) {
+    finalize(true);
+    throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
+  }
   let r;
   try {
     r = await ctx.exec(rt.exe, ['serve', '--presets', presetsDir], {
       label, input, quiet: true, timeoutSec, stallSec: ctx.opts?.stall || 600,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
       onStdoutLine,
       onStop: () => freeze(),
       onStopped: res => finalize(Boolean(res?.exited)),
@@ -292,6 +297,10 @@ async function runServeJobs(ctx, rt, presetsDir, jobs, label, { usageFile = null
         ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
     }
     throw e;
+  }
+  if (ctx.signal?.aborted) {
+    finalize(r?.exited !== false);
+    throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
   }
   // 兜底：测试若注入不转发 onStdoutLine 的自定义 ctx.exec，按 r.stdout 逐行补解析
   if (!readySeen && seenMeterIds.size === 0 && r?.stdout) {
@@ -391,6 +400,8 @@ function computeSceneKey(ctx, rt, bundlePath, cfg, effectiveDenoise) {
 export function createPathtraceStep(opts = {}) {
   return {
     id: 'pathtrace', title: '逐帧物理路径追踪与编码（threert-render serve + FFmpeg）',
+    parallelGroup: 'audio-video',
+    parallelBranch: 'video',
     key: async ctx => {
       const rt = await ensurePathtraceRuntime(ctx, opts);
       const cfg = resolvePathtraceConfig(ctx.film, ctx.shots, ctx.kind);
@@ -410,6 +421,7 @@ export function createPathtraceStep(opts = {}) {
       if (meta?.device) ctx.nativeDevice = meta.device;
     },
     async run(ctx) {
+      if (ctx.signal?.aborted) throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
       const rt = await ensurePathtraceRuntime(ctx, opts);
       const bundlePath = ctx.art.bundle || path.join(ctx.run.work, 'scene.bundle.js');
       const cfg = resolvePathtraceConfig(ctx.film, ctx.shots, ctx.kind);
@@ -419,99 +431,12 @@ export function createPathtraceStep(opts = {}) {
       const sppMap = ctx.opts?.noCache ? {} : readSppManifest(cacheDir);
       const framesDir = path.join(ctx.run.work, 'frames');
       fs.mkdirSync(framesDir, { recursive: true });
-
       const jobs = [];
       let reused = 0;
-      for (let f = 0; f < ctx.frames; f++) {
-        const name = ptFrameName(f);
-        const frameSpp = cfg.sppForFrame(f);
-        const cached = path.join(cacheDir, name);
-        const dest = path.join(framesDir, name);
-        if (!ctx.opts?.noCache && sppMap[String(f)] === frameSpp && fs.existsSync(cached)) {
-          linkOrCopy(cached, dest);
-          reused++;
-        } else {
-          jobs.push({
-            id: f + 1,
-            game: bundlePath,
-            assets: ctx.film.dir,
-            room: ctx.film.id,
-            seed: cfg.seed,
-            state: { frame: f },
-            seq: f,
-            time: f / ctx.fps,
-            spp: frameSpp,
-            preset: cfg.preset,
-            width: ctx.width,
-            height: ctx.height,
-            out: dest,
-            _frame: f,
-          });
-        }
-      }
-
-      // 成片有画面文字时，顺带在同一常驻进程里渲几张关掉文字的对照帧（state.hideTexts = true），供机器 QA 量三维文字对比度
       const contrastFrames = ctx.kind === 'build' ? pickContrastFrames(ctx.art.texts || path.join(ctx.run.work, 'texts.json')) : [];
       const contrastDir = path.join(ctx.run.work, 'contrast');
       const contrastJobs = [];
-      if (contrastFrames.length) {
-        fs.mkdirSync(contrastDir, { recursive: true });
-        for (const f of contrastFrames) {
-          const offName = `off_${pad6(f)}.png`;
-          const cachedOff = path.join(cacheDir, offName);
-          const destOff = path.join(contrastDir, offName);
-          const frameSpp = cfg.sppForFrame(f);
-          if (!ctx.opts?.noCache && sppMap[`off:${f}`] === frameSpp && fs.existsSync(cachedOff)) {
-            linkOrCopy(cachedOff, destOff);
-          } else {
-            contrastJobs.push({
-              id: ctx.frames + f + 1,
-              game: bundlePath,
-              assets: ctx.film.dir,
-              room: ctx.film.id,
-              seed: cfg.seed,
-              state: { frame: f, hideTexts: true },
-              seq: f,
-              time: f / ctx.fps,
-              spp: frameSpp,
-              preset: cfg.preset,
-              width: ctx.width,
-              height: ctx.height,
-              out: destOff,
-              _contrastFrame: f,
-            });
-          }
-        }
-      }
-
-      const wireJobs = [...jobs, ...contrastJobs].map(({ _frame, _contrastFrame, ...clean }) => clean);
       let serveStats = { adapter: null, traceMs: 0 };
-      if (wireJobs.length) {
-        ctx.log(`  路径追踪：新渲 ${jobs.length} 帧${contrastJobs.length ? `（另含文字对照 ${contrastJobs.length} 帧）` : ''}，复用 ${reused} 帧 · preset=${cfg.preset}`);
-        serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`, {
-          usageFile: path.join(ctx.run.work, 'pathtrace.usage.json'),
-          meteredIds: new Set(jobs.map(j => j.id)),
-        });
-        if (serveStats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = serveStats.adapter;
-        for (const j of jobs) {
-          linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));
-          sppMap[String(j._frame)] = j.spp;
-        }
-        for (const j of contrastJobs) {
-          linkOrCopy(j.out, path.join(cacheDir, `off_${pad6(j._contrastFrame)}.png`));
-          sppMap[`off:${j._contrastFrame}`] = j.spp;
-        }
-        writeSppManifest(cacheDir, sppMap);
-      } else {
-        ctx.log(`  路径追踪：${ctx.frames} 帧全部命中帧缓存（${sceneKey}）`);
-      }
-
-      for (const f of contrastFrames) {
-        const srcOn = path.join(framesDir, ptFrameName(f));
-        const destOn = path.join(contrastDir, `on_${pad6(f)}.png`);
-        if (fs.existsSync(srcOn)) linkOrCopy(srcOn, destOn);
-      }
-
       const outVideo = path.join(ctx.run.work, 'video.mp4');
       const useNvenc = ctx.opts?.encoder === 'nvenc';
       const crf = ctx.kind === 'animatic' ? 20 : 14;
@@ -520,6 +445,94 @@ export function createPathtraceStep(opts = {}) {
         ? ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-profile:v', 'high', '-level:v', '4.1']
         : ['-c:v', 'libx264', '-preset', 'medium', '-crf', String(crf), '-profile:v', 'high', '-level:v', '4.1', '-x264-params', 'ref=4'];
       try {
+        for (let f = 0; f < ctx.frames; f++) {
+          const name = ptFrameName(f);
+          const frameSpp = cfg.sppForFrame(f);
+          const cached = path.join(cacheDir, name);
+          const dest = path.join(framesDir, name);
+          if (!ctx.opts?.noCache && sppMap[String(f)] === frameSpp && fs.existsSync(cached)) {
+            linkOrCopy(cached, dest);
+            reused++;
+          } else {
+            jobs.push({
+              id: f + 1,
+              game: bundlePath,
+              assets: ctx.film.dir,
+              room: ctx.film.id,
+              seed: cfg.seed,
+              state: { frame: f },
+              seq: f,
+              time: f / ctx.fps,
+              spp: frameSpp,
+              preset: cfg.preset,
+              width: ctx.width,
+              height: ctx.height,
+              out: dest,
+              _frame: f,
+            });
+          }
+        }
+
+        // 成片有画面文字时，顺带在同一常驻进程里渲几张关掉文字的对照帧（state.hideTexts = true），供机器 QA 量三维文字对比度
+        if (contrastFrames.length) {
+          fs.mkdirSync(contrastDir, { recursive: true });
+          for (const f of contrastFrames) {
+            const offName = `off_${pad6(f)}.png`;
+            const cachedOff = path.join(cacheDir, offName);
+            const destOff = path.join(contrastDir, offName);
+            const frameSpp = cfg.sppForFrame(f);
+            if (!ctx.opts?.noCache && sppMap[`off:${f}`] === frameSpp && fs.existsSync(cachedOff)) {
+              linkOrCopy(cachedOff, destOff);
+            } else {
+              contrastJobs.push({
+                id: ctx.frames + f + 1,
+                game: bundlePath,
+                assets: ctx.film.dir,
+                room: ctx.film.id,
+                seed: cfg.seed,
+                state: { frame: f, hideTexts: true },
+                seq: f,
+                time: f / ctx.fps,
+                spp: frameSpp,
+                preset: cfg.preset,
+                width: ctx.width,
+                height: ctx.height,
+                out: destOff,
+                _contrastFrame: f,
+              });
+            }
+          }
+        }
+
+        const wireJobs = [...jobs, ...contrastJobs].map(({ _frame, _contrastFrame, ...clean }) => clean);
+        if (wireJobs.length) {
+          ctx.log(`  路径追踪：新渲 ${jobs.length} 帧${contrastJobs.length ? `（另含文字对照 ${contrastJobs.length} 帧）` : ''}，复用 ${reused} 帧 · preset=${cfg.preset}`);
+          serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`, {
+            usageFile: path.join(ctx.run.work, 'pathtrace.usage.json'),
+            meteredIds: new Set(jobs.map(j => j.id)),
+          });
+          if (ctx.signal?.aborted) throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
+          if (serveStats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = serveStats.adapter;
+          for (const j of jobs) {
+            linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));
+            sppMap[String(j._frame)] = j.spp;
+          }
+          for (const j of contrastJobs) {
+            linkOrCopy(j.out, path.join(cacheDir, `off_${pad6(j._contrastFrame)}.png`));
+            sppMap[`off:${j._contrastFrame}`] = j.spp;
+          }
+          writeSppManifest(cacheDir, sppMap);
+        } else {
+          ctx.log(`  路径追踪：${ctx.frames} 帧全部命中帧缓存（${sceneKey}）`);
+        }
+
+        if (ctx.signal?.aborted) throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
+        for (const f of contrastFrames) {
+          const srcOn = path.join(framesDir, ptFrameName(f));
+          const destOn = path.join(contrastDir, `on_${pad6(f)}.png`);
+          if (fs.existsSync(srcOn)) linkOrCopy(srcOn, destOn);
+        }
+
         await ctx.exec(ctx.media.FFMPEG(), [
           '-hide_banner', '-loglevel', 'error', '-y',
           '-framerate', String(ctx.fps),
@@ -531,7 +544,7 @@ export function createPathtraceStep(opts = {}) {
           ...TAGS,
           '-movflags', '+faststart',
           outVideo,
-        ], { label: '光追 PNG 序列编码（work/video.mp4）', timeoutSec: ctx.opts?.timeout || 1800, quiet: true });
+        ], { label: '光追 PNG 序列编码（work/video.mp4）', timeoutSec: ctx.opts?.timeout || 1800, quiet: true, ...(ctx.signal ? { signal: ctx.signal } : {}) });
       } finally {
         fs.rmSync(framesDir, { recursive: true, force: true });
       }

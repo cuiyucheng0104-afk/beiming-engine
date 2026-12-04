@@ -426,6 +426,15 @@
       ]
     },
     {
+      "name": "BEIMING_PIPELINE_SERIAL",
+      "group": "出片编排（tools/film）",
+      "purpose": "设为 1 / true / yes 时关闭出片管线内 (mix -> cuecheck) 与 video/pathtrace 的并发支路，强制按步骤顺序串行执行（排障与回归比对用）",
+      "default": "不设（默认允许相邻分支并发）",
+      "readBy": [
+        "tools/film/lib/pipeline.mjs"
+      ]
+    },
+    {
       "name": "BEIMING_OFFSCREEN_DAEMON",
       "group": "离屏出片（engine/offscreen）",
       "purpose": "控制 offscreen render/stills/probe/profile 默认是否连本机常驻守护进程：1/auto 连不上退回冷启动，on/required 必须连上，或直接写 socket 路径；CLI --daemon 优先",
@@ -650,6 +659,15 @@
         "engine/render/build.mjs",
         "routes/a-webgl/template/sound.py",
         "routes/c-style/template/mix.py"
+      ]
+    },
+    {
+      "name": "BEIMING_AUDIO_LOCK",
+      "group": "声音",
+      "purpose": "统一出片在作品目录存在 audio.lock.json 时传给声音脚本的锁定文件路径（工具设置，不要手动设）",
+      "default": "由统一出片设置（作品目录无 audio.lock.json 时不设）",
+      "readBy": [
+        "engine/render/build.mjs"
       ]
     },
     {
