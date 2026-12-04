@@ -13,7 +13,7 @@ import { checkL1, runPureFunctionGate, verifySampledBboxes } from '../verify/ind
 import { caps as coreCaps, computeCoreExecutorDigest } from './core/caps.mjs';
 import { CAPS, EXECUTOR_DIGEST, NAME, planRender, renderFrame, SCENE, VERSION } from './ipc-demo-plugin.mjs';
 import * as sources from './index.mjs';
-import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, descendantsOf, executorDigestOf, isValidExecutorDigest, isValidSourceName, parseWindowsListing, planExtRender, WINDOWS_INHERITED_ENV, WINDOWS_PROCESS_LISTING } from './registry.mjs';
+import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, descendantsOf, executorDigestOf, isValidExecutorDigest, isValidSourceName, parseWindowsListing, planExtRender, windowsSweepFailure, WINDOWS_INHERITED_ENV, WINDOWS_PROCESS_LISTING } from './registry.mjs';
 
 // 超时在时限附近就报、宽限期满才升级到强杀，都是对墙钟耗时的上界断言：和别的测试并发时互相挤占处理器，判法就不准，所以这个文件单独跑
 export const BEIMING_TEST_SERIAL = '进程外驱动的超时与强杀按墙钟计时，和别的测试同时跑会互相挤占处理器';
@@ -1291,18 +1291,25 @@ test('Windows 上按 pid 找后代：插件退出之后它的 pid 上再有的�
 test('Windows 上枚举进程表的脚本不加载 CimCmdlets：只向 WMI 要 pid、父 pid、创建时刻三列，查不到就交 ERROR= 并非零退出；回包按 pid|父pid|创建时刻毫秒解析，解析不了算核实不了', () => {
   // Get-CimInstance 在并发 CI 负载下光冷启模块、拉全部属性就要几秒，打穿 stop 的 5 秒预算；[wmisearcher] 是 PowerShell 内置的类型加速器
   assert.match(WINDOWS_PROCESS_LISTING, /\$searcher = \[wmisearcher\]"SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process"/);
-  assert.match(WINDOWS_PROCESS_LISTING, /\$searcher\.Dispose\(\)/, '查完释放 WMI 句柄');
-  assert.ok(WINDOWS_PROCESS_LISTING.endsWith('} catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 } finally { $searcher.Dispose() }'), '查不到就报错退出，不交回残缺的进程表');
+  // 建 searcher、取集合都在 try 里；查完（出错也一样）把集合和 searcher 都释放
+  assert.ok(WINDOWS_PROCESS_LISTING.indexOf('$searcher = [wmisearcher]') > WINDOWS_PROCESS_LISTING.indexOf('try {'), 'searcher 建在 try 里面');
+  assert.ok(WINDOWS_PROCESS_LISTING.endsWith('} catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 } finally { if ($rows) { $rows.Dispose() }; if ($searcher) { $searcher.Dispose() } }'), '查不到就报错退出，不交回残缺的进程表');
+  assert.match(WINDOWS_PROCESS_LISTING, /\$rows = \$searcher\.Get\(\)\r?\n {2}foreach \(\$p in \$rows\)/);
   for (const heavy of ['Get-CimInstance', 'CimCmdlets', 'Add-Type', 'Import-Module', 'Get-WmiObject', 'Where-Object', 'Select-Object']) {
     assert.ok(!WINDOWS_PROCESS_LISTING.includes(heavy), `枚举脚本里有 ${heavy}`);
   }
   const src = readFileSync(new URL('./registry.mjs', import.meta.url), 'utf8');
-  assert.match(src, /spawn\('powershell\.exe', \['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script\]/);
+  // 起 PowerShell 一律带 -NoLogo；stderr 受限收集只作诊断（windowsSweepFailure），不混进回包
+  assert.match(src, /\['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script\]/);
+  assert.equal((src.match(/spawn\('powershell\.exe', powershellArgs\(/g) ?? []).length, 2, 'stop 时的枚举和起插件时的预热都走同一套参数');
+  assert.equal(src.split("stdio: ['ignore', 'pipe', 'pipe']").length - 1, 1, 'stop 时的枚举收着 stderr');
+  assert.match(src, /proc\.stderr\.on\('data', \(chunk\) => \{ err = \(err \+ chunk\)\.slice\(-2048\); \}\);/);
+  assert.equal(windowsSweepFailure(), null, '没枚举失败过就没有诊断记录');
   // 回包：一行一个进程；换行带不带 \r、末尾有没有空行都照样解析
   assert.deepEqual(parseWindowsListing('4|0|12\r\n4242|4|50\r\n'), [{ id: 4, parent: 0, born: 12 }, { id: 4242, parent: 4, born: 50 }]);
   assert.deepEqual(parseWindowsListing('4242|4|-5'), [{ id: 4242, parent: 4, born: -5 }]);
-  // 报错行、有一行解析不了、交不出字符串：核实不了（null），不把解析不了的回包当成进程表
-  for (const bad of ['4|0|12\nERROR=Access is denied.\n', '4242|4|50\n7|x|1\n', '4242|4|50|extra\n', '4242|4\n', '4242|4|1.5\n', '4242|4|NaN\n', null, undefined]) {
+  // 报错行、有一行解析不了、一个进程都没列出（正常至少有枚举进程自己）、交不出字符串：核实不了（null），不把解析不了的回包当成进程表
+  for (const bad of ['4|0|12\nERROR=Access is denied.\n', '4242|4|50\n7|x|1\n', '4242|4|50|extra\n', '4242|4\n', '4242|4|1.5\n', '4242|4|NaN\n', '', ' \r\n', null, undefined]) {
     assert.equal(parseWindowsListing(bad), null, `回包 ${String(bad)}`);
   }
   // 解析出来的进程表原样交给 descendantsOf：认出的还是插件那棵树（创建时刻照脚本换算后的 epoch 毫秒）
