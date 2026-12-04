@@ -117,6 +117,9 @@ function serve(bin, deadline) {
         watchdog.close(); // 主动停止已发出，等退出期间不再触发墙钟超时。
       }
       child.ref();
+      // 等退出这一段，三根管道也要撑住事件循环：退出事件一到进程句柄就关了，管道要到对端全关才到 EOF，常晚几拍。
+      // close 之后句柄都没了，不用再 unref。
+      for (const pipe of child.stdio) pipe.ref();
       await gone;
     }
   };

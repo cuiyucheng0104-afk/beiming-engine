@@ -399,6 +399,12 @@ test('L2 重建缓存键用池里的注册表：登记在 pool.registry 的外�
   assert.deepEqual(l2.gates.map((g) => [g.shot, g.status]), [['s01', 'skipped']], '只有一帧：纯函数门跳过');
   assert.ok(l2.diagnostics.some((d) => /包围盒核对没过/.test(d.message)), JSON.stringify(l2.diagnostics));
   assert.deepEqual(invalidated.map((e) => [e.shotId, e.tier]), [['s01', 'final']], '作废了这一版终渲档的帧');
+  // 单独给的 registry 优先于池里的：池里只有内建帧源也查得到这个插件
+  const builtinPool = pipeline.sourcePool();
+  t.after(() => builtinPool.stop());
+  const explicit = await pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: [], pool: builtinPool, scratch: join(dir, 'l2'), cache, registry: demoRegistry() });
+  assert.equal(explicit.ok, false, '没有样本：包围盒核对不过');
+  assert.deepEqual(invalidated.map((e) => [e.shotId, e.tier]), [['s01', 'final'], ['s01', 'final']], '单独给 registry 也作废了这一版终渲档的帧');
   // 内建注册表里没有这个插件：不带 pool 时照样报 contract.unknown-source（不是裸 TypeError）
   await assert.rejects(pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: [], scratch: join(dir, 'l2'), cache }), coded('contract.unknown-source'));
 });
