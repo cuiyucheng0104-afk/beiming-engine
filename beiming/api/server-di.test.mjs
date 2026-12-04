@@ -2,18 +2,21 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer } from '../jobs/index.mjs';
 import { tools } from '../comp/index.mjs';
+import { platesPack, writePack } from '../sources/core/chassis/scenepack.mjs';
 import { createExecutorRegistry } from '../sources/registry.mjs';
-import { issueAccountToken } from './auth.mjs';
-import { ApiError } from './envelope.mjs';
+import { issueAccountToken, issueWorkspaceToken } from './auth.mjs';
+import { ApiError, isRegistered } from './envelope.mjs';
+import { ensureLut, loadCardLibrary } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { startServer } from './server.mjs';
+import { putDeliveryArtifacts } from './work.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
 const roots = [], opened = [];
@@ -131,6 +134,13 @@ test('启动期 fail-closed：hooks 有未知键或非函数、依赖缺方法�
   assert.equal(fine.deps.hooks, null);
   assert.equal(fine.deps.dataDir, resolve(never));
   assert.equal(typeof fine.deps.store.commit, 'function');
+  // 两个别名一个给 null、一个给对象：不算冲突，按给了的那个来（只在一个别名里出现时不必再重复写一遍）
+  const sourceRegistry = createExecutorRegistry();
+  for (const aliases of [{ registry: null, sourceRegistry }, { registry: sourceRegistry, sourceRegistry: null }]) {
+    const aliased = await startServer({ dataDir: join(root, 'aliased'), port: 0, reviewer: null, ...aliases });
+    opened.push(aliased);
+    assert.equal(aliased.deps.registry, sourceRegistry);
+  }
   // 依赖只看形状不看原型：class 实例（比如带数据库的 JobStore）也能注入
   class ClassStore { constructor(dataDir) { Object.assign(this, createStore(dataDir)); } }
   const classStore = new ClassStore(join(root, 'class-store'));
@@ -495,7 +505,7 @@ test('委托作业：beforeEnqueue 补丁里的 brief 与预算交给编排器�
   const done = await settled(api, env.data.token, env.data.film, env.data.job);
   assert.equal(done.status, 'failed');
   assert.equal(asks.length, 1);
-  // 导演收到的需求一行是补丁改写后的，不是客户原话
+  // 导演收到的需求一行是补丁改写后的，不是请求体里的原话
   assert.equal(JSON.parse(asks[0]).messages.at(-1).content.split('\n')[1], '需求：做一部关于海的片子（策略附注）', asks[0].slice(0, 300));
   const [mirrored] = await queue.listJobs();
   assert.deepEqual([mirrored.envelope.lane, mirrored.envelope.maxWallMs], ['delegate', 7000]);
@@ -515,10 +525,10 @@ function mediaSkip() {
 test('注入 ArtifactStore：交付六件套再存一份进产物库，data.artifactStore 记逐件 uri 且摘要与库里的字节对得上；存不进去的如实列出', { skip: mediaSkip(), timeout: 300000 }, async (t) => {
   const root = tmpRoot('beiming-api-di-cas-');
   const cas = createLocalFsCas(join(root, 'cas'));
-  // 第二个进库的视频存不进去（报已登记的 contract.over-budget），其余五件照存
+  // 第二个进库的视频存不进去（同步抛，报已登记的 contract.over-budget），其余五件照存
   let videos = 0;
   const artifacts = {
-    put: async (source, meta) => {
+    put: (source, meta) => {
       if (meta?.mime === 'video/mp4' && ++videos === 2) throw Object.assign(new Error('产物库满了'), { code: 'contract.over-budget' });
       return cas.put(source, meta);
     },
@@ -544,6 +554,7 @@ test('注入 ArtifactStore：交付六件套再存一份进产物库，data.arti
   const { name: failedName, code } = failed[0];
   assert.ok(['master.mp4', 'web.mp4'].includes(failedName), failedName);
   assert.equal(code, 'contract.over-budget');
+  assert.equal(isRegistered(code), true);
   assert.deepEqual(Object.keys(uris).sort(), env.outputs.map((o) => basename(o.url)).sort());
   for (const item of env.outputs) {
     const name = basename(item.url);
@@ -582,4 +593,468 @@ test('准入期间片子被改：钩子批的是旧修订的信封，作业按 b
   assert.equal(status, 409, env.error?.message);
   assert.equal(env.error.code, 'busy.rev-conflict');
   assert.equal(jobFiles(root, film.film).length, 1);
+});
+
+/* ---------------- 本地预准入、收尾对账、准入期间的修订核对 ---------------- */
+
+/** 在数据目录里种一部带核心镜头的片子（s01 核心帧源、s02 three，修订 0，签了锁）再起服务，交回账户令牌与这部片的工作区令牌。
+ *  查找表用解析式的兜底表、不去烘焙：这台机器有没有 Blender 都一样 */
+async function serveCore(t, opts = {}) {
+  const root = tmpRoot('beiming-api-di-core-');
+  const store = createStore(root);
+  const film = {
+    format: 'film/3.0', id: 'f_001', output: { size: [64, 36], fps: '24/1', frames: 2 },
+    shots: [
+      { id: 's01', in: 0, out: 1, colorRef: 'display', source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/pack' },
+      { id: 's02', in: 1, out: 2, colorRef: 'display', source: 'three', host: 'page', mode: 'cards-data' },
+    ],
+    style: { view: { scene: 'agx-mhc', display: 'srgb' } }, predicates: { base: ['floor@1'] }, delivery: { master: 'h264-crf14-bt709' },
+  };
+  writePack(store.workspace('f_001').resolve('shots/pack'), platesPack());
+  const prev = process.env.BEIMING_BLENDER;
+  process.env.BEIMING_BLENDER = join(root, 'no-such-blender');
+  t.after(() => { if (prev === undefined) delete process.env.BEIMING_BLENDER; else process.env.BEIMING_BLENDER = prev; });
+  store.writeMeta('f_001', { id: 'f_001' });
+  await store.commit('f_001', film, 0, { library: loadCardLibrary(), lut: await ensureLut(root) });
+  const api = await startServer({ dataDir: root, port: 0, reviewer: null, store, ...opts });
+  opened.push(api);
+  return { api, root, film: 'f_001', account: issueAccountToken(root, { name: 'di-account' }), token: issueWorkspaceToken(root, 'f_001', { account: 'di-account' }) };
+}
+
+/** 包一层记下交给 QueueDriver 的每一条入队信封，再交给真的本地队列：镜像了什么、镜像了几次都看得到 */
+function spiedQueue() {
+  const local = createLocalPullQueue();
+  const enqueued = [];
+  const driver = {};
+  for (const name of ['claim', 'heartbeat', 'complete', 'fail', 'getJob']) driver[name] = (...args) => local[name](...args);
+  driver.enqueue = (entry) => { enqueued.push(entry); return local.enqueue(entry); };
+  return { local, enqueued, driver };
+}
+
+/** 作业行一写就写不了盘的 store（其余照常）：模拟结论在、账本不在 */
+function ledgerFailingStore(dir) {
+  const real = createStore(dir);
+  return {
+    ...real,
+    ledger: (id, row) => {
+      if (String(row?.step).startsWith('job.')) throw Object.assign(new Error('disk full'), { code: 'EIO' });
+      return real.ledger(id, row);
+    },
+  };
+}
+
+/** 只发租约不抢卡的调度器：作业停在 acquire 里等放行（或者等取消），测试想什么时候让执行器开跑都行 */
+function gatedScheduler() {
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const scheduler = {
+    request: ({ kind }) => ({ kind, vramMB: 1 }),
+    acquire: (request, { signal }) => new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      gate.then(() => { signal.removeEventListener('abort', onAbort); resolve({ ...request, signal: new AbortController().signal, release() {} }); });
+    }),
+  };
+  return { scheduler, release: () => open() };
+}
+
+/** 不经 HTTP、直接看作业记录等到终态（结论文件读不了的时候 GET 作业会 500，用这个等），交回终态 */
+async function settledOnDisk(api, film, job) {
+  for (let i = 0; i < 3000; i++) {
+    const { status } = jobRecord(api, film, job);
+    if (TERMINAL.has(status)) return status;
+    await sleep(20);
+  }
+  return assert.fail(`作业 ${job} 60 秒内没到终态`);
+}
+
+/** 起一个只会回 500 的假模型端点：编排器不重试、委托作业很快 failed */
+async function failingModel(t) {
+  const asks = [];
+  const model = createServer((req, res) => {
+    let text = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { text += chunk; });
+    req.on('end', () => { asks.push(text); res.writeHead(500, { 'content-type': 'application/json' }); res.end('{}'); });
+  });
+  await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  return { asks, endpoint: `http://127.0.0.1:${model.address().port}/v1` };
+}
+
+test('本地预准入在镜像之前：含核心镜头的终渲档核验、核心渲染缺预算或墙钟超档、委托预算 wallSeconds 为小数，都在入队前拒收，queue.enqueue 一次都不调、不建本地作业', async (t) => {
+  const { enqueued, driver } = spiedQueue();
+  let delegatePatch = null;
+  const { api, root, account, token } = await serveCore(t, {
+    queue: driver,
+    delegate: { endpoint: 'http://127.0.0.1:1/v1', apiKey: 'k', directorModel: 'd', workerModel: 'w' },
+    hooks: {
+      beforeEnqueue: (reqCtx, envelope) => {
+        if (envelope.kind !== 'delegate') return;
+        // 路由合同只收整数秒：小数只能从钩子补丁进来，预准入照样拦
+        delegatePatch = { payload: { ...envelope.payload, budget: { ...envelope.payload.budget, wallSeconds: 0.5 } } };
+        return delegatePatch;
+      },
+    },
+  });
+  const cases = [
+    ['verify', { tier: 'final' }, 422, 'contract.unsupported-mode'],
+    ['render', { tier: 'draft' }, 400, 'usage.budget-required'],
+    ['render', { tier: 'draft', budget: { maxTriangles: 1000, spp: 1, maxWallMs: 600001 } }, 422, 'contract.over-budget'],
+  ];
+  for (const [kind, body, status, code] of cases) {
+    const res = await call(api, 'POST', `/v1/films/f_001/${kind}`, token, body);
+    assert.deepEqual([res.status, res.env.error?.code], [status, code], `${kind} ${JSON.stringify(body)}：${res.text}`);
+  }
+  const delegated = await call(api, 'POST', '/v1/films', account, { mode: 'delegate', brief: '做一部关于海的片子', budget: { tokens: 200_000, wallSeconds: 300 } });
+  assert.deepEqual([delegated.status, delegated.env.error?.code], [400, 'usage.bad-argument'], delegated.text);
+  assert.ok(delegatePatch, '委托补丁应已交给预准入');
+  assert.equal(enqueued.length, 0);
+  assert.deepEqual(jobFiles(root, 'f_001'), []);
+  assert.deepEqual(readdirSync(join(root, 'films')), ['f_001']);
+});
+
+test('草稿档的核心核验作业：墙钟预算取这一档的上限（600000）进镜像与本地作业记录，不是不限时的 2147483647', async (t) => {
+  const settles = [];
+  const { local, enqueued, driver } = spiedQueue();
+  const { api, token } = await serveCore(t, { queue: driver, hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) } });
+  const { env } = await call(api, 'POST', '/v1/films/f_001/verify', token, { tier: 'draft' }, 200);
+  const job = env.data.job;
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].maxWallMs, 600000);
+  assert.equal((await local.listJobs())[0].envelope.maxWallMs, 600000);
+  assert.deepEqual(jobRecord(api, 'f_001', job).payload.budget, { maxWallMs: 600000 });
+  const data = await settled(api, token, 'f_001', job);
+  assert.equal(settles.length, 1);
+  assert.equal(settles[0].outcome.status, data.status);
+  assert.equal(settles[0].ledgerRow.status, data.status);
+});
+
+test('交付产物进产物库：上传流显式创建、挂了 error 监听，存成了、同步抛、异步拒三种情况都关掉（destroy 且 close 已触发）；存不进去的 code 都是登记过的', async (t) => {
+  const dir = join(tmpRoot(), 'bundle');
+  mkdirSync(dir);
+  const names = ['master.mp4', 'web.mp4', 'contact.png', 'report.json', 'run.json', 'film.lock'];
+  for (const n of names) writeFileSync(join(dir, n), n);
+  const streams = [], closed = [];
+  const artifacts = {
+    // 第一个视频同步抛（报的还是没登记的码），第二个异步拒，其余照存
+    put: (source, meta) => {
+      streams.push(source);
+      source.on('close', () => closed.push(meta.mime));
+      if (meta.mime !== 'video/mp4') return Promise.resolve({ uri: `cas://sha256/${meta.mime.length}`, bytes: meta.mime.length });
+      if (streams.length === 1) throw Object.assign(new Error('同步抛'), { code: 'failure.unregistered' });
+      return Promise.reject(Object.assign(new Error('异步拒'), { code: 'no-such-code' }));
+    },
+  };
+  const { stored, unstored } = await putDeliveryArtifacts(artifacts, dir, names);
+  assert.equal(streams.length, 6);
+  assert.equal(streams.every((s) => s.destroyed), true);
+  for (let i = 0; i < 200 && closed.length < 6; i++) await sleep(5);
+  assert.equal(closed.length, 6);
+  assert.deepEqual(unstored, [{ name: 'master.mp4', code: 'contract.bad-value' }, { name: 'web.mp4', code: 'contract.bad-value' }]);
+  assert.equal(unstored.every((u) => isRegistered(u.code) === true), true);
+  assert.deepEqual(Object.keys(stored).sort(), ['contact.png', 'film.lock', 'report.json', 'run.json']);
+});
+
+test('账本写不了盘：作业记录落成 failed，afterSettle 的 status 取落盘的终态、ok 为 false，没落盘的账本行交 null，落了盘的结论照交', async (t) => {
+  const settles = [];
+  const { api, account } = await serve(t, { store: ledgerFailingStore(tmpRoot()), hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) } });
+  const film = await createFilm(api, account);
+  const { env } = await call(api, 'POST', `/v1/films/${film.film}/render`, film.token, { tier: 'draft' }, 200);
+  const job = env.data.job;
+  const data = await settled(api, film.token, film.film, job);
+  assert.equal(data.status, 'failed');
+  assert.equal(jobRecord(api, film.film, job).status, 'failed');
+  assert.equal(settles.length, 1);
+  const [{ outcome, ledgerRow }] = settles;
+  assert.deepEqual([outcome.status, outcome.ok, ledgerRow], ['failed', false, null]);
+  // 结论落了盘就照交：交出去的就是 outcome.json 里那一份；账本里没有这个作业的行
+  assert.deepEqual(outcome.outcome, JSON.parse(readFileSync(outcomeFile(api.deps.dataDir, film.film, job), 'utf8')));
+  assert.deepEqual(jobLedger(api, film.film), []);
+});
+
+test('结论与账本都写不了盘：作业 failed，afterSettle 的 outcome 与 ledgerRow 都是 null，status failed、ok false', { skip: mediaSkip(), timeout: 120000 }, async (t) => {
+  const settles = [];
+  const { api, account } = await serve(t, { store: ledgerFailingStore(tmpRoot()), hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) } });
+  const film = await createFilm(api, account);
+  const { env } = await call(api, 'POST', `/v1/films/${film.film}/render`, film.token, { tier: 'draft' }, 200);
+  const job = env.data.job;
+  const jobDir = join(api.deps.dataDir, 'films', film.film, 'deliver', job);
+  // 执行器一建出作业目录，就在结论的位置放一个目录：结论是先写临时文件再改名落盘的，改名撞上 EISDIR 就写不进去
+  for (let i = 0; i < 2500 && !existsSync(jobDir); i++) await sleep(2);
+  assert.equal(existsSync(jobDir), true, '执行器没建出作业目录');
+  mkdirSync(join(jobDir, 'outcome.json'));
+  assert.equal(await settledOnDisk(api, film.film, job), 'failed');
+  const record = jobRecord(api, film.film, job);
+  assert.match(String(record.error ?? ''), /落盘失败/);
+  assert.equal(settles.length, 1);
+  const [{ outcome, ledgerRow }] = settles;
+  assert.deepEqual([outcome.status, outcome.ok, outcome.outcome, ledgerRow], ['failed', false, null, null]);
+  assert.deepEqual(jobLedger(api, film.film), []);
+  // 把占位的目录清掉，之后照常能查作业
+  rmSync(join(jobDir, 'outcome.json'), { recursive: true, force: true });
+  assert.equal((await settled(api, film.token, film.film, job)).status, 'failed');
+});
+
+test('排队中取消且账本写不了盘：afterSettle 恰好通知一次（ledgerRow 为 null），之后的轮询与删除不再通知', async (t) => {
+  const settles = [];
+  // 调度器一直不放行：作业停在排队，只有取消能让它到终态
+  const { scheduler } = gatedScheduler();
+  const { api, account } = await serve(t, { scheduler, store: ledgerFailingStore(tmpRoot()), hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) } });
+  const film = await createFilm(api, account);
+  const { env } = await call(api, 'POST', `/v1/films/${film.film}/render`, film.token, { tier: 'draft' }, 200);
+  const job = env.data.job;
+  assert.equal(jobRecord(api, film.film, job).status, 'queued');
+  assert.equal((await call(api, 'DELETE', `/v1/jobs/${job}`, film.token, undefined, 200)).env.data.status, 'canceled');
+  assert.equal(settles.length, 1);
+  assert.deepEqual([settles[0].outcome.status, settles[0].outcome.ok, settles[0].outcome.outcome, settles[0].ledgerRow], ['canceled', false, null, null]);
+  assert.equal(existsSync(outcomeFile(api.deps.dataDir, film.film, job)), false);
+  for (let i = 0; i < 3; i++) await call(api, 'GET', `/v1/jobs/${job}?wait=1`, film.token);
+  await call(api, 'DELETE', `/v1/jobs/${job}`, film.token, undefined, 200);
+  await sleep(100);
+  assert.equal(settles.length, 1);
+  assert.equal(jobFiles(api.deps.dataDir, film.film).length, 1);
+});
+
+test('委托作业的结论或账本写不了盘：按 failed 通知、ok 为 false、不留下说成功的结论，不会出现 succeeded 配 ok false', async (t) => {
+  const model = await failingModel(t);
+  const settles = [];
+  const { api, account } = await serve(t, {
+    delegate: { endpoint: model.endpoint, apiKey: 'k', directorModel: 'd', workerModel: 'w' },
+    store: ledgerFailingStore(tmpRoot()),
+    hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) },
+  });
+  const { env } = await call(api, 'POST', '/v1/films', account, { mode: 'delegate', brief: '做一部关于海的片子', budget: { tokens: 200_000, wallSeconds: 300 } }, 200);
+  const { film: filmId, job } = env.data;
+  assert.equal((await settled(api, env.data.token, filmId, job)).status, 'failed');
+  assert.equal(model.asks.length, 1);
+  assert.equal(settles.length, 1);
+  const [{ outcome, ledgerRow }] = settles;
+  assert.deepEqual([outcome.status, outcome.ok, outcome.outcome, ledgerRow], ['failed', false, null, null]);
+  assert.equal(jobRecord(api, filmId, job).status, 'failed');
+  assert.equal(existsSync(outcomeFile(api.deps.dataDir, filmId, job)), false);
+});
+
+test('委托作业的 brief 与预算统一取准入合并后的：meta.json 存收紧后的 budget.tokens，后面的 token 预留（/review 的 budgetCheck）按收紧后的上限拦', { skip: mediaSkip(), timeout: 300000 }, async (t) => {
+  const model = await failingModel(t);
+  const verdicts = [];
+  // 假审片模型：不发票，只把预算核对的结论报回来
+  const reviewer = {
+    review: async ({ budgetCheck }) => {
+      const verdict = budgetCheck({ maxOutputTokens: 5000, estimatedInputTokens: 500 });
+      verdicts.push(verdict);
+      return { ballots: [], stoppedReason: verdict.ok ? 'model-stopped' : 'budget.tokens' };
+    },
+  };
+  const delegate = { endpoint: model.endpoint, apiKey: 'k', directorModel: 'd', workerModel: 'w' };
+  const tightened = (reqCtx, envelope) => (envelope.kind === 'delegate'
+    ? { payload: { ...envelope.payload, brief: `${envelope.payload.brief}（策略改写）`, budget: { ...envelope.payload.budget, tokens: 20 } } }
+    : undefined);
+  const create = async (hooks) => {
+    const { api, account } = await serve(t, { delegate, reviewer, hooks });
+    const { env } = await call(api, 'POST', '/v1/films', account, { mode: 'delegate', brief: '做一部关于海的片子', budget: { tokens: 200_000, wallSeconds: 300 } }, 200);
+    const { film, token: workspace } = env.data;
+    const meta = JSON.parse(readFileSync(join(api.deps.dataDir, 'meta', `${film}.json`), 'utf8'));
+    // 委托作业本身很快失败（假模型回 500）；草稿渲出来才有审片材料
+    await settled(api, workspace, film, env.data.job);
+    const { env: rendered } = await call(api, 'POST', `/v1/films/${film}/render`, workspace, { tier: 'draft' }, 200);
+    const done = await settled(api, workspace, film, rendered.data.job);
+    assert.equal(done.status, 'succeeded', `草稿渲染没成功：${JSON.stringify(done)}`);
+    const before = verdicts.length;
+    const { env: reviewed } = await call(api, 'POST', `/v1/films/${film}/review`, workspace, { brief: '看看片名' }, 200);
+    return { meta, review: reviewed.data, verdict: verdicts.slice(before) };
+  };
+  const tight = await create({ beforeEnqueue: tightened });
+  assert.equal(tight.meta.brief, '做一部关于海的片子（策略改写）');
+  assert.deepEqual(tight.meta.budget, { tokens: 20, wallSeconds: 300 });
+  assert.deepEqual([tight.review.status, tight.review.stoppedReason], ['not-run', 'budget.tokens']);
+  assert.deepEqual([tight.verdict.length, tight.verdict[0].ok, tight.verdict[0].reason, tight.verdict[0].cap], [1, false, 'budget.tokens', 20]);
+  // 对照：没有钩子收紧，同样的核对放得过去
+  const loose = await create({});
+  assert.equal(loose.meta.brief, '做一部关于海的片子');
+  assert.deepEqual(loose.meta.budget, { tokens: 200_000, wallSeconds: 300 });
+  assert.deepEqual([loose.review.status, loose.review.stoppedReason], ['not-run', 'model-stopped']);
+  assert.deepEqual([loose.verdict.length, loose.verdict[0].ok, loose.verdict[0].cap], [1, true, 200_000]);
+});
+
+test('镜像进队列期间片子被改：/render 在同步 submit 之前再核对修订号，按 busy.rev-conflict（409）拒且不建本地作业', async (t) => {
+  const local = createLocalPullQueue();
+  let open, entered;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const mirroring = new Promise((resolve) => { entered = resolve; });
+  const queue = {
+    enqueue: async (entry) => { entered(); await gate; return local.enqueue(entry); },
+    claim: async () => null, heartbeat: async () => {}, complete: async () => {}, fail: async () => {}, getJob: async () => null,
+  };
+  const { api, root, account } = await serve(t, { queue });
+  const film = await createFilm(api, account);
+  const pending = call(api, 'POST', `/v1/films/${film.film}/render`, film.token, { tier: 'draft' });
+  await mirroring;
+  await call(api, 'PUT', `/v1/films/${film.film}/film`, film.token, { format: 'patch/0.1', rev: film.rev, ops: [{ op: 'set', path: 'title', value: '镜像期间改的' }] }, 200);
+  open();
+  const { status, env } = await pending;
+  assert.equal(status, 409, env.error?.message);
+  assert.equal(env.error.code, 'busy.rev-conflict');
+  assert.deepEqual(env.data, { latestRev: 2 });
+  assert.deepEqual(jobFiles(root, film.film), []);
+  assert.deepEqual(jobLedger(api, film.film), []);
+  // 镜像已经进了外部队列：本地不建的这条作业在队列里留成没人认领的条目（镜像在前的代价，按租约超时回收）
+  assert.equal((await local.listJobs()).length, 1);
+});
+
+test('/review 等 beforeEnqueue 期间片子被改：按 busy.rev-conflict（409）拒，不进审片', async (t) => {
+  let open, entered;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const waiting = new Promise((resolve) => { entered = resolve; });
+  const { api, root, account } = await serve(t, {
+    reviewer: { review: async () => assert.fail('修订冲突的审片不该跑到模型') },
+    hooks: {
+      beforeEnqueue: async (reqCtx) => {
+        if (reqCtx.route !== 'review') return;
+        entered();
+        await gate;
+      },
+    },
+  });
+  const film = await createFilm(api, account);
+  const pending = call(api, 'POST', `/v1/films/${film.film}/review`, film.token, { brief: '看看片名' });
+  await waiting;
+  await call(api, 'PUT', `/v1/films/${film.film}/film`, film.token, { format: 'patch/0.1', rev: film.rev, ops: [{ op: 'set', path: 'title', value: '审片准入期间改的' }] }, 200);
+  open();
+  const { status, env } = await pending;
+  assert.equal(status, 409, env.error?.message);
+  assert.equal(env.error.code, 'busy.rev-conflict');
+  assert.deepEqual(env.data, { latestRev: 2 });
+  // 审片根本没开始：没有为这次修订建审片目录
+  assert.equal(existsSync(join(root, 'films', film.film, 'deliver', 'review')), false);
+});
+
+test('钩子补丁改了 frames 或 shots：渲染计划与镜头校验按合并后的重算（作业记录里的 plan 就是补丁的范围，镜头不在片子里就 400）；补丁直接给 plan 报 422', async (t) => {
+  let patch = null;
+  const { api, root, account } = await serve(t, { hooks: { beforeEnqueue: (reqCtx, envelope) => (patch ? { payload: { ...envelope.payload, ...patch } } : undefined) } });
+  const film = await createFilm(api, account);
+  const shot = api.deps.store.readFilm(film.film).shots[0].id;
+  const path = `/v1/films/${film.film}/render`;
+  patch = { frames: [1] };
+  const { env } = await call(api, 'POST', path, film.token, { tier: 'draft' }, 200);
+  assert.deepEqual(jobRecord(api, film.film, env.data.job).payload.plan, [{ shot, frames: [1] }]);
+  await settled(api, film.token, film.film, env.data.job);
+  // 镜头不在片子里：合并后按补丁的 shots 重算，400，不建作业
+  patch = { shots: ['nope'] };
+  const unknownShot = await call(api, 'POST', path, film.token, { tier: 'draft' });
+  assert.deepEqual([unknownShot.status, unknownShot.env.error?.code], [400, 'usage.bad-argument'], unknownShot.text);
+  // 渲染计划不归补丁管：只能改 shots、frames 让服务端重算
+  patch = { plan: [{ shot, frames: [0] }] };
+  const direct = await call(api, 'POST', path, film.token, { tier: 'draft' });
+  assert.deepEqual([direct.status, direct.env.error?.code], [422, 'contract.bad-value'], direct.text);
+  patch = null;
+  const verify = await call(api, 'POST', `/v1/films/${film.film}/verify`, film.token, { tier: 'draft' });
+  assert.equal(verify.status, 200, verify.text);
+  assert.equal(jobFiles(root, film.film).length, 2);
+});
+
+test('钩子补丁只改 frames：实际渲染出来的帧就是补丁的范围', { skip: mediaSkip(), timeout: 120000 }, async (t) => {
+  const { api, account } = await serve(t, { hooks: { beforeEnqueue: (reqCtx, envelope) => (envelope.kind === 'render' ? { payload: { ...envelope.payload, frames: [1] } } : undefined) } });
+  const film = await createFilm(api, account);
+  const { env } = await call(api, 'POST', `/v1/films/${film.film}/render`, film.token, { tier: 'draft' }, 200);
+  const data = await settled(api, film.token, film.film, env.data.job);
+  assert.equal(data.status, 'succeeded', JSON.stringify(data));
+  assert.deepEqual([data.expectedCount, data.actualCount, data.items.map((item) => item.frame)], [1, 1, [1]]);
+});
+
+test('beforeEnqueue 的补丁与 resolvePoolTarget 的 tags 只收纯 JSON：循环引用、BigInt、函数、undefined、非有限数都报 422 不入队；钩子交出补丁后再异步改它，改不到已入队的', async (t) => {
+  let mode = 'cyclic', late = null;
+  const cyclic = () => { const value = { tags: { a: 1 } }; value.tags.self = value.tags; return value; };
+  const local = createLocalPullQueue();
+  // 入队要等一轮事件循环：钩子交出补丁之后排上的异步改动有机会在本地作业建起来之前落地
+  const queue = { enqueue: async (entry) => { await new Promise((resolve) => setImmediate(resolve)); return local.enqueue(entry); }, claim: async () => null, heartbeat: async () => {}, complete: async () => {}, fail: async () => {}, getJob: async () => null };
+  const { api, root, account } = await serve(t, {
+    queue,
+    hooks: {
+      beforeEnqueue: (reqCtx, envelope) => {
+        if (mode === 'cyclic') return cyclic();
+        if (mode === 'bigint') return { payload: { note: 1n } };
+        if (mode === 'function') return { payload: { note: () => {} } };
+        if (mode === 'undefined') return { payload: { note: undefined } };
+        if (mode === 'nan') return { payload: { note: NaN } };
+        if (mode === 'symbol-value') return { payload: { note: Symbol('s') } };
+        if (mode === 'late') {
+          late = { payload: { ...envelope.payload, note: 'first' } };
+          setTimeout(() => { late.payload.note = 'changed-after-return'; late.payload.extra = 'sneaky'; }, 0);
+          return late;
+        }
+        return undefined;
+      },
+      resolvePoolTarget: (reqCtx, envelope) => {
+        if (mode === 'tags-cyclic') return cyclic();
+        if (mode === 'tags-bigint') return { tags: { a: 1n } };
+        if (mode === 'late') return { tags: { team: 'night' } };
+        return undefined;
+      },
+    },
+  });
+  const film = await createFilm(api, account);
+  const path = `/v1/films/${film.film}/render`;
+  for (mode of ['cyclic', 'bigint', 'function', 'undefined', 'nan', 'symbol-value', 'tags-cyclic', 'tags-bigint']) {
+    const res = await call(api, 'POST', path, film.token, { tier: 'draft' });
+    assert.deepEqual([res.status, res.env.error?.code], [422, 'contract.bad-value'], `${mode}：${res.text}`);
+    assert.match(res.env.error.message, /纯 JSON/);
+  }
+  assert.deepEqual(jobFiles(root, film.film), []);
+  mode = 'late';
+  const { env } = await call(api, 'POST', path, film.token, { tier: 'draft' }, 200);
+  for (let i = 0; i < 20 && late.payload.note !== 'changed-after-return'; i++) await sleep(5);
+  assert.equal(late.payload.note, 'changed-after-return');
+  const record = jobRecord(api, film.film, env.data.job);
+  // 入队的是钩子交出那一刻的深拷贝：事后的改动既改不到补丁合并出来的字段，也塞不进新字段
+  assert.deepEqual([record.payload.note, Object.hasOwn(record.payload, 'extra')], ['first', false]);
+  assert.deepEqual(record.payload.poolTarget, { tags: { team: 'night' } });
+});
+
+test('钩子与队列用没法转成文本的值报错（Object.create(null)、Symbol）：仍是干净的 500，日志照记，不建作业、不崩', async (t) => {
+  const logs = quietConsoleError(t);
+  let unhandled = 0;
+  const onRejection = () => { unhandled += 1; };
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  let mode = 'null-proto';
+  const queue = { enqueue: async () => { if (mode === 'queue-symbol') throw Symbol('queue'); return { jobId: 'q-1' }; }, claim: async () => null, heartbeat: async () => {}, complete: async () => {}, fail: async () => {}, getJob: async () => null };
+  const { api, root, account } = await serve(t, {
+    queue,
+    hooks: {
+      beforeEnqueue: (reqCtx) => {
+        if (reqCtx.route !== 'render') return;
+        if (mode === 'null-proto') return Promise.reject(Object.create(null));
+        if (mode === 'symbol') throw Symbol('hook');
+        return undefined;
+      },
+      resolvePoolTarget: () => { if (mode === 'resolve-symbol') throw Symbol('resolve'); return undefined; },
+      afterSettle: () => {
+        if (mode === 'settle-null-proto') return Promise.reject(Object.create(null));
+        if (mode === 'settle-symbol') throw Symbol('settle');
+        return undefined;
+      },
+    },
+  });
+  const film = await createFilm(api, account);
+  const path = `/v1/films/${film.film}/render`;
+  for (mode of ['null-proto', 'symbol', 'resolve-symbol', 'queue-symbol']) {
+    const { status, env, text } = await call(api, 'POST', path, film.token, { tier: 'draft' });
+    assert.equal(status, 500, `${mode}：${text}`);
+    assert.deepEqual([env.ok, env.error.code, env.error.message], [false, 'usage.bad-argument', '服务端处理失败']);
+  }
+  assert.deepEqual(jobFiles(root, film.film), []);
+  assert.equal(logs.filter((l) => l.startsWith('[policy-hook]')).length, 3);
+  assert.equal(logs.filter((l) => l.startsWith('[queue]')).length, 1);
+  // 收尾通知抛出同样的值：已落盘的结论与账本不动，只进日志
+  for (mode of ['settle-null-proto', 'settle-symbol']) {
+    const { env } = await call(api, 'POST', path, film.token, { tier: 'draft' }, 200);
+    const data = await settled(api, film.token, film.film, env.data.job);
+    assert.ok(TERMINAL.has(data.status));
+    assert.equal(existsSync(outcomeFile(root, film.film, env.data.job)), true);
+    assert.equal(jobLedger(api, film.film).filter((r) => r.job === env.data.job && r.status === data.status).length, 1);
+  }
+  await sleep(150);
+  assert.equal(logs.filter((l) => l.startsWith('[onSettle]')).length, 2);
+  assert.equal(unhandled, 0);
 });
