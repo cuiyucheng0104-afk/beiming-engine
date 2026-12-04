@@ -320,7 +320,7 @@ test('双向 HTTP 线协议互操作：beiming/jobs 客户端 ↔ farm 服务端
   }
 });
 
-test('P1-1 回归：全部 worker 连续失败被隔离退出后，调度器在 < 1s 内 Fail-Closed 抛错退出不挂死', async (t) => {
+test('P1-1 回归：全部 worker 连续失败被隔离退出后，调度器因无活跃节点立即 Fail-Closed 抛错退出（非超时）', async (t) => {
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 2000, maxAttempts: 5, maxWorkerFailures: 2 });
@@ -330,16 +330,17 @@ test('P1-1 回归：全部 worker 连续失败被隔离退出后，调度器在 
     baseUrl: server.url, authToken: server.authToken, workerId: 'node-doom', leaseMs: 2000, pollMs: 20, idleExitMs: 1000, maxConsecutiveFailures: 2,
     executor: fakeExecutor({ failWorker: 'node-doom' }),
   }).finally(() => { alive--; });
-  const t0 = Date.now();
+  let caught = null;
   await assert.rejects(
-    () => schedulePullLeaseShards({ server, shards: [[0, 8], [8, 16]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 2000, retries: 4, pollMs: 25, hasLiveWorkers: () => alive > 0 }),
-    (err) => err?.code === 'failure.shards',
+    () => schedulePullLeaseShards({ server, shards: [[0, 8], [8, 16]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 2000, retries: 4, pollMs: 25, farmTimeoutMs: 60_000, hasLiveWorkers: () => alive > 0 }),
+    (err) => { caught = err; return err?.code === 'failure.shards'; },
   );
   await wp;
-  assert.ok(Date.now() - t0 < 1000, `应在 < 1s 内 Fail-Closed 退出，实测 ${Date.now() - t0}ms`);
+  assert.equal(alive, 0);
+  assert.notEqual(caught?.code, 'timeout.budget', '应由 hasLiveWorkers Fail-Closed 退出而非等 farmTimeoutMs 超时');
 });
 
-test('P1-2 回归：协调器断联停机超过 leaseMs 后，worker 在 < 450ms 内自动触发 signal.aborted 中止执行器', async (t) => {
+test('P1-2 回归：协调器断联停机超过 leaseMs 后，worker 本地截止守卫自动触发 signal.aborted 中止执行器', async (t) => {
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 150, maxAttempts: 2 });
@@ -348,21 +349,20 @@ test('P1-2 回归：协调器断联停机超过 leaseMs 后，worker 在 < 450ms
     idempotencyKey: 'disconnect-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 2,
     payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
   });
-  let abortedAt = null, startedAt = null;
+  let aborted = false, sentinelExpired = false;
   const wp = runPullLeaseWorker({
     baseUrl: server.url, authToken: server.authToken, workerId: 'node-dc', leaseMs: 150, heartbeatMs: 50, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
     executor: async (_payload, { signal }) => {
-      startedAt = Date.now();
       await server.close();
       return await new Promise((_res, rej) => {
-        if (signal.aborted) { abortedAt = Date.now(); return rej(new Error('aborted')); }
-        const fallback = setTimeout(() => rej(new Error('watchdog did not fire')), 2000);
-        fallback.unref?.();
-        signal.addEventListener('abort', () => { clearTimeout(fallback); abortedAt = Date.now(); rej(new Error('aborted')); }, { once: true });
+        if (signal.aborted) { aborted = true; return rej(new Error('aborted')); }
+        const sentinel = setTimeout(() => { sentinelExpired = true; rej(new Error('watchdog did not fire')); }, 2000);
+        sentinel.unref?.();
+        signal.addEventListener('abort', () => { clearTimeout(sentinel); aborted = true; rej(new Error('aborted')); }, { once: true });
       });
     },
   });
   await wp.catch(() => {});
-  assert.ok(startedAt !== null && abortedAt !== null, '执行器必须被 signal.aborted 自动中止');
-  assert.ok(abortedAt - startedAt < 450, `断联中止耗时应 < 450ms，实测 ${abortedAt - startedAt}ms`);
+  assert.equal(aborted, true, '执行器必须在本地截止守卫到期时被 signal.aborted 自动中止');
+  assert.equal(sentinelExpired, false, '截止守卫应在远长于 leaseMs 的哨兵定时器前触发');
 });

@@ -366,7 +366,9 @@ export const command = defineCommand({
     const owner = `${process.pid}-${path.basename(workDir)}`;
     fs.writeFileSync(path.join(workDir, OWNER_MARK), owner);
     const live = new Set();
-    ctx.onCleanup(() => { for (const c of live) { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } } });
+    if (o.transport !== 'pull-lease') {
+      ctx.onCleanup(() => { for (const c of live) { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } } });
+    }
 
     const gop = block;
     const entry = stitchable ? [fileURLToPath(import.meta.url), STITCHABLE_SHARD] : [OFFSCREEN_CLI];
@@ -405,15 +407,31 @@ export const command = defineCommand({
       let tmpReady = null;
       const localWorkerProcs = [];
       let liveLocal = 0;
-      const cleanupSecrets = () => {
+      let cleaned = false;
+      const terminateWorkers = async () => {
+        const running = localWorkerProcs.filter(c => c.exitCode === null && c.signalCode === null);
+        if (!running.length) return;
+        for (const c of running) { try { c.kill('SIGTERM'); } catch { /* exited */ } }
+        await Promise.all(running.map(c => new Promise(resolve => {
+          if (c.exitCode !== null || c.signalCode !== null) return resolve();
+          const done = () => { clearTimeout(t); c.off('exit', done); c.off('close', done); resolve(); };
+          const t = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* exited */ } done(); }, 300);
+          t.unref?.();
+          c.once('exit', done);
+          c.once('close', done);
+        })));
+      };
+      const cleanupPullLease = async () => {
+        if (cleaned) return;
+        cleaned = true;
         abort.abort();
-        for (const c of localWorkerProcs) { try { c.kill('SIGTERM'); } catch { /* exited */ } }
         try { fs.rmSync(tokenFile, { force: true }); } catch { /* ignore */ }
         if (tmpReady) { try { fs.rmSync(tmpReady, { force: true }); } catch { /* ignore */ } }
         if (readyFile) { try { fs.rmSync(readyFile, { force: true }); } catch { /* ignore */ } }
-        server.close().catch(() => {});
+        await terminateWorkers();
+        await server.close().catch(() => {});
       };
-      ctx.onCleanup(cleanupSecrets);
+      const unregisterCleanup = ctx.onCleanup(cleanupPullLease);
       try {
         fs.writeFileSync(tokenFile, `${server.authToken}\n`, { mode: 0o600 });
         if (readyFile) {
@@ -436,8 +454,8 @@ export const command = defineCommand({
             '--work-dir', workDir,
           ];
           const child = spawn(process.execPath, wArgv, { cwd: ROOT, windowsHide: true, stdio: 'ignore' });
-          live.add(child); liveLocal++;
-          child.once('close', () => { live.delete(child); liveLocal = Math.max(0, liveLocal - 1); });
+          liveLocal++;
+          child.once('close', () => { liveLocal = Math.max(0, liveLocal - 1); });
           localWorkerProcs.push(child);
         }
         const localOnly = localCount > 0 && !readyFile && port === 0 && (host === '127.0.0.1' || host === '::1' || host === 'localhost');
@@ -456,8 +474,8 @@ export const command = defineCommand({
         });
         quarantinedWorkers = server.queue.quarantinedWorkers();
       } catch (e) { throw toCliError(e); } finally {
-        cleanupSecrets();
-        await server.close().catch(() => {});
+        unregisterCleanup();
+        await cleanupPullLease();
       }
     } else {
       results = await runShards({

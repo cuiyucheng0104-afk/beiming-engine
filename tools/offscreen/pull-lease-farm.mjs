@@ -643,8 +643,8 @@ export async function runPullLeaseWorker({
       const armDeadline = (ms) => {
         if (deadlineTimer) clearTimeout(deadlineTimer);
         confirmedDeadline = performance.now() + ms;
+        // 活动租约的本地截止守卫保持引用（不 unref），确保协调器断联后事件循环不早退；finally 中严格 clearTimeout 零泄漏
         deadlineTimer = setTimeout(() => { if (!leaseAbort.signal.aborted) { leaseLost = true; leaseAbort.abort(); } }, Math.max(1, ms));
-        deadlineTimer.unref?.();
       };
       armDeadline(leaseMs);
       const startedAt = Date.now();
