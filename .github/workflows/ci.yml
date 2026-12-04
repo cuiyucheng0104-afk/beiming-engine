@@ -381,10 +381,11 @@ jobs:
       # 渲染器 v2 默认拒绝软件渲染，这里显式放行（旧渲染器不认这个变量）
       BEIMING_GPU: software-ok
     steps:
+      # smoke 需完整历史（golden 核对历史基线提交），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != 'smoke' && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 1
+          fetch-depth: ${{ matrix.part != 'smoke' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

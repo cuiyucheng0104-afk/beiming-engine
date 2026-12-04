@@ -1676,7 +1676,7 @@ esac
   }
 });
 
-test('ci.yml：fetch-depth 精确白名单——filter / check / windows-paths (core) 严格为 0，其余非历史依赖分片为 1', () => {
+test('ci.yml：fetch-depth 精确白名单——filter / check / render (smoke) / windows-paths (core) 严格为 0，其余非历史依赖分片为 1', () => {
   const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
   const checkoutOf = jobName => {
     const step = parsed.jobs[jobName].steps.find(s => String(s.uses).startsWith('actions/checkout@'));
@@ -1693,14 +1693,22 @@ test('ci.yml：fetch-depth 精确白名单——filter / check / windows-paths (
       .replace(/([^\s]+)\s*==\s*('[^']*')/g, 'eq($1, $2)');
     return new Function('matrix', 'eq', `return (${js});`)({ part }, eq);
   };
-  // 负向自检：在 GHA / JS 短路语义里 0 为 falsy，误写 `== 'core' && 0 || 1` 会落回 1
+  // 负向自检：在 GHA / JS 短路语义里 0 为 falsy，误写 `== 'core' && 0 || 1` / `== 'smoke' && 0 || 1` 会落回 1
   assert.equal(evalMatrixPartExpr("${{ matrix.part == 'core' && 0 || 1 }}", 'core'), 1);
+  assert.equal(evalMatrixPartExpr("${{ matrix.part == 'smoke' && 0 || 1 }}", 'smoke'), 1);
 
   for (const jobName of ['filter', 'check']) {
     assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 0, `${jobName} 依赖完整历史，fetch-depth 必须严格为 0`);
   }
-  for (const jobName of ['unit-matrix', 'unit-node24', 'render', 'env-smoke-matrix']) {
+  for (const jobName of ['unit-matrix', 'unit-node24', 'env-smoke-matrix']) {
     assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 1, `${jobName} 零 git 历史依赖，fetch-depth 应为 1`);
+  }
+  const renderDepth = checkoutOf('render').with?.['fetch-depth'];
+  assert.strictEqual(evalMatrixPartExpr(renderDepth, 'smoke'), 0, 'render (smoke) 需完整历史（golden 核对历史基线提交），fetch-depth 必须求值为 0');
+  const nonSmokeRender = FULL.render.filter(l => l.part !== 'smoke');
+  assert.equal(nonSmokeRender.length, 8, 'render 应恰有 8 个非 smoke 测试分片');
+  for (const leg of nonSmokeRender) {
+    assert.strictEqual(evalMatrixPartExpr(renderDepth, leg.part), 1, `render (${leg.part}) 仅跑测试，fetch-depth 应求值为 1`);
   }
   const winDepth = checkoutOf('windows-paths-matrix').with?.['fetch-depth'];
   assert.strictEqual(evalMatrixPartExpr(winDepth, 'core'), 0, 'windows-paths (core) 需完整历史，fetch-depth 必须求值为 0');
