@@ -1436,6 +1436,7 @@ test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限清理 refs
     PR_NUMBER: '${{ github.event.pull_request.number }}',
   }, '外部上下文须全经 env 传入且不遮蔽平台保留 GITHUB_* 变量');
   assert.doesNotMatch(step.run, /\$\{\{/, 'run 脚本内禁止出现任何 ${{ ... }} 展开');
+  assert.doesNotMatch(step.run, /\bdeclare\s+-[a-zA-Z]*A\b/, 'run 脚本须兼容 macOS 系统 Bash 3.2，禁止使用 Bash 4+ 关联数组 declare -A');
 
   if (process.platform === 'win32') return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-cache-cleanup-'));
@@ -1504,6 +1505,15 @@ esac
       'api -X DELETE /repos/owner/repo/actions/caches/103',
     ]);
     assert.match(rMulti.stdout, /deleted=3, skipped_404=0/);
+
+    // 1b) 空格定界去重不把子串 ID（10）误判为已见 ID（101）
+    const rSubstr = runCase('substr-id', { MOCK_LIST_IDS: '101\n10\n101' });
+    assert.equal(rSubstr.status, 0, `子串 ID 去重应成功：${rSubstr.stdout} ${rSubstr.stderr}`);
+    assert.deepEqual(rSubstr.calls.slice(1), [
+      'api -X DELETE /repos/owner/repo/actions/caches/101',
+      'api -X DELETE /repos/owner/repo/actions/caches/10',
+    ]);
+    assert.match(rSubstr.stdout, /deleted=2, skipped_404=0/);
 
     // 2) 空缓存列表 → 零删除、优雅返回 0
     const rEmpty = runCase('empty', { MOCK_LIST_IDS: '' });

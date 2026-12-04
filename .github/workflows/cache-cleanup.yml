@@ -59,7 +59,7 @@ jobs:
 
           deleted=0
           skipped_404=0
-          declare -A seen=()
+          seen=" "
           while IFS= read -r raw_id; do
             cache_id="${raw_id%$'\r'}"
             [ -n "$cache_id" ] || continue
@@ -67,10 +67,10 @@ jobs:
               echo "::error::缓存 ID 非法：${cache_id}" >&2
               exit 1
             fi
-            if [ -n "${seen[$cache_id]+x}" ]; then
-              continue
-            fi
-            seen[$cache_id]=1
+            case "$seen" in
+              *" ${cache_id} "*) continue ;;
+            esac
+            seen="${seen}${cache_id} "
             del_out=""
             if del_out="$(gh api -X DELETE "/repos/${REPO_FULL_NAME}/actions/caches/${cache_id}" 2>&1)"; then
               deleted=$((deleted + 1))
