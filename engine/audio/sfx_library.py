@@ -368,7 +368,7 @@ def default_cache_dir(config_path=None) -> Path:
             obj = json.loads(cfg_p.read_text(encoding='utf-8'))
             cdir = obj.get('cache_dir') if isinstance(obj, dict) else None
             if isinstance(cdir, str) and cdir.strip():
-                return Path(cdir.strip()).expanduser()
+                return Path(normalize_root_path(cdir)).expanduser()
         except (OSError, ValueError):
             pass
     return Path.home() / '.cache' / 'beiming' / 'sfx'
@@ -438,7 +438,7 @@ def load_config(config_path=None, *, env_override: bool = True) -> dict:
     if env_cache:
         eff_cache = str(Path(env_cache).expanduser())
     elif cfg_cache_dir:
-        eff_cache = cfg_cache_dir
+        eff_cache = str(Path(cfg_cache_dir).expanduser())
     else:
         eff_cache = str(Path.home() / '.cache' / 'beiming' / 'sfx')
 
@@ -486,7 +486,14 @@ def _parse_ieee_extended_80(b10: bytes) -> float:
     if expon == 0x7FFF:
         return 0.0
     exp = expon - 16383
-    val = (hi_mant * (2.0 ** (exp - 31))) + (lo_mant * (2.0 ** (exp - 63)))
+    if exp < -1022 or exp > 1023:
+        return 0.0
+    try:
+        val = math.ldexp(float(hi_mant), exp - 31) + math.ldexp(float(lo_mant), exp - 63)
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return 0.0
+    if not math.isfinite(val):
+        return 0.0
     return sign * val
 
 
@@ -563,7 +570,9 @@ def _parse_aiff_header(f, file_size: int) -> dict | None:
                 return None
             ch, num_frames, bits = struct.unpack('>HIH', comm[:8])
             sr_f = _parse_ieee_extended_80(comm[8:18])
-            sr = int(round(sr_f)) if math.isfinite(sr_f) and sr_f > 0 else 0
+            if not math.isfinite(sr_f) or sr_f <= 0 or sr_f > 10_000_000:
+                return None
+            sr = int(round(sr_f))
             break
         step = csize + (csize & 1)
         if step < 0:
@@ -641,6 +650,8 @@ def probe_audio_header(file_path, *, use_ffprobe: bool = False) -> tuple[dict | 
         st = p.stat()
     except OSError:
         return None, 'unreadable'
+    except (struct.error, OverflowError, ValueError, ZeroDivisionError):
+        return None, 'corrupt_header'
     if st.st_size <= 0:
         return None, 'zero_byte'
 
@@ -675,6 +686,8 @@ def probe_audio_header(file_path, *, use_ffprobe: bool = False) -> tuple[dict | 
                     return None, 'corrupt_header'
     except OSError:
         return None, 'unreadable'
+    except (struct.error, OverflowError, ValueError, ZeroDivisionError):
+        return None, 'corrupt_header'
 
     if use_ffprobe:
         probed = _probe_via_ffprobe(str(p))
@@ -897,15 +910,17 @@ def variant_group(rel_path: str) -> str:
 def enrich_row(row: dict) -> dict:
     """返回补全了 id / path / norm_cat / role / vgroup / rights / license 的副本（不改原 dict）。"""
     path = _rel_path(row)
+    sr = str(row.get('source_root') or '').strip()
+    qualified = f'{sr}/{path}' if sr else path
     nc = row.get('norm_cat') or normalize_category(row)
     role = row.get('role') or classify_role(row, nc)
     out = dict(row)
     out['path'] = path
     out.setdefault('rel_path', path)
-    out['id'] = row.get('id') or stable_id(path)
+    out['id'] = row.get('id') or stable_id(qualified)
     out['norm_cat'] = nc
     out['role'] = role
-    out['vgroup'] = row.get('vgroup') or variant_group(path)
+    out['vgroup'] = row.get('vgroup') or variant_group(qualified)
     lic = row.get('license') or row.get('rights') or RIGHTS_STATUS
     out['license'] = lic
     out['rights'] = lic
@@ -1095,6 +1110,13 @@ def _fts_db_path(cache_dir=None, config_path=None) -> Path:
     return base / 'index.sqlite'
 
 
+def _jsonl_fts_db_path(index_path: Path, cache_dir=None, config_path=None) -> Path:
+    """为离线 JSONL 索引派生独立的源特定 FTS5 缓存库路径，与主扫盘库 index.sqlite 物理隔离。"""
+    base = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir(config_path)
+    src_hash = hashlib.sha1(str(index_path.resolve()).encode('utf-8')).hexdigest()[:16]
+    return base / f'jsonl_{src_hash}.sqlite'
+
+
 def _init_fts_schema(con: sqlite3.Connection) -> None:
     con.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)')
     con.execute(
@@ -1241,17 +1263,36 @@ def scan_roots(
         con.execute('PRAGMA synchronous=NORMAL')
         _init_fts_schema(con)
 
-        # 读出已有索引元数据用于 O(1) 增量判定
-        existing: dict[tuple[str, str], tuple[int, int, int, str, str, str, str]] = {}
+        # 读出已有索引元数据用于 O(1) 增量判定与 root 派生元数据同步
+        existing: dict[tuple[str, str], dict] = {}
         if not rebuild:
             cur = con.execute(
-                'SELECT idx, root_id, rel_path, mtime_ns, size, fts_stem, fts_desc, fts_ctx, id FROM items'
+                'SELECT idx, root_id, rel_path, mtime_ns, size, fts_stem, fts_desc, fts_ctx,'
+                ' id, source_root, root_path, license, cat, subcat, sub, brand, norm_cat, role, vgroup'
+                ' FROM items'
             )
             for row in cur:
-                existing[(row[1], row[2])] = (row[0], row[3], row[4], row[5], row[6], row[7], row[8])
+                existing[(row[1], row[2])] = {
+                    'idx': row[0],
+                    'mtime_ns': row[3],
+                    'size': row[4],
+                    'fts_stem': row[5],
+                    'fts_desc': row[6],
+                    'fts_ctx': row[7],
+                    'id': row[8],
+                    'source_root': row[9],
+                    'root_path': row[10],
+                    'license': row[11],
+                    'cat': row[12],
+                    'subcat': row[13],
+                    'sub': row[14],
+                    'brand': row[15],
+                    'norm_cat': row[16],
+                    'role': row[17],
+                    'vgroup': row[18],
+                }
 
         active_root_ids: set[str] = set()
-        multi_root = len(root_list) > 1
 
         con.execute('DELETE FROM roots')
         for rdef in root_list:
@@ -1302,8 +1343,47 @@ def scan_roots(
                     seen_rels.add(rel_str)
                     key = (rid, rel_str)
                     prev = existing.get(key)
-                    if incremental and prev is not None and prev[1] == st.st_mtime_ns and prev[2] == st.st_size:
-                        stats['unchanged'] += 1
+                    # 条目 ID 与变体组始终基于 root 限定路径，与配置 root 总数解耦
+                    qualified_rel = f"{rdef['name']}/{rel_str}"
+                    item_id = stable_id(qualified_rel)
+                    vg = variant_group(qualified_rel)
+
+                    if incremental and prev is not None and prev['mtime_ns'] == st.st_mtime_ns and prev['size'] == st.st_size:
+                        new_fts_ctx = ' '.join((
+                            prev['cat'], prev['subcat'], prev['sub'],
+                            prev['brand'], rdef['name'], prev['norm_cat'], prev['role'], rdef['license'],
+                        )).lower()
+                        meta_changed = (
+                            prev['id'] != item_id
+                            or prev['source_root'] != rdef['name']
+                            or prev['root_path'] != rdef['path']
+                            or prev['license'] != rdef['license']
+                            or prev['vgroup'] != vg
+                            or prev['fts_ctx'] != new_fts_ctx
+                        )
+                        if not meta_changed:
+                            stats['unchanged'] += 1
+                            root_files += 1
+                            continue
+                        old_idx = prev['idx']
+                        if prev['id'] != item_id:
+                            dup = con.execute(
+                                'SELECT idx, fts_stem, fts_desc, fts_ctx FROM items WHERE id=? AND idx!=?',
+                                (item_id, old_idx),
+                            ).fetchone()
+                            if dup is not None:
+                                _fts_delete_rowid(con, dup[0], dup[1], dup[2], dup[3])
+                                con.execute('DELETE FROM items WHERE idx=?', (dup[0],))
+                        _fts_delete_rowid(con, old_idx, prev['fts_stem'], prev['fts_desc'], prev['fts_ctx'])
+                        con.execute(
+                            'UPDATE items SET id=?, source_root=?, root_path=?, license=?, vgroup=?, fts_ctx=? WHERE idx=?',
+                            (item_id, rdef['name'], rdef['path'], rdef['license'], vg, new_fts_ctx, old_idx),
+                        )
+                        con.execute(
+                            'INSERT INTO items_fts(rowid, stem, desc, ctx) VALUES (?,?,?,?)',
+                            (old_idx, prev['fts_stem'], prev['fts_desc'], new_fts_ctx),
+                        )
+                        stats['updated'] += 1
                         root_files += 1
                         continue
 
@@ -1322,8 +1402,6 @@ def scan_roots(
                     if not parsed['sub']:
                         parsed['sub'] = rdef['name']
 
-                    # 多 root 场景下用 source_root + rel_path 生成全局无碰撞稳定 ID；单 root 沿用 stable_id(rel_path)
-                    item_id = stable_id(f"{rdef['name']}/{rel_str}") if multi_root else stable_id(rel_str)
                     row_dict = {
                         'id': item_id,
                         'root_id': rid,
@@ -1349,7 +1427,6 @@ def scan_roots(
                     }
                     nc = normalize_category(row_dict)
                     rl = classify_role(row_dict, nc)
-                    vg = variant_group(f"{rdef['name']}/{rel_str}" if multi_root else rel_str)
                     fts_stem = re.sub(r'[._\-]+', ' ', _CAMEL_SPLIT_RE.sub(' ', stem_raw)).lower()
                     fts_desc = row_dict['desc'].lower()
                     fts_ctx = ' '.join((
@@ -1358,8 +1435,16 @@ def scan_roots(
                     )).lower()
 
                     if prev is not None:
-                        old_idx, _, _, old_stem, old_desc, old_ctx, _ = prev
-                        _fts_delete_rowid(con, old_idx, old_stem, old_desc, old_ctx)
+                        old_idx = prev['idx']
+                        if prev['id'] != item_id:
+                            dup = con.execute(
+                                'SELECT idx, fts_stem, fts_desc, fts_ctx FROM items WHERE id=? AND idx!=?',
+                                (item_id, old_idx),
+                            ).fetchone()
+                            if dup is not None:
+                                _fts_delete_rowid(con, dup[0], dup[1], dup[2], dup[3])
+                                con.execute('DELETE FROM items WHERE idx=?', (dup[0],))
+                        _fts_delete_rowid(con, old_idx, prev['fts_stem'], prev['fts_desc'], prev['fts_ctx'])
                         con.execute(
                             'UPDATE items SET id=?, source_root=?, root_path=?, license=?, path=?,'
                             ' brand=?, sub=?, file=?, dir=?, dur=?, sr=?, bits=?, ch=?, size=?, mtime_ns=?,'
@@ -1415,8 +1500,8 @@ def scan_roots(
             if prune_missing and not rebuild:
                 for (ex_rid, ex_rel), ex_val in list(existing.items()):
                     if ex_rid == rid and ex_rel not in seen_rels:
-                        ex_idx, _, _, old_stem, old_desc, old_ctx, _ = ex_val
-                        _fts_delete_rowid(con, ex_idx, old_stem, old_desc, old_ctx)
+                        ex_idx = ex_val['idx']
+                        _fts_delete_rowid(con, ex_idx, ex_val['fts_stem'], ex_val['fts_desc'], ex_val['fts_ctx'])
                         con.execute('DELETE FROM items WHERE idx=?', (ex_idx,))
                         del existing[(ex_rid, ex_rel)]
                         stats['removed'] += 1
@@ -1427,8 +1512,8 @@ def scan_roots(
         if prune_missing and not rebuild:
             for (ex_rid, ex_rel), ex_val in list(existing.items()):
                 if ex_rid not in active_root_ids:
-                    ex_idx, _, _, old_stem, old_desc, old_ctx, _ = ex_val
-                    _fts_delete_rowid(con, ex_idx, old_stem, old_desc, old_ctx)
+                    ex_idx = ex_val['idx']
+                    _fts_delete_rowid(con, ex_idx, ex_val['fts_stem'], ex_val['fts_desc'], ex_val['fts_ctx'])
                     con.execute('DELETE FROM items WHERE idx=?', (ex_idx,))
                     del existing[(ex_rid, ex_rel)]
                     stats['removed'] += 1
@@ -1450,13 +1535,13 @@ def scan_roots(
 build_fts_from_roots = scan_roots
 
 
-def _ensure_fts_for_jsonl(index_path: Path, cache_dir=None) -> Path | None:
-    """为显式传入的 JSONL 离线索引构建或复用只读 SQLite FTS5 缓存。"""
+def _ensure_fts_for_jsonl(index_path: Path, cache_dir=None, config_path=None) -> Path | None:
+    """为显式传入的 JSONL 离线索引构建或复用独立只读 SQLite FTS5 缓存（绝不覆写主库 index.sqlite）。"""
     try:
         st = index_path.stat()
     except OSError:
         return None
-    db_path = _fts_db_path(cache_dir)
+    db_path = _jsonl_fts_db_path(index_path, cache_dir=cache_dir, config_path=config_path)
     sig = f'{index_path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{_FTS_SCHEMA_VERSION}|jsonl'
     if db_path.exists():
         try:
@@ -1469,6 +1554,7 @@ def _ensure_fts_for_jsonl(index_path: Path, cache_dir=None) -> Path | None:
                 con.close()
         except sqlite3.Error:
             pass
+    tmp_path = None
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = db_path.with_suffix(f'.tmp.{os.getpid()}.sqlite')
@@ -1516,6 +1602,12 @@ def _ensure_fts_for_jsonl(index_path: Path, cache_dir=None) -> Path | None:
         return db_path
     except (OSError, sqlite3.Error):
         return None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def load_index(path=None, *, cache_dir=None, config_path=None) -> list:
@@ -1910,7 +2002,7 @@ def search(
         if index_path is not None:
             idx_p = Path(index_path)
             if idx_p.is_file():
-                db_path = _ensure_fts_for_jsonl(idx_p, cache_dir=cache_dir)
+                db_path = _ensure_fts_for_jsonl(idx_p, cache_dir=cache_dir, config_path=config_path)
                 if db_path is not None:
                     candidates = _fts_candidates(
                         db_path, terms,
@@ -1932,7 +2024,7 @@ def search(
                     include_defective=include_defective,
                 )
             elif INDEX_PATH.is_file():
-                db_path = _ensure_fts_for_jsonl(INDEX_PATH, cache_dir=cache_dir)
+                db_path = _ensure_fts_for_jsonl(INDEX_PATH, cache_dir=cache_dir, config_path=config_path)
                 if db_path is not None:
                     candidates = _fts_candidates(
                         db_path, terms,
@@ -2013,18 +2105,54 @@ def _safe_join_under(base_dir: str, rel_path: str) -> Path | None:
     return cand
 
 
+def _cache_namespace(entry: dict) -> str:
+    """为缓存音频生成源隔离命名空间，防止不同 root 同相对路径文件串音替换。"""
+    rid = str(entry.get('root_id') or '').strip()
+    if rid and re.fullmatch(r'[A-Za-z0-9._-]+', rid):
+        return rid
+    sr = str(entry.get('source_root') or '').strip()
+    if sr:
+        return 'root_' + hashlib.sha1(sr.encode('utf-8')).hexdigest()[:10]
+    eid = str(entry.get('id') or '').strip()
+    if eid and re.fullmatch(r'[A-Za-z0-9._-]+', eid):
+        return eid
+    rel = str(entry.get('path') or entry.get('rel_path') or '').replace('\\', '/').lstrip('/')
+    return stable_id(rel)
+
+
+def _cache_audio_path(entry: dict, rel: str, *, cache_dir=None, config_path=None) -> Path:
+    """返回隔离在 `cache/raw/<namespace>/<rel>` 下的安全缓存路径（resolve/fetch/info 三处统一）。"""
+    cbase = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir(config_path)
+    raw_root = (cbase / 'raw').resolve()
+    ns = _cache_namespace(entry)
+    cpath = (raw_root / ns / rel).resolve()
+    try:
+        cpath.relative_to(raw_root)
+    except ValueError:
+        raise SfxFetchError(f'缓存目标越界：{rel}') from None
+    return cpath
+
+
 def _find_entry(id_or_path: str, *, index=None, index_path=None, cache_dir=None, config_path=None) -> dict | None:
     key = str(id_or_path or '').strip()
     if not key:
         return None
     norm = key.replace('\\', '/').lstrip('/')
     rows = load_index(index_path, cache_dir=cache_dir, config_path=config_path) if index is None else index
+    # 第一轮：精确匹配当前权威 ID 或 root 限定路径 source_root/rel_path
     for row in rows:
         p = _rel_path(row)
-        sr = row.get('source_root') or ''
+        sr = str(row.get('source_root') or '').strip()
         qualified = f'{sr}/{p}' if sr else p
-        rid = row.get('id') or stable_id(p)
-        if rid == key or p == norm or qualified == norm or stable_id(p) == key:
+        rid = row.get('id') or stable_id(qualified)
+        if rid == key or qualified == norm:
+            return enrich_row(row)
+    # 第二轮：显式兼容回退（裸相对路径、root 限定短 ID、历史单 root 旧短 ID stable_id(rel_path)）
+    for row in rows:
+        p = _rel_path(row)
+        sr = str(row.get('source_root') or '').strip()
+        qualified = f'{sr}/{p}' if sr else p
+        if p == norm or stable_id(qualified) == key or stable_id(p) == key:
             return enrich_row(row)
     return None
 
@@ -2048,8 +2176,8 @@ def info(id_or_path: str, *, index=None, index_path=None, cache_dir=None, config
                 'defect': er.get('defect'),
             })
     variants.sort(key=lambda v: v['path'])
-    cbase = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir(config_path)
-    cpath = cbase / 'raw' / entry['path']
+    rel = _validate_rel_path(entry['path'])
+    cpath = _cache_audio_path(entry, rel, cache_dir=cache_dir, config_path=config_path)
     lpath = resolve(entry['id'], fetch=False, index=rows, cache_dir=cache_dir, config_path=config_path)
     entry['variants'] = variants
     entry['cached'] = cpath.is_file() and cpath.stat().st_size > 0
@@ -2076,33 +2204,35 @@ def resolve(
         rel = _validate_rel_path(id_or_path)
         entry = {'id': stable_id(rel), 'path': rel, 'rel_path': rel}
 
-    cbase = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir(config_path)
-    raw_root = (cbase / 'raw').resolve()
-    cpath = (raw_root / rel).resolve()
-    try:
-        cpath.relative_to(raw_root)
-    except ValueError:
-        raise SfxFetchError(f'缓存目标越界：{rel}') from None
+    cpath = _cache_audio_path(entry, rel, cache_dir=cache_dir, config_path=config_path)
 
-    # 1. 优先命中本机缓存
+    # 1. 优先命中源隔离的本机缓存
     if cpath.is_file() and cpath.stat().st_size > 0:
         return str(cpath)
 
     # 2. 查条目自身记录的 root_path（扫盘写入）
     cand_roots: list[str] = []
-    if entry.get('root_path'):
-        cand_roots.append(str(entry['root_path']))
+    entry_root_path = str(entry.get('root_path') or '').strip()
+    entry_source_root = str(entry.get('source_root') or '').strip()
+    if entry_root_path:
+        cand_roots.append(entry_root_path)
 
-    # 3. 查环境变量 BEIMING_SFX_ROOT 与 BYO 配置文件中的 roots
+    # 3. 若条目归属已知 source_root，仅回退匹配配置中同名 root（防跨 root 串音）；
+    #    若为无归属离线条目或裸相对路径，则查环境变量 BEIMING_SFX_ROOT 与全部配置 roots。
     try:
         cfg = load_config(config_path=config_path)
         for ritem in cfg.get('roots', []):
-            if ritem['path'] not in cand_roots:
-                cand_roots.append(ritem['path'])
+            if entry_root_path or entry_source_root:
+                if entry_source_root and ritem.get('name') == entry_source_root and ritem['path'] not in cand_roots:
+                    cand_roots.append(ritem['path'])
+            else:
+                if ritem['path'] not in cand_roots:
+                    cand_roots.append(ritem['path'])
     except SfxConfigError:
-        r_env = root()
-        if r_env and r_env not in cand_roots:
-            cand_roots.append(r_env)
+        if not (entry_root_path or entry_source_root):
+            r_env = root()
+            if r_env and r_env not in cand_roots:
+                cand_roots.append(r_env)
 
     for rdir in cand_roots:
         cand = _safe_join_under(rdir, rel)
@@ -2141,14 +2271,12 @@ def fetch(
         raise SfxFetchError(f'无法获取音效：{id_or_path}')
     if copy_to_cache:
         entry = _find_entry(id_or_path, index=index, index_path=index_path, cache_dir=cache_dir, config_path=config_path)
-        rel = _validate_rel_path(entry['path'] if entry else id_or_path)
-        cbase = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir(config_path)
-        raw_root = (cbase / 'raw').resolve()
-        cpath = (raw_root / rel).resolve()
-        try:
-            cpath.relative_to(raw_root)
-        except ValueError:
-            raise SfxFetchError(f'缓存目标越界：{rel}') from None
+        if entry is not None:
+            rel = _validate_rel_path(entry['path'])
+        else:
+            rel = _validate_rel_path(id_or_path)
+            entry = {'id': stable_id(rel), 'path': rel, 'rel_path': rel}
+        cpath = _cache_audio_path(entry, rel, cache_dir=cache_dir, config_path=config_path)
         if Path(p).resolve() != cpath:
             cpath.parent.mkdir(parents=True, exist_ok=True)
             tmp = cpath.with_name(cpath.name + f'.part.{os.getpid()}')

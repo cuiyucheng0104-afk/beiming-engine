@@ -197,6 +197,85 @@ class VerifyProvenanceNegativeMutationTests(unittest.TestCase):
             r_bad2 = _run_cli('--root', str(root), '--config', str(bad_trav_cfg), '--json')
             self.assertEqual(r_bad2.returncode, 4)
 
+    def test_mutation_5_non_object_top_level_json_rejected(self):
+        """P2 回归：manifest 或 config 顶层为非对象 JSON（[]/null/数字/字符串）时必须 Fail-Closed 拒过。"""
+        non_objects = (
+            ('array', '[]'),
+            ('null', 'null'),
+            ('number', '42'),
+            ('string', '"oops"'),
+        )
+        for label, payload in non_objects:
+            with self.subTest(target='manifest', kind=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _make_clean_sandbox(root)
+                mp = root / 'engine' / 'audio' / 'sfx_library_manifest.json'
+                mp.write_text(payload + '\n', encoding='utf-8')
+                res = verify_provenance.verify_provenance(root)
+                self.assertFalse(res['ok'], f'manifest={payload} 必须被拦截')
+                self.assertGreater(res['checks']['license_whitelist'], 0, res)
+                self.assertTrue(any(f['rule'] == 'manifest_not_object' for f in res['findings']), res)
+                r = _run_cli('--root', str(root), '--json')
+                self.assertEqual(r.returncode, 4)
+
+            with self.subTest(target='config', kind=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _make_clean_sandbox(root)
+                cfg = root / 'bad_top_cfg.json'
+                cfg.write_text(payload + '\n', encoding='utf-8')
+                res = verify_provenance.verify_provenance(root, config_path=cfg)
+                self.assertFalse(res['ok'], f'config={payload} 必须被拦截')
+                self.assertGreater(res['checks']['license_whitelist'], 0, res)
+                self.assertTrue(any(f['rule'] == 'config_not_object' for f in res['findings']), res)
+                r = _run_cli('--root', str(root), '--config', str(cfg), '--json')
+                self.assertEqual(r.returncode, 4)
+
+    def test_mutation_6_json_escaped_windows_user_path_blocked(self):
+        """P2 回归：JSON 序列化转义的双反斜杠或 Unicode 转义 Windows 用户路径必须被拦截。"""
+        sep = chr(92)
+        win_user_path = sep.join(('C:', 'Users', 'alice', 'sfx'))
+
+        # 1. json.dumps 序列化 Windows 用户路径写入仓库内 JSON
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_clean_sandbox(root)
+            leak_json = json.dumps({'roots': [{'path': win_user_path}]})
+            self.assertIn(sep + sep, leak_json)
+            (root / 'engine' / 'audio' / 'leaked_roots.json').write_text(leak_json + '\n', encoding='utf-8')
+            res = verify_provenance.verify_provenance(root)
+            self.assertFalse(res['ok'], 'JSON 转义的 Windows 用户路径必须被拦截')
+            self.assertGreater(res['checks']['no_private_leak'], 0, res)
+            r = _run_cli('--root', str(root), '--json')
+            self.assertEqual(r.returncode, 4)
+
+        # 2. manifest 中携带 json.dumps 序列化后的 Windows 用户路径
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_clean_sandbox(root)
+            mp = root / 'engine' / 'audio' / 'sfx_library_manifest.json'
+            m = json.loads(mp.read_text(encoding='utf-8'))
+            m['roots'] = [{'name': 'local', 'path': win_user_path, 'license': 'cc0'}]
+            mp.write_text(json.dumps(m, indent=2) + '\n', encoding='utf-8')
+            res = verify_provenance.verify_provenance(root)
+            self.assertFalse(res['ok'], 'manifest 内 JSON 转义的 Windows 用户路径必须被拦截')
+            self.assertGreater(res['checks']['no_private_leak'], 0, res)
+            r = _run_cli('--root', str(root), '--json')
+            self.assertEqual(r.returncode, 4)
+
+        # 3. Unicode 反斜杠转义绕过原始文本正则时，递归扫描解码 JSON 字符串值仍必拦截
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_clean_sandbox(root)
+            esc_bs = sep + 'u005c'
+            escaped_path = esc_bs.join(('C:', 'Users', 'alice', 'sfx'))
+            escaped_payload = '{"roots": [{"path": "' + escaped_path + '"}]}\n'
+            (root / 'engine' / 'audio' / 'unicode_escaped.json').write_text(escaped_payload, encoding='utf-8')
+            res = verify_provenance.verify_provenance(root)
+            self.assertFalse(res['ok'], 'Unicode 转义的 Windows 用户路径必须被解码扫描拦截')
+            self.assertGreater(res['checks']['no_private_leak'], 0, res)
+            r = _run_cli('--root', str(root), '--json')
+            self.assertEqual(r.returncode, 4)
+
 
 if __name__ == '__main__':
     unittest.main()

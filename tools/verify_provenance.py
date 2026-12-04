@@ -78,7 +78,7 @@ _PRIVATE_IP_RE = re.compile(
     r'(?<![0-9.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![0-9.])'
 )
 _HOST_PATH_RE = re.compile(
-    r'(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\|/mnt/data\d+/)',
+    r'(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:(?:\\+|/)[Uu]sers(?:\\+|/)[A-Za-z0-9._-]+(?:\\+|/)|/mnt/data\d+/)',
 )
 _INTERNAL_HOST_RE = re.compile(
     r'(?:\brog-\d{3,4}\b|\b[a-z0-9-]+\.(?:internal|lan|corp)\b)',
@@ -166,7 +166,107 @@ def _check_no_static_index(repo_root: Path) -> list[dict]:
     return findings
 
 
-def _check_no_private_leak(repo_root: Path) -> list[dict]:
+def _iter_json_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def _scan_text_for_private_leaks(rel_str: str, text: str, suffix: str) -> list[dict]:
+    findings: list[dict] = []
+    seen_rules: set[str] = set()
+    allow_host = rel_str in _LEGACY_HOSTNAME_ALLOW
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if _PRIVATE_IP_RE.search(line):
+            seen_rules.add('private_ip')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'private_ip',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到私网 IP 地址泄露',
+            })
+        if _HOST_PATH_RE.search(line):
+            seen_rules.add('host_abs_path')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'host_abs_path',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到宿主机绝对用户/数据盘路径泄露',
+            })
+        if not allow_host and _INTERNAL_HOST_RE.search(line):
+            seen_rules.add('internal_hostname')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'internal_hostname',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到内网主机名泄露',
+            })
+
+    # 对 JSON / JSONL 解析后的字符串值做递归扫描，防止反斜杠或 Unicode 转义绕过原始文本正则
+    low_suf = suffix.lower()
+    decoded_items: list[tuple[int, str]] = []
+    if low_suf == '.json':
+        try:
+            parsed = json.loads(text)
+            for s in _iter_json_strings(parsed):
+                decoded_items.append((0, s))
+        except ValueError:
+            pass
+    elif low_suf == '.jsonl':
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+                for s in _iter_json_strings(parsed):
+                    decoded_items.append((lineno, s))
+            except ValueError:
+                pass
+
+    for lineno, s in decoded_items:
+        if 'private_ip' not in seen_rules and _PRIVATE_IP_RE.search(s):
+            seen_rules.add('private_ip')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'private_ip',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到私网 IP 地址泄露（JSON 解码值）',
+            })
+        if 'host_abs_path' not in seen_rules and _HOST_PATH_RE.search(s):
+            seen_rules.add('host_abs_path')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'host_abs_path',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到宿主机绝对用户/数据盘路径泄露（JSON 解码值）',
+            })
+        if not allow_host and 'internal_hostname' not in seen_rules and _INTERNAL_HOST_RE.search(s):
+            seen_rules.add('internal_hostname')
+            findings.append({
+                'check': 'no_private_leak',
+                'rule': 'internal_hostname',
+                'file': rel_str,
+                'line': lineno,
+                'message': '检测到内网主机名泄露（JSON 解码值）',
+            })
+
+    return findings
+
+
+def _check_no_private_leak(repo_root: Path, manifest_path: Path | None = None) -> list[dict]:
     findings: list[dict] = []
     targets = [
         'engine/audio',
@@ -175,36 +275,28 @@ def _check_no_private_leak(repo_root: Path) -> list[dict]:
         'docs/rights',
         'tests/audio/test_sfx_library.py',
     ]
+    scanned_paths: set[Path] = set()
     for rel_str, fpath in _iter_scan_files(repo_root, targets):
+        scanned_paths.add(fpath.resolve())
         try:
             text = fpath.read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if _PRIVATE_IP_RE.search(line):
-                findings.append({
-                    'check': 'no_private_leak',
-                    'rule': 'private_ip',
-                    'file': rel_str,
-                    'line': lineno,
-                    'message': '检测到私网 IP 地址泄露',
-                })
-            if _HOST_PATH_RE.search(line):
-                findings.append({
-                    'check': 'no_private_leak',
-                    'rule': 'host_abs_path',
-                    'file': rel_str,
-                    'line': lineno,
-                    'message': '检测到宿主机绝对用户/数据盘路径泄露',
-                })
-            if rel_str not in _LEGACY_HOSTNAME_ALLOW and _INTERNAL_HOST_RE.search(line):
-                findings.append({
-                    'check': 'no_private_leak',
-                    'rule': 'internal_hostname',
-                    'file': rel_str,
-                    'line': lineno,
-                    'message': '检测到内网主机名泄露',
-                })
+        findings.extend(_scan_text_for_private_leaks(rel_str, text, fpath.suffix))
+
+    if manifest_path is not None and manifest_path.is_file():
+        mres = manifest_path.resolve()
+        if mres not in scanned_paths:
+            try:
+                mrel = mres.relative_to(repo_root).as_posix()
+            except ValueError:
+                mrel = str(manifest_path)
+            try:
+                text = manifest_path.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                text = ''
+            if text:
+                findings.extend(_scan_text_for_private_leaks(mrel, text, manifest_path.suffix or '.json'))
     return findings
 
 
@@ -233,6 +325,16 @@ def _check_manifest_and_config(repo_root: Path, manifest_path: Path | None = Non
                 'message': f'manifest 不是合法 JSON：{e}',
             })
             m = None
+        else:
+            if not isinstance(m, dict):
+                findings.append({
+                    'check': 'license_whitelist',
+                    'rule': 'manifest_not_object',
+                    'file': mrel,
+                    'line': 0,
+                    'message': f'manifest 顶层必须是 JSON 对象，实际为 {type(m).__name__}',
+                })
+                m = None
 
         if isinstance(m, dict):
             if m.get('schema') != 'beiming.sfx-manifest/2':
@@ -358,6 +460,16 @@ def _check_manifest_and_config(repo_root: Path, manifest_path: Path | None = Non
                     'message': f'BYO 配置文件不是合法 JSON：{e}',
                 })
                 cfg_raw = None
+            else:
+                if not isinstance(cfg_raw, dict):
+                    findings.append({
+                        'check': 'license_whitelist',
+                        'rule': 'config_not_object',
+                        'file': crel,
+                        'line': 0,
+                        'message': f'BYO 配置文件顶层必须是 JSON 对象，实际为 {type(cfg_raw).__name__}',
+                    })
+                    cfg_raw = None
             if isinstance(cfg_raw, dict):
                 roots = cfg_raw.get('roots')
                 if not isinstance(roots, list):
@@ -397,7 +509,7 @@ def verify_provenance(
 
     f_gdrive = _check_no_gdrive(root_p)
     f_static = _check_no_static_index(root_p)
-    f_leak = _check_no_private_leak(root_p)
+    f_leak = _check_no_private_leak(root_p, manifest_path=mpath)
     f_lic = _check_manifest_and_config(root_p, manifest_path=mpath, config_path=cpath)
 
     findings = f_gdrive + f_static + f_leak + f_lic

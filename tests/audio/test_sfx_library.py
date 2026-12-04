@@ -255,7 +255,10 @@ class PathAndConfigTests(unittest.TestCase):
                 self.assertEqual(len(cfg['roots']), 1)
                 self.assertEqual(cfg['roots'][0]['name'], 'studio')
                 self.assertEqual(cfg['roots'][0]['license'], 'cc0')
-                self.assertEqual(cfg['cache_dir'], str(cache_cfg))
+                self.assertEqual(Path(cfg['cache_dir']), cache_cfg)
+                self.assertEqual(sfx_library.default_cache_dir(cfg_p), cache_cfg)
+                self.assertEqual(cfg['cache_dir'], os.path.normpath(cfg['cache_dir']))
+                self.assertEqual(os.path.normcase(cfg['cache_dir']), os.path.normcase(str(cache_cfg)))
 
             # 2. BEIMING_SFX_ROOT 与 BEIMING_SFX_CACHE 覆盖 config
             over_env = dict(clean_env)
@@ -560,6 +563,197 @@ class ByoScanAndFts5Tests(unittest.TestCase):
 
             b = sfx_library.bed('Mech/mech_click_01.wav', dur=2.5, seed=7, xfade=0.1, cache_dir=cache_dir)
             self.assertEqual(b.shape, (int(round(2.5 * 48000)), 2))
+
+    def test_cache_isolation_for_same_relpath_across_roots(self):
+        """P1 回归：双 root 同名 hit.wav 缓存须按源隔离，fetch A 后 resolve/info B 绝不串音。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / 'root_a'
+            root_b = Path(tmp) / 'root_b'
+            cache_dir = Path(tmp) / 'cache'
+            cfg_p = Path(tmp) / 'sfx.json'
+
+            wav_a = _make_wav_bytes(48000, 1, 16, 0.25)
+            wav_b = _make_wav_bytes(48000, 2, 16, 0.75)
+            self.assertNotEqual(wav_a, wav_b)
+            _write_file(root_a / 'hit.wav', wav_a)
+            _write_file(root_b / 'hit.wav', wav_b)
+
+            roots = [
+                {'name': 'pack_a', 'path': str(root_a), 'license': 'byo-commercial'},
+                {'name': 'pack_b', 'path': str(root_b), 'license': 'cc0'},
+            ]
+            sfx_library.write_config(roots, config_path=cfg_p, cache_dir=str(cache_dir))
+            sfx_library.scan_roots(roots, cache_dir=cache_dir)
+
+            rows = sfx_library.load_index(cache_dir=cache_dir)
+            by_root = {r['source_root']: r for r in rows}
+            a_id = by_root['pack_a']['id']
+            b_id = by_root['pack_b']['id']
+            self.assertNotEqual(a_id, b_id)
+
+            # 仅缓存 root A 的 hit.wav
+            cached_a = sfx_library.fetch(a_id, cache_dir=cache_dir, config_path=cfg_p, copy_to_cache=True)
+            self.assertTrue(Path(cached_a).is_file())
+            self.assertEqual(Path(cached_a).read_bytes(), wav_a)
+
+            # info(a_id) 与 resolve(a_id) 命中 A 的缓存；resolve(b_id) 与 info(b_id) 必须指向 B 的源且未缓存
+            info_a = sfx_library.info(a_id, cache_dir=cache_dir, config_path=cfg_p)
+            info_b = sfx_library.info(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertTrue(info_a['cached'])
+            self.assertEqual(Path(info_a['cached_path']).resolve(), Path(cached_a).resolve())
+            self.assertFalse(info_b['cached'])
+            self.assertIsNone(info_b['cached_path'])
+
+            resolved_b = sfx_library.resolve(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertEqual(Path(resolved_b).resolve(), (root_b / 'hit.wav').resolve())
+            self.assertEqual(Path(resolved_b).read_bytes(), wav_b)
+
+            # 再缓存 root B 的 hit.wav，两者缓存路径不同且互不覆盖
+            cached_b = sfx_library.fetch(b_id, cache_dir=cache_dir, config_path=cfg_p, copy_to_cache=True)
+            self.assertNotEqual(Path(cached_a).resolve(), Path(cached_b).resolve())
+            self.assertEqual(Path(cached_a).read_bytes(), wav_a)
+            self.assertEqual(Path(cached_b).read_bytes(), wav_b)
+            info_b2 = sfx_library.info(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertTrue(info_b2['cached'])
+            self.assertEqual(Path(info_b2['cached_path']).resolve(), Path(cached_b).resolve())
+
+            # 即使 B 的缓存和源文件都不可达，resolve(b_id) 也绝不回退串音到 A
+            Path(cached_b).unlink()
+            (root_b / 'hit.wav').unlink()
+            self.assertIsNone(sfx_library.resolve(b_id, fetch=False, cache_dir=cache_dir, config_path=cfg_p))
+
+    def test_incremental_scan_refreshes_root_derived_metadata(self):
+        """P2 回归：音频文件 mtime/size 未变但 root 的 license/weight 变更时，增量扫盘必须同步刷新。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Hits' / 'metal_clang_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            s1 = sfx_library.scan_roots(
+                [{'name': 'pack', 'path': str(root), 'license': 'cc0', 'weight': 1.0}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual(s1['added'], 1)
+            self.assertEqual(sfx_library.load_index(cache_dir=cache_dir)[0]['license'], 'cc0')
+            self.assertEqual(len(sfx_library.search('metal clang', cache_dir=cache_dir, license='cc0')), 1)
+
+            # 改 license 为 byo-commercial 且 weight 为 2.5，文件本身未改动：无需重读音频头但必须更新元数据
+            with mock.patch.object(sfx_library, 'probe_audio_header', side_effect=AssertionError('仅改 root 元数据不应重读音频头')):
+                s2 = sfx_library.scan_roots(
+                    [{'name': 'pack', 'path': str(root), 'license': 'byo-commercial', 'weight': 2.5}],
+                    cache_dir=cache_dir,
+                    incremental=True,
+                )
+            self.assertEqual(s2['updated'], 1)
+            self.assertEqual(s2['unchanged'], 0)
+
+            rows = sfx_library.load_index(cache_dir=cache_dir)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['license'], 'byo-commercial')
+            self.assertEqual(rows[0]['rights'], 'byo-commercial')
+            self.assertEqual(sfx_library.search('metal clang', cache_dir=cache_dir, license='cc0'), [])
+            hits_new = sfx_library.search('metal clang', cache_dir=cache_dir, license='byo-commercial')
+            self.assertEqual(len(hits_new), 1)
+            self.assertEqual(hits_new[0]['license'], 'byo-commercial')
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                r_row = con.execute('SELECT license, weight FROM roots WHERE name=?', ('pack',)).fetchone()
+                self.assertEqual(r_row, ('byo-commercial', 2.5))
+            finally:
+                con.close()
+
+    def test_offline_jsonl_search_does_not_overwrite_scanned_db(self):
+        """P2 回归：search(index_path=..., cache_dir=...) 不得覆写同一 cache_dir 下的扫盘主库 index.sqlite。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Hits' / 'anvil_strike_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            s = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(s['total'], 1)
+            self.assertEqual(len(sfx_library.load_index(cache_dir=cache_dir)), 1)
+
+            empty_jsonl = Path(tmp) / 'empty.jsonl'
+            empty_jsonl.write_text('{"dirs":[]}\n', encoding='utf-8')
+            self.assertEqual(sfx_library.search('anvil', index_path=empty_jsonl, cache_dir=cache_dir), [])
+
+            # 离线 JSONL 缓存应独立存放，扫盘主库 index.sqlite 必须原样保留 1 条
+            jsonl_dbs = list(cache_dir.glob('jsonl_*.sqlite'))
+            self.assertEqual(len(jsonl_dbs), 1)
+            self.assertEqual(len(sfx_library.load_index(cache_dir=cache_dir)), 1)
+            hits = sfx_library.search('anvil', cache_dir=cache_dir)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]['file'], 'anvil_strike_01.wav')
+
+    def test_corrupt_aiff_extreme_exponent_skipped_without_crash(self):
+        """P2 回归：38 字节畸形 AIFF（COMM 指数 0x7ffe）不得抛 OverflowError 中止扫盘，应判损坏并计入跳过。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+
+            # 12B FORM/AIFF 头 + 8B COMM 头 + 18B COMM 体（指数 0x7ffe）= 38 字节
+            comm_body = struct.pack('>HIHHII', 2, 100, 16, 0x7FFE, 0x80000000, 0)
+            bad_aiff_bytes = struct.pack('>4sI4s4sI', b'FORM', 30, b'AIFF', b'COMM', len(comm_body)) + comm_body
+            self.assertEqual(len(bad_aiff_bytes), 38)
+
+            bad_p = _write_file(root / 'Bad' / 'overflow_sr.aiff', bad_aiff_bytes)
+            _write_file(root / 'Good' / 'clean_hit.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            meta, reason = sfx_library.probe_audio_header(bad_p)
+            self.assertIsNone(meta)
+            self.assertEqual(reason, 'corrupt_header')
+
+            stats = sfx_library.scan_roots(
+                [{'name': 'local', 'path': str(root), 'license': 'cc0'}],
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(stats['total'], 1)
+            self.assertEqual(stats['skipped_corrupt'], 1)
+
+    def test_item_id_stable_across_root_count_change_and_legacy_id_compat(self):
+        """P2 回归：从双 root 缩减为单 root 全量重扫后，剩余 root A 条目 ID 不变，且兼容历史旧短 ID。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / 'root_a'
+            root_b = Path(tmp) / 'root_b'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root_a / 'Doors' / 'gate_latch_01.wav', _make_wav_bytes(48000, 2, 16, 0.6))
+            _write_file(root_b / 'Water' / 'splash_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+
+            def_a = {'name': 'pack_a', 'path': str(root_a), 'license': 'byo-commercial'}
+            def_b = {'name': 'pack_b', 'path': str(root_b), 'license': 'cc0'}
+
+            sfx_library.scan_roots([def_a, def_b], cache_dir=cache_dir, incremental=False)
+            rows_ab = {r['source_root']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            old_id_a = rows_ab['pack_a']['id']
+            self.assertEqual(old_id_a, sfx_library.stable_id('pack_a/Doors/gate_latch_01.wav'))
+
+            # 仅留 A 做全量重建（incremental=False），ID 必须严格保持不变
+            sfx_library.scan_roots([def_a], cache_dir=cache_dir, incremental=False)
+            rows_a = sfx_library.load_index(cache_dir=cache_dir)
+            self.assertEqual(len(rows_a), 1)
+            self.assertEqual(rows_a[0]['id'], old_id_a)
+
+            # info(old_id) 正常命中
+            inf = sfx_library.info(old_id_a, cache_dir=cache_dir)
+            self.assertIsNotNone(inf)
+            self.assertEqual(inf['id'], old_id_a)
+            self.assertEqual(inf['file'], 'gate_latch_01.wav')
+
+            # 历史未限定 root 的旧短 ID stable_id(rel_path) 保持显式兼容查询
+            legacy_id = sfx_library.stable_id('Doors/gate_latch_01.wav')
+            self.assertNotEqual(legacy_id, old_id_a)
+            inf_legacy = sfx_library.info(legacy_id, cache_dir=cache_dir)
+            self.assertIsNotNone(inf_legacy)
+            self.assertEqual(inf_legacy['id'], old_id_a)
+            res_legacy = sfx_library.resolve(legacy_id, cache_dir=cache_dir)
+            self.assertEqual(Path(res_legacy).resolve(), (root_a / 'Doors' / 'gate_latch_01.wav').resolve())
 
 
 class CliTests(unittest.TestCase):
