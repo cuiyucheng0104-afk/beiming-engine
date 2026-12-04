@@ -188,7 +188,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, rtx5090]
     timeout-minutes: 130
     concurrency:
-      group: nightly-rebuild-${{ github.ref_name }}
+      group: nightly-rebuild-${{ github.ref }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -218,7 +218,8 @@ jobs:
           echo "nightly_date=$NIGHTLY_DATE" >> "$GITHUB_OUTPUT"
           RESTORE_KEY="$(node tools/nightly/ci-workflow.mjs select-prev-cache-key --current-date "$NIGHTLY_DATE" || true)"
           echo "restore_key=$RESTORE_KEY" >> "$GITHUB_OUTPUT"
-      - name: 恢复不晚于本次采集日的最新夜间预算状态（v2 隔离前缀 + 精确键恢复，防旧工作流与未来日期抢占）
+      - id: restore_cache
+        name: 恢复不晚于本次采集日的最新夜间预算状态（v2 隔离前缀 + 精确键恢复，防旧工作流与未来日期抢占）
         if: steps.prep.outputs.restore_key != ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -230,6 +231,8 @@ jobs:
           BEIMING_ANGLE: vulkan
           CONFORMANCE_RESULT: ${{ needs['conformance-5090'].result }}
           NIGHTLY_DATE: ${{ steps.prep.outputs.nightly_date }}
+          RESTORE_KEY: ${{ steps.prep.outputs.restore_key }}
+          MATCHED_CACHE_KEY: ${{ steps.restore_cache.outputs.cache-matched-key }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -238,6 +241,10 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
+          if [ -n "${RESTORE_KEY:-}" ] && [ "${MATCHED_CACHE_KEY:-}" != "$RESTORE_KEY" ]; then
+            echo "::warning::缓存命中键与期望精确键不一致，清除非精确命中的 .nightly-state 目录"
+            rm -rf .nightly-state
+          fi
           node tools/nightly/ci-workflow.mjs preflight-git
           node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()

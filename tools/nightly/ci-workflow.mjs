@@ -21,7 +21,7 @@ import { NIGHTLY_REBUILD_FORMAT, readPreviousNightlyTiming } from './rebuild.mjs
 const ISO_TS_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RUN_ID_RE = /^\d+$/;
-const FULL_REF_RE = /^refs\/(?:heads|tags|pull)\/\S+$/;
+const FULL_REF_RE = /^refs\/(?:heads|tags)\/\S+$/;
 export const BUDGET_CACHE_PREFIX_BASE = 'nightly-rebuild-state-v2';
 
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !types.isProxy(v);
@@ -212,15 +212,28 @@ export function isValidBudgetSample(report) {
   const hasOverBudgetAlert = report.error?.code === 'nightly.budget-exceeded'
     || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-exceeded'));
 
-  // 在检查帧数之前先彻底拦截所有矛盾的预算/超时状态，防止靠声明渲染帧数绕过
+  // 在检查帧数之前先彻底拦截所有同层与跨层矛盾的预算/超时/作品状态
+  if (isPlainObj(report.published)) {
+    if (report.published.deadlineExceeded === true && report.published.ok !== false) return false;
+    if (report.published.deadlineExceeded === true && b.deadlineExceeded !== true) return false;
+    if (report.published.ok === false && report.ok === true) return false;
+    if (report.published.ok === true && Array.isArray(report.published.works)
+      && report.published.works.some((w) => isPlainObj(w) && w.ok === false)) return false;
+  }
   if (b.withinBudget && (hasDeadlineAlert || hasOverBudgetAlert)) return false;
-  if (report.published?.deadlineExceeded === true && b.deadlineExceeded !== true) return false;
+  if (!b.deadlineExceeded && hasDeadlineAlert) return false;
+  if (b.deadlineExceeded && hasOverBudgetAlert) return false;
   if (b.deadlineExceeded) {
+    // 按 rebuild.mjs 生产截止时间口径（maxWallSec*1000 - min(30s, 5%)）校验最低耗时，并要求具备超时告警证据
+    const budgetLimitMs = b.maxWallSec * 1000;
+    const flushReserveMs = Math.min(30_000, Math.floor(budgetLimitMs * 0.05));
+    const minDeadlineMs = Math.max(1, budgetLimitMs - flushReserveMs);
+    const meetsDeadlineFloor = report.wallMs + 5 >= minDeadlineMs;
     const validDeadlineEvidence = b.withinBudget === false
       && report.ok === false
       && report.exitCode === 1
-      && b.actualWallSec > 0
-      && (b.actualWallSec >= b.maxWallSec * 0.99 || hasDeadlineAlert);
+      && meetsDeadlineFloor
+      && hasDeadlineAlert;
     if (!validDeadlineEvidence) return false;
   }
   if (!b.withinBudget && !b.deadlineExceeded) {
@@ -320,7 +333,7 @@ export async function listRemoteBudgetCaches({
     }
     const items = pageData.actions_caches;
     for (const item of items) {
-      if (typeof item?.ref === 'string' && item.ref !== fullRef) continue;
+      if (item?.ref !== fullRef) continue;
       const date = extractBudgetCacheDateFromKey(item?.key, refName);
       if (date) {
         matched.push({

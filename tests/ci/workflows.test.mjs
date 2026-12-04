@@ -882,7 +882,7 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   const parsedWorkflow = parseYaml(text, { strict: true, uniqueKeys: true });
   assert.deepEqual(parsedWorkflow.jobs.exam.permissions, { contents: 'read', actions: 'read' }, 'exam 需只读 actions: read 以按 run.created_at 锁定原始运行日期');
   assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].permissions, { contents: 'read', actions: 'read' }, 'nightly-rebuild 需只读 actions: read 以查询远端共享缓存采集日');
-  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].concurrency, { group: 'nightly-rebuild-${{ github.ref_name }}', 'cancel-in-progress': false }, 'nightly-rebuild 需独立串行并发组防同分支竞态且不占用 gpu-5090');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].concurrency, { group: 'nightly-rebuild-${{ github.ref }}', 'cancel-in-progress': false }, 'nightly-rebuild 需按完整 github.ref 设独立串行并发组，避免同名分支与标签互相挤队且不占用 gpu-5090');
   const examSteps = parsedWorkflow.jobs.exam.steps;
   const examResolveStep = examSteps.find(s => typeof s.run === 'string' && s.run.includes('node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt'));
   assert.ok(examResolveStep, 'exam 需用 ci-workflow.mjs resolve-window 按不可变 run.created_at 锁定采集日期');
@@ -913,6 +913,7 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   const cacheSaveStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/save@'));
   assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 按精确键恢复 .nightly-state 预算缓存');
   assert.ok(cacheSaveStep, 'nightly-rebuild 需用独立 actions/cache/save 保存有效预算状态（含超预算红灯）');
+  assert.equal(cacheRestoreStep.id, 'restore_cache', 'restore 步骤需有 id: restore_cache 供下游核对 cache-matched-key');
   assert.equal(cacheRestoreStep.if, "steps.prep.outputs.restore_key != ''");
   assert.equal(cacheRestoreStep.with?.key, '${{ steps.prep.outputs.restore_key }}');
   assert.equal(cacheRestoreStep.with?.['restore-keys'], undefined, '恢复必须走精确键，禁止无日期前缀回退被旧工作流或未来日期抢占');
@@ -921,7 +922,10 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   const nightlyRunStep = nightlySteps.find(s => s.id === 'nightly');
   assert.ok(nightlyRunStep && typeof nightlyRunStep.run === 'string', 'nightly-rebuild 缺 id: nightly 执行步骤');
   assert.equal(nightlyRunStep.env?.GITHUB_REF, '${{ github.ref }}', 'nightly 步骤需传入完整 GITHUB_REF');
+  assert.equal(nightlyRunStep.env?.RESTORE_KEY, '${{ steps.prep.outputs.restore_key }}', 'nightly 步骤需接收期望恢复键');
+  assert.equal(nightlyRunStep.env?.MATCHED_CACHE_KEY, '${{ steps.restore_cache.outputs.cache-matched-key }}', 'nightly 步骤需核对实际命中缓存键');
   const activeNightlyLines = nightlyRunStep.run.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n');
+  assert.match(activeNightlyLines, /\[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \][\s\S]*rm -rf \.nightly-state/, '非精确命中缓存键时必须立即清除 .nightly-state，退出读写路径');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);
   assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs check-prev-cache --file \.nightly-state\/prev-report\.json --current-date "\$NIGHTLY_DATE"/, '恢复历史缓存前需经共享校验并核对采集日期');

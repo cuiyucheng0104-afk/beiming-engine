@@ -166,7 +166,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
   assert.equal(zeroSave.reason, 'invalid-sample');
   assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeBytes, '零帧失败绝不得覆写既有有效缓存');
 
-  // 2. 真实超预算红灯、截止超时红灯、以及跑完帧后的容差红灯均通过校验并可跨夜保存
+  // 2. 真实超预算红灯、按生产落盘余量触发的截止超时红灯、以及跑完帧后的容差红灯均通过校验并可跨夜保存
   const overBudget = makeBaseReport({
     date: '2026-12-04',
     ok: false,
@@ -181,8 +181,8 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     ok: false,
     pass: false,
     exitCode: 1,
-    wallMs: 7_201_000,
-    budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7201, withinBudget: false, deadlineExceeded: true },
+    wallMs: 7_170_500,
+    budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7170.5, withinBudget: false, deadlineExceeded: true },
     alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'deadline' }],
     published: null,
   });
@@ -199,7 +199,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     assert.equal(isValidBudgetSample(good), true);
   }
 
-  // 3. 负耗时、自相矛盾（含声称渲染了 1 帧却伪造 deadlineExceeded=true、exitCode=99、成功报告带超时告警等）、Git 早退、exit 2/3 均被拒绝
+  // 3. 负耗时、自相矛盾（含非超时超预算夹带截止告警、7200s 预算 1ms+1帧+截止告警、published.ok=true 且 published.deadlineExceeded=true、exitCode=99 等）均被拒绝
   for (const bad of [
     { wallMs: -1, withinBudget: false },
     makeBaseReport({ exitCode: 2, ok: false, pass: false }),
@@ -210,6 +210,9 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 100_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false }, published: null }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1, budget: { date: '2026-12-01', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [], published: { ok: false, deadlineExceeded: false, works: [{ workId: 'du', ok: false, totalFramesRendered: 1 }] } }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'fake' }], published: { ok: false, deadlineExceeded: true, works: [{ workId: 'du', ok: false, totalFramesRendered: 1 }] } }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_500_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7500, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'contradictory' }], published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_170_500, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7170.5, withinBudget: false, deadlineExceeded: true }, alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'deadline' }], published: { ok: true, deadlineExceeded: true, works: [{ workId: 'du', ok: true, totalFramesRendered: 1 }] } }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 600_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'fake' }] }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 600_000, budget: { date: '2026-12-02', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } }),
@@ -256,7 +259,18 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     GH_TOKEN: 'secret-token-cache-check',
   };
 
-  // 同名标签（refs/tags/main）的 12-05 缓存绝不能误拦正常分支（refs/heads/main）的 12-03 保存
+  // 同名标签（refs/tags/main）、缺 ref、非字符串 ref 的条目一律排除，且入口拒收 refs/pull/*
+  await assert.rejects(
+    () => listRemoteBudgetCaches({
+      apiUrl: ghSaveEnv.GITHUB_API_URL,
+      repository: ghSaveEnv.GITHUB_REPOSITORY,
+      fullRef: 'refs/pull/42/merge',
+      refName: '42/merge',
+      token: ghSaveEnv.GH_TOKEN,
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { total_count: 0, actions_caches: [] }; } }),
+    }),
+    RangeError,
+  );
   const seenEndpoints = [];
   const tagIsolatedSave = await updateBudgetCache({
     reportFile: validDay3,
@@ -269,9 +283,11 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
         status: 200,
         async json() {
           return {
-            total_count: 2,
+            total_count: 4,
             actions_caches: [
               { ref: 'refs/tags/main', key: 'nightly-rebuild-state-v2-main-2026-12-05-300-1', created_at: '2026-12-05T18:00:00Z' },
+              { key: 'nightly-rebuild-state-v2-main-2026-12-06-301-1', created_at: '2026-12-06T18:00:00Z' },
+              { ref: 123, key: 'nightly-rebuild-state-v2-main-2026-12-07-302-1', created_at: '2026-12-07T18:00:00Z' },
               { ref: 'refs/heads/main', key: 'nightly-rebuild-state-v2-main-2026-12-02-198-1', created_at: '2026-12-02T18:00:00Z' },
             ],
           };
