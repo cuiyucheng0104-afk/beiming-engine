@@ -861,6 +861,24 @@
       ]
     },
     {
+      "name": "BEIMING_SFX_POLICY",
+      "group": "声音",
+      "purpose": "统一声源路由层（resolve_sfx）默认路由策略：real_first（默认）或 gpu_bne_first（非法值 Fail-Closed）",
+      "default": "real_first",
+      "readBy": [
+        "engine/audio/resolve_sfx.py"
+      ]
+    },
+    {
+      "name": "BEIMING_SFX_OFFLINE",
+      "group": "声音",
+      "purpose": "设为 1 时强制统一声源路由层离线运行，跳过 tier2_freesound 等在线拉取源并平滑回退",
+      "default": "不设（默认仅在显式提供在线源时触发）",
+      "readBy": [
+        "engine/audio/resolve_sfx.py"
+      ]
+    },
+    {
       "name": "BEIMING_FONT_CACHE",
       "group": "字体（tools/fonts）",
       "purpose": "原始 OFL 字体的缓存目录（fetch 下载、subset 子集化都读它）；多个检出可以共用一份",

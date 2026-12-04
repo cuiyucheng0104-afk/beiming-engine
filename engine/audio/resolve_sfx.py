@@ -7,14 +7,8 @@ Unified Audio Routing（默认 real_first，预留 gpu_bne_first / .bne 钩子�
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import hashlib
-import json
-import math
-import os
+import hashlib, json, math, os, re, shutil, tempfile  # noqa: E401
 from pathlib import Path
-import re
-import shutil
-import tempfile
 from typing import Any
 
 AUDIO_LOCK_SCHEMA = 'beiming.audio-lock/1'
@@ -22,7 +16,8 @@ POLICY_REAL_FIRST, POLICY_GPU_BNE_FIRST = 'real_first', 'gpu_bne_first'
 VALID_POLICIES = frozenset({POLICY_REAL_FIRST, POLICY_GPU_BNE_FIRST})
 VALID_TIERS = frozenset({'tier0_lock', 'tier1_byo', 'tier1_bne', 'tier2_freesound', 'tier3_procedural'})
 ALLOWED_LICENSES = frozenset({'cc0', 'byo-commercial', 'owner-confirmed', 'procedural-generated', 'mit', 'apache-2.0'})
-ENV_POLICY, ENV_OFFLINE = 'BEIMING_SFX_POLICY', 'BEIMING_SFX_OFFLINE'
+ENV_POLICY = 'BEIMING_SFX_POLICY'
+ENV_OFFLINE = 'BEIMING_SFX_OFFLINE'
 _HEX64_RE, _WIN_DRIVE_RE = re.compile(r'^[0-9a-f]{64}$'), re.compile(r'^[A-Za-z]:')
 _TOK_RE, _BANNED_META = re.compile(r'[0-9a-zA-Z\u4e00-\u9fff]+'), ('path', 'root_dir', 'folder_id', 'token', 'remote')
 
