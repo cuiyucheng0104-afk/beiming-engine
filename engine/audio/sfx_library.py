@@ -1169,7 +1169,7 @@ def _fts_db_has_v3_schema(db_path: Path) -> bool:
     if not db_path.is_file():
         return False
     try:
-        con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
         try:
             row = con.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
             return bool(row and row[0] == _FTS_SCHEMA_VERSION)
@@ -1183,7 +1183,7 @@ def _load_rows_from_fts(db_path: Path) -> list[dict]:
     if not _fts_db_has_v3_schema(db_path):
         return []
     try:
-        con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
         try:
             cur = con.execute(
                 'SELECT id, root_id, source_root, root_path, license, rel_path, path,'
@@ -1620,7 +1620,7 @@ def _ensure_fts_for_jsonl(index_path: Path, cache_dir=None, config_path=None) ->
     sig = f'{index_path.resolve()}|{st.st_mtime_ns}|{st.st_size}|{_FTS_SCHEMA_VERSION}|jsonl'
     if db_path.exists():
         try:
-            con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+            con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
             try:
                 row = con.execute("SELECT v FROM meta WHERE k='sig'").fetchone()
                 if row and row[0] == sig:
@@ -1702,7 +1702,7 @@ def available(cache_dir=None, config_path=None) -> bool:
     db_path = _fts_db_path(cache_dir, config_path)
     if _fts_db_has_v3_schema(db_path):
         try:
-            con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+            con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
             try:
                 cnt = con.execute('SELECT COUNT(*) FROM items').fetchone()
                 if cnt and cnt[0] > 0:
@@ -1837,7 +1837,7 @@ def library_status(*, cache_dir=None, config_path=None) -> dict:
     role_counts: dict[str, int] = {}
     if db_exists:
         try:
-            con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+            con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
             try:
                 total = int(con.execute('SELECT COUNT(*) FROM items').fetchone()[0])
                 defective = int(con.execute("SELECT COUNT(*) FROM items WHERE defect != ''").fetchone()[0])
@@ -2024,7 +2024,7 @@ def _fts_candidates(
             sql += ' WHERE ' + ' AND '.join(where)
 
     try:
-        con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        con = sqlite3.connect(f'{Path(db_path).resolve().as_uri()}?mode=ro', uri=True)
         try:
             cur = con.execute(sql, q_params)
             rows = []

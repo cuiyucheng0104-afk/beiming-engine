@@ -266,9 +266,9 @@ class ColdStartSfxTest(unittest.TestCase):
     def test_p2_and_p3_uri_seed_case_bne_symlink_signature_and_validation(self):
         with _isolated(offline=False) as root:
             lib, cd_hash = root / 'lib_h', root / 'cache#one%20dir'; _write_wav(lib / 'Mechanical' / 'iron_latch.wav', dur_s=0.3)
-            ra = {'name': 'lib_h', 'path': str(lib), 'license': 'cc0', 'weight': 1.0}; sfx_library.scan_roots([ra], cache_dir=cd_hash)
-            lsig = rmod._live_audio_sig([ra], sfx_library.AUDIO_EXTS)
-            self.assertTrue(rmod._index_matches_roots(cd_hash, rmod._canon_roots([ra]), lsig, {'lib_h'}, rmod._live_sig_hash(lsig)))
+            ra = {'name': 'lib_h', 'path': str(lib), 'license': 'cc0', 'weight': 1.0}
+            self.assertEqual(resolve_sfx('iron latch', cache_dir=cd_hash, sfx_config={'roots': [ra]}).tier, 'tier1_byo')
+            with mock.patch.object(sfx_library, 'scan_roots', side_effect=AssertionError('must reuse #/% cache')): self.assertEqual(resolve_sfx('iron latch', cache_dir=cd_hash, sfx_config={'roots': [ra]}).tier, 'tier1_byo')
             ra_t = resolve_sfx('tone', cache_dir=root / 'ct1', seed=9, duration_s=0.25); rb_t = resolve_sfx(' Tone ', cache_dir=root / 'ct2', seed=9, duration_s=0.25)
             self.assertEqual(ra_t.sha256, rb_t.sha256)
             bank_up, outside = root / 'bank_up', root / 'outside_manifest.json'; p_up = _write_minimal_bne(bank_up / 'Brass_Bolt.BNE', n=9600); outside.write_text(json.dumps({'Brass_Bolt.BNE': {'license': 'cc0'}, 'license': 'cc0'}), encoding='utf-8')
