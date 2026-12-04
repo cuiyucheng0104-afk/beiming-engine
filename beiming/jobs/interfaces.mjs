@@ -489,13 +489,14 @@ export function createLocalFsCas(casDir, { maxBytes = Infinity, clock = () => Da
         // 落到目标位之前再核一次：pending 必须还是刚建的普通文件，不是被人换上的链接。
         if (!fs.lstatSync(pending).isFile()) throw badPath(`${pending} 不是普通文件，不往 ${target} 落。`);
         replaceFile(pending, target);
-      } catch (error) {
+      } finally {
+        // 成功也要清：目标位已是同一个节点时（重复物化到自己的硬链接），POSIX 的 rename 是成功返回的无操作，pending 原样留在盘上，
+        // 每物化一次就多一个占着磁盘的链接。rename 真的走掉了这里就是 ENOENT；只删 pending，target 从不碰。
         try {
           remove(pending);
         } catch {
           // 清不掉的暂存文件留给以后回收：不让清理失败盖掉真正的原因
         }
-        throw error;
       }
       const meta = readMeta(hex);
       if (meta) touch(hex, { ...meta, lastAccessMs: clockNow(clock) });

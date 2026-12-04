@@ -1073,3 +1073,27 @@ test('LocalFsCas：getStream 刷访问时间或建流失败时关掉已打开的
   }
   assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'touch-fail');
 });
+
+// 目标位已经是这个 blob 的硬链接时，POSIX 的 rename(pending, target) 两边是同一个节点：成功返回、什么都不做，
+// pending 原样留在盘上。不清理的话，同一个产物每重复物化一次就多一个 .materialize-*.tmp、多一个指向 blob 的链接，磁盘空间收不回。
+test('LocalFsCas：同一产物反复物化到已是它硬链接的目标位，不留 .materialize-*.tmp，链接数不涨', async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-same-');
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const entry = await cas.put(Buffer.from('repeat-materialize'));
+  const work = path.join(dir, 'work');
+  const target = path.join(work, 'frame.bin');
+  const leftovers = () => fs.readdirSync(work).filter((name) => name.startsWith('.materialize-'));
+  for (let round = 1; round <= 3; round += 1) {
+    const result = await cas.materializeLocal(entry.uri, target);
+    assert.equal(result.linked, POSIX, `第 ${round} 次物化：POSIX 走硬链接，Windows 走隔离拷贝`);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'repeat-materialize', `第 ${round} 次物化后目标位还在且内容完好`);
+    assert.deepEqual(leftovers(), [], `第 ${round} 次物化后目录里不留暂存文件`);
+  }
+  if (POSIX) {
+    // 1 个 blob + 1 个 target：残留的 pending 每个都是指向同一节点的链接，会让 nlink 大于 2
+    const blobStat = fs.statSync(blobFileOf(cas, entry));
+    assert.equal(blobStat.nlink, 2, 'blob 只被自己和目标位两个名字引用');
+    assert.equal(fs.statSync(target).ino, blobStat.ino, '目标位确实是 blob 的硬链接：走的是同节点 rename 无操作的那条路径');
+  }
+  assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'repeat-materialize');
+});
