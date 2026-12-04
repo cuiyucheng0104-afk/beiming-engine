@@ -255,7 +255,14 @@ const FULL_PLAN = planCi({ full: true });
 export function classifyCiPaths(paths, opts = {}) {
   const r = classify(paths, opts);
   const route = r.blocking.length && !r.tree_error && !r.case_collisions.length ? routeChanges(r.blocking, opts) : null;
-  return { ...r, route, plan: route ? planCi(route) : FULL_PLAN };
+  let plan = route ? planCi(route) : FULL_PLAN;
+  if (route) {
+    const blockingSet = new Set(r.blocking);
+    if (r.windows_blocking.some(p => !blockingSet.has(p))) {
+      plan = { ...plan, windows: FULL_PLAN.windows, windows_gate: FULL_PLAN.windows_gate };
+    }
+  }
+  return { ...r, route, plan };
 }
 
 function classify(paths, { gitNull = false, treePaths = null, treeError = false } = {}) {
@@ -355,7 +362,7 @@ if (isEntry()) {
       process.stderr.write(`纯文档/作品站 PR（共 ${r.total} 个路径）：跳过 unit-node24 / render / env-smoke-matrix，保留 check 与 unit\n`);
     } else if (r.route) {
       const names = m => r.plan[m].map(l => l.part).join(' ');
-      process.stderr.write(`分流（${r.route.testOnly ? '只改了测试文件' : '可分流区域'}，受影响的测试域：${r.route.domains.join(', ') || '无'}）：unit-matrix [${names('unit')}]；render [${names('render')}]；windows [${names('windows')}]}\n`);
+      process.stderr.write(`分流（${r.route.testOnly ? '只改了测试文件' : '可分流区域'}，受影响的测试域：${r.route.domains.join(', ') || '无'}）：unit-matrix [${names('unit')}]；render [${names('render')}]；windows [${names('windows')}]\n`);
     } else {
       for (const p of r.blocking.slice(0, 20)) process.stderr.write(`触发渲染与全量检查：${p}\n`);
       if (r.blocking.length > 20) process.stderr.write(`… 另有 ${r.blocking.length - 20} 个渲染触发路径\n`);

@@ -94,6 +94,17 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   // push main / workflow_call / CI_FULL_ONLY=true 走 --full（workflows.test.mjs 守卫）
   for (const r of [classifyCiPaths(['audio/x.mjs', 'newdir/y.mjs']), classifyCiPaths([]), classifyCiPaths(['audio/x.mjs'], { treeError: true }), classifyCiPaths(['audio/x.mjs'], { gitNull: true, treePaths: ['audio/X.mjs', 'audio/x.mjs'] })]) assert.deepEqual(r.plan, FULL);
   assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), ['tests-beiming tests-audio tests-media tests-rest', 'tests-beiming-a tests-beiming-b tests-audio tests-beiming-api tests-beiming-bench tests-engine tests-render-env tests-rest smoke', 'core tests-audio tests-beiming tests-bench tests-rest']);
+  // 命中 windows_blocking 但不在 blocking 内的路径（如 site/dev/stage/check.mjs）混入可分流路径时，windows 矩阵强制回退全量兜底
+  const winFallback = classifyCiPaths(['beiming/infer/x.mjs', 'site/dev/stage/check.mjs']);
+  assert.equal(partsOf(winFallback.plan, 'unit'), 'tests-beiming');
+  assert.equal(partsOf(winFallback.plan, 'render'), 'tests-beiming-b smoke');
+  assert.deepEqual(winFallback.plan.windows, FULL.windows, '存在仅命中 windows_blocking 的路径时 windows 矩阵必须全量兜底');
+  assert.equal(winFallback.plan.windows_gate, FULL.windows_gate, 'windows_gate 同步回退全量');
+  const winFallbackTestOnly = classifyCiPaths(['beiming/infer/x.test.mjs', 'site/dev/stage/check.mjs']);
+  assert.equal(winFallbackTestOnly.route.testOnly, true);
+  assert.equal(partsOf(winFallbackTestOnly.plan, 'render'), 'tests-beiming-b');
+  assert.deepEqual(winFallbackTestOnly.plan.windows, FULL.windows, '只改测试混入 site/dev 脚本时 windows 矩阵同样全量兜底');
+  assert.equal(winFallbackTestOnly.plan.windows_gate, FULL.windows_gate);
 });
 
 test('精确命中：五个可分流区域与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
@@ -188,7 +199,7 @@ function checkCase({ tainted, paths }) {
     if (route.testOnly) for (const l of plan[m]) if (l.part !== 'smoke' && l.part !== 'core' && !live.some(f => legs.find(([leg]) => leg === l.part)[1].has(f))) { STATS.downgraded++; assert.fail(`${m}：${l.part} 不跑任何受影响的测试`); }
   }
   if (route.testOnly) STATS.testOnly++;
-  assert.deepEqual(classifyCiPaths([...paths].reverse(), ...paths).plan, plan);
+  assert.deepEqual(classifyCiPaths([...[...paths].reverse(), ...paths]).plan, plan);
 }
 for (const c of CASES) test(`Property-Based Test #${c.i}：${c.paths.join(' ')}`, () => checkCase(c));
 

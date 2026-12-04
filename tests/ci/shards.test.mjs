@@ -51,7 +51,7 @@ test('planCi：全量 = 三张分片表；分流是全量的子集、未认领�
   for (const p of [planCi({ domains: ['beiming', 'audio', 'tools'], testOnly: true }), planCi({ domains: ['render', 'env'] })]) {
     assert.deepEqual(p.windows.map(l => l.part), ['core', ...p.windows.map(l => l.part).slice(1)], 'core 始终排在 windows 计划里');
     for (const m of ['unit', 'render', 'windows']) assert.ok(parts(p, m).every(part => parts(full, m).includes(part)), `${m} 的分流计划必须是全量的子集`);
-    assert.ok(!p.render.includes('smoke') || !p.test_only);
+    assert.ok(!p.render.some(l => l.part === 'smoke') || !p.test_only);
   }
 });
 
@@ -77,4 +77,13 @@ test('shard-tests.mjs：在夹具仓库上真跑——只跑本片的文件，�
   const bad = [await shard('c', 'c'), ...await Promise.all([['--part', 'a'], ['--domain', 'audio', '--part', 'a'], ['--bogus'], ['--part', 'a', '--require', 'no-such-cap']].map(args => runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--root', root, ...args])))];
   assert.deepEqual(bad.map(r => r.code), [2, 2, 2, 2, 2], bad.map(r => r.stderr).join('\n'));
   assert.equal((await runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--help'])).code, 0);
+  // 发现 beiming:python 时立即报错提示扩展分片执行器，不静默漏跑
+  const withPy = makeRepo({
+    'beiming/cards/a.test.mjs': PASS('a 片'),
+    'beiming/jobs/test_py.py': 'import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n',
+  });
+  t.after(withPy.cleanup);
+  const pyErr = await runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--root', withPy.root, '--domain', 'beiming', '--part', 'a']);
+  assert.equal(pyErr.code, 4, `发现 beiming:python 时应退出码 4，实际 ${pyErr.code}：${pyErr.stderr}`);
+  assert.match(pyErr.stderr, /beiming:python/);
 });

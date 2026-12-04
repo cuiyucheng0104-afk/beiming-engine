@@ -37,7 +37,12 @@ export async function main(argv = process.argv.slice(2)) {
   const bail = (exitCode, code, message) => { const e = new CliError(exitCode, code, message, ''); process.stderr.write(`${e.message}\n`); return finish(e.exitCode, {}, e); };
   const root = opts.root ? fs.realpathSync(path.resolve(opts.root)) : ROOT;
   if (opts.domain !== 'beiming' || !['a', 'b'].includes(opts.part)) return bail(EXIT.USAGE, 'shard.bad-args', `只支持 --domain beiming 与 --part a|b，现在是 --domain ${opts.domain ?? '（空）'} --part ${opts.part ?? '（空）'}`);
-  const suite = discover(root).find(s => s.id === 'beiming:node');
+  const beimingSuites = discover(root).filter(s => s.domain === 'beiming');
+  const unsupported = beimingSuites.find(s => s.id !== 'beiming:node');
+  if (unsupported) {
+    return bail(EXIT.CONTRACT, 'shard.unsupported-suite', `发现未受分片支持的 beiming 套件 ${unsupported.id}（${unsupported.files.length} 个文件）：shard-tests.mjs 目前只分片 beiming:node，请先扩展分片执行器再合入`);
+  }
+  const suite = beimingSuites.find(s => s.id === 'beiming:node');
   const mine = suite && splitBeiming(suite.files)[opts.part];
   if (!mine?.length) return bail(EXIT.CONTRACT, 'shard.no-tests', `beiming 域的 ${opts.part} 片没有测试文件`);
   const ctx = { root, python: () => resolvePython(root) };

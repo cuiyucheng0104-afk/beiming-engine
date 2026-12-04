@@ -163,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           # 仓库变量 CI_FULL_ONLY 恰为字符串 "true"：不分流的回滚开关
-          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FROM_CALL" = "true" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || [ "$CI_FULL_ONLY" = "true" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -n "$FROM_CALL" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || [ "$CI_FULL_ONLY" = "true" ]; then
             node tests/ci/ci-filter.mjs --full >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -180,7 +180,7 @@ jobs:
       # 四片由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
       # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        include: ${{ fromJSON(needs.filter.outputs.plan).unit }}
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -254,7 +254,7 @@ jobs:
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
           GATE_PREFIX: unit-shard
-          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan).unit_gate }}
+          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit_gate }}
         run: |
           set -euo pipefail
           echo "unit-matrix: $UNIT_RESULT"
@@ -373,7 +373,7 @@ jobs:
       # 各路由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
       # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        include: ${{ fromJSON(needs.filter.outputs.plan).render }}
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').render }}
     env:
       # 没有显卡：Chrome 的 WebGL 走 ANGLE + SwiftShader；金标准的平台键因此是 linux-swiftshader
       BEIMING_ANGLE: swiftshader
@@ -563,7 +563,7 @@ jobs:
           GATE_PREFIX: render
           EXPECTED_LEGS: |
             unit-node24
-            ${{ fromJSON(needs.filter.outputs.plan).render_gate }}
+            ${{ fromJSON(needs.filter.outputs.plan || '{}').render_gate }}
         run: |
           set -euo pipefail
           echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, unit-node24: $UNIT_NODE24_RESULT, render: $RENDER_RESULT"
@@ -717,7 +717,7 @@ jobs:
       # 五路（core + 四片测试）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs。
       # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        include: ${{ fromJSON(needs.filter.outputs.plan).windows }}
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').windows }}
     defaults:
       run:
         shell: pwsh
@@ -817,7 +817,7 @@ jobs:
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
           GATE_PREFIX: windows-paths
-          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan).windows_gate }}
+          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan || '{}').windows_gate }}
         run: |
           set -euo pipefail
           echo "filter: $FILTER_RESULT, run_windows: $RUN_WINDOWS, windows-paths-matrix: $WINDOWS_RESULT"
