@@ -1268,6 +1268,11 @@ def _world_camera_visibility(world, check_rays=True):
     return bool(getattr(vis, 'camera', True))
 
 
+def _world_visible_to_camera(scene, world, check_rays=True):
+    # 胶片透明（Film > Transparent）时相机直接看到的背景不进画面、透明度记 0：场景包契约 3.6 里就是背景对相机不可见
+    return _world_camera_visibility(world, check_rays) and not scene.render.film_transparent
+
+
 def _world_signature(scene, dg=None):
     world = scene.world
     if world is None:
@@ -1281,7 +1286,7 @@ def _world_signature(scene, dg=None):
     vol_link = source_node(vol_sock) if vol_sock is not None else None
     volume = _volume_entry('世界', vol_link[0]) if vol_link else None
     nodes_sig, links_sig = _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg)
-    return ('linked', _world_camera_visibility(world), volume, nodes_sig, links_sig)
+    return ('linked', _world_visible_to_camera(scene, world), volume, nodes_sig, links_sig)
 
 
 def _bake_world_env(scene, world, size):
@@ -1412,7 +1417,7 @@ def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
                         base = constant(node.inputs['Color'])[:3]
                         if any(not math.isfinite(c) or c < 0 for c in base):
                             raise ValueError('世界光颜色必须是非负有限数')
-                camera_visible = _world_camera_visibility(world)
+                camera_visible = _world_visible_to_camera(scene, world)
                 _walk_world_surface(world.node_tree, output.inputs['Surface'], scene, dg=dg, multi_frame=multi_frame)
                 size = WORLD_ENV_DEFAULT_SIZE if env_size is None else _parse_world_env_size(env_size)
                 env_pixels, color = _bake_world_env(scene, orig_world, size)
@@ -1424,9 +1429,8 @@ def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
     if any(not math.isfinite(c) or c < 0 for c in color):
         raise ValueError('世界光颜色必须是非负有限数')
     if env_meta is None:
-        camera_visible = _world_camera_visibility(world, check_rays=any(color))
-    # 胶片透明（Film > Transparent）时相机直接看到的背景不进画面、透明度记 0：场景包契约 3.6 里就是背景对相机不可见
-    entry = dict(color=color, visibleToCamera=camera_visible and not scene.render.film_transparent)
+        camera_visible = _world_visible_to_camera(scene, world, check_rays=any(color))
+    entry = dict(color=color, visibleToCamera=camera_visible)
     if env_meta is not None:
         entry['env'] = env_meta
     if volume is not None:
