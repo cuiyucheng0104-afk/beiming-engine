@@ -182,10 +182,11 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit }}
     steps:
+      # tests-rest 需完整历史（work-plan 与 golden CLI 核对历史提交），其余分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -277,7 +278,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -381,10 +382,11 @@ jobs:
       # 渲染器 v2 默认拒绝软件渲染，这里显式放行（旧渲染器不认这个变量）
       BEIMING_GPU: software-ok
     steps:
+      # smoke 与 tests-rest 需完整历史（golden / work-plan 核对历史提交），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'smoke' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -413,15 +415,18 @@ jobs:
         run: |
           set -euo pipefail
           dir="$HOME/.cache/beiming-ffmpeg"
-          if [ ! -x "$dir/bin/ffmpeg" ]; then
+          if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
             echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+            rm -rf "$dir"
             mkdir -p "$dir"
             tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
             rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
           fi
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
           echo "$dir/bin" >> "$GITHUB_PATH"
-          "$dir/bin/ffmpeg" -hide_banner -version | head -n 1
+          ver="$("$dir/bin/ffmpeg" -hide_banner -version)"
+          printf '%s\n' "${ver%%$'\n'*}"
       # A 路线的字体子集要锁定的 OFL 原始字体（约 24 MB，进 .cache/fonts，不进 git）；fetch.mjs 逐字节核对 sha256
       - name: 缓存字体
         if: matrix.setup_browser && runner.environment != 'self-hosted'
@@ -470,7 +475,6 @@ jobs:
           prebaked="${CI_PREBAKED_PLAYWRIGHT_DIR:-/opt/ci-cache/ms-playwright}"
           if [ "${PLAYWRIGHT_BROWSERS_PATH:-}" != "0" ] && [ -d "$prebaked" ]; then
             target="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
-            copied=0
             for rev_dir in "$prebaked"/chromium_headless_shell-*; do
               [ -d "$rev_dir" ] || continue
               rev_name="$(basename "$rev_dir")"
@@ -478,19 +482,17 @@ jobs:
                 mkdir -p "$target"
                 cp -a "$rev_dir" "$target/$rev_name"
                 chmod -R u+w "$target/$rev_name"
-                copied=1
               fi
             done
-            if [ "$copied" -eq 1 ]; then
-              for extra in "$prebaked"/.links "$prebaked"/ffmpeg-*; do
-                [ -e "$extra" ] || continue
-                extra_name="$(basename "$extra")"
-                if [ ! -e "$target/$extra_name" ]; then
-                  cp -a "$extra" "$target/$extra_name"
-                  chmod -R u+w "$target/$extra_name"
-                fi
-              done
-            fi
+            for extra in "$prebaked"/.links "$prebaked"/ffmpeg-*; do
+              [ -e "$extra" ] || continue
+              extra_name="$(basename "$extra")"
+              if [ ! -e "$target/$extra_name" ]; then
+                mkdir -p "$target"
+                cp -a "$extra" "$target/$extra_name"
+                chmod -R u+w "$target/$extra_name"
+              fi
+            done
           fi
           ./node_modules/.bin/playwright-core install chromium-headless-shell
       - name: 生成 WonderX Phase 2 字体子集
@@ -536,7 +538,7 @@ jobs:
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           STILLS_SIZE: ${{ inputs.stills-size || '384x208' }}
-        run: node tests/ci/smoke-render.mjs --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
+        run: node tests/ci/smoke-render.mjs --parallel 2 --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
       - name: 上传冒烟产物（成片、静帧、接触印、报告）
         if: always() && matrix.part == 'smoke'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -629,7 +631,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -643,31 +645,64 @@ jobs:
       - name: 一键装环境（= npm run setup）
         if: hashFiles('tools/env/setup.mjs') != ''
         run: node tools/env/setup.mjs
-      # setup.mjs 不装系统工具：FFmpeg 按环境自检给出的装法装。Linux、Windows 用与 smoke-render 同一版 BtbN 静态构建并核对 sha256，macOS 用 Homebrew
+      # setup.mjs 不装系统工具：FFmpeg 按环境自检给出的装法装。Linux、Windows 复用与 render 一致的 sha256 锁定缓存（命中跳过下载、仍核对可执行文件），macOS 用 Homebrew
+      - name: 缓存 FFmpeg（Linux）
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/beiming-ffmpeg
+          key: ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}
       - name: 安装 FFmpeg（Linux）
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
-          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/ffmpeg"
-          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
-          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          dir="$HOME/.cache/beiming-ffmpeg"
+          if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
+            echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
+            rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+          fi
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          ver="$("$dir/bin/ffmpeg" -hide_banner -version)"
+          printf '%s\n' "${ver%%$'\n'*}"
       - name: 安装 FFmpeg（macOS）
         if: runner.os == 'macOS'
         run: brew install ffmpeg
+      - name: 缓存 FFmpeg（Windows）
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/beiming-ffmpeg
+          key: ffmpeg-win64-${{ env.FFMPEG_WIN_SHA256 }}
       - name: 安装 FFmpeg（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
-          curl.exe -fsSL --retry 3 -o $zip $env:FFMPEG_WIN_URL
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包的 sha256 与锁定值不符' }
-          $dir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
-          Expand-Archive $zip -DestinationPath $dir
-          $exe = Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $HOME 'AppData\Local\beiming-ffmpeg'
+          $exe = if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1 } else { $null }
+          $probe = if ($exe) { Join-Path $exe.DirectoryName 'ffprobe.exe' } else { $null }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+            curl.exe -fsSL --retry 3 -o $zip $env:FFMPEG_WIN_URL
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包的 sha256 与锁定值不符' }
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            Remove-Item -LiteralPath $zip -Force
+            $exe = Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+            $probe = if ($exe) { Join-Path $exe.DirectoryName 'ffprobe.exe' } else { $null }
+          }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'FFmpeg 缓存或解压目录缺少 ffmpeg.exe / ffprobe.exe' }
           $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $exe.FullName -hide_banner -version | Select-Object -First 1
+          $ver = & $exe.FullName -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver | Select-Object -First 1
       - name: 环境自检（= npm run env:doctor，A 与 C 路线；B 路线要原生运行时，CI 上没有）
         if: hashFiles('tools/env/doctor.mjs') != ''
         run: |
@@ -752,11 +787,12 @@ jobs:
       run:
         shell: pwsh
     steps:
-      # 按 Windows 开发机的默认设置检出（runner 的 core.autocrlf=true），用来核对 .gitattributes 是否让文本保持 LF
+      # 按 Windows 开发机的默认设置检出（runner 的 core.autocrlf=true），用来核对 .gitattributes 是否让文本保持 LF；
+      # core 与 tests-rest 需完整历史（check-all / work-plan / golden CLI），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'core' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

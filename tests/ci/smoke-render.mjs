@@ -37,7 +37,9 @@ import {
   inActions, annotate, stepSummary, mdCell, table, fmtSec,
 } from '../../tools/run-tests.mjs';
 
-const PHASES = ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden'];
+export const PHASES = ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden'];
+export const DEFAULT_PARALLEL = 2;
+const PHASE_WEIGHT = { golden: 6, a: 5, c: 4, beiming: 3, b: 2, 'b-render': 2, 'd-render': 1 };
 const NEEDS = {   // 每段要的能力（预检；缺了 exit 3）
   a: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
   c: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
@@ -52,7 +54,8 @@ const SPEC = {
   only: { type: 'list' }, skip: { type: 'list' }, out: { type: 'string' }, python: { type: 'string' }, root: { type: 'string' },
   'size-a': { type: 'string' }, 'size-c': { type: 'string' }, 'size-d': { type: 'string' }, 'size-beiming': { type: 'string' },
   golden: { type: 'string' }, platform: { type: 'string' }, 'golden-set': { type: 'list' },
-  keep: { type: 'bool' }, plan: { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' }, help: { type: 'bool', short: 'h' },
+  keep: { type: 'bool' }, plan: { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' },
+  parallel: { type: 'int', short: 'j' }, help: { type: 'bool', short: 'h' },
 };
 export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
 
@@ -60,6 +63,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
 
   --only <阶段,…> / --skip <阶段,…>   阶段：${PHASES.join('、')}
   --out <目录>            产物与报告目录（默认 out/ci/smoke）
+  --parallel, -j [N]      并发阶段数（默认 ${DEFAULT_PARALLEL}；传 1 退回串行；b 始终先于 b-render，输出按规范阶段序）
   --size-a <WxH>          A 模版出片尺寸（默认 384x216，16:9；A 模版按 16:9 构图）
   --size-c <WxH>          C 模版出片尺寸（默认 320x180）
   --size-d <WxH>          D 模版出片尺寸（默认 384x216，16:9）
@@ -122,9 +126,107 @@ function loudness(file) {
   return { lufs: i ? +i[1] : null, truePeak: p && p[1] !== '-inf' ? +p[1] : null };
 }
 
+const VALUE_FLAGS = new Set(
+  Object.entries(SPEC)
+    .filter(([, s]) => s.type !== 'bool')
+    .flatMap(([k, s]) => (s.short ? [`--${k}`, `-${s.short}`] : [`--${k}`])),
+);
+
+// 无值 --parallel / -j 自动补默认并发数（追踪带值选项避免把其值误判为独立 flag；-- 之后不展开；负整数等非法值留给 parseArgs 报 usage 错误）
+export function normalizeParallelArgv(argv) {
+  const out = [];
+  let expectsValue = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (expectsValue) {
+      out.push(arg);
+      expectsValue = false;
+      continue;
+    }
+    if (arg === '--') { out.push(...argv.slice(i)); break; }
+    out.push(arg);
+    if (arg === '--parallel' || arg === '-j') {
+      const next = argv[i + 1];
+      if (next === undefined || next === '--' || next.startsWith('--') || /^-[a-zA-Z]$/.test(next)) {
+        out.push(String(DEFAULT_PARALLEL));
+      } else {
+        expectsValue = true;
+      }
+      continue;
+    }
+    if (VALUE_FLAGS.has(arg)) expectsValue = true;
+  }
+  return out;
+}
+
+// 构造调度单元：b 与 b-render 同在时编成同一串行链（严格保 b -> b-render），其余阶段各自独立；
+// 并发 > 1 时按预估重量降序排入队列（LPT），降低尾部阻塞；并发 = 1 保持规范顺序
+export function buildExecutionUnits(ids, { parallel = DEFAULT_PARALLEL } = {}) {
+  const hasB = ids.includes('b');
+  const hasBRender = ids.includes('b-render');
+  const units = [];
+  for (const id of ids) {
+    if (id === 'b' && hasBRender) units.push(['b', 'b-render']);
+    else if (id === 'b-render' && hasB) continue;
+    else units.push([id]);
+  }
+  if (parallel <= 1) return units;
+  const order = new Map(PHASES.map((p, i) => [p, i]));
+  const weightOf = unit => unit.reduce((sum, id) => sum + (PHASE_WEIGHT[id] ?? 1), 0);
+  return [...units].sort((u1, u2) => weightOf(u2) - weightOf(u1) || (order.get(u1[0]) ?? 99) - (order.get(u2[0]) ?? 99));
+}
+
+// 固定并发泳道调度器：按 buildExecutionUnits 并发跑独立单元，单阶段抛错/失败隔离不中断其他阶段，返回严格按 ids 规范序排列的结果
+export async function runPhaseSchedule(ids, runPhase, { parallel = DEFAULT_PARALLEL } = {}) {
+  const units = buildExecutionUnits(ids, { parallel });
+  const results = new Map();
+  const errors = new Map();
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, parallel), units.length);
+  const runUnit = async unit => {
+    for (const id of unit) {
+      try {
+        results.set(id, await runPhase(id));
+      } catch (err) {
+        errors.set(id, err);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < units.length) {
+      const unit = units[cursor++];
+      await runUnit(unit);
+    }
+  }));
+  if (errors.size) {
+    const firstId = ids.find(id => errors.has(id));
+    throw errors.get(firstId);
+  }
+  return ids.map(id => results.get(id));
+}
+
+const PHASE_IO = new WeakMap();
 class Phase {
-  constructor(id, title) { Object.assign(this, { id, title, status: 'not-run', durationMs: 0, reason: null, checks: [], outputs: [], details: {} }); }
-  check(name, ok, value, expected) { this.checks.push({ name, ok: !!ok, value, expected }); process.stderr.write(`  ${ok ? '✓' : '✗'} ${name}：${typeof value === 'object' ? JSON.stringify(value) : value}${ok ? '' : `（应为 ${expected}）`}\n`); return ok; }
+  constructor(id, title, { buffered = false } = {}) {
+    Object.assign(this, { id, title, status: 'not-run', durationMs: 0, reason: null, checks: [], outputs: [], details: {} });
+    PHASE_IO.set(this, { buffered, logs: [] });
+  }
+  get buffered() { return !!PHASE_IO.get(this)?.buffered; }
+  log(text) {
+    const io = PHASE_IO.get(this);
+    if (io?.buffered) io.logs.push(text);
+    else process.stderr.write(text);
+  }
+  flushLogs() {
+    const io = PHASE_IO.get(this);
+    if (!io?.buffered) return;
+    if (inActions()) process.stdout.write(`::group::smoke ${this.id} · ${this.title}\n`);
+    process.stderr.write(`\n▶ ${this.id} · ${this.title}\n`);
+    if (io.logs.length) process.stderr.write(io.logs.join(''));
+    if (inActions()) process.stdout.write('::endgroup::\n');
+    io.logs.length = 0;
+  }
+  check(name, ok, value, expected) { this.checks.push({ name, ok: !!ok, value, expected }); this.log(`  ${ok ? '✓' : '✗'} ${name}：${typeof value === 'object' ? JSON.stringify(value) : value}${ok ? '' : `（应为 ${expected}）`}\n`); return ok; }
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -141,7 +243,7 @@ export async function main(argv = process.argv.slice(2)) {
   };
   let ctx;
   try {
-    opts = parseArgs(argv, SPEC);
+    opts = parseArgs(normalizeParallelArgv(argv), SPEC);
     if (opts.help) { process.stdout.write(HELP + '\n'); return EXIT.OK; }
     for (const n of [...opts.only, ...opts.skip]) if (!PHASES.includes(n)) throw new CliError(EXIT.USAGE, 'usage.bad-value', `不认识的阶段「${n}」`, `可用：${PHASES.join('、')}`);
     const golden = opts.golden || 'auto';
@@ -158,7 +260,7 @@ export async function main(argv = process.argv.slice(2)) {
       sizeD: sizeOf(opts['size-d'] || '384x216', 'size-d'),
       sizeB: sizeOf(opts['size-beiming'] || '384x208', 'size-beiming'),
       platform: opts.platform || (software ? `${osKey}-swiftshader` : null), sets: opts['golden-set'].length ? opts['golden-set'] : software ? ['ci'] : ['beiming-core', 'lab'],
-      timeoutMs: 1000 * (opts.timeout || 600), tag: crypto.randomBytes(3).toString('hex'),
+      timeoutMs: 1000 * (opts.timeout || 600), parallel: opts.parallel ?? DEFAULT_PARALLEL, tag: crypto.randomBytes(3).toString('hex'),
       // 渲染器 v2（P04）默认拒绝软件渲染；CI 本来就只有软件渲染，显式放行（旧渲染器不认这个变量，没有影响）
       childEnv: software && !process.env.BEIMING_GPU ? { BEIMING_GPU: 'software-ok' } : {},
     };
@@ -172,7 +274,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (opts.plan) {
     const o = opts.json ? process.stderr : process.stdout;
     for (const id of ids) o.write(`[${id}]\n${planOf(id, ctx).map(l => `  ${l}`).join('\n')}\n`);
-    return finish(EXIT.OK, { phases: ids.map(id => ({ id, status: 'planned', commands: planOf(id, ctx) })) });
+    return finish(EXIT.OK, { parallel: ctx.parallel, phases: ids.map(id => ({ id, status: 'planned', commands: planOf(id, ctx) })) });
   }
 
   // 预检：缺能力直接 exit 3，列出哪一段要什么
@@ -202,11 +304,16 @@ export async function main(argv = process.argv.slice(2)) {
 
   let exitCode = EXIT.OK, error = null;
   try {
-    for (const id of ids) {
-      const ph = new Phase(id, TITLES[id]);
-      phases.push(ph);
-      process.stderr.write(`\n▶ ${id} · ${ph.title}\n`);
-      if (inActions()) process.stdout.write(`::group::smoke ${id} · ${ph.title}\n`);
+    const units = buildExecutionUnits(ids, { parallel: ctx.parallel });
+    const buffered = Math.min(ctx.parallel, units.length) > 1;
+    const phaseById = new Map(ids.map(id => [id, new Phase(id, TITLES[id], { buffered })]));
+    phases.push(...phaseById.values());
+    await runPhaseSchedule(ids, async id => {
+      const ph = phaseById.get(id);
+      if (!buffered) {
+        process.stderr.write(`\n▶ ${id} · ${ph.title}\n`);
+        if (inActions()) process.stdout.write(`::group::smoke ${id} · ${ph.title}\n`);
+      }
       const t0 = Date.now();
       try {
         await RUNNERS[id](ph, ctx);
@@ -216,11 +323,14 @@ export async function main(argv = process.argv.slice(2)) {
         ph.status = e.timedOut ? 'timeout' : 'fail';
         ph.exitCode = e.exitCode ?? (e.timedOut ? EXIT.TIMEOUT : EXIT.FAIL);
         ph.reason = e.message;
-        process.stderr.write(`  ✗ ${e.message}\n`);
+        ph.log(`  ✗ ${e.message}\n`);
+      } finally {
+        ph.durationMs = Date.now() - t0;
+        if (buffered) ph.flushLogs();
+        else if (inActions()) process.stdout.write('::endgroup::\n');
       }
-      ph.durationMs = Date.now() - t0;
-      if (inActions()) process.stdout.write('::endgroup::\n');
-    }
+      return ph;
+    }, { parallel: ctx.parallel });
     const sheet = contactSheet(phases, ctx);
     if (sheet) phases.push(sheet);
   } finally {
@@ -238,7 +348,7 @@ export async function main(argv = process.argv.slice(2)) {
   const outputs = phases.flatMap(p => p.outputs);
   printHuman(phases);
   reportActions(phases);
-  return finish(exitCode, { outputs, phases }, error);
+  return finish(exitCode, { parallel: ctx.parallel, outputs, phases }, error);
 }
 
 const TITLES = { a: 'A 模版出片', c: 'C 模版出片', b: 'B 模版素材准备（资产桥）', 'b-render': 'B 模版出片（需原生运行时）', 'd-render': 'D 模版出片（需光追运行时与 GPU）', beiming: '《北冥》与 lab 静帧', golden: '金标准（P08）', contact: '接触印' };
@@ -305,9 +415,14 @@ export function explainFailure(text) {
     || lines.slice(-3).join(' / ');
 }
 
-async function step(ctx, label, cmd, args, env = {}) {
-  process.stderr.write(`  $ ${[cmd === process.execPath ? 'node' : cmd, ...args].join(' ')}\n`);
-  const r = await run(cmd, args, { cwd: ctx.root, env: { ...pythonEnv(), ...ctx.childEnv, ...env }, timeoutMs: ctx.timeoutMs, stdout: 'pipe', stderr: 'pipe' });
+async function step(ph, ctx, label, cmd, args, env = {}) {
+  ph.log(`  $ ${[cmd === process.execPath ? 'node' : cmd, ...args].join(' ')}\n`);
+  const stream = ph.buffered ? 'capture' : 'pipe';
+  const r = await run(cmd, args, { cwd: ctx.root, env: { ...pythonEnv(), ...ctx.childEnv, ...env }, timeoutMs: ctx.timeoutMs, stdout: stream, stderr: stream });
+  if (ph.buffered) {
+    if (r.stdout) ph.log(r.stdout);
+    if (r.stderr) ph.log(r.stderr);
+  }
   if (r.timedOut) throw Object.assign(new Error(`${label} 超过 ${ctx.timeoutMs / 1000} 秒，已结束`), { timedOut: true, exitCode: EXIT.TIMEOUT });
   if (r.error) throw new Error(`${label} 启动失败：${r.error.message}`);
   if (r.code !== 0) throw new Error(`${label} 退出码 ${r.code}：${explainFailure(r.stdout + '\n' + r.stderr)}`);
@@ -319,7 +434,7 @@ async function newFilm(ph, ctx, route) {
   const dir = path.join(ctx.root, 'films', name);
   if (fs.existsSync(dir)) throw new CliError(EXIT.BUSY, 'BUSY', `films/${name} 已存在（另一个冒烟在跑？）`);
   ctx.created.push(dir);
-  await step(ctx, 'new-film', process.execPath, [path.join(ctx.root, 'tools/new-film.mjs'), route, name, '--title', '冒烟试映']);
+  await step(ph, ctx, 'new-film', process.execPath, [path.join(ctx.root, 'tools/new-film.mjs'), route, name, '--title', '冒烟试映']);
   ph.check('new-film 建出作品目录', fs.existsSync(path.join(dir, 'film.json')), `films/${name}`, '存在 film.json');
   return { name, route, dir, rel: `films/${name}`, film: JSON.parse(fs.readFileSync(path.join(dir, 'film.json'), 'utf8')) };
 }
@@ -329,7 +444,7 @@ async function newFilm(ph, ctx, route) {
 // 成片在运行目录 <作品>/out/<run-id>/master.mp4（out/latest 指向它）
 async function filmBuild(ph, ctx, f, w, h, env = {}) {
   const size = f.route === 'b' ? [] : ['--size', `${w}x${h}`];
-  await step(ctx, `${f.route.toUpperCase()} 出片（film build${size.length ? ` --size ${w}x${h}` : ''}）`, process.execPath,
+  await step(ph, ctx, `${f.route.toUpperCase()} 出片（film build${size.length ? ` --size ${w}x${h}` : ''}）`, process.execPath,
     [path.join(ctx.root, 'tools/film/cli.mjs'), 'build', f.dir, ...size, '--gpu', 'software-ok'], { PYTHON: ctx.pyExe, ...env });
   let runId = null;
   try { runId = fs.readFileSync(path.join(f.dir, 'out', 'latest'), 'utf8').trim(); } catch { /* 下面判 */ }
@@ -373,7 +488,7 @@ const RUNNERS = {
   async a(ph, ctx) {
     const f = await newFilm(ph, ctx, 'a');
     const [w, h] = ctx.sizeA;
-    await step(ctx, 'A 字体子集（tools/fonts/subset.mjs）', process.execPath, [path.join(ctx.root, 'tools/fonts/subset.mjs'), f.dir], { PYTHON: ctx.pyExe });
+    await step(ph, ctx, 'A 字体子集（tools/fonts/subset.mjs）', process.execPath, [path.join(ctx.root, 'tools/fonts/subset.mjs'), f.dir], { PYTHON: ctx.pyExe });
     const r = await filmBuild(ph, ctx, f, w, h);
     if (!r) return;
     const o = f.film.output || {};
@@ -403,7 +518,7 @@ const RUNNERS = {
 
   async b(ph, ctx) {
     const f = await newFilm(ph, ctx, 'b');
-    const prepare = () => step(ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
+    const prepare = () => step(ph, ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
     await prepare();
     const media = path.join(f.dir, 'media'), manifest = path.join(media, 'prepared.json');
     if (!ph.check('prepared.json 存在', fs.existsSync(manifest), `${f.rel}/media/prepared.json`, '存在')) return;
@@ -445,13 +560,13 @@ const RUNNERS = {
     if (!bin || !fs.existsSync(bin)) {
       ph.status = 'skip';
       ph.reason = bin ? `RAEA_BIN 指向的 ${bin} 不存在` : '没有设 RAEA_BIN（原生运行时不随仓库分发）：B 路线只核对到素材准备';
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     let f = ctx.bFilm;
     if (!f) {
       f = await newFilm(ph, ctx, 'b');
-      await step(ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
+      await step(ph, ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
     }
     // B 的画幅只来自 film.json，而 film.json 必须声明交付档位：没有合法的小画幅工作版，按模版原尺寸出（4.5 秒，GPU 上约 20 秒）
     const film = JSON.parse(fs.readFileSync(path.join(f.dir, 'film.json'), 'utf8'));
@@ -472,14 +587,14 @@ const RUNNERS = {
     if ((process.env.BEIMING_ANGLE || '').toLowerCase() === 'swiftshader' && !process.env.BEIMING_PT_BIN) {
       ph.status = 'skip';
       ph.reason = '软件渲染模式（BEIMING_ANGLE=swiftshader）且未设 BEIMING_PT_BIN：跳过 D 路线光追出片';
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     const rtModPath = path.join(ctx.root, 'engine/pathtrace/runtime.mjs');
     if (!fs.existsSync(rtModPath)) {
       ph.status = 'skip';
       ph.reason = 'engine/pathtrace/runtime.mjs 尚未合入：跳过 D 路线光追出片';
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     const { resolvePathtrace, probePathtraceGpu } = await import(pathToFileURL(rtModPath).href);
@@ -489,13 +604,13 @@ const RUNNERS = {
     } catch (e) {
       ph.status = 'skip';
       ph.reason = `${e.message || '未安装光追运行时缓存或未设 BEIMING_PT_BIN'}：跳过 D 路线光追出片`;
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     if (!fs.existsSync(rt.presetsDir) || !fs.existsSync(rt.sdkDir)) {
       ph.status = 'skip';
       ph.reason = '光追运行时缓存缺少配套 presets/ 或 sdk/ 目录：跳过 D 路线光追出片';
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     const gpu = probePathtraceGpu(rt.exe, { env: process.env });
@@ -505,7 +620,7 @@ const RUNNERS = {
       ph.reason = !gpu?.ok
         ? `光追 GPU 适配器探测不可用（${gpu?.error || '无可用 GPU'}）：跳过 D 路线光追出片`
         : `仅探测到软件渲染适配器（${gpu.adapter}）且未显式设 BEIMING_PT_BIN：跳过 D 路线光追出片`;
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     ph.details.gpu = gpu;
@@ -530,8 +645,8 @@ const RUNNERS = {
     const size = ctx.sizeB.join('x'), outB = path.join(ctx.out, 'beiming'), outL = path.join(ctx.out, 'lab');
     fs.rmSync(outB, { recursive: true, force: true }); fs.rmSync(outL, { recursive: true, force: true });
     const still = path.join(ctx.root, 'engine/render/still.mjs');
-    await step(ctx, '《北冥》静帧', process.execPath, [still, '.', '1.5', '4.0', '7.6', '--size', size, '--out', outB]);
-    await step(ctx, 'lab 自测页 look', process.execPath, [still, '.', '1.0', '--query', 'test=look', '--size', size, '--out', outL, '--prefix', 'look_']);
+    await step(ph, ctx, '《北冥》静帧', process.execPath, [still, '.', '1.5', '4.0', '7.6', '--size', size, '--out', outB]);
+    await step(ph, ctx, 'lab 自测页 look', process.execPath, [still, '.', '1.0', '--query', 'test=look', '--size', size, '--out', outL, '--prefix', 'look_']);
     for (const [dir, rel] of [[outB, 'beiming'], [outL, 'lab']]) {
       const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(x => x.endsWith('.jpg')).sort() : [];
       ph.check(`${rel} 静帧已生成`, files.length > 0, files.join('、') || '无', '≥ 1 张');
@@ -546,11 +661,11 @@ const RUNNERS = {
   // P08 的金标准工具：只依赖 capture / compare 两个子命令、--set、--json 与附录 C1 退出码（不一致 → 4）
   async golden(ph, ctx) {
     const tool = path.join(ctx.root, 'tools/baseline/golden.mjs');
-    if (!fs.existsSync(tool)) { ph.status = 'skip'; ph.reason = 'tools/baseline/golden.mjs 还没合入（P08），本次没有金标准比对'; process.stderr.write(`  · ${ph.reason}\n`); return; }
+    if (!fs.existsSync(tool)) { ph.status = 'skip'; ph.reason = 'tools/baseline/golden.mjs 还没合入（P08），本次没有金标准比对'; ph.log(`  · ${ph.reason}\n`); return; }
     if (!ctx.platform) {
       ph.status = 'skip';
       ph.reason = '不是软件渲染（BEIMING_ANGLE≠swiftshader）：冒烟只比对 SwiftShader 金标准；本机 GPU 的金标准用 node tools/baseline/golden.mjs compare 自己比对';
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     const manifestRel = `tests/golden/${ctx.platform}/manifest.json`, manifest = path.join(ctx.root, manifestRel);
@@ -559,7 +674,7 @@ const RUNNERS = {
       ph.details.mode = 'skip'; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;
       ph.status = 'skip';
       ph.reason = `缺少 ${manifestRel}：跳过金标准采集（首次采集请显式传 --golden capture）`;
-      process.stderr.write(`  · ${ph.reason}\n`);
+      ph.log(`  · ${ph.reason}\n`);
       return;
     }
     if (ctx.golden === 'compare' && !hasManifest) {
@@ -574,8 +689,9 @@ const RUNNERS = {
     const mode = ctx.golden === 'auto' ? 'compare' : ctx.golden;
     ph.details.mode = mode; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;
     if (mode === 'compare') {
-      process.stderr.write(`  $ node tools/baseline/golden.mjs compare ${[...sets, ...platformArgs].join(' ')} --json\n`);
-      const r = await run(process.execPath, [tool, 'compare', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: 'pipe' });
+      ph.log(`  $ node tools/baseline/golden.mjs compare ${[...sets, ...platformArgs].join(' ')} --json\n`);
+      const r = await run(process.execPath, [tool, 'compare', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: ph.buffered ? 'capture' : 'pipe' });
+      if (ph.buffered && r.stderr) ph.log(r.stderr);
       let j = null; try { j = JSON.parse(r.stdout); } catch { /* 按退出码判 */ }
       ph.details.result = j;
       if (r.timedOut) throw Object.assign(new Error('golden compare 超时'), { timedOut: true, exitCode: EXIT.TIMEOUT });
@@ -592,9 +708,10 @@ const RUNNERS = {
       return;
     }
     // capture：把采集结果放进 --out/golden-capture/（保持仓库相对路径，下载后在仓库根目录解开即可）
-    process.stderr.write(`  $ node tools/baseline/golden.mjs capture ${[...sets, ...platformArgs].join(' ')} --json\n`);
+    ph.log(`  $ node tools/baseline/golden.mjs capture ${[...sets, ...platformArgs].join(' ')} --json\n`);
     const before = fs.existsSync(path.dirname(manifest));
-    const r = await run(process.execPath, [tool, 'capture', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: 'pipe' });
+    const r = await run(process.execPath, [tool, 'capture', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: ph.buffered ? 'capture' : 'pipe' });
+    if (ph.buffered && r.stderr) ph.log(r.stderr);
     let j = null; try { j = JSON.parse(r.stdout); } catch { /* 兼容旧输出 */ }
     ph.details.result = j;
     if (r.timedOut) throw Object.assign(new Error('golden capture 超时'), { timedOut: true, exitCode: EXIT.TIMEOUT });

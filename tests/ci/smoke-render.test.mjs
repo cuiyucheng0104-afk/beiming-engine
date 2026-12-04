@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { notBlank, isBt709Tv, explainFailure } from './smoke-render.mjs';
+import { notBlank, isBt709Tv, explainFailure, PHASES, DEFAULT_PARALLEL, normalizeParallelArgv, buildExecutionUnits, runPhaseSchedule } from './smoke-render.mjs';
 import { runNode, REPO } from './helpers.mjs';
 
 const TOOL = path.join(REPO, 'tests/ci/smoke-render.mjs');
@@ -247,4 +247,114 @@ test('explainFailure：从子命令输出里挑出根因那一行', () => {
   assert.equal(explainFailure(out), '渲染失败： 第 2 段第 36 帧（t=1.5000s）render 出错：page.evaluate: Error: 故意改坏的 render');
   assert.equal(explainFailure('x\n    at f (a.js:1:1)\nTypeError: boom\nNode.js v24.13.1'), 'TypeError: boom');
   assert.equal(explainFailure('a\nb\nc\nd'), 'b / c / d');
+});
+
+test('--parallel / -j：支持默认并发 2、显式数值与串行退路 1，非法值 exit 2', async () => {
+  assert.equal(DEFAULT_PARALLEL, 2);
+  assert.deepEqual(normalizeParallelArgv(['--parallel', '--plan']), ['--parallel', '2', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['-j', '--json']), ['-j', '2', '--json']);
+  assert.deepEqual(normalizeParallelArgv(['--parallel', '1']), ['--parallel', '1']);
+  assert.deepEqual(normalizeParallelArgv(['--parallel', '-1']), ['--parallel', '-1']);
+  assert.deepEqual(normalizeParallelArgv(['--', '--parallel']), ['--', '--parallel']);
+  // 带值选项后的 -j / --parallel / -- 属于前驱选项的值，不得误判为独立 flag 或截断后续展开
+  assert.deepEqual(normalizeParallelArgv(['--out', '-j', '--plan']), ['--out', '-j', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out', '--parallel', '--plan']), ['--out', '--parallel', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--only', '-j', '--parallel', '--plan']), ['--only', '-j', '--parallel', '2', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out=-j', '--parallel', '--plan']), ['--out=-j', '--parallel', '2', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out', '--', '--parallel']), ['--out', '--', '--parallel', '2']);
+
+  const outDashJ = await runNode(TOOL, ['--out', '-j', '--plan', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+  assert.equal(outDashJ.code, 0, `--out -j 不应被误展开为多余位置参数：${outDashJ.stderr}`);
+  assert.equal(outDashJ.json.parallel, 2);
+  const onlyDashJ = await runNode(TOOL, ['--only', '-j', '--plan', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+  assert.equal(onlyDashJ.code, 2);
+  assert.match(onlyDashJ.json.error.message, /不认识的阶段「-j」/);
+
+  const help = await runNode(TOOL, ['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--parallel, -j/);
+
+  for (const [args, want] of [
+    [['--plan', '--json'], 2],
+    [['--plan', '--parallel', '--json'], 2],
+    [['--plan', '--parallel', '2', '--json'], 2],
+    [['--plan', '--parallel=3', '--json'], 3],
+    [['--plan', '-j', '1', '--json'], 1],
+  ]) {
+    const r = await runNode(TOOL, args, { env: { BEIMING_ANGLE: 'swiftshader' } });
+    assert.equal(r.code, 0, `${args.join(' ')}：${r.stderr}`);
+    assert.equal(r.json.parallel, want, `${args.join(' ')} 并发度不符`);
+    assert.deepEqual(r.json.phases.map(p => p.id), PHASES, `${args.join(' ')} 阶段输出必须保持规范序`);
+  }
+
+  for (const bad of [['--parallel', '0'], ['--parallel', '-1'], ['--parallel', 'abc'], ['--parallel=0'], ['-j', '0']]) {
+    const r = await runNode(TOOL, [...bad, '--plan', '--json']);
+    assert.equal(r.code, 2, `${bad.join(' ')} 应 exit 2`);
+    assert.match(r.json.error.code, /^usage\./);
+  }
+});
+
+test('runPhaseSchedule：真并发不超过上限、严格保 b -> b-render 顺序、规范 PHASES 序输出且单阶段失败隔离不吞错', async () => {
+  // 1) buildExecutionUnits：b 与 b-render 同在时编入同一串行链；缺其一时各自成单元素单元；parallel=1 保原序
+  const unitsPar = buildExecutionUnits(PHASES, { parallel: 2 });
+  assert.ok(unitsPar.some(u => u.length === 2 && u[0] === 'b' && u[1] === 'b-render'), 'b 与 b-render 必须编在同一串行单元');
+  assert.deepEqual(unitsPar.flat().sort(), [...PHASES].sort());
+  assert.deepEqual(buildExecutionUnits(['b-render', 'beiming'], { parallel: 2 }).map(u => u.join(',')).sort(), ['b-render', 'beiming']);
+  assert.deepEqual(buildExecutionUnits(PHASES, { parallel: 1 }), [['a'], ['c'], ['b', 'b-render'], ['d-render'], ['beiming'], ['golden']]);
+
+  // 2) 握手屏障验证真并发（零墙钟上界断言）：首批进入的 2 个独立阶段互相放行，且最大并发数恰为 2、b 一定先于 b-render 完成
+  let active = 0;
+  let maxActive = 0;
+  const started = [];
+  const finished = [];
+  let releasePair;
+  const bothEntered = new Promise(r => { releasePair = r; });
+  let enteredCount = 0;
+
+  const out = await runPhaseSchedule(PHASES, async id => {
+    active++;
+    if (active > maxActive) maxActive = active;
+    started.push(id);
+    if (enteredCount < 2) {
+      enteredCount++;
+      if (enteredCount === 2) releasePair();
+      else await bothEntered;
+    } else {
+      await Promise.resolve();
+    }
+    if (id === 'b-render') {
+      assert.ok(finished.includes('b'), 'b-render 启动与完成必须在 b 完成之后');
+    }
+    finished.push(id);
+    active--;
+    return { id, status: 'pass' };
+  }, { parallel: 2 });
+
+  assert.equal(maxActive, 2, 'parallel=2 时独立阶段必须真正并发且不超过并发上限 2');
+  assert.ok(finished.indexOf('b') < started.indexOf('b-render'), 'b 必须在 b-render 启动前完成');
+  assert.deepEqual(out.map(p => p.id), PHASES, '返回结果必须严格按规范 PHASES 顺序排列');
+
+  // 3) 高并发（parallel=4）下同样严格保 b -> b-render 顺序
+  const events4 = [];
+  const out4 = await runPhaseSchedule(['b', 'b-render', 'a', 'c', 'beiming'], async id => {
+    events4.push(`start:${id}`);
+    await Promise.resolve();
+    events4.push(`end:${id}`);
+    return { id };
+  }, { parallel: 4 });
+  assert.ok(events4.indexOf('end:b') < events4.indexOf('start:b-render'), 'parallel=4 下 b 仍必须在 b-render 启动前完成');
+  assert.deepEqual(out4.map(p => p.id), ['b', 'b-render', 'a', 'c', 'beiming']);
+
+  // 4) 单阶段失败隔离：其他阶段照常完成，且错误绝不被吞掉
+  const ran = [];
+  await assert.rejects(
+    runPhaseSchedule(['a', 'c', 'beiming'], async id => {
+      ran.push(id);
+      await Promise.resolve();
+      if (id === 'c') throw new Error('phase-c-boom');
+      return { id, status: 'pass' };
+    }, { parallel: 2 }),
+    /phase-c-boom/,
+  );
+  assert.deepEqual(ran.sort(), ['a', 'beiming', 'c'], '单阶段抛错不得中断其余独立阶段完成');
 });
