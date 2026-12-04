@@ -14,6 +14,8 @@ import { canonicalJson } from './cache.mjs';
 import { isPlainObject, withFileLock } from './ledger.mjs';
 import { atomicWrite, retrySharing } from './workspace.mjs';
 
+const { structuredClone } = globalThis;
+
 const REGISTRY = JSON.parse(fs.readFileSync(new URL('../kernel/contracts/errors/errors.json', import.meta.url), 'utf8'));
 const REGISTERED = new Set(REGISTRY.codes.map((entry) => entry.code));
 const HTTP_BY_PREFIX = { 'usage.': 400, 'auth.': 403, 'contract.': 422, 'busy.': 409, 'env.': 503, 'timeout.': 504, 'failure.': 500 };
@@ -203,7 +205,7 @@ export function createFsJobStore(dataDir, { lockTimeoutMs: timeoutMs = 10_000 } 
         need(isPlainObject(film), '补丁作用后的 film 必须是普通对象。');
         atomicWrite(held(), jsonText({ ...current, rev: expectedRev + 1, film: canonical(film, 'film') }));
         return load(held());
-      }, 10_000, '片子记录');
+      });
     },
     async createJob({ id, filmId, kind, payload = {}, meta = {} } = {}) {
       checkId(id, '作业 jobId');
@@ -232,7 +234,7 @@ export function createFsJobStore(dataDir, { lockTimeoutMs: timeoutMs = 10_000 } 
         if (meta !== undefined) next.meta = { ...current.meta, ...canonical(meta, 'meta') };
         atomicWrite(held(), jsonText(next));
         return load(held());
-      }, 10_000, '作业记录');
+      });
     },
   });
 }
@@ -362,7 +364,8 @@ export function createLocalFsCas(casDir, { maxBytes = Infinity, clock = () => Da
       }
     }, existing);
     const rel = path.relative(fold(fs.realpathSync.native(root)), fold(real));
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) throw badPath(`物化目标 ${path.resolve(destPath)} 在产物库 ${root} 里面，不往那里写。`);
+    const escaped = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    if (rel === '' || !escaped) throw badPath(`物化目标 ${path.resolve(destPath)} 在产物库 ${root} 里面，不往那里写。`);
     return path.resolve(destPath);
   }
   // 原子落到目标位（目标已在就替换），共享冲突交给退避重试。
@@ -391,7 +394,7 @@ export function createLocalFsCas(casDir, { maxBytes = Infinity, clock = () => Da
           // 文件系统一次可能只写下一部分：按实际写入的字节数接着写剩下的，一个字节都没推进就立即报错，不空转。
           for (let offset = 0; offset < chunk.length;) {
             const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
-            if (bytesWritten <= 0) throw new Error(`${staging} 写入没有前进：请求 ${chunk.length - offset} 字节，文件系统报写入 ${bytesWritten} 字节。`);
+            if (!(bytesWritten > 0)) throw new Error(`${staging} 写入没有前进：请求 ${chunk.length - offset} 字节，文件系统报写入 ${bytesWritten} 字节。`);
             offset += bytesWritten;
           }
         }
@@ -472,20 +475,20 @@ export function createLocalFsCas(casDir, { maxBytes = Infinity, clock = () => Da
       badPathOn(() => fs.mkdirSync(path.dirname(target), { recursive: true }), path.dirname(target));
       const pending = path.join(path.dirname(target), `.materialize-${randomUUID()}.tmp`);
       let linked = false;
-      // 默认走硬链接零拷贝（blob 只读，链接出去的文件也写不坏）；要可写的副本、或在不适合只读属性的 Windows 上，一律隔离拷贝。
-      if (!writable && !onWindows()) {
-        try {
-          fs.linkSync(blob, pending);
-          linked = true;
-        } catch (error) {
-          if (!LINK_FALLBACK.has(error.code)) throw error;
-        }
-      }
-      if (!linked) {
-        fs.copyFileSync(blob, pending, fs.constants.COPYFILE_EXCL);
-        fs.chmodSync(pending, writable || onWindows() ? WRITABLE : READ_ONLY);
-      }
       try {
+        // 默认走硬链接零拷贝（blob 只读，链接出去的文件也写不坏）；要可写的副本、或在不适合只读属性的 Windows 上，一律隔离拷贝。
+        if (!writable && !onWindows()) {
+          try {
+            fs.linkSync(blob, pending);
+            linked = true;
+          } catch (error) {
+            if (!LINK_FALLBACK.has(error.code)) throw error;
+          }
+        }
+        if (!linked) {
+          fs.copyFileSync(blob, pending, fs.constants.COPYFILE_EXCL);
+          fs.chmodSync(pending, writable || onWindows() ? WRITABLE : READ_ONLY);
+        }
         // 落到目标位之前再核一次：pending 必须还是刚建的普通文件，不是被人换上的链接。
         if (!fs.lstatSync(pending).isFile()) throw badPath(`${pending} 不是普通文件，不往 ${target} 落。`);
         replaceFile(pending, target);
@@ -566,13 +569,15 @@ export function createLocalPullQueue(queueDir = null, { clock = () => Date.now()
     lock = path.join(root, '.queue');
   }
   const now = () => clockNow(clock);
-  // 读盘上最新的一份队列；文件不在就是空队列。
+  // 读盘上最新的一份队列；文件不在就是空队列。Windows 并发替换瞬间可能短暂报共享冲突，套 retrySharing(R_OK) 退避重试。
   function loadTable() {
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return new Map();
-    if (!chainOk(path.dirname(file), file, 'file')) throw badPath(`${file} 必须是普通文件，不能是符号链接。`);
-    const saved = parseJson(readRegular(file), file);
-    if (saved?.format !== QUEUE_FORMAT || !Array.isArray(saved.jobs) || saved.jobs.some((job) => !isPlainObject(job) || typeof job.jobId !== 'string' || !QUEUE_STATES.has(job.state) || !isPlainObject(job.spec) || !Number.isSafeInteger(job.attempt))) throw new Error(`队列文件损坏：${file}`);
-    return new Map(saved.jobs.map((job) => [job.jobId, job]));
+    return retrySharing(file, () => {
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) return new Map();
+      if (!chainOk(path.dirname(file), file, 'file')) throw badPath(`${file} 必须是普通文件，不能是符号链接。`);
+      const saved = parseJson(readRegular(file), file);
+      if (saved?.format !== QUEUE_FORMAT || !Array.isArray(saved.jobs) || saved.jobs.some((job) => !isPlainObject(job) || typeof job.jobId !== 'string' || !QUEUE_STATES.has(job.state) || !isPlainObject(job.spec) || !Number.isSafeInteger(job.attempt))) throw new Error(`队列文件损坏：${file}`);
+      return new Map(saved.jobs.map((job) => [job.jobId, job]));
+    }, 16, fs.constants.R_OK);
   }
   let jobs = file ? loadTable() : new Map();
   // 一次状态迁移。run 拿到最新的一份表，交回 { table: 迁移后的表, value: 对外交回的值 }；表没变就不落盘。持久化时整段在文件锁里。

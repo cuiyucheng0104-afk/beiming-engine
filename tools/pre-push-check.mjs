@@ -25,7 +25,7 @@ const KINDS = ['command-exit', 'test-count', 'diff-stat', 'log-excerpt'];
 /** Track 1 的上限（docs/dev-pre-push-and-gpu-smoke.md）：策略里的值只能等于或低于它，调高即视为放宽轨道。 */
 const TRACK1_MAX = { max_files: 5, max_loc: 250, max_imports: 3 };
 /** 红线正则必须命中的代表路径：正则被改窄、漏掉核心目录时拒绝。 */
-const REDLINE_MUST_HIT = ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.wgsl', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs'];
+const REDLINE_MUST_HIT = ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs'];
 
 // 校验统一派单器的轨道策略：任何缺失、类型不对、正则不合法或被弱化、预算超限都算错误（Fail-Closed，不做「大概是」的兜底）。
 export function validateTrackPolicy(root = REPO) {
@@ -88,22 +88,74 @@ export function pushBase(root = REPO) {
   return null;
 }
 
-/** 待检文件：暂存区（git diff --cached）与待推送提交（git diff <基点>...HEAD）的去重并集，两边都只要 A/C/M/R。
+/** 枚举 <基点>..HEAD 每一笔待推提交的变更文件与 blob（含中间提交新增后又被后续提交删除或还原的违规内容）。 */
+export function collectPushBlobs(base, root = REPO) {
+  if (!base) return { ok: true, entries: [], files: [], error: null };
+  const r = spawnSync('git', ['log', '--raw', '-c', '--root', '--no-renames', '--no-abbrev', '-z', '--diff-filter=ACMR', '--format=', `${base.sha}..HEAD`], {
+    cwd: root, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+  });
+  if (r.error) return { ok: false, entries: [], files: [], error: r.error.code === 'ENOENT' ? '找不到 git 命令' : `git log 没跑完：${r.error.message}` };
+  if (r.status !== 0) return { ok: false, entries: [], files: [], error: `git log ${base.ref}..HEAD 退出码 ${r.status}：${(r.stderr?.toString() ?? '').trim().split('\n').pop() ?? ''}` };
+  const tokens = r.stdout.toString('utf8').split('\0');
+  const entries = [];
+  const seen = new Set();
+  for (let i = 0; i < tokens.length; i++) {
+    const header = tokens[i].replace(/^\n+/, '');
+    if (!header || !header.startsWith(':')) continue;
+    const file = tokens[++i];
+    if (!file) break;
+    const colons = /^:+/.exec(header)[0].length;
+    const fields = header.slice(colons).trim().split(' ');
+    const mode = fields[colons];
+    const sha = fields[2 * colons + 1];
+    if (!mode || mode === '000000' || mode === '160000' || !sha || /^0+$/.test(sha)) continue;
+    const key = `${file}\0${sha}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ file, mode, sha });
+  }
+  return { ok: true, entries, files: [...new Set(entries.map(e => e.file))], error: null };
+}
+
+/** 把待推提交里的 (file, blob) 划成尽量少的无路径冲突快照层（同路径不同 blob 或父子路径冲突分到不同层）。 */
+export function partitionBlobs(entries) {
+  const layers = [];
+  for (const entry of entries) {
+    let layer = layers.find(m => {
+      if (m.has(entry.file)) return false;
+      for (const k of m.keys()) {
+        if (entry.file.startsWith(`${k}/`) || k.startsWith(`${entry.file}/`)) return false;
+      }
+      return true;
+    });
+    if (!layer) { layer = new Map(); layers.push(layer); }
+    layer.set(entry.file, entry);
+  }
+  return layers.map(m => [...m.values()]);
+}
+
+/** 待检文件：暂存区（git diff --cached）与待推送提交（git diff <基点>...HEAD）的去重并集，另带 <基点>..HEAD 逐提交 blob 清单（pushedBlobs）。
  *  error 非空表示有一步 git 读不到（不能当成「没有文件」放过去）。 */
 export function collectFiles(root = REPO) {
   const base = pushBase(root);
   const staged = gitFiles(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR'], { cwd: root });
   const pushed = base ? gitFiles(['diff', '--name-only', '-z', '--diff-filter=ACMR', `${base.sha}...HEAD`], { cwd: root }) : { ok: true, files: [], error: null };
-  const error = [staged.error && `读不到暂存区：${staged.error}`, pushed.error && `读不到待推送提交（${base.ref}...HEAD）：${pushed.error}`].filter(Boolean).join('；') || null;
-  return { base, staged: staged.files, pushed: pushed.files, files: [...new Set([...staged.files, ...pushed.files])], error };
+  const pushedBlobs = base ? collectPushBlobs(base, root) : { ok: true, entries: [], files: [], error: null };
+  const error = [
+    staged.error && `读不到暂存区：${staged.error}`,
+    pushed.error && `读不到待推送提交（${base.ref}...HEAD）：${pushed.error}`,
+    pushedBlobs.error && `读不到待推送提交历史（${base.ref}..HEAD）：${pushedBlobs.error}`,
+  ].filter(Boolean).join('；') || null;
+  return { base, staged: staged.files, pushed: pushed.files, pushedBlobs: pushedBlobs.entries, files: [...new Set([...staged.files, ...pushed.files])], error };
 }
 
-// 给「待推送提交」造一个一次性的 git 目录，让合规扫描的 --staged 正好扫到 <基点>...HEAD 的内容：
-//   HEAD 指向 merge-base(基点, HEAD)（无公共祖先时退回基点）、索引读入当前 HEAD 的树、对象库借用本仓库（alternates）。
-//   扫描器按「索引 vs HEAD」列文件、按索引读内容，于是列出的就是待推送的改动，读到的就是将要推送的那一份。
+// 给「待推送提交」造一个一次性的 git 目录，让合规扫描的 --staged 正好扫到待推送内容：
+//   HEAD 指向 merge-base(基点, HEAD)（无公共祖先时退回基点）、对象库借用本仓库（alternates）；
+//   不传 entries 时索引读入当前 HEAD 的树；传 entries（某快照层的 { file, mode, sha } 列表）时以 baseSha 建索引再注入该层 blob，
+//   既保留 cases/vendor/ 供来源检查，又能扫到中间提交引入后被后续提交删除或还原的违规内容。
 //   工作区与真正的暂存区都不碰；返回 { dir, env }，调用方用完删掉 dir。
-export function pushRangeGitdir(base, root = REPO) {
-  const git = (args, env = process.env) => spawnSync('git', args, { cwd: root, env, timeout: GIT_TIMEOUT_MS, encoding: 'utf8', windowsHide: true });
+export function pushRangeGitdir(base, root = REPO, entries = null) {
+  const git = (args, opts = {}) => spawnSync('git', args, { cwd: root, timeout: GIT_TIMEOUT_MS, encoding: 'utf8', windowsHide: true, ...opts });
   const head = git(['rev-parse', 'HEAD']);
   const common = git(['rev-parse', '--git-common-dir']);
   if (head.error || head.status !== 0 || common.error || common.status !== 0) throw new Error(`读不到 HEAD 或 git 公共目录：${(head.stderr || common.stderr || '').trim()}`);
@@ -118,8 +170,14 @@ export function pushRangeGitdir(base, root = REPO) {
     // 继承的环境里可能带着钩子给的 GIT_DIR、GIT_INDEX_FILE、GIT_OBJECT_DIRECTORY 等，全部清掉再指到这个临时目录
     const inherited = Object.fromEntries(Object.entries(childEnv()).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
     const env = { ...inherited, GIT_DIR: dir, GIT_WORK_TREE: root };
-    const tree = git(['read-tree', head.stdout.trim()], env);
+    const treeRef = Array.isArray(entries) ? baseSha : head.stdout.trim();
+    const tree = git(['read-tree', treeRef], { env });
     if (tree.error || tree.status !== 0) throw new Error(`git read-tree 没成功：${(tree.stderr || tree.error?.message || '').trim()}`);
+    if (Array.isArray(entries) && entries.length) {
+      const input = entries.map(e => `${e.mode} ${e.sha}\t${e.file}\0`).join('');
+      const up = git(['update-index', '-z', '--index-info'], { env, input });
+      if (up.error || up.status !== 0) throw new Error(`git update-index 没成功：${(up.stderr || up.error?.message || '').trim()}`);
+    }
     return { dir, env };
   } catch (e) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -127,31 +185,101 @@ export function pushRangeGitdir(base, root = REPO) {
   }
 }
 
+/** 把暂存区（:file）或 HEAD（HEAD:file）里的文件快照物化到临时目录，供 ESLint 只检查真正将提交/推送的内容，不读工作区。 */
+export function materializeGitFiles(root, specs) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-pre-push-lint-'));
+  try {
+    const input = specs.map(s => s.spec).join('\n') + '\n';
+    const r = spawnSync('git', ['-C', root, 'cat-file', '--batch'], {
+      input, timeout: GIT_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
+    });
+    if (r.error) throw new Error(r.error.code === 'ENOENT' ? '找不到 git 命令' : `git cat-file 没跑完：${r.error.message}`);
+    if (r.status !== 0) throw new Error(`git cat-file --batch 退出码 ${r.status}：${(r.stderr?.toString() ?? '').trim().split('\n').pop() ?? ''}`);
+    const buf = r.stdout;
+    let pos = 0;
+    const files = [];
+    for (const { file, spec } of specs) {
+      const nl = buf.indexOf(10, pos);
+      if (nl < 0) throw new Error(`git cat-file 输出截断，读不到 ${spec}`);
+      const header = buf.subarray(pos, nl).toString('utf8');
+      pos = nl + 1;
+      if (header.endsWith(' missing')) throw new Error(`快照中找不到待检文件：${spec}`);
+      const parts = header.split(' ');
+      const size = Number(parts[2]);
+      if (parts[1] !== 'blob' || !Number.isInteger(size) || size < 0 || pos + size > buf.length) {
+        throw new Error(`快照对象异常（${spec}）：${header}`);
+      }
+      const content = buf.subarray(pos, pos + size);
+      pos += size + 1;
+      const dest = path.resolve(dir, file);
+      const rel = path.relative(dir, dest);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(`非法相对路径：${file}`);
+      }
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content);
+      files.push(file);
+    }
+    return { dir, files, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
 /** 把待检文件分派成要跑的检查（纯函数，便于单测）。每项是 { label, args }（起子进程）、{ label, skipped }（没有可查的，照实说）或 { label, fail }（Fail-Closed）。 */
-export function planChecks({ staged, pushed, base, mjs, eslintOk, error = null, root = REPO }) {
+export function planChecks({ staged, pushed, pushedBlobs = null, base, mjs, eslintOk, error = null, root = REPO }) {
   const jobs = [{ label: '架构守卫', args: ['beiming/kernel/guard.mjs'] },
     { label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed }];
   if (error) jobs.push({ label: '待检文件', fail: error });
-  // 合规扫描：暂存区与待推送提交各扫一遍，提交之后推送之前（暂存区已空）查的就是将要推送的那批文件，不空检
+  // 合规扫描：暂存区与待推送提交各扫一遍；待推送提交按 <基点>..HEAD 逐提交 blob 分层扫描，中间提交违规后删除/还原也会被拦
   if (staged.length) jobs.push({ label: `合规扫描（暂存区 ${staged.length} 个文件）`, args: ['tools/compliance/scan.mjs', '--staged', '--root', root] });
-  if (pushed.length) {
-    // 待推送提交的扫描要先造临时 git 目录（prepare），跑完删掉（cleanup）
-    const job = { label: `合规扫描（待推送提交 ${pushed.length} 个文件）`, args: ['tools/compliance/scan.mjs', '--staged', '--root', root] };
-    job.prepare = () => {
-      const range = pushRangeGitdir(base, root);
+  const pushLayers = Array.isArray(pushedBlobs) ? partitionBlobs(pushedBlobs) : (pushed.length ? [null] : []);
+  if (pushLayers.length) {
+    const pushFilesCount = Array.isArray(pushedBlobs) ? new Set(pushedBlobs.map(e => e.file)).size : pushed.length;
+    const label = pushLayers.length > 1
+      ? `合规扫描（待推送提交 ${pushFilesCount} 个文件 / ${pushedBlobs.length} 个快照）`
+      : `合规扫描（待推送提交 ${pushFilesCount} 个文件）`;
+    const prepares = pushLayers.map(layer => () => {
+      const range = pushRangeGitdir(base, root, layer);
       return { env: range.env, cleanup: () => fs.rmSync(range.dir, { recursive: true, force: true }) };
-    };
-    jobs.push(job);
+    });
+    jobs.push({ label, args: ['tools/compliance/scan.mjs', '--staged', '--root', root], prepare: prepares[0], prepares });
   }
-  if (!staged.length && !pushed.length) jobs.push({ label: '合规扫描', skipped: '暂存区与待推送提交都没有文件，没有要扫的内容' });
-  // eslint：有暂存或待推送的 .mjs 却找不到 eslint 时判失败，不静默放行
-  if (!mjs.length) jobs.push({ label: 'ESLint（待检 .mjs）', skipped: '暂存区与待推送提交都没有 .mjs，不需要检查' });
-  else if (!eslintOk) jobs.push({ label: `ESLint（待检 .mjs ${mjs.length} 个）`, fail: `有 ${mjs.length} 个待检 .mjs 但找不到 ${ESLINT}：先 npm install，再重跑` });
-  else jobs.push({
-    label: `ESLint（待检 .mjs ${mjs.length} 个）`,
-    args: root === REPO ? [path.join(REPO, ESLINT), ...mjs] : [path.join(REPO, ESLINT), '--no-config-lookup', '--config', path.join(REPO, 'eslint.config.js'), ...mjs],
-    ...(root === REPO ? {} : { root }),
-  });
+  if (!staged.length && !pushLayers.length) jobs.push({ label: '合规扫描', skipped: '暂存区与待推送提交都没有文件，没有要扫的内容' });
+  // eslint：物化暂存区 / HEAD 快照到临时目录再跑（不直接读工作区，防未提交本地修复掩盖已提交/已暂存错误）；缺 eslint 判失败
+  const stagedMjs = staged.filter(f => f.endsWith('.mjs'));
+  const pushedMjs = pushed.filter(f => f.endsWith('.mjs'));
+  const targetMjs = mjs ?? [...new Set([...stagedMjs, ...pushedMjs])];
+  if (!targetMjs.length) jobs.push({ label: 'ESLint（待检 .mjs）', skipped: '暂存区与待推送提交都没有 .mjs，不需要检查' });
+  else if (!eslintOk) jobs.push({ label: `ESLint（待检 .mjs ${targetMjs.length} 个）`, fail: `有 ${targetMjs.length} 个待检 .mjs 但找不到 ${ESLINT}：先 npm install，再重跑` });
+  else {
+    const eslintPrefix = [path.join(REPO, ESLINT), '--no-config-lookup', '--config', path.join(REPO, 'eslint.config.js')];
+    const stagedSet = new Set(stagedMjs);
+    const hasOverlap = pushedMjs.some(f => stagedSet.has(f));
+    const snapshots = [];
+    if (hasOverlap) {
+      snapshots.push(stagedMjs.map(file => ({ file, spec: `:${file}` })));
+      snapshots.push(pushedMjs.map(file => ({ file, spec: `HEAD:${file}` })));
+    } else if (stagedMjs.length || pushedMjs.length) {
+      snapshots.push([
+        ...stagedMjs.map(file => ({ file, spec: `:${file}` })),
+        ...pushedMjs.map(file => ({ file, spec: `HEAD:${file}` })),
+      ]);
+    } else {
+      snapshots.push(targetMjs.map(file => ({ file, spec: `HEAD:${file}` })));
+    }
+    const prepares = snapshots.map(specs => () => {
+      const snap = materializeGitFiles(root, specs);
+      return { root: snap.dir, args: [...eslintPrefix, ...snap.files], cleanup: snap.cleanup };
+    });
+    jobs.push({
+      label: `ESLint（待检 .mjs ${targetMjs.length} 个）`,
+      args: [...eslintPrefix, ...targetMjs],
+      prepare: prepares[0],
+      prepares,
+    });
+  }
   return jobs;
 }
 
@@ -207,26 +335,41 @@ async function run(ctx) {
 
 /** 跑完全部检查并给出 { data } 或 { exitCode: 4, data, error }。root、files 与 eslintOk 平时现取，测试可以注入（比如临时 git 仓或模拟缺 eslint）。 */
 export async function runChecks(ctx, { budgetMs, t0, deadline, root = REPO, files = collectFiles(root), eslintOk = fs.existsSync(path.join(REPO, ESLINT)) }) {
-  const mjs = files.files.filter(f => f.endsWith('.mjs') && fs.existsSync(path.join(root, f)));   // eslint 读工作区，已删掉的文件不传
-  const jobs = planChecks({ staged: files.staged, pushed: files.pushed, base: files.base, mjs, eslintOk, error: files.error, root });
+  const mjs = files.files.filter(f => f.endsWith('.mjs'));
+  const jobs = planChecks({ staged: files.staged, pushed: files.pushed, pushedBlobs: files.pushedBlobs, base: files.base, mjs, eslintOk, error: files.error, root });
   const results = await Promise.all(jobs.map(async j => {
     const start = Date.now();
     const done = r => ({ label: j.label, ms: Date.now() - start, ...r });
     if (j.fail) return done({ ok: false, code: 4, summary: j.fail });
     if (j.skipped) return done({ ok: true, code: 0, summary: j.skipped });
-    let env, cleanup = null, offCleanup = null;
+    const prepares = j.prepares ?? (j.prepare ? [j.prepare] : [null]);
+    let last = null;
     try {
-      if (j.prepare) { ({ env, cleanup } = j.prepare()); offCleanup = ctx.onCleanup(cleanup); }
-      const runOpts = env || j.root ? { ...(env ? { env } : {}), ...(j.root ? { root: j.root } : {}) } : undefined;
-      const { code, out } = await runWithDeadline(j.args, deadline, runOpts);
-      const c = testCounts(out);
-      const summary = code === null ? tail(out) : (j.gate ? `pass ${c.pass ?? 0} / fail ${c.fail ?? 0} / skipped ${c.skipped ?? 0}` : tail(out)) || `退出码 ${code}`;
-      return done({ ok: code === 0 && (!j.gate || j.gate(c)), code, summary, detail: out.trim().split('\n').slice(-15).join('\n') });
+      for (const prep of prepares) {
+        let env, runRoot = j.root, runArgs = j.args, cleanup = null, offCleanup = null;
+        try {
+          if (prep) {
+            const p = prep();
+            env = p.env;
+            if (p.root) runRoot = p.root;
+            if (p.args) runArgs = p.args;
+            cleanup = p.cleanup ?? null;
+            if (cleanup) offCleanup = ctx.onCleanup(cleanup);
+          }
+          const runOpts = env || runRoot ? { ...(env ? { env } : {}), ...(runRoot ? { root: runRoot } : {}) } : undefined;
+          const { code, out } = await runWithDeadline(runArgs, deadline, runOpts);
+          const c = testCounts(out);
+          const summary = code === null ? tail(out) : (j.gate ? `pass ${c.pass ?? 0} / fail ${c.fail ?? 0} / skipped ${c.skipped ?? 0}` : tail(out)) || `退出码 ${code}`;
+          last = { ok: code === 0 && (!j.gate || j.gate(c)), code, summary, detail: out.trim().split('\n').slice(-15).join('\n') };
+          if (!last.ok) return done(last);
+        } finally {
+          offCleanup?.();
+          cleanup?.();
+        }
+      }
+      return done(last);
     } catch (e) {
       return done({ ok: false, code: null, summary: `没跑起来：${e.message}` });
-    } finally {
-      offCleanup?.();
-      cleanup?.();
     }
   }));
   const policy = validateTrackPolicy(root);
@@ -250,7 +393,7 @@ export const command = defineCommand({
   summary: '推送前硬包：架构守卫、CI 分流单测、合规扫描（暂存区与待推送提交）、待检 .mjs 的 eslint 与轨道策略并行跑，任一条不过或总耗时超预算即失败（Fail-Closed）',
   usage: ['node tools/pre-push-check.mjs [--budget-ms <毫秒>]', 'npm run check:pre-push [-- --budget-ms <毫秒>]'],
   description: [`硬超时默认 ${DEFAULT_BUDGET_MS}ms：子进程到预算还没结束，就连同整棵进程树一起终止并判为失败；总耗时超过预算同样失败。超过 ${WARN_MS}ms 快轨软告警线只告警（slowWarning），不影响退出码。`,
-    '待检文件 = 暂存区（git diff --cached）∪ 待推送提交（基点取上游 @{u}，没有上游时取 origin/main，都没有时只看暂存区），只算新增、复制、修改、改名。合规扫描对暂存区走 --staged，对待推送提交按 <基点>...HEAD 扫将要推送的内容。',
+    '待检文件 = 暂存区（git diff --cached）∪ 待推送提交（基点取上游 @{u}，没有上游时取 origin/main，都没有时只看暂存区），只算新增、复制、修改、改名。合规扫描对暂存区走 --staged，对待推送提交枚举 <基点>..HEAD 每一笔提交的变更 blob 分层扫描（中间提交引入违规后由后续提交删除或还原同样拦截）；ESLint 物化暂存区与 HEAD 快照到临时目录检查（不读工作区）。',
     '存在待检 .mjs 而本地没有 eslint 时判失败，不静默放行。',
     'CI 分流单测要求退出码 0 且 pass 大于 0、fail 与 skipped 都是 0；轨道策略校验 .orca/track-policy.json（Track 1 上限、红线正则没有被弱化、四项硬证据互不重复）且 .orca/bot-tools.json 不存在。',
     '规范见 docs/dev-pre-push-and-gpu-smoke.md。'],

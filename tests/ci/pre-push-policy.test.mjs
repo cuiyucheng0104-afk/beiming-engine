@@ -8,8 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_BUDGET_MS, REPO, WARN_MS, ciPassed, collectFiles, command, planChecks, pushRangeGitdir, runChecks, runWithDeadline, testCounts, validateTrackPolicy } from '../../tools/pre-push-check.mjs';
+import { DEFAULT_BUDGET_MS, REPO, WARN_MS, ciPassed, collectFiles, collectPushBlobs, command, materializeGitFiles, partitionBlobs, planChecks, pushRangeGitdir, runChecks, runWithDeadline, testCounts, validateTrackPolicy } from '../../tools/pre-push-check.mjs';
 import { alive, makeRepo, runNode, waitFor } from './helpers.mjs';
 
 const policy = JSON.parse(fs.readFileSync(path.join(REPO, '.orca/track-policy.json'), 'utf8'));
@@ -41,7 +42,7 @@ test('仓库里的轨道策略合法：0 条错误、bot-tools.json 不存在、
   assert.deepEqual(policy.blind_judge_envelope.allowed_kinds, ['command-exit', 'test-count', 'diff-stat', 'log-excerpt']);
   assert.equal(new Set(policy.blind_judge_envelope.allowed_kinds).size, 4);
   const redline = new RegExp(policy.redline_regex);
-  for (const f of ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.wgsl', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs']) assert.ok(redline.test(f), `${f} 应命中红线`);
+  for (const f of ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs']) assert.ok(redline.test(f), `${f} 应命中红线`);
   for (const f of ['docs/README.md', 'tools/pre-push-check.mjs']) assert.equal(redline.test(f), false, `${f} 不应命中红线`);
 });
 
@@ -215,7 +216,7 @@ test('检查分派：提交之后推送之前扫的是待推送提交；缺 esli
   const base = { ref: '@{u}', sha: '0'.repeat(40) };
   const afterCommit = planChecks({ staged: [], pushed: ['tools/x.mjs'], base, mjs: ['tools/x.mjs'], eslintOk: true });
   assert.ok(afterCommit.some(j => j.label === '合规扫描（待推送提交 1 个文件）' && j.args?.[0] === 'tools/compliance/scan.mjs' && j.args[1] === '--staged' && j.args[2] === '--root' && j.args[3] === REPO && typeof j.prepare === 'function'));
-  assert.ok(afterCommit.some(j => j.label === 'ESLint（待检 .mjs 1 个）' && j.args?.[0].endsWith('eslint.js') && j.args[1] === 'tools/x.mjs'));
+  assert.ok(afterCommit.some(j => j.label === 'ESLint（待检 .mjs 1 个）' && j.args?.[0].endsWith('eslint.js') && j.args.includes('--no-config-lookup') && j.args.includes('tools/x.mjs') && typeof j.prepare === 'function'));
   const both = planChecks({ staged: ['a.mjs'], pushed: ['b.mjs'], base, mjs: ['a.mjs', 'b.mjs'], eslintOk: true });
   assert.deepEqual(both.filter(j => j.label.startsWith('合规扫描')).map(j => j.label), ['合规扫描（暂存区 1 个文件）', '合规扫描（待推送提交 1 个文件）']);
   const noEslint = planChecks({ staged: ['a.mjs'], pushed: [], base: null, mjs: ['a.mjs'], eslintOk: false });
@@ -295,6 +296,120 @@ test('runChecks 端到端负向回归：透传 j.prepare().env，待推送提交
     assert.equal(r.data.passed, r.data.total - 1, `应只有待推送合规扫描失败：${JSON.stringify(r.data.results)}`);
     assert.match(lines.join('\n'), /comp\.local-paths/);
   } finally { cleanup(); }
+});
+
+test('中间提交引入本机路径后由后续提交删除或还原：base...HEAD 净树 diff 为空仍逐提交拦截', { timeout: 120000 }, async () => {
+  // 场景 A：先提交新增含本机路径的文件，再提交删除该文件 → 净树 diff 为空，但历史对象仍待推，必须拦
+  const repoDel = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'a.mjs': 'export const a = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(repoDel.root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    fs.writeFileSync(path.join(repoDel.root, 'leak.mjs'), `export const x = "${['/ho', 'me/alice/repo/x.js'].join('')}";\n`);
+    git('add', '--', 'leak.mjs');
+    git('commit', '-q', '-m', 'c2-add-leak');
+    git('rm', '-q', 'leak.mjs');
+    git('commit', '-q', '-m', 'c3-del-leak');
+
+    const f = collectFiles(repoDel.root);
+    assert.equal(f.error, null);
+    assert.deepEqual(f.staged, []);
+    assert.deepEqual(f.pushed, [], '净树 base...HEAD diff 为空');
+    assert.deepEqual(f.pushedBlobs.map(e => e.file), ['leak.mjs'], '逐提交枚举必须捕获已删除的中间提交文件');
+    const blobs = collectPushBlobs(f.base, repoDel.root);
+    assert.equal(blobs.ok, true);
+    assert.equal(partitionBlobs(blobs.entries).length, 1);
+
+    const lines = [];
+    const t0 = Date.now();
+    const r = await runChecks({ out: t => lines.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0, deadline: t0 + 60000, root: repoDel.root });
+    assert.equal(r.exitCode, 4, `中间提交删除后仍应拦截：\n${lines.join('\n')}`);
+    assert.match(lines.join('\n'), /comp\.local-paths/);
+  } finally { repoDel.cleanup(); }
+
+  // 场景 B：先提交修改已有文件引入本机路径，再提交改回原样 → 同路径双 blob 分层扫描仍必须拦
+  const repoRev = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'a.mjs': 'export const a = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(repoRev.root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    fs.writeFileSync(path.join(repoRev.root, 'a.mjs'), `export const a = "${['/ho', 'me/alice/repo/x.js'].join('')}";\n`);
+    git('add', '--', 'a.mjs');
+    git('commit', '-q', '-m', 'c2-leak-in-a');
+    fs.writeFileSync(path.join(repoRev.root, 'a.mjs'), 'export const a = 1;\n');
+    git('add', '--', 'a.mjs');
+    git('commit', '-q', '-m', 'c3-revert-a');
+
+    const f = collectFiles(repoRev.root);
+    assert.deepEqual(f.pushed, [], '改回原样后净树 diff 为空');
+    assert.equal(partitionBlobs(f.pushedBlobs).length, 2, '同一文件不同 blob 应分到两层快照');
+
+    const lines = [];
+    const t0 = Date.now();
+    const r = await runChecks({ out: t => lines.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0, deadline: t0 + 60000, root: repoRev.root });
+    assert.equal(r.exitCode, 4, `中间提交还原后仍应拦截：\n${lines.join('\n')}`);
+    assert.match(lines.join('\n'), /comp\.local-paths/);
+  } finally { repoRev.cleanup(); }
+});
+
+test('ESLint 物化暂存区与 HEAD 快照：HEAD 或暂存区含 lint 错误但工作区改好未提交仍拦截，且清理临时目录', { timeout: 120000 }, async () => {
+  const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('bm-pre-push-lint-')));
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'a.mjs': 'export const a = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // c2 在 HEAD 提交一个含 no-undef 的 .mjs
+    fs.writeFileSync(path.join(root, 'bad.mjs'), 'export const broken = undeclaredSymbol;\n');
+    git('add', '--', 'bad.mjs');
+    git('commit', '-q', '-m', 'c2-bad-lint');
+    // 工作区里改干净但不提交：直接读工作区会被骗过，物化 HEAD 快照必须照拦
+    fs.writeFileSync(path.join(root, 'bad.mjs'), 'export const broken = 1;\n');
+
+    const snap = materializeGitFiles(root, [{ file: 'bad.mjs', spec: 'HEAD:bad.mjs' }]);
+    try {
+      assert.match(fs.readFileSync(path.join(snap.dir, 'bad.mjs'), 'utf8'), /undeclaredSymbol/, '物化的必须是 HEAD 快照而非工作区');
+    } finally { snap.cleanup(); }
+
+    const lines1 = [];
+    const t1 = Date.now();
+    const r1 = await runChecks({ out: t => lines1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
+    assert.equal(r1.exitCode, 4, `HEAD 含 lint 错误但工作区改好未提交时必须拦截：\n${lines1.join('\n')}`);
+    const lint1 = r1.data.results.find(x => x.label.startsWith('ESLint'));
+    assert.equal(lint1.ok, false);
+    assert.match(lines1.join('\n'), /no-undef/);
+
+    // 把修复暂存但仍不提交：git push 推的仍是 HEAD，双快照检查必须照拦
+    git('add', '--', 'bad.mjs');
+    const lines2 = [];
+    const t2 = Date.now();
+    const r2 = await runChecks({ out: t => lines2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root });
+    assert.equal(r2.exitCode, 4, `HEAD 含 lint 错误仅暂存修复未提交时仍必须拦截：\n${lines2.join('\n')}`);
+    assert.equal(r2.data.results.find(x => x.label.startsWith('ESLint')).ok, false);
+
+    // 提交修复后，再制造「暂存区含 lint 错误但工作区改干净」：物化暂存区快照同样必须拦截
+    git('commit', '-q', '-m', 'c3-fix-bad');
+    fs.writeFileSync(path.join(root, 'staged-bad.mjs'), 'export const s = stagedMissing;\n');
+    git('add', '--', 'staged-bad.mjs');
+    fs.writeFileSync(path.join(root, 'staged-bad.mjs'), 'export const s = 1;\n');
+    const lines3 = [];
+    const t3 = Date.now();
+    const r3 = await runChecks({ out: t => lines3.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t3, deadline: t3 + 60000, root });
+    assert.equal(r3.exitCode, 4, `暂存区含 lint 错误但工作区改好未重暂存时必须拦截：\n${lines3.join('\n')}`);
+    assert.equal(r3.data.results.find(x => x.label.startsWith('ESLint')).ok, false);
+    assert.match(lines3.join('\n'), /no-undef/);
+  } finally { cleanup(); }
+  const afterTmp = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('bm-pre-push-lint-') && !beforeTmp.has(n));
+  assert.deepEqual(afterTmp, [], `ESLint 临时目录必须在 finally 中清理干净，残留：${afterTmp.join(', ')}`);
 });
 
 test('主命令端到端：node tools/pre-push-check.mjs --json 退出 0，信封合法，各步都 pass 且带耗时', { timeout: 240000 }, async () => {
