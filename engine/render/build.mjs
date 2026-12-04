@@ -308,6 +308,7 @@ export const mix = {
       dialogue: hasFile(dlgFile) && ctx.film.raw?.audio?.dialogue !== false ? ctx.fileHash(dlgFile) : null,
       dialogueRecordings: dialogueRecordingHashes(ctx, dlgFile),
       dialogueProvider: useDlg && ctx.kind === 'animatic' ? 'synthetic' : null,
+      dialogueSize: useDlg ? [ctx.width, ctx.height] : null,
       python: ctx.tools?.python || null,
       samples: process.env.BEIMING_SAMPLES || null,
       frames: ctx.frames,

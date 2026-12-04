@@ -103,8 +103,8 @@ test('1. Audio Cache Key Isolation (mix@3 + audio.lock.json)：改视觉文件�
     fs.writeFileSync(path.join(filmDir, 'index.html'), '<html><body>v2-relight</body></html>\n');
     fs.writeFileSync(path.join(filmDir, 'style.css'), 'body { color: #eee; background: #000; }\n');
     const rawVisual = { ...rawFilm, size: [1280, 720], output: { ...rawFilm.output, width: 1280, height: 720 }, shots: [{ id: 'S1', in: 0, out: 48, lookPreset: 'v2' }], style: { id: 'ink', version: 2 } };
-    const ctx2 = makeCtx(root, filmDir, outRoot, 'run-2', rawVisual, { art: art() });
-    assert.equal(buildMix.key(ctx2), k1, '改着色器/HTML/CSS 与纯视觉配置不应使 mix.key 失效');
+    const ctx2 = makeCtx(root, filmDir, outRoot, 'run-2', rawVisual, { art: art(), width: 1280, height: 720 });
+    assert.equal(buildMix.key(ctx2), k1, '改着色器/HTML/CSS 与画幅/纯视觉配置不应使无对白作品 mix.key 失效');
     await runSteps(ctx2, [mixStep]);
     assert.equal(ctx2.steps[0].status, 'cached');
     assert.equal(mixRuns, 1);
@@ -146,6 +146,9 @@ test('1. Audio Cache Key Isolation (mix@3 + audio.lock.json)：改视觉文件�
       lines: [{ id: 'L1', speaker: 'narrator', text: '测试台词', at: 0, audio: 'recordings/take.wav' }],
     }) + '\n');
     const ctxDlg1 = makeCtx(root, filmDir, outRoot, 'run-dlg-1', rawFilm, { art: art() }), kDlg1 = buildMix.key(ctxDlg1);
+    assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'run-dlg-size', rawFilm, { art: art(), width: 1080, height: 1920 })), kDlg1, '启用 dialogue.json 时改画幅必须使 mix.key 失效');
+    const rawDlgOff = { ...rawFilm, audio: { ...rawFilm.audio, dialogue: false } };
+    assert.equal(buildMix.key(makeCtx(root, filmDir, outRoot, 'run-dlg-off-a', rawDlgOff, { art: art() })), buildMix.key(makeCtx(root, filmDir, outRoot, 'run-dlg-off-b', rawDlgOff, { art: art(), width: 1080, height: 1920 })), '禁用 dialogue 时改画幅不应使 mix.key 失效');
     await runSteps(ctxDlg1, [mixStep]);
     assert.deepEqual([ctxDlg1.steps[0].status, mixRuns], ['done', 5]);
     fs.writeFileSync(recFile, 'RIFF-TAKE-2-RETAKE');
