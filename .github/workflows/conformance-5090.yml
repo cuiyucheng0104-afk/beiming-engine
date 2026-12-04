@@ -199,33 +199,46 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: 恢复上次夜间重建预算状态（供次日 2 小时预算与轮跑一半调度使用）
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .nightly-state
-          key: nightly-rebuild-state-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            nightly-rebuild-state-${{ github.ref_name }}-
       - name: 下载上游小卷考试报告与锁定采集日期
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-exam-report
           path: out/exam
+      - id: prep
+        name: 读取锁定采集日期并按采集日挑选同引用下最新 v2 预算缓存键
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
+          echo "nightly_date=$NIGHTLY_DATE" >> "$GITHUB_OUTPUT"
+          RESTORE_KEY="$(node tools/nightly/ci-workflow.mjs select-prev-cache-key --current-date "$NIGHTLY_DATE" || true)"
+          echo "restore_key=$RESTORE_KEY" >> "$GITHUB_OUTPUT"
+      - name: 恢复不晚于本次采集日的最新夜间预算状态（v2 隔离前缀 + 精确键恢复，防旧工作流与未来日期抢占）
+        if: steps.prep.outputs.restore_key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nightly-state
+          key: ${{ steps.prep.outputs.restore_key }}
       - id: nightly
         name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验、治理遥测采集与实验室状态汇总）
         env:
           BEIMING_ANGLE: vulkan
           CONFORMANCE_RESULT: ${{ needs['conformance-5090'].result }}
+          NIGHTLY_DATE: ${{ steps.prep.outputs.nightly_date }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           npm ci
           node tools/nightly/ci-workflow.mjs preflight-git
-          NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
-          echo "nightly_date=$NIGHTLY_DATE" >> "$GITHUB_OUTPUT"
           node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()
           if [ -f .nightly-state/prev-report.json ]; then
@@ -241,12 +254,12 @@ jobs:
             echo "budget_state_valid=false" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
-      - name: 跨夜保存有效夜间预算状态（含超预算红灯，排除早退短耗时与旧日倒退覆盖）
+      - name: 跨夜保存有效夜间预算状态（v2 隔离前缀，含超预算红灯，排除早退短耗时与旧日倒退覆盖）
         if: always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .nightly-state
-          key: nightly-rebuild-state-${{ github.ref_name }}-${{ steps.nightly.outputs.nightly_date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: nightly-rebuild-state-v2-${{ github.ref_name }}-${{ steps.prep.outputs.nightly_date }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 上传夜间重建每日报告与看板可控栏产物
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

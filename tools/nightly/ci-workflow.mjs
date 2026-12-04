@@ -21,6 +21,8 @@ import { NIGHTLY_REBUILD_FORMAT, readPreviousNightlyTiming } from './rebuild.mjs
 const ISO_TS_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RUN_ID_RE = /^\d+$/;
+const FULL_REF_RE = /^refs\/(?:heads|tags|pull)\/\S+$/;
+export const BUDGET_CACHE_PREFIX_BASE = 'nightly-rebuild-state-v2';
 
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !types.isProxy(v);
 
@@ -187,7 +189,7 @@ export function isValidBudgetSample(report) {
   if (!isPlainObj(report)) return false;
   if (report.format !== NIGHTLY_REBUILD_FORMAT) return false;
   if (typeof report.ok !== 'boolean' || report.pass !== report.ok) return false;
-  if (!Number.isInteger(report.exitCode) || report.exitCode === 2 || report.exitCode === 3) return false;
+  if (report.exitCode !== 0 && report.exitCode !== 1) return false;
   if ((report.exitCode === 0) !== report.ok) return false;
   if (report.error?.code === 'nightly.governance-git-failed') return false;
   if (!isCalendarDate(report.date)) return false;
@@ -207,14 +209,25 @@ export function isValidBudgetSample(report) {
   const hasDeadlineAlert = report.error?.code === 'nightly.budget-deadline-exceeded'
     || report.published?.deadlineExceeded === true
     || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-deadline-exceeded'));
-  const realOverBudget = b.withinBudget === false && b.actualWallSec > b.maxWallSec && report.ok === false && report.exitCode === 1;
-  const realDeadlineRed = b.deadlineExceeded === true
-    && b.withinBudget === false
-    && report.ok === false
-    && report.exitCode === 1
-    && b.actualWallSec > 0
-    && (b.actualWallSec >= b.maxWallSec * 0.99 || hasDeadlineAlert);
-  const realBudgetRed = realOverBudget || realDeadlineRed;
+  const hasOverBudgetAlert = report.error?.code === 'nightly.budget-exceeded'
+    || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-exceeded'));
+
+  // 在检查帧数之前先彻底拦截所有矛盾的预算/超时状态，防止靠声明渲染帧数绕过
+  if (b.withinBudget && (hasDeadlineAlert || hasOverBudgetAlert)) return false;
+  if (report.published?.deadlineExceeded === true && b.deadlineExceeded !== true) return false;
+  if (b.deadlineExceeded) {
+    const validDeadlineEvidence = b.withinBudget === false
+      && report.ok === false
+      && report.exitCode === 1
+      && b.actualWallSec > 0
+      && (b.actualWallSec >= b.maxWallSec * 0.99 || hasDeadlineAlert);
+    if (!validDeadlineEvidence) return false;
+  }
+  if (!b.withinBudget && !b.deadlineExceeded) {
+    if (!(b.actualWallSec > b.maxWallSec) || report.ok !== false || report.exitCode !== 1) return false;
+  }
+
+  const realBudgetRed = b.deadlineExceeded === true || b.withinBudget === false;
   const works = Array.isArray(report.published?.works) ? report.published.works : [];
   const renderedAnyPublishedFrame = works.some(
     (w) => isPlainObj(w) && Number.isInteger(w.totalFramesRendered) && w.totalFramesRendered > 0,
@@ -222,10 +235,10 @@ export function isValidBudgetSample(report) {
   return realBudgetRed || renderedAnyPublishedFrame;
 }
 
-/** 从带采集日的预算缓存键中提取 YYYY-MM-DD（nightly-rebuild-state-<ref>-<YYYY-MM-DD>-<runId>-<attempt>）。 */
+/** 从带采集日的 v2 预算缓存键中提取 YYYY-MM-DD（nightly-rebuild-state-v2-<ref>-<YYYY-MM-DD>-<runId>-<attempt>）。 */
 export function extractBudgetCacheDateFromKey(key, refName) {
   if (typeof key !== 'string' || typeof refName !== 'string' || !refName.trim()) return null;
-  const prefix = `nightly-rebuild-state-${refName}-`;
+  const prefix = `${BUDGET_CACHE_PREFIX_BASE}-${refName}-`;
   if (!key.startsWith(prefix)) return null;
   const rest = key.slice(prefix.length);
   const m = /^(\d{4}-\d{2}-\d{2})-\d+-\d+$/.exec(rest);
@@ -233,10 +246,14 @@ export function extractBudgetCacheDateFromKey(key, refName) {
   return m[1];
 }
 
-/** 查询共享远端 GitHub Actions Cache 中同分支已落盘的最新采集日，防并发/晚完成旧运行倒退覆盖。 */
-export async function fetchLatestRemoteBudgetCacheDate({
+/**
+ * 完整枚举指定完整 ref（如 refs/heads/main）下的全部 v2 预算缓存条目。
+ * 强制校验 fullRef 匹配，并在达到分页上限仍满页时报错（fail-closed，绝不返回截断子集）。
+ */
+export async function listRemoteBudgetCaches({
   apiUrl = 'https://api.github.com',
   repository,
+  fullRef,
   refName,
   token = '',
   fetchImpl = globalThis.fetch,
@@ -247,6 +264,9 @@ export async function fetchLatestRemoteBudgetCacheDate({
 } = {}) {
   if (typeof repository !== 'string' || !REPO_SLUG_RE.test(repository)) {
     throw new RangeError('GITHUB_REPOSITORY 格式无效');
+  }
+  if (typeof fullRef !== 'string' || !FULL_REF_RE.test(fullRef)) {
+    throw new RangeError('GITHUB_REF 必须是完整引用（如 refs/heads/main）');
   }
   if (typeof refName !== 'string' || !refName.trim()) {
     throw new RangeError('GITHUB_REF_NAME 缺失或为空');
@@ -264,7 +284,7 @@ export async function fetchLatestRemoteBudgetCacheDate({
     throw new RangeError('GITHUB_API_URL 必须使用 https 协议');
   }
   const base = baseUrl.toString().replace(/\/+$/, '');
-  const prefix = `nightly-rebuild-state-${refName}-`;
+  const prefix = `${BUDGET_CACHE_PREFIX_BASE}-${refName}-`;
   const headers = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -272,9 +292,9 @@ export async function fetchLatestRemoteBudgetCacheDate({
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 
-  let latestDate = null;
+  const matched = [];
   for (let page = 1; page <= maxPages; page += 1) {
-    const endpoint = `${base}/repos/${repository}/actions/caches?key=${encodeURIComponent(prefix)}&sort=created_at&direction=desc&per_page=100&page=${page}`;
+    const endpoint = `${base}/repos/${repository}/actions/caches?ref=${encodeURIComponent(fullRef)}&key=${encodeURIComponent(prefix)}&sort=created_at&direction=desc&per_page=100&page=${page}`;
     let pageData = null;
     let lastReason = '请求失败';
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -298,13 +318,52 @@ export async function fetchLatestRemoteBudgetCacheDate({
     if (!pageData || !Array.isArray(pageData.actions_caches)) {
       throw Object.assign(new Error(`无法查询远端预算缓存列表（${lastReason}）`), { safePublic: true });
     }
-    for (const item of pageData.actions_caches) {
-      const d = extractBudgetCacheDateFromKey(item?.key, refName);
-      if (d && (!latestDate || d > latestDate)) latestDate = d;
+    const items = pageData.actions_caches;
+    for (const item of items) {
+      if (typeof item?.ref === 'string' && item.ref !== fullRef) continue;
+      const date = extractBudgetCacheDateFromKey(item?.key, refName);
+      if (date) {
+        matched.push({
+          key: item.key,
+          date,
+          createdAt: typeof item.created_at === 'string' ? item.created_at : '',
+        });
+      }
     }
-    if (pageData.actions_caches.length < 100) break;
+    const totalCount = typeof pageData.total_count === 'number' && Number.isInteger(pageData.total_count)
+      ? pageData.total_count
+      : null;
+    if (items.length < 100) return matched;
+    if (totalCount !== null && page * 100 >= totalCount) return matched;
+    if (page === maxPages) {
+      throw Object.assign(new Error('远端预算缓存分页超过查询上限，无法确认完整集合'), { safePublic: true });
+    }
+  }
+  return matched;
+}
+
+/** 查询共享远端 GitHub Actions Cache 中同完整 ref 已落盘的最新采集日。 */
+export async function fetchLatestRemoteBudgetCacheDate(options = {}) {
+  const caches = await listRemoteBudgetCaches(options);
+  let latestDate = null;
+  for (const item of caches) {
+    if (!latestDate || item.date > latestDate) latestDate = item.date;
   }
   return latestDate;
+}
+
+/** 从同完整 ref 的 v2 远端缓存中，按采集日选出不晚于 currentDate 的最新精确缓存键供恢复。 */
+export async function selectPreviousRemoteBudgetCacheKey({ currentDate, ...listOpts } = {}) {
+  if (!isCalendarDate(currentDate)) throw new RangeError('--current-date 必须是合法 YYYY-MM-DD 日历日期');
+  const caches = await listRemoteBudgetCaches(listOpts);
+  let best = null;
+  for (const item of caches) {
+    if (item.date > currentDate) continue;
+    if (!best || item.date > best.date || (item.date === best.date && item.createdAt > best.createdAt)) {
+      best = item;
+    }
+  }
+  return best;
 }
 
 function readJsonStrict(filePath) {
@@ -398,6 +457,7 @@ export async function updateBudgetCache({
       remoteLatestDate = await fetchLatestRemoteBudgetCacheDate({
         apiUrl: env.GITHUB_API_URL || 'https://api.github.com',
         repository: env.GITHUB_REPOSITORY,
+        fullRef: env.GITHUB_REF,
         refName: env.GITHUB_REF_NAME,
         token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
         fetchImpl,
@@ -486,6 +546,21 @@ export async function main(argv = process.argv.slice(2)) {
       prepareExamStageResults({ examReportFile: opts['exam-report'], outFile: opts.out });
       return 0;
     }
+    if (cmd === 'select-prev-cache-key') {
+      const opts = parseFlags(rest, ['current-date']);
+      if (!opts['current-date']) throw new RangeError('缺少 --current-date');
+      if (process.env.GITHUB_ACTIONS !== 'true') return 0;
+      const selected = await selectPreviousRemoteBudgetCacheKey({
+        currentDate: opts['current-date'],
+        apiUrl: process.env.GITHUB_API_URL || 'https://api.github.com',
+        repository: process.env.GITHUB_REPOSITORY,
+        fullRef: process.env.GITHUB_REF,
+        refName: process.env.GITHUB_REF_NAME,
+        token: process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '',
+      });
+      if (selected?.key) process.stdout.write(`${selected.key}\n`);
+      return 0;
+    }
     if (cmd === 'check-prev-cache') {
       const opts = parseFlags(rest, ['file', 'current-date']);
       if (!opts.file) throw new RangeError('缺少 --file');
@@ -502,7 +577,7 @@ export async function main(argv = process.argv.slice(2)) {
       const res = await updateBudgetCache({ reportFile: opts.report, stateFile: opts.state, env: process.env });
       return res.saved ? 0 : 1;
     }
-    process.stderr.write('::error::未知子命令，支持 resolve-window / read-date / preflight-git / prepare-exam-stage / check-prev-cache / update-budget-cache\n');
+    process.stderr.write('::error::未知子命令，支持 resolve-window / read-date / preflight-git / prepare-exam-stage / select-prev-cache-key / check-prev-cache / update-budget-cache\n');
     return 2;
   } catch (err) {
     const code = Number.isInteger(err?.exitCode) ? err.exitCode : 2;

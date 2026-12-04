@@ -976,6 +976,11 @@ function resolveNightlyGovernance({
   const merged = Object.create(null);
   for (const key of Object.keys(baseInput)) merged[key] = baseInput[key];
 
+  // 与文件来源保持一致：显式注入的 historyRows 也按采集日 date 截断，不把晚于采集日的未来记录计入观测
+  if (Object.hasOwn(merged, 'historyRows') && Array.isArray(merged.historyRows)) {
+    merged.historyRows = merged.historyRows.filter((row) => typeof row?.asOf === 'string' && row.asOf <= date);
+  }
+
   if (wantCollect && !Object.hasOwn(baseInput, 'historyRows') && boardOutDir) {
     merged.historyRows = boardHistory ?? [];
     try {
@@ -1872,14 +1877,21 @@ export async function runNightlyRebuild(options = {}) {
           : boardHistoryInfo.status === 'none-as-of-date'
             ? 'board-dir-none-as-of-date'
             : 'board-dir-empty';
+      const inputHistorySource = govIn && Object.hasOwn(govIn, 'historyRows')
+        ? (!Array.isArray(govIn.historyRows) || govIn.historyRows.length === 0
+          ? 'input-empty'
+          : (govIn.historyRows.some((row) => typeof row?.asOf === 'string' && row.asOf <= date)
+            ? 'input'
+            : 'input-none-as-of-date'))
+        : null;
       governanceSources = {
         breakingEntries: fromDirectSnapshot
           ? 'snapshot'
           : (govIn && Object.hasOwn(govIn, 'entries') ? 'input' : 'unprovided'),
         boardHistory: fromDirectSnapshot
           ? 'snapshot'
-          : (govIn && Object.hasOwn(govIn, 'historyRows')
-            ? (Array.isArray(govIn.historyRows) && govIn.historyRows.length > 0 ? 'input' : 'input-empty')
+          : (inputHistorySource !== null
+            ? inputHistorySource
             : (options.collectGovernance === true && options.boardOutDir
               ? boardDirHistorySource
               : 'unconnected')),

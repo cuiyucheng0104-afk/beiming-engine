@@ -707,7 +707,7 @@ export function renderNightlyMarkdownReport(report) {
         ? '（未接入看板历史）'
         : sources?.boardHistory === 'board-dir-missing'
           ? '（看板历史文件缺失）'
-          : sources?.boardHistory === 'board-dir-none-as-of-date'
+          : sources?.boardHistory === 'board-dir-none-as-of-date' || sources?.boardHistory === 'input-none-as-of-date'
             ? '（截至采集日无看板历史记录）'
             : sources?.boardHistory === 'board-dir-empty' || sources?.boardHistory === 'input-empty'
               ? '（看板历史为空）'

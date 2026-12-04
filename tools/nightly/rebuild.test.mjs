@@ -2405,6 +2405,23 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const mdZeroMeasured = fs.readFileSync(path.join(outZeroMeasured, 'report.md'), 'utf8');
   assert.match(mdZeroMeasured, /连续观测 1\/7 天，通过题进展 0 题。/);
 
+  // 显式 governanceInput.historyRows 同样按采集日截断，未来日期记录不得计入观测
+  const outFutureInput = path.join(dir, 'gov-future-input');
+  const resFutureInput = await runNightlyRebuild({
+    outDir: outFutureInput,
+    date: '2026-12-07',
+    governanceInput: {
+      entries: [],
+      historyRows: [{ asOf: '2026-12-09', passedCount: 0 }],
+    },
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resFutureInput.ok, true);
+  assert.equal(resFutureInput.governance.capability.observedDays, 0);
+  assert.equal(resFutureInput.governanceSources.boardHistory, 'input-none-as-of-date');
+  assert.match(fs.readFileSync(path.join(outFutureInput, 'report.md'), 'utf8'), /连续观测 0\/7 天（截至采集日无看板历史记录）/);
+
   // 6. 真实 CLI：--help 与坏 --governance-input（重复键/目录）返回 exit 2
   const helpCli = spawnSync(process.execPath, [REBUILD_CLI, '--help'], { encoding: 'utf8', timeout: 15_000 });
   assert.equal(helpCli.status, 0);
