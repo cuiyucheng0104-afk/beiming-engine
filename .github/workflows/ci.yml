@@ -177,8 +177,10 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false   # 一片红了其他片照样跑完，各片的结果都要看到
-      # 四片由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）
-      matrix: ${{ fromJSON(needs.filter.outputs.plan).unit }}
+      # 四片由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
+      matrix:
+        include: ${{ fromJSON(needs.filter.outputs.plan).unit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -368,8 +370,10 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false   # 一路红了另一路照样跑完，两边的结果都要看到（拆分前 smoke 一步也是 if: always()）
-      # 各路由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）
-      matrix: ${{ fromJSON(needs.filter.outputs.plan).render }}
+      # 各路由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
+      matrix:
+        include: ${{ fromJSON(needs.filter.outputs.plan).render }}
     env:
       # 没有显卡：Chrome 的 WebGL 走 ANGLE + SwiftShader；金标准的平台键因此是 linux-swiftshader
       BEIMING_ANGLE: swiftshader
@@ -710,8 +714,10 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false   # 一路红了其他路照样跑完
-      # 五路（core + 四片测试）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs
-      matrix: ${{ fromJSON(needs.filter.outputs.plan).windows }}
+      # 五路（core + 四片测试）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
+      matrix:
+        include: ${{ fromJSON(needs.filter.outputs.plan).windows }}
     defaults:
       run:
         shell: pwsh

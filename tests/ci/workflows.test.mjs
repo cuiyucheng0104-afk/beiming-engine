@@ -791,6 +791,24 @@ function domainMediaDeps(files, config = {}) {
   return { browser, ffmpeg };
 }
 
+// filter 给出的计划是对象数组，而 GitHub Actions 要求 strategy.matrix 是键值映射：数组只能挂在 matrix.include 下，
+// 写成 `matrix: ${{ fromJSON(...) }}` 时语法检查能过，filter 通过后三个矩阵一展开就整体失败
+test('ci.yml：三个动态矩阵（unit-matrix、render、windows-paths-matrix）的 strategy.matrix 是只含 include 键的对象映射，filter 的计划挂在 include 下，不得把数组表达式直接赋给 strategy.matrix', () => {
+  const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  const plans = [FULL, planCi({ domains: ['audio'], testOnly: true }), planCi({ domains: ['beiming'] })];
+  for (const [job, key] of [['unit-matrix', 'unit'], ['render', 'render'], ['windows-paths-matrix', 'windows']]) {
+    const matrix = parsed.jobs[job].strategy.matrix;
+    assert.ok(matrix && typeof matrix === 'object' && !Array.isArray(matrix), `${job} 的 strategy.matrix 必须是对象映射，不能是数组`);
+    assert.deepEqual(Object.keys(matrix), ['include'], `${job} 的 strategy.matrix 只能有 include 一个键`);
+    assert.equal(matrix.include, `\${{ fromJSON(needs.filter.outputs.plan).${key} }}`, `${job} 的 include 要取 filter 的分片计划`);
+    for (const plan of plans) {
+      const legs = plan[key];
+      assert.ok(Array.isArray(legs) && legs.length > 0, `${job}：任何计划都至少有一路，否则 include 展开出空矩阵`);
+      assert.ok(legs.every(l => l && typeof l === 'object' && !Array.isArray(l) && Object.keys(l).length > 0), `${job}：计划的每一路都得是非空对象，include 才认`);
+    }
+  }
+});
+
 test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测试、Node 22 四片、Node 24（unit-node24 + render 八片，beiming 按文件分两片）各自并起来等于全集，纯单测域不进重型渲染镜像、需浏览器/FFmpeg 域留在对应渲染分片；三个矩阵与汇总门都取 filter 的分片计划', () => {
   const jobs = jobsOf(read('.github/workflows/ci.yml'));
   const allSuites = listSuites([]);
@@ -799,7 +817,8 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
 
   // 0) 三个矩阵与要核对的各路都不手写，取 filter 的同一份计划；ci.yml 里不再有手写的分片清单
   for (const [job, key, gate] of [['unit-matrix', 'unit', 'unit'], ['render', 'render', 'smoke-render'], ['windows-paths-matrix', 'windows', 'windows-paths']]) {
-    assert.ok(jobs[job].includes(`matrix: \${{ fromJSON(needs.filter.outputs.plan).${key} }}`), `${job} 的矩阵要取 filter 的分片计划`);
+    assert.ok(jobs[job].includes(`include: \${{ fromJSON(needs.filter.outputs.plan).${key} }}`), `${job} 的矩阵要取 filter 的分片计划`);
+    assert.ok(!/^ {6}matrix: \{\{/m.test(jobs[job]), `${job} 不得把数组表达式直接赋给 strategy.matrix（写成 matrix.include）`);
     assert.doesNotMatch(jobs[job], /- part: /, `${job} 不再手写分片清单`);
     assert.ok(jobs[gate].includes(`fromJSON(needs.filter.outputs.plan).${key}_gate`), `${gate} 要核对的各路要取 filter 的分片计划`);
   }
