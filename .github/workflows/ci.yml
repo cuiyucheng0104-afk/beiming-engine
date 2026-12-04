@@ -191,6 +191,7 @@ jobs:
         with:
           node-version: '22'
           cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -389,6 +390,7 @@ jobs:
         with:
           node-version: '24'
           cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -466,11 +468,29 @@ jobs:
         run: |
           set -euo pipefail
           prebaked="${CI_PREBAKED_PLAYWRIGHT_DIR:-/opt/ci-cache/ms-playwright}"
-          target="$HOME/.cache/ms-playwright"
-          if [ -d "$prebaked" ] && ! compgen -G "$target/chromium_headless_shell*" >/dev/null; then
-            mkdir -p "$target"
-            cp -a "$prebaked/." "$target/"
-            chmod -R u+w "$target"
+          if [ "${PLAYWRIGHT_BROWSERS_PATH:-}" != "0" ] && [ -d "$prebaked" ]; then
+            target="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
+            copied=0
+            for rev_dir in "$prebaked"/chromium_headless_shell-*; do
+              [ -d "$rev_dir" ] || continue
+              rev_name="$(basename "$rev_dir")"
+              if [ ! -d "$target/$rev_name" ]; then
+                mkdir -p "$target"
+                cp -a "$rev_dir" "$target/$rev_name"
+                chmod -R u+w "$target/$rev_name"
+                copied=1
+              fi
+            done
+            if [ "$copied" -eq 1 ]; then
+              for extra in "$prebaked"/.links "$prebaked"/ffmpeg-*; do
+                [ -e "$extra" ] || continue
+                extra_name="$(basename "$extra")"
+                if [ ! -e "$target/$extra_name" ]; then
+                  cp -a "$extra" "$target/$extra_name"
+                  chmod -R u+w "$target/$extra_name"
+                fi
+              done
+            fi
           fi
           ./node_modules/.bin/playwright-core install chromium-headless-shell
       - name: 生成 WonderX Phase 2 字体子集
