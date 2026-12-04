@@ -164,6 +164,8 @@ export const parseWindowsListing = (out) => {
   return table.some((m) => m === null) ? null : table.map((m) => ({ id: Number(m[1]), parent: Number(m[2]), born: Number(m[3]) }));
 }
 
+const WARM = { started: 0, done: false, ms: 'n/a' };
+
 const checkLanes = (lanes) => {
   if (!Array.isArray(lanes) || !lanes.length || new Set(lanes).size !== lanes.length || lanes.some((lane) => !LANES.includes(lane))) {
     throw bad(`lanes 必须是 ${LANES.join('、')} 里不重复的至少一项，给的是 ${show(lanes)}`);
@@ -391,6 +393,20 @@ export function createIpcSourceDriver(options) {
   /** 起进程、接管道。返回这次的控制器：request、killTree、done（进程结束就落定） */
   function boot() {
     const ctl = { phase: 'spawning', child: null, exit: null, bornMs: null, spawnedMs: null, diedMs: null, nextId: 0, sessions: new Set(), stderr: [], stderrBytes: 0 };
+    if (process.platform === 'win32' && !WARM.started) {
+      const t0 = performance.now();
+      WARM.started = t0;
+      let proc;
+      try { proc = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_LISTING], { stdio: 'ignore', windowsHide: true }); } catch { /* 诊断 */ }
+      if (proc) {
+        proc.unref();
+        const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* 已经退了 */ } WARM.done = true; WARM.ms = 'killed'; }, 30000);
+        timer.unref();
+        proc.once('error', () => { clearTimeout(timer); WARM.done = true; WARM.ms = `error ${Math.round(performance.now() - t0)}`; });
+        proc.once('close', (code) => { clearTimeout(timer); WARM.done = true; WARM.ms = `${code} ${Math.round(performance.now() - t0)}`; process.stderr.write(`SWEEP-WARM boot warm-up finished code=${code} elapsedMs=${Math.round(performance.now() - t0)}\n`); });
+      }
+    }
+    ctl.bootPerf = performance.now();
     const pending = new Map(); // 请求编号 → { op, resolve, reject, timer }
     let settle;
     ctl.done = new Promise((resolve) => { settle = resolve; });
@@ -676,12 +692,7 @@ export function createIpcSourceDriver(options) {
       proc.once('close', (code) => { clearTimeout(timer); report(`close code=${code}`); resolve(); });
     });
     const ps = (body) => ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', body];
-    await run('A-startup-exit0', ps('exit 0'), 40000);
-    await run('D-dotnet-getprocesses', ps('$n = [System.Diagnostics.Process]::GetProcesses().Count; "N=$n"'), 40000);
-    await run('F-perfcounter-instances', ps('$n = [System.Diagnostics.PerformanceCounterCategory]::new("Process").GetInstanceNames().Count; "N=$n"'), 40000);
     await run('B-wmisearcher', ps(WINDOWS_PROCESS_LISTING), 40000);
-    await run('B2-ciminstance', ps(['$ErrorActionPreference = "Stop"', 'try { $r = @(Get-CimInstance Win32_Process -ErrorAction Stop -Property ProcessId, ParentProcessId, CreationDate); "N=$($r.Count)" } catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 }'].join('\n')), 40000);
-    await run('G-wmi-count-only', ps('$s = [wmisearcher]"SELECT ProcessId FROM Win32_Process"; try { "N=$(@($s.Get()).Count)" } finally { $s.Dispose() }'), 40000);
     await run('E-tasklist', ['tasklist.exe', '/FO', 'CSV', '/NH'], 40000);
   }
 
@@ -735,6 +746,7 @@ export function createIpcSourceDriver(options) {
     for (let round = 0; round < 3; round++) {
       const left = deadline - performance.now();
       if (left <= 0) return false;
+      process.stderr.write(`SWEEP-WARM at sweep start: warmDone=${WARM.done ? 1 : 0} warmMs=${WARM.ms} sinceBootMs=${Math.round(performance.now() - ctl.bootPerf)}\n`);
       const out = await powershell(script, left);
       if (out === null) { await sweepProbes(); return false; }
       const table = parseWindowsListing(out);
