@@ -77,6 +77,10 @@ const HELP = `北冥夜间加锁重建与串行流水线核验入口
   --governance                  自动采集当日（--date UTC 全日）治理遥测（git 非合并提交与看板历史）并写入报告与看板
   --governance-input <文件>     注入治理输入 JSON（契约变更明细、日预算实耗、打回率样本等，可与 --governance 组合补齐未填项）
   --board-out <目录>            写入独立夜跑看板，或对同日已有完整看板执行无损可控栏合并（跨日完整看板拒覆）
+  --takeover-record <文件>      同日合并含硬表面接管面板的看板时提供可信接管记录（takeover-record/0.1）
+  --takeover-expected-digest <摘要>  接管记录的发布方可信 sha256 摘要（生产必填）
+  --takeover-expected-commit <提交>  接管记录对应的发布提交号（生产必填）
+  --takeover-allow-untrusted-offline  显式允许无双钉值的离线接管演练记录
   --json                        标准输出打印 JSON 报告
   --help, -h                    打印本帮助信息
 
@@ -1231,10 +1235,53 @@ async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadline
  * - 若目标目录无 board.json 或已有 board.json 显式标注 standaloneNightlyBoard: true，则构建并更新独立夜跑看板；
  * - 其余任意合法看板（含仅有 packParity 等任意业务数据的看板）：同日仅无损原地合并 fourIndicators.controllability（绝不改动 history.json 或其它业务数据），跨日直接拒覆。
  */
-async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability }) {
+function assertNoTakeoverRecordCollision(dir, names, takeoverRecordMeta) {
+  if (!dir || !takeoverRecordMeta) return;
+  const resolvedDir = (() => { try { return (fs.realpathSync.native ?? fs.realpathSync)(dir); } catch { return path.resolve(dir); } })();
+  const metaNorm = normPath(takeoverRecordMeta.realPath);
+  for (const name of names) {
+    const cand = path.join(resolvedDir, name);
+    let lst = null;
+    try { lst = fs.lstatSync(cand); } catch { /* 尚未落盘 */ }
+    if (lst?.isSymbolicLink() && name.endsWith('.lock')) {
+      throw Object.assign(new Error('锁文件不能为符号链接，拒绝写入或清理'), {
+        code: 'usage.invalid-takeover-record',
+        exitCode: 2,
+      });
+    }
+    let st = lst;
+    if (lst?.isSymbolicLink()) {
+      try { st = fs.statSync(cand); } catch { st = null; }
+    }
+    const samePath = normPath(cand) === metaNorm;
+    const sameInode = st !== null && st.dev === takeoverRecordMeta.dev && st.ino === takeoverRecordMeta.ino && takeoverRecordMeta.ino !== 0;
+    if (samePath || sameInode) {
+      throw Object.assign(new Error('输入接管记录与输出或锁目标指向同一文件，拒绝覆盖或删除原始证据'), {
+        code: 'usage.invalid-takeover-record',
+        exitCode: 2,
+      });
+    }
+  }
+}
+
+const NIGHTLY_OUT_PROTECTED_NAMES = [
+  'report.json',
+  'report.md',
+  'board-controllability.json',
+  'probe-report.json',
+  'probe-report.md',
+  'probe-board-controllability.json',
+  'controllability.jsonl',
+  'controllability.jsonl.lock',
+];
+const BOARD_OUT_PROTECTED_NAMES = ['board.json', 'index.html', 'history.json', 'history.json.lock'];
+
+async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability, takeoverVerify = null, takeoverRecordMeta = null, outDir = null }) {
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
   const { withFileLock } = await loadRepoModule('beiming', 'jobs', 'ledger.mjs');
   const { listRegularTargets, publishFilesAtomic } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+  assertNoTakeoverRecordCollision(boardOutDir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
   let dirSt = null;
   try { dirSt = fs.lstatSync(boardOutDir); } catch (e) {
     if (e?.code !== 'ENOENT') {
@@ -1263,6 +1310,8 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
     const historyFile = locked();
     const dir = path.dirname(historyFile);
     const allNames = ['board.json', 'index.html', 'history.json'];
+    assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    assertNoTakeoverRecordCollision(dir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     const existing = listRegularTargets(dir, allNames, () => {
       throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
         code: 'usage.invalid-board-out',
@@ -1334,7 +1383,7 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
               : {}),
           },
         };
-        const mergedHtml = boardMod.renderBoardHtml(mergedBoard);
+        const mergedHtml = boardMod.renderBoardHtml(mergedBoard, takeoverVerify ?? undefined);
         const mergeNames = ['board.json', 'index.html'];
         publishFilesAtomic(dir, mergeNames, {
           'board.json': `${JSON.stringify(mergedBoard, null, 2)}\n`,
@@ -1484,11 +1533,11 @@ export async function runNightlyRebuild(options = {}) {
     ...(writeMarkdown || useProbeOutPrefix ? [reportMdName(outPrefix0)] : []),
     ...(writeBoardExtra || useProbeOutPrefix ? [reportBcName(outPrefix0)] : []),
   ];
-  const assertSafeOutTargets = (names) => {
-    if (!outDir) return [];
+  const assertSafeOutTargets = (names, targetDir = outDir) => {
+    if (!targetDir) return [];
     let dirStat;
     try {
-      dirStat = fs.lstatSync(outDir);
+      dirStat = fs.lstatSync(targetDir);
     } catch (e) {
       if (e?.code === 'ENOENT') return [];
       throw Object.assign(new Error(`无法检查输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
@@ -1502,7 +1551,7 @@ export async function runNightlyRebuild(options = {}) {
         exitCode: 2,
       });
     }
-    return listRegularTargets(outDir, names, () => {
+    return listRegularTargets(targetDir, names, () => {
       throw Object.assign(new Error('输出目录中的目标报告文件必须是普通文件（禁止符号链接）'), {
         code: 'usage.invalid-out',
         exitCode: 2,
@@ -1577,10 +1626,50 @@ export async function runNightlyRebuild(options = {}) {
     });
   };
 
+  const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
+  const resolveFixedOutDir = ({ strict = false } = {}) => {
+    if (!outDir) return null;
+    try {
+      return (fs.realpathSync.native ?? fs.realpathSync)(outDir);
+    } catch (e) {
+      if (strict && takeoverRecordMeta) {
+        throw Object.assign(new Error(`无法固定解析输出目录真实路径（${e?.code ?? e?.name ?? 'ENOENT'}），已中止写盘以保护原接管记录`), {
+          code: 'usage.invalid-takeover-record',
+          exitCode: 2,
+        });
+      }
+      return path.resolve(outDir);
+    }
+  };
+  let lastFixedOutDir = null;
+  const prepareFixedOutDir = () => {
+    if (!outDir) return null;
+    if (lastFixedOutDir !== null) {
+      assertNoTakeoverRecordCollision(lastFixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+      return lastFixedOutDir;
+    }
+    assertNoTakeoverRecordCollision(resolveFixedOutDir(), NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+    } catch (e) {
+      if (takeoverRecordMeta) {
+        throw Object.assign(new Error(`无法准备输出目录（${e?.code ?? e?.name ?? 'error'}），已中止写盘以保护原接管记录`), {
+          code: 'usage.invalid-takeover-record',
+          exitCode: 2,
+        });
+      }
+      throw e;
+    }
+    const fixedOutDir = resolveFixedOutDir({ strict: true });
+    assertNoTakeoverRecordCollision(fixedOutDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    lastFixedOutDir = fixedOutDir;
+    return fixedOutDir;
+  };
   const writeOut = (report) => {
     if (!outDir) return [];
+    const fixedOutDir = prepareFixedOutDir();
     if (!includePublished && !useProbeOutPrefix
-      && (report?.boardPublish?.preservedPublishedNightly === true || hasSameDayPublishedReport(outDir, date, options.boardOutDir))) {
+      && (report?.boardPublish?.preservedPublishedNightly === true || hasSameDayPublishedReport(fixedOutDir, date, options.boardOutDir))) {
       useProbeOutPrefix = true;
     }
     const prefix = useProbeOutPrefix ? 'probe-' : '';
@@ -1598,8 +1687,7 @@ export async function runNightlyRebuild(options = {}) {
       ...(writeMdNow ? [mdName] : []),
       ...(writeBcNow ? [bcName] : []),
     ];
-    const existing = assertSafeOutTargets(names);
-    fs.mkdirSync(outDir, { recursive: true });
+    const existing = assertSafeOutTargets(names, fixedOutDir);
     const contents = {
       [repName]: `${JSON.stringify(safeReport, null, 2)}\n`,
       ...(writeMdNow ? { [mdName]: renderNightlyMarkdownReport(safeReport) } : {}),
@@ -1607,8 +1695,8 @@ export async function runNightlyRebuild(options = {}) {
         ? { [bcName]: `${JSON.stringify(safeReport.boardControllability, null, 2)}\n` }
         : {}),
     };
-    publishFilesAtomic(outDir, names, contents, { prefix: '.nightly-', existing });
-    return names.map((name) => path.join(outDir, name));
+    publishFilesAtomic(fixedOutDir, names, contents, { prefix: '.nightly-', existing });
+    return names.map((name) => path.join(fixedOutDir, name));
   };
 
   let governanceSnapshot;
@@ -1669,9 +1757,38 @@ export async function runNightlyRebuild(options = {}) {
     delete report.hint;
     delete report.probeOk;
     const redacted = redactObjectLocalPaths(report);
-    if (exitCode !== 2) redacted.outputs = writeOut(redacted);
+    if (exitCode !== 2) {
+      try {
+        redacted.outputs = writeOut(redacted);
+      } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+        }
+        throw e;
+      }
+    }
     return redacted;
   };
+
+  let takeoverVerify = null;
+  if (options.takeoverRecord !== undefined) {
+    takeoverVerify = {
+      takeoverRecord: options.takeoverRecord,
+      ...(options.takeoverExpectedDigest !== undefined ? { takeoverExpectedDigest: options.takeoverExpectedDigest } : {}),
+      ...(options.takeoverExpectedCommit !== undefined ? { takeoverExpectedCommit: options.takeoverExpectedCommit } : {}),
+      ...(options.takeoverAllowUntrustedOffline !== undefined ? { takeoverAllowUntrustedOffline: options.takeoverAllowUntrustedOffline } : {}),
+    };
+  } else if (options.takeoverExpectedDigest !== undefined || options.takeoverExpectedCommit !== undefined || options.takeoverAllowUntrustedOffline) {
+    return failReport(2, 'usage.invalid-takeover-record', '--takeover-expected-digest / --takeover-expected-commit / --takeover-allow-untrusted-offline 必须配合 --takeover-record 使用');
+  }
+  if (takeoverRecordMeta) {
+    try {
+      assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+      assertNoTakeoverRecordCollision(options.boardOutDir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
+    } catch (e) {
+      return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+    }
+  }
 
   // 先校验日期、后端口径、外部阶段结果、预算与治理输入，用法错误直接 exit 2 且绝不覆写已有报告
   let externalStages;
@@ -2229,6 +2346,18 @@ export async function runNightlyRebuild(options = {}) {
       ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
     });
 
+    let preparedOutDir = null;
+    if (outDir && takeoverRecordMeta) {
+      try {
+        preparedOutDir = prepareFixedOutDir();
+      } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+        }
+        throw e;
+      }
+    }
+
     let boardPublish = null;
     let finalPass = pass;
     let boardPublishError = null;
@@ -2237,6 +2366,9 @@ export async function runNightlyRebuild(options = {}) {
         boardPublish = await publishNightlyToBoardDir(path.resolve(options.boardOutDir), {
           date,
           boardControllability,
+          takeoverVerify,
+          takeoverRecordMeta,
+          outDir: preparedOutDir ?? outDir,
         });
       } catch (e) {
         if (e?.exitCode === 2) {
@@ -2342,12 +2474,22 @@ export async function runNightlyRebuild(options = {}) {
     };
 
     const redactedReport = redactObjectLocalPaths(report);
-    const outputs = writeOut(redactedReport);
-    if (outDir) {
-      assertSafeOutTargets(['controllability.jsonl']);
-      const jsonlFile = path.join(outDir, 'controllability.jsonl');
-      await appendControllabilityRow(jsonlFile, controllabilityRow);
-      outputs.push(jsonlFile);
+    let outputs;
+    try {
+      outputs = writeOut(redactedReport);
+      if (outDir) {
+        const fixedOutDir = prepareFixedOutDir();
+        assertSafeOutTargets(['controllability.jsonl'], fixedOutDir);
+        assertNoTakeoverRecordCollision(fixedOutDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
+        const jsonlFile = path.join(fixedOutDir, 'controllability.jsonl');
+        await appendControllabilityRow(jsonlFile, controllabilityRow);
+        outputs.push(jsonlFile);
+      }
+    } catch (e) {
+      if (e?.exitCode === 2) {
+        return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+      }
+      throw e;
     }
     redactedReport.outputs = outputs;
     return redactedReport;
@@ -2384,6 +2526,10 @@ export function parseRebuildArgs(argv) {
     collectGovernance: false,
     governanceInputFile: null,
     boardOutDir: null,
+    takeoverRecordFile: null,
+    takeoverExpectedDigest: null,
+    takeoverExpectedCommit: null,
+    takeoverAllowUntrustedOffline: false,
     json: false,
     help: false,
   };
@@ -2522,6 +2668,32 @@ export function parseRebuildArgs(argv) {
         opts.stageResultsFile = path.resolve(requireRawPath('usage.missing-stage-results', '--stage-results 需要指定 JSON 文件路径'));
         return;
       }
+      if (flag === '--takeover-record') {
+        if (opts.takeoverRecordFile !== null) {
+          throw Object.assign(new Error('--takeover-record 不能重复指定'), { exitCode: 2, code: 'usage.duplicate-takeover-record' });
+        }
+        opts.takeoverRecordFile = path.resolve(requireRawPath('usage.missing-takeover-record', '--takeover-record 需要指定接管记录 JSON 路径'));
+        return;
+      }
+      if (flag === '--takeover-expected-digest') {
+        if (opts.takeoverExpectedDigest !== null) {
+          throw Object.assign(new Error('--takeover-expected-digest 不能重复指定'), { exitCode: 2, code: 'usage.duplicate-takeover-digest' });
+        }
+        opts.takeoverExpectedDigest = requireStr('usage.missing-takeover-digest', '--takeover-expected-digest 需要指定 sha256 摘要');
+        return;
+      }
+      if (flag === '--takeover-expected-commit') {
+        if (opts.takeoverExpectedCommit !== null) {
+          throw Object.assign(new Error('--takeover-expected-commit 不能重复指定'), { exitCode: 2, code: 'usage.duplicate-takeover-commit' });
+        }
+        opts.takeoverExpectedCommit = requireStr('usage.missing-takeover-commit', '--takeover-expected-commit 需要指定提交号');
+        return;
+      }
+      if (flag === '--takeover-allow-untrusted-offline') {
+        noInline();
+        opts.takeoverAllowUntrustedOffline = true;
+        return;
+      }
       if (flag === '--governance-input') {
         if (governanceInputSeen) {
           throw Object.assign(new Error('--governance-input 不能重复指定'), {
@@ -2625,6 +2797,55 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 
+  let takeoverRecord;
+  let takeoverRecordMeta = null;
+  if (opts.takeoverRecordFile !== null) {
+    try {
+      const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
+      const { inspectRawJsonLeaks } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+      const loaded = boardMod.readTakeoverRecordFile(opts.takeoverRecordFile);
+      const { overflow, leaks } = inspectRawJsonLeaks(loaded.raw);
+      if (overflow) throw Object.assign(new Error('接管记录含有超长词元，无法完成泄露扫描'), { code: 'usage.invalid-takeover-record', exitCode: 2 });
+      const nonHashLeaks = leaks.filter((l) => l.code !== 'bare-sha256');
+      if (nonHashLeaks.length) {
+        throw Object.assign(new Error(`接管记录含有私有内容（${nonHashLeaks.slice(0, 4).map((l) => l.code).join('、')}）`), {
+          code: 'usage.invalid-takeover-record',
+          exitCode: 2,
+        });
+      }
+      takeoverRecord = loaded.data;
+      takeoverRecordMeta = { realPath: loaded.realPath, dev: loaded.dev, ino: loaded.ino };
+    } catch (e) {
+      const msg = e?.message ? redactLocalPaths(e.message) : '无法读取或校验 --takeover-record 文件';
+      if (wantJson) {
+        const errObj = commandEnvelope({
+          command: 'tools/nightly/rebuild.mjs',
+          exitCode: 2,
+          error: { code: e?.code ?? 'usage.invalid-takeover-record', message: msg, hint: '检查 --takeover-record 与双钉值参数' },
+          format: NIGHTLY_REBUILD_FORMAT,
+          pass: false,
+        });
+        process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
+      }
+      process.stderr.write(`${msg}\n`);
+      return 2;
+    }
+  } else if (opts.takeoverExpectedDigest !== null || opts.takeoverExpectedCommit !== null || opts.takeoverAllowUntrustedOffline) {
+    const msg = '--takeover-expected-digest / --takeover-expected-commit / --takeover-allow-untrusted-offline 必须配合 --takeover-record 使用';
+    if (wantJson) {
+      const errObj = commandEnvelope({
+        command: 'tools/nightly/rebuild.mjs',
+        exitCode: 2,
+        error: { code: 'usage.invalid-takeover-record', message: msg, hint: '补充 --takeover-record <文件>' },
+        format: NIGHTLY_REBUILD_FORMAT,
+        pass: false,
+      });
+      process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
+    }
+    process.stderr.write(`${msg}\n`);
+    return 2;
+  }
+
   // 阻断 #1：无参旧入口默认保持纯探针 legacy-probe 语义；已发布作品与完整 5 阶段夜跑由显式参数驱动
   const wantPublished = !opts.probeOnly && Boolean(
     opts.published
@@ -2659,6 +2880,11 @@ export async function main(argv = process.argv.slice(2)) {
     collectGovernance: opts.collectGovernance,
     ...(governanceInput !== undefined ? { governanceInput } : {}),
     boardOutDir: opts.boardOutDir,
+    ...(takeoverRecord !== undefined ? { takeoverRecord } : {}),
+    ...(takeoverRecordMeta !== null ? { takeoverRecordMeta } : {}),
+    ...(opts.takeoverExpectedDigest !== null ? { takeoverExpectedDigest: opts.takeoverExpectedDigest } : {}),
+    ...(opts.takeoverExpectedCommit !== null ? { takeoverExpectedCommit: opts.takeoverExpectedCommit } : {}),
+    ...(opts.takeoverAllowUntrustedOffline ? { takeoverAllowUntrustedOffline: true } : {}),
     writeMarkdown: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
     writeBoardExtra: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
   });

@@ -93,3 +93,16 @@ export {
   recordBlindSuiteBallot,
   unblindBlindSuite,
 } from './blind-suite.mjs';
+export {
+  TAKEOVER_SUMMARY_FORMAT,
+  TAKEOVER_THRESHOLDS,
+  verifyBlindGate,
+  verifySpeedGate,
+  verifyPackParityGate,
+  verifyHiddenLevel5Gate,
+  evaluateTakeoverGate,
+  verifyTakeoverRecord,
+  resolveHardSurfaceRenderer,
+  renderTakeoverMarkdown,
+  toPublicTakeoverSummary,
+} from './takeover.mjs';
