@@ -96,7 +96,10 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
     const qp = Number(item.qp ?? defaults.qp ?? AMF_MASTER_QP);
     if (!(Number.isInteger(qp) && qp >= 0 && qp <= 51)) throw usageError('bad-value', `作业 ${id} 的 qp 要是 0..51 的整数，收到 ${item.qp ?? defaults.qp}`, null);
     const preset = String(item.preset ?? defaults.preset ?? 'medium');
-    return { id, mode, file, out, from, to, width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, qp, preset };
+    const rawNoCache = item.noCache ?? item['no-cache'] ?? defaults.noCache ?? false;
+    if (typeof rawNoCache !== 'boolean') throw usageError('bad-value', `作业 ${id} 的 noCache 要是布尔值，收到 ${JSON.stringify(rawNoCache)}`, null);
+    const noCache = rawNoCache;
+    return { id, mode, file, out, from, to, width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, qp, preset, noCache };
   });
 }
 
@@ -243,9 +246,11 @@ export async function runBatch(jobs, {
       activeEncoders.add(enc);
 
       const total = j.to - j.from, hashes = hashFrames ? [] : null;
+      const cacheStats = { rendered: 0, reused: 0 };
       const t1 = process.hrtime.bigint();
       await renderFrames({
         host, work, from: j.from, to: j.to, inflight: j.inflight, format: j.pixFmt, gpuMeter: jobMeter, signal,
+        noCache: Boolean(j.noCache), stats: cacheStats,
         onFrame: async (_f, px) => {
           if (hashFrames) hashes.push(sha16(px));
           await enc.write(px);
@@ -267,7 +272,8 @@ export async function runBatch(jobs, {
       const outEntry = { path: j.out, sha256: shaHex(fs.readFileSync(j.out)), kind: 'video', job: j.id };
       return {
         id: j.id, ok: true, mode: 'render', work: repoRel(j.file), out: j.out,
-        frames: total, from: j.from, to: j.to, width: j.width, height: j.height, fps: j.fps, pixFmt: j.pixFmt, encoder: j.encoder, cq: j.encoder === 'nvenc' ? j.cq : null, qp: j.encoder === 'amf' ? j.qp : null,
+        frames: total, renderedFrames: cacheStats.rendered, reusedFrames: cacheStats.reused, noCache: Boolean(j.noCache),
+        from: j.from, to: j.to, width: j.width, height: j.height, fps: j.fps, pixFmt: j.pixFmt, encoder: j.encoder, cq: j.encoder === 'nvenc' ? j.cq : null, qp: j.encoder === 'amf' ? j.qp : null,
         seconds: +elapsed(t0).toFixed(2), renderFps: +(total / Math.max(renderS, 1e-6)).toFixed(1),
         cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames },
         frameHashes: hashes, outputs: [outEntry],

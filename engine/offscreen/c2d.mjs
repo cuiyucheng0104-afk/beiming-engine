@@ -1,9 +1,10 @@
 // 北冥引擎 · 离屏出片 · C 路线（86 式 / Canvas 2D + WebGPU）同源宿主适配（浏览器 Chrome WebGPU 与 Node + Dawn 通用）：
 //   registerCanvasFonts(specs, { baseDir, base, glyphs })   支持 C 路线 FONTS 写法（{ family, src } 或 { family, manifest } 分片 woff2 清单，按 glyphs 码位只加载用得到的分片）
 //   await createCanvasFilm({ THREE, TSL, renderer, pipeline, width, height, designWidth, designHeight, fit, fonts, fontsDir, glyphs, baseDir, base, paper, refHeight })
-//     → { canvas, ctx, W, H, K, DW, DH, design, fit, fonts, work({ dur, fps, draw, texts, post }) }
+//     → { canvas, ctx, W, H, K, DW, DH, design, fit, fonts, work({ dur, fps, draw, texts, post, stateKey }) }
 //     Node 端自动垫好只建 Skia 画布的 globalThis.document（使 engine/paint/canvas.js 的 canvasFor 直接可用），浏览器端用原生 <canvas> 与 FontFace；
-//     post 为空时将 2D 画布 sRGB 像素零失真交由 WebGPU 宿主输出，给 post(t, f) 时在 GPU 上叠纸纹、暗角与颗粒。
+//     post 为空时将 2D 画布 sRGB 像素零失真交由 WebGPU 宿主输出，给 post(t, f) 时在 GPU 上叠纸纹、暗角与颗粒；
+//     stateKey(f) 可选：返回 string 时，yuv420p 下相邻帧 key 相同将跳过 render(f) 与 clock.tick 直接复用上一帧 YUV；返回 null / 非 string 不复用。
 import { designFit, normalizeTexts } from '../stage/film.js';
 import { setFilmFps, frameOf, REF_FPS } from '../core/clock.js';
 import { grainCellOf, grainSeedOf } from '../look/index.js';
@@ -53,8 +54,9 @@ export async function createCanvasFilm({
   canvasTex.generateMipmaps = false;
   canvasTex.needsUpdate = true;
 
-  function work({ dur, fps, draw, texts = null, post: postFn = null, events = null, timeline = null }) {
+  function work({ dur, fps, draw, texts = null, post: postFn = null, events = null, timeline = null, stateKey = null }) {
     if (typeof draw !== 'function') throw new TypeError('createCanvasFilm.work：需要 draw(ctx, t, f) 函数');
+    if (stateKey != null && typeof stateKey !== 'function') throw new TypeError(`createCanvasFilm.work 的 stateKey 必须是函数或 null，收到 ${typeof stateKey}`);
     const rate = setFilmFps(fps ?? REF_FPS);
     const { texture, ivec2, vec4, screenCoordinate, sRGBTransferEOTF } = TSL;
 
@@ -75,6 +77,7 @@ export async function createCanvasFilm({
       dur,
       ...(events ? { events } : {}),
       ...(timeline ? { timeline } : {}),
+      ...(stateKey ? { stateKey } : {}),
       render(f) {
         const t = Math.min(f / rate, dur - 1e-6);
         const fn = frameOf(t, rate);

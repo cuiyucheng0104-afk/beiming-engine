@@ -98,6 +98,7 @@ export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()
     const defaults = {
       size: opts.size, fps: opts.fps, inflight: opts.inflight, query: opts.query,
       frames: opts.frames, encoder: opts.encoder, encodeMode: opts.mode, pixFmt: opts['pix-fmt'], crf: opts.crf, cq: opts.cq, qp: opts.qp, preset: opts.preset,
+      noCache: Boolean(opts['no-cache']),
     };
     if (items.length === 1 && items[0].toLowerCase().endsWith('.json')) {
       const mf = path.resolve(cwd, items[0]);
@@ -151,11 +152,11 @@ export const command = defineCommand({
   name: 'offscreen',
   summary: '离屏出片：在 Node + Dawn 里渲作品模块，不经过浏览器（视频 render、静帧 stills、探测 probe、GPU 分段计时 profile、单卡并发 batch、常驻守护进程 daemon）',
   usage: [
-    'node engine/offscreen/cli.mjs render <作品.mjs> --out <文件.mp4> --frames a:b [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc|amf] [--pix-fmt rgba|yuv420p] [--crf 14] [--preset medium] [--cq 7] [--qp 12] [--query k=v&…] [--usage <文件>] [--daemon off|auto|on|<socket>] [--json]',
+    'node engine/offscreen/cli.mjs render <作品.mjs> --out <文件.mp4> --frames a:b [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc|amf] [--pix-fmt rgba|yuv420p] [--no-cache] [--crf 14] [--preset medium] [--cq 7] [--qp 12] [--query k=v&…] [--usage <文件>] [--daemon off|auto|on|<socket>] [--json]',
     'node engine/offscreen/cli.mjs stills <作品.mjs> --out <目录> --frames 0,48,96|a:b[:step] [--size WxH] [--fps 24] [--inflight 3] [--query k=v&…] [--usage <文件>] [--daemon off|auto|on|<socket>] [--json]',
     'node engine/offscreen/cli.mjs probe  <作品.mjs> [--size WxH] [--fps 24] [--query k=v&…] [--daemon off|auto|on|<socket>] [--json]',
     'node engine/offscreen/cli.mjs profile <作品.mjs> --frames 0,48,96|a:b[:step] [--size WxH] [--fps 24] [--query k=v&…] [--daemon off|auto|on|<socket>] [--json]',
-    'node engine/offscreen/cli.mjs batch  <清单.json | 作品.mjs…> [--out-dir <目录>] [--concurrency 4] [--max-encoders 4] [--fail-fast] [--usage <文件>] [--json]',
+    'node engine/offscreen/cli.mjs batch  <清单.json | 作品.mjs…> [--out-dir <目录>] [--concurrency 4] [--max-encoders 4] [--fail-fast] [--no-cache] [--usage <文件>] [--json]',
     'node engine/offscreen/cli.mjs daemon [--socket <路径>] [--idle-timeout 600] [--max-cached-works 4] [--action start|status|stop] [--json]',
   ],
   description: [
@@ -186,6 +187,7 @@ export const command = defineCommand({
     mode: { type: 'string', default: 'pro', choices: MODES, arg: '<档>', describe: '离屏母版编码档（默认 pro）：pro 为 x264 High + rgba 读回，终渲交付、跨机器确定；fast 为硬件编码预览档（优先 NVENC High cq 7，其次 AMF High cqp qp 12），不可用或小画幅时退回 pro' },
     encoder: { type: 'string', default: 'auto', choices: ENCODER_CHOICES, arg: '<名字>', describe: '编码器（默认 auto：跟随 --mode；可显式指定 x264、nvenc 或 amf。显式硬件编码器缺卡时不回退，由 FFmpeg 报错）' },
     'pix-fmt': { type: 'string', choices: ['rgba', 'yuv420p'], arg: '<格式>', describe: '读回与管道像素格式（不写则跟随 --mode：pro 为 rgba，与合入前相同；fast 为 yuv420p，GPU 侧打包免 CPU swscale）' },
+    'no-cache': { type: 'boolean', describe: '禁用作品 stateKey(f) 帧复用缓存（强制逐帧重渲，便于与默认缓存做逐字节对拍；不影响守护进程作品池）' },
     'frame-hashes': { type: 'string', default: 'auto', choices: ['auto', 'on', 'off'], arg: '<模式>', describe: '逐帧 sha256（默认 auto：--json 时 on，人读模式 off；on 总是计算，off 返回 frameHashes=null）' },
     crf: { type: 'integer', default: 14, arg: '<n>', describe: 'x264 crf（默认 14，与页面渲染器相同）' },
     cq: { type: 'integer', default: MASTER_CQ, arg: '<n>', describe: `nvenc 恒定质量 cq（默认 ${MASTER_CQ}，Fast 档；数字小画质高；勿用 6，真实画面外的纯噪声在 cq 6 出过坏流）` },
@@ -271,7 +273,7 @@ export const command = defineCommand({
       ...(a.sub === 'render' ? {
         from: a.from, to: a.to, mode: ctx.opts.mode, encoder: ctx.opts.encoder,
         pixFmt: ctx.opts['pix-fmt'], crf: ctx.opts.crf, cq: ctx.opts.cq, qp: ctx.opts.qp, preset: ctx.opts.preset,
-        gop: ctx.opts.gop, timescale: ctx.opts.timescale,
+        gop: ctx.opts.gop, timescale: ctx.opts.timescale, noCache: Boolean(ctx.opts['no-cache']),
       } : {}),
       ...(ctx.opts['events-out'] ? { eventsOut: path.resolve(ctx.opts['events-out']) } : {}),
     };
