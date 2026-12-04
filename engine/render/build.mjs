@@ -184,6 +184,28 @@ function dialogueRecordingHashes(ctx, dlgFile) {
   }
   return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
 }
+function audioStemHashes(ctx, stemsRes, cuesRes) {
+  const baseAbs = path.resolve(ctx.film.pathBase || ctx.film.dir);
+  const baseReal = fs.existsSync(baseAbs) ? fs.realpathSync(baseAbs) : baseAbs;
+  const runReal = ctx.run?.dir ? (fs.existsSync(ctx.run.dir) ? fs.realpathSync(ctx.run.dir) : path.resolve(ctx.run.dir)) : null;
+  const cands = [];
+  if (stemsRes?.exists) cands.push(stemsRes.path);
+  if (ctx.audio.mode === 'wav' && ctx.audio.path && isWithinDir(ctx.audio.path, baseAbs)) {
+    cands.push(path.join(path.dirname(ctx.audio.path), 'stems'));
+  }
+  if (cuesRes?.path) cands.push(path.join(path.dirname(cuesRes.path), 'stems'));
+  const seen = new Set(), byRel = new Map();
+  for (const d of cands) {
+    if (!hasDir(d)) continue;
+    let real;
+    try { real = fs.realpathSync(d); } catch { continue; }
+    if (!isWithinDir(real, baseReal) || real === baseReal || (runReal && isWithinDir(real, runReal)) || seen.has(real)) continue;
+    seen.add(real);
+    const key = ctx.rel(real);
+    if (!byRel.has(key)) byRel.set(key, ctx.hashTree(real));
+  }
+  return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+}
 const PY_SOURCE_SKIP = new Set(['out', '.cache', '__pycache__', 'node_modules', '.git', 'media', 'review']);
 function filmPySources(ctx) {
   if (!hasDir(ctx.film.dir)) return null;
@@ -376,7 +398,7 @@ export const mix = {
       filmPySources: ctx.audio.mode === 'script' ? filmPySources(ctx) : null,
       audioCues: cuesRes?.exists && hasFile(cuesRes.path) ? ctx.fileHash(cuesRes.path) : null,
       audioForegroundEvents: fgRes?.exists && hasFile(fgRes.path) ? ctx.fileHash(fgRes.path) : null,
-      audioStems: stemsRes?.exists && hasDir(stemsRes.path) ? ctx.hashTree(stemsRes.path) : null,
+      audioStems: audioStemHashes(ctx, stemsRes, cuesRes),
       scriptDir: ctx.audio.mode === 'script' && ctx.audio.path && !isWithinDir(ctx.audio.path, ctx.film.dir)
         ? ctx.hashTree(path.dirname(ctx.audio.path), { exclude: ['out', 'check', 'stems', 'samples'] })
         : null,

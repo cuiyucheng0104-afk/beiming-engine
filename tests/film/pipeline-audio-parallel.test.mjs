@@ -113,6 +113,24 @@ test('1. Audio Cache Key Isolation (mix@3 + 辅助 .py/回退 JSON/QA 门限/旁
     const kStems = buildMix.key(makeCtx(root, filmDir, outRoot, 'r-st', rawFilm)); assert.notEqual(kStems, kFg);
     assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-loud', rawFilm, { profile: { id: 'web-1080p24', custom: false, lufs: -16, lufsTol: 0.5, truePeak: -1.5 } })), kStems);
 
+    // 未显式设 audio.stems 时，audio.cues 同级 stems/ 与 wav 模式同级 stems/ 改字节均须触发 mix@3 键失效
+    fs.mkdirSync(path.join(filmDir, 'audio', 'stems'), { recursive: true });
+    fs.writeFileSync(path.join(filmDir, 'audio', 'cues.json'), JSON.stringify({ cues: [{ id: 'c1', t: 0.5 }] }));
+    fs.writeFileSync(path.join(filmDir, 'audio', 'stems', 'vo.wav'), 'RIFF-VO-1');
+    const rawCues = { ...rawFilm, audio: { mode: 'script', script: 'mix.py', targetLUFS: -14, cues: 'audio/cues.json' } };
+    const kCues1 = buildMix.key(makeCtx(root, filmDir, outRoot, 'r-cues-st1', rawCues));
+    fs.writeFileSync(path.join(filmDir, 'audio', 'stems', 'vo.wav'), 'RIFF-VO-2');
+    assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-cues-st2', rawCues)), kCues1);
+
+    fs.mkdirSync(path.join(filmDir, 'tracks', 'stems'), { recursive: true });
+    fs.writeFileSync(path.join(filmDir, 'tracks', 'mix.wav'), 'RIFF-MIX-1');
+    fs.writeFileSync(path.join(filmDir, 'tracks', 'stems', 'vo.wav'), 'RIFF-WAV-VO-1');
+    const rawWav = { ...rawFilm, audio: { mode: 'wav', wav: 'tracks/mix.wav' } };
+    const wavAudio = { mode: 'wav', path: path.join(filmDir, 'tracks', 'mix.wav') };
+    const kWav1 = buildMix.key(makeCtx(root, filmDir, outRoot, 'r-wav-st1', rawWav, { audio: wavAudio }));
+    fs.writeFileSync(path.join(filmDir, 'tracks', 'stems', 'vo.wav'), 'RIFF-WAV-VO-2');
+    assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-wav-st2', rawWav, { audio: wavAudio })), kWav1);
+
     // 无 audio.lock.json 时禁止继承父进程 BEIMING_AUDIO_LOCK；checkWav 透传 timeoutSec 与 signal
     let seenEnv = null, ffprobeOpts = null, seq = 0;
     const runEnvProbe = async () => {
