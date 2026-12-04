@@ -5,20 +5,28 @@
 // 路由前缀 /pull-lease/v0.1：
 //   POST /enqueue    POST /claim    POST /leases/:leaseId/heartbeat|complete|fail    GET /jobs/:jobId
 // 配置了 authToken 时每条路由先验 Authorization: Bearer <token>（常数时间比对），不对就回 403 + auth.policy-denied。
+// 配置（服务端与客户端）只认 http:// 或 https:// 开头、不带查询串、片段、用户名密码的 baseUrl；authToken 不带空白与控制字符。
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 import http from 'node:http';
+import { URL } from 'node:url';
 import { JobInterfaceError, describeError, exitCodeOf, httpStatusOf, isRegisteredCode } from './interfaces.mjs';
+import { canonicalJson } from './cache.mjs';
 import { isPlainObject } from './ledger.mjs';
 
 export const PULL_LEASE_FORMAT = 'pull-lease/0.1';
 const PREFIX = '/pull-lease/v0.1';
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
-const BEARER = /^Bearer\s+(\S+)$/;
+// RFC 7235 的 auth-scheme 不分大小写：bearer、BEARER 与 Bearer 等价。
+const BEARER = /^Bearer\s+(\S+)$/i;
 const DEFAULT_MAX_BODY = 1 << 20;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 const bad = (message, details) => new JobInterfaceError('usage.bad-argument', message, details);
 const nonEmpty = (value) => typeof value === 'string' && value.trim() !== '' && !value.includes('\0');
+// 令牌会原样放进 Authorization 头：带空白或控制字符的拒收，不然客户端拼出的头要么发不出去，要么服务端的 Bearer 规则永远对不上。
+const UNSAFE_TOKEN = /[\s\p{Cc}]/u;
+const safeToken = (value) => nonEmpty(value) && !UNSAFE_TOKEN.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const digest = (text) => createHash('sha256').update(String(text), 'utf8').digest();
 
@@ -37,7 +45,7 @@ export class PullLeaseError extends Error {
 
 function checkAuthToken(authToken) {
   if (authToken === null || authToken === undefined) return null;
-  if (!nonEmpty(authToken)) throw bad('authToken 必须是非空字符串或 null。');
+  if (!safeToken(authToken)) throw bad('authToken 必须是不含空白与控制字符的非空字符串或 null。');
   return digest(authToken);
 }
 
@@ -57,7 +65,8 @@ function decodeSegment(raw, what) {
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
-  if (res.writableEnded) return;
+  // 已经回过、连接已断或响应头已发出：不再写，不然这里的 writeHead 会抛错，把兜底路径也带崩。
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const payload = `${JSON.stringify(body)}\n`;
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -68,6 +77,10 @@ function sendJson(res, status, body, extraHeaders = {}) {
   res.end(payload);
 }
 
+// 错误对象上挂的 status 只在是合法 HTTP 状态码时采信，其余按错误码自己的前缀表来。
+const validStatus = (status) => Number.isInteger(status) && status >= 100 && status <= 599;
+// 请求体没读完就回的错误（鉴权 403、路由 404、方法 405 都在读体之前判）：让连接用完即关，没读完的请求体不会被当成下一条请求。
+const earlyCloseHeaders = (req) => (req.readableEnded ? {} : { connection: 'close' });
 const okBody = (data) => ({ format: PULL_LEASE_FORMAT, ok: true, data });
 const errorBody = (code, message, hint) => ({
   format: PULL_LEASE_FORMAT,
@@ -85,11 +98,13 @@ async function readJsonObject(req, maxBodyBytes) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    total += chunk.length;
+    // 上游给请求流设过编码时交来的是字符串：统一成 Buffer 再按字节数累加
+    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += part.length;
     if (total > maxBodyBytes) {
       throw bad(`请求体超过上限 ${maxBodyBytes} 字节。`, { status: 413, closeConnection: true });
     }
-    chunks.push(chunk);
+    chunks.push(part);
   }
   const raw = Buffer.concat(chunks, total).toString('utf8');
   if (raw.trim() === '') return {};
@@ -170,6 +185,7 @@ function matchRoute(pathname, queue, maxBodyBytes) {
 /**
  * pull-lease/0.1 纯 HTTP 处理器：不绑定端口，可挂到已有 http.Server 或直接单测。
  * 未登记的异常一律隐去内部细节，回 500 + usage.bad-argument。
+ * 已登记错误上挂的 status 只在 100 到 599 的整数范围内采信，其余按错误码的前缀表映射。
  */
 export function createPullLeaseHandler({ queue, authToken = null, maxBodyBytes = DEFAULT_MAX_BODY } = {}) {
   const requiredMethods = ['enqueue', 'claim', 'heartbeat', 'complete', 'fail', 'getJob'];
@@ -197,7 +213,7 @@ export function createPullLeaseHandler({ queue, authToken = null, maxBodyBytes =
       const route = matchRoute(pathname, queue, maxBodyBytes);
       if (!route) throw bad(`未知接口路径：${pathname}`, { status: 404 });
       if (req.method !== route.allow) {
-        sendJson(res, 405, errorBody('usage.bad-argument', `接口 ${pathname} 只接受 ${route.allow}，不接受 ${req.method}。`), { allow: route.allow });
+        sendJson(res, 405, errorBody('usage.bad-argument', `接口 ${pathname} 只接受 ${route.allow}，不接受 ${req.method}。`), { allow: route.allow, ...earlyCloseHeaders(req) });
         return;
       }
       const data = await route.run(req, res);
@@ -205,9 +221,9 @@ export function createPullLeaseHandler({ queue, authToken = null, maxBodyBytes =
     } catch (error) {
       const known = error instanceof JobInterfaceError && isRegisteredCode(error.code);
       const code = known ? error.code : 'usage.bad-argument';
-      const status = known ? (Number.isInteger(error.status) ? error.status : httpStatusOf(code)) : 500;
+      const status = known ? (validStatus(error.status) ? error.status : httpStatusOf(code)) : 500;
       const message = known ? error.message : '服务端处理失败。';
-      const extra = known && error.closeConnection ? { connection: 'close' } : {};
+      const extra = known && error.closeConnection ? { connection: 'close' } : [403, 404, 405].includes(status) ? earlyCloseHeaders(req) : {};
       if (known && error.closeConnection) res.once('finish', () => req.destroy());
       sendJson(res, status, errorBody(code, message, known ? error.hint : undefined), extra);
     }
@@ -258,12 +274,13 @@ export function createPullLeaseClient({ baseUrl, authToken = null, workerId = nu
   let origin;
   try {
     const parsed = new URL(baseUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('protocol');
+    // 基址只留协议、主机与路径：带查询串或片段的地址拼出来的请求会落错地方，带用户名密码的会把凭据泄露在错误信息里
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.search || parsed.hash || parsed.username || parsed.password) throw new Error('baseUrl');
     origin = parsed.href.replace(/\/+$/, '');
   } catch {
-    throw bad('baseUrl 必须是 http:// 或 https:// 开头的合法地址。');
+    throw bad('baseUrl 必须是 http:// 或 https:// 开头的合法地址，不带查询串、片段、用户名或密码。');
   }
-  if (authToken !== null && authToken !== undefined && !nonEmpty(authToken)) throw bad('authToken 必须是非空字符串或 null。');
+  if (authToken !== null && authToken !== undefined && !safeToken(authToken)) throw bad('authToken 必须是不含空白与控制字符的非空字符串或 null。');
   if (workerId !== null && workerId !== undefined && !nonEmpty(workerId)) throw bad('workerId 必须是非空字符串或 null。');
   if (!positive(timeoutMs)) throw bad('timeoutMs 必须是正安全整数。');
 
@@ -273,7 +290,14 @@ export function createPullLeaseClient({ baseUrl, authToken = null, workerId = nu
     const init = { method, headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) };
     if (body !== undefined) {
       headers['content-type'] = 'application/json; charset=utf-8';
-      init.body = JSON.stringify(body);
+      // 与本地队列同一套纯 JSON 规则：NaN、Infinity、undefined、循环引用在这里就拒，不让 JSON.stringify 悄悄写成 null 或丢键
+      let text;
+      try {
+        text = canonicalJson(body);
+      } catch (error) {
+        throw bad(`请求体必须是纯 JSON 值：${error.message}`, { cause: error });
+      }
+      init.body = text;
     }
     const response = await fetch(`${origin}${PREFIX}${pathname}`, init);
     const text = await response.text();
@@ -293,7 +317,8 @@ export function createPullLeaseClient({ baseUrl, authToken = null, workerId = nu
       throw new PullLeaseError(code, message, {
         status: response.status,
         hint: typeof err.hint === 'string' ? err.hint : undefined,
-        exitCode: Number.isInteger(parsed.exitCode) ? parsed.exitCode : exitCodeOf(code),
+        // 只透传 1 到 255 的退出码：0 不是失败，更大的数在 shell 里会被截断，都不采信，按错误码自己的前缀表来
+        exitCode: Number.isInteger(parsed.exitCode) && parsed.exitCode >= 1 && parsed.exitCode <= 255 ? parsed.exitCode : exitCodeOf(code),
       });
     }
     return parsed.data;
@@ -324,6 +349,9 @@ export function createPullLeaseClient({ baseUrl, authToken = null, workerId = nu
     async fail(leaseId, error, { retryable = false } = {}) {
       return request('POST', `/leases/${checkSegment(leaseId, 'leaseId')}/fail`, { error: describeError(error), retryable: Boolean(retryable) });
     },
+    /**
+     * 查作业快照。与 QueueDriver.getJob 找不到时交回 null 不同：这里的 404 还原成 PullLeaseError（usage.bad-argument）抛出。
+     */
     async getJob(jobId) {
       return request('GET', `/jobs/${checkSegment(jobId, 'jobId')}`);
     },

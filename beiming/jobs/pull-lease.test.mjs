@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  JobInterfaceError,
   PULL_LEASE_FORMAT,
   PullLeaseError,
   createLocalPullQueue,
@@ -22,6 +23,8 @@ function makeTempDir(t, prefix) {
   return dir;
 }
 
+// 客户端在发请求之前就拒下的参数错误是 JobInterfaceError（usage.bad-argument）；服务端交回的才是 PullLeaseError
+const rejectedUsage = (err) => err instanceof JobInterfaceError && !(err instanceof PullLeaseError) && err.code === 'usage.bad-argument';
 const SAMPLE_ENVELOPE = {
   idempotencyKey: 'shot-01-rev1',
   pool: 'render-gpu',
@@ -285,6 +288,191 @@ test('pull-lease/0.1 边界与错误码映射：413 超限、404/405、400 畸�
     () => rawClient.enqueue(SAMPLE_ENVELOPE),
     (err) => err instanceof PullLeaseError && err.status === 500 && err.code === 'usage.bad-argument' && !err.message.includes('internal-secret'),
   );
+});
+
+test('pull-lease/0.1 输入守卫：令牌不含空白与控制字符、Bearer 不分大小写、baseUrl 不带查询串与凭据', async (t) => {
+  const token = `tok-${randomUUID()}`;
+  const srv = await createPullLeaseServer({ queue: createLocalPullQueue(), authToken: token });
+  t.after(() => srv.close());
+
+  // 客户端：带空白或控制字符的令牌发不出去（会被塞进 Authorization 头），创建时就拒
+  for (const badToken of ['', 'a b', 'a\tb', 'a\nb', 'a\x00b', 'a\x7fb', ' tok', 7, {}]) {
+    assert.throws(() => createPullLeaseClient({ baseUrl: srv.url, authToken: badToken }), (err) => err.code === 'usage.bad-argument', `应拒收 authToken ${JSON.stringify(badToken)}`);
+  }
+  // 服务端：同样的令牌配进来，请求头永远对不上 Bearer 规则，启动时就拒
+  for (const badToken of ['a b', 'a\nb', 'a\x7fb']) {
+    assert.throws(() => createPullLeaseHandler({ queue: createLocalPullQueue(), authToken: badToken }), (err) => err.code === 'usage.bad-argument');
+    await assert.rejects(() => createPullLeaseServer({ queue: createLocalPullQueue(), authToken: badToken }), (err) => err.code === 'usage.bad-argument');
+  }
+  assert.equal(createPullLeaseClient({ baseUrl: srv.url, authToken: null }).baseUrl, srv.url);
+
+  // auth-scheme 不分大小写：bearer、BEARER 都认，鉴权过了之后才是 404（作业不存在）
+  for (const scheme of ['bearer', 'BEARER', 'BeArEr']) {
+    const res = await fetch(`${srv.url}/pull-lease/v0.1/jobs/j-any`, { headers: { authorization: `${scheme} ${token}` } });
+    assert.equal(res.status, 404, `scheme ${scheme} 应通过鉴权`);
+    assert.equal((await res.json()).error.code, 'usage.bad-argument');
+  }
+
+  // baseUrl 只留协议、主机与路径：查询串、片段、用户名密码、别的协议、非字符串都拒
+  for (const badUrl of ['http://127.0.0.1:1/api?x=1', 'http://127.0.0.1:1/api#frag', 'http://user:pw@127.0.0.1:1', 'http://u@127.0.0.1:1', 'ftp://127.0.0.1:1', 'not a url', '', undefined]) {
+    assert.throws(() => createPullLeaseClient({ baseUrl: badUrl }), (err) => err.code === 'usage.bad-argument', `应拒收 baseUrl ${JSON.stringify(badUrl)}`);
+  }
+  assert.equal(createPullLeaseClient({ baseUrl: 'http://127.0.0.1:1/base///' }).baseUrl, 'http://127.0.0.1:1/base');
+});
+
+test('pull-lease/0.1 错误对象上的 status 只在 100 到 599 的整数内采信，其余按错误码前缀表', async (t) => {
+  // 队列驱动抛出的错误挂着不合规矩的 status：不能让 writeHead 收到 999 或字符串
+  const queueOf = (status) => ({
+    async enqueue() { throw new JobInterfaceError('usage.bad-argument', `状态码 ${status}`, { status }); },
+    async claim() { return null; },
+    async heartbeat() { return null; },
+    async complete() { return null; },
+    async fail() { return null; },
+    async getJob() { throw new JobInterfaceError('busy.lease-expired', `状态码 ${status}`, { status, leaseId: 'lease-x' }); },
+  });
+  const cases = [[999, 400, 409], [600, 400, 409], [99, 400, 409], [0, 400, 409], [-1, 400, 409], [1.5, 400, 409], ['422', 400, 409], [null, 400, 409], [undefined, 400, 409]];
+  for (const [status, enqueueStatus, getJobStatus] of cases) {
+    const srv = await createPullLeaseServer({ queue: queueOf(status) });
+    t.after(() => srv.close());
+    const enqueued = await fetch(`${srv.url}/pull-lease/v0.1/enqueue`, { method: 'POST', body: '{}' });
+    assert.equal(enqueued.status, enqueueStatus, `status ${JSON.stringify(status)}：enqueue`);
+    assert.equal((await enqueued.json()).error.code, 'usage.bad-argument');
+    const got = await fetch(`${srv.url}/pull-lease/v0.1/jobs/j-any`);
+    assert.equal(got.status, getJobStatus, `status ${JSON.stringify(status)}：getJob`);
+    assert.equal((await got.json()).error.code, 'busy.lease-expired');
+    // 合法的 status 照采信：JobInterfaceError 上挂的 status 就是最终响应状态
+    const custom = await createPullLeaseServer({ queue: { ...queueOf(429), enqueue: async () => { throw new JobInterfaceError('busy.rev-conflict', '限流', { status: 429 }); } } });
+    t.after(() => custom.close());
+    const limited = await fetch(`${custom.url}/pull-lease/v0.1/enqueue`, { method: 'POST', body: '{}' });
+    assert.equal(limited.status, 429);
+  }
+});
+
+test('pull-lease/0.1 客户端只透传 1 到 255 的 exitCode，请求体按纯 JSON 规则在本地拒收', async (t) => {
+  // 假服务端按 jobId 交回指定的 exitCode 与错误码
+  const scripted = {
+    'e-zero': { exitCode: 0, expect: 1 },
+    'e-neg': { exitCode: -1, expect: 1 },
+    'e-big': { exitCode: 999, expect: 1 },
+    'e-str': { exitCode: '3', expect: 1 },
+    'e-seven': { exitCode: 7, expect: 7 },
+    'e-max': { exitCode: 255, expect: 255 },
+    'e-one': { exitCode: 1, expect: 1 },
+    // 0 不采信：按错误码自己的前缀表折算，超时是 124
+    'e-zero-timeout': { exitCode: 0, code: 'timeout.budget', expect: 124 },
+    'e-null': { exitCode: null, code: 'usage.bad-argument', expect: 2 },
+  };
+  const fakeServer = http.createServer((req, res) => {
+    const { exitCode, code = 'failure.source-worker' } = scripted[req.url.split('/').pop()];
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(`${JSON.stringify({ format: PULL_LEASE_FORMAT, ok: false, exitCode, error: { code, message: 'x' } })}\n`);
+  });
+  await new Promise((resolve) => fakeServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { fakeServer.closeAllConnections?.(); fakeServer.close(resolve); }));
+  const client = createPullLeaseClient({ baseUrl: `http://127.0.0.1:${fakeServer.address().port}` });
+
+  for (const [jobId, { code = 'failure.source-worker', expect }] of Object.entries(scripted)) {
+    await assert.rejects(() => client.getJob(jobId), (err) => err instanceof PullLeaseError && err.exitCode === expect && err.code === code, `${jobId} 应折算成 exitCode ${expect}`);
+  }
+
+  // 请求体里的 NaN、Infinity、undefined、循环引用在本地就拒：不然 JSON.stringify 会悄悄写成 null 或丢键，服务端收到的是另一份请求
+  let requests = 0;
+  const counting = http.createServer((req) => {
+    requests += 1;
+    req.resume();
+  });
+  await new Promise((resolve) => counting.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { counting.closeAllConnections?.(); counting.close(resolve); }));
+  const local = createPullLeaseClient({ baseUrl: `http://127.0.0.1:${counting.address().port}`, workerId: 'w1' });
+  const cyclic = { frame: 1 };
+  cyclic.self = cyclic;
+  for (const envelope of [{ ...SAMPLE_ENVELOPE, payload: { v: Number.NaN } }, { ...SAMPLE_ENVELOPE, payload: { v: Number.POSITIVE_INFINITY } }, { ...SAMPLE_ENVELOPE, payload: { v: undefined } }, { ...SAMPLE_ENVELOPE, payload: cyclic }]) {
+    await assert.rejects(() => local.enqueue(envelope), (err) => rejectedUsage(err) && /纯 JSON/.test(err.message));
+  }
+  await assert.rejects(() => local.claim({ pools: ['p'], lanes: [Number.NaN] }), rejectedUsage);
+  await assert.rejects(() => local.heartbeat('lease-1', { progress: { done: Number.NaN } }), rejectedUsage);
+  await assert.rejects(() => local.complete('lease-1', { frames: [Number.POSITIVE_INFINITY] }), rejectedUsage);
+  await assert.rejects(() => local.fail('lease-1', { message: 'x', code: Number.NaN }), rejectedUsage);
+  assert.equal(requests, 0, '本地拒收的请求不发出去');
+
+  // 用真队列核对：本地拒收的心跳不改变服务端状态
+  const queue = createLocalPullQueue();
+  const srv = await createPullLeaseServer({ queue });
+  t.after(() => srv.close());
+  const real = createPullLeaseClient({ baseUrl: srv.url, workerId: 'w1' });
+  const { jobId } = await real.enqueue(SAMPLE_ENVELOPE);
+  const lease = await real.claim({ pools: ['render-gpu'], lanes: ['pathtrace'], caps: ['bvh', 'exr'], localityGroup: 'local' });
+  assert.equal(lease.jobId, jobId);
+  await assert.rejects(() => real.heartbeat(lease.leaseId, { progress: { done: Number.NaN } }), rejectedUsage);
+  assert.equal((await real.getJob(jobId)).lease.progress, null, 'NaN 进度不得落到服务端');
+  await real.heartbeat(lease.leaseId, { progress: { done: 1, total: 2 } });
+  assert.deepEqual((await real.getJob(jobId)).lease.progress, { done: 1, total: 2 }, '合法进度照常落到服务端');
+});
+
+test('pull-lease/0.1 没读完请求体就回的 403/404/405 带 connection: close', async (t) => {
+  const token = `tok-${randomUUID()}`;
+  const srv = await createPullLeaseServer({ queue: createLocalPullQueue(), authToken: token });
+  t.after(() => srv.close());
+  const authed = { authorization: `Bearer ${token}` };
+  // 用 http.request 把请求体整段发出去再等响应：这类错误在读体之前就判了，连接必须用完即关
+  const send = (method, route, body, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request(`${srv.url}${route}`, { method, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, connection: res.headers.connection, allow: res.headers.allow, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+    });
+    req.on('error', (err) => {
+      if (err.code === 'ECONNRESET' || err.code === 'EPIPE') return resolve({ reset: true });
+      reject(err);
+    });
+    req.end(JSON.stringify(body));
+  });
+
+  const denied = await send('POST', '/pull-lease/v0.1/enqueue', SAMPLE_ENVELOPE);
+  assert.equal(denied.status ?? (denied.reset && 403), 403);
+  assert.equal(denied.connection, 'close', '403 鉴权失败时请求体没读完');
+  const unknown = await send('POST', '/pull-lease/v0.1/no-such-route', SAMPLE_ENVELOPE, authed);
+  assert.equal(unknown.status ?? (unknown.reset && 404), 404);
+  assert.equal(unknown.connection, 'close', '404 路由不存在时请求体没读完');
+  const wrongMethod = await send('GET', '/pull-lease/v0.1/enqueue', SAMPLE_ENVELOPE, authed);
+  assert.equal(wrongMethod.status ?? (wrongMethod.reset && 405), 405);
+  assert.equal(wrongMethod.allow, 'POST');
+  assert.equal(wrongMethod.connection, 'close', '405 方法不对时请求体没读完');
+
+  // 对照：读完请求体之后才判的错误（400 非法 JSON）不带 connection: close
+  const parsed = await send('POST', '/pull-lease/v0.1/enqueue', { bad: true }, { ...authed, 'content-type': 'text/plain' });
+  assert.equal(parsed.status, 400);
+  assert.notEqual(parsed.connection, 'close', '读完请求体才判的错误不必关连接');
+});
+
+test('pull-lease/0.1 响应头已发出或连接已断时，处理器不再往响应里写', async () => {
+  const handler = createPullLeaseHandler({ queue: createLocalPullQueue() });
+  const request = { headers: {}, url: '/pull-lease/v0.1/jobs/j-1', method: 'GET', readableEnded: true, destroy() {} };
+  // 处理器走到写响应那一步时，响应已经被别处写走或连接已断：再写只会抛错，这里必须安静地结束
+  for (const state of [{ headersSent: true }, { destroyed: true }, { writableEnded: true }]) {
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      headersSent: false,
+      ...state,
+      writeHead() { throw new Error('ERR_HTTP_HEADERS_SENT: 响应头已发出'); },
+      end() { throw new Error('写已结束的响应'); },
+    };
+    await handler(request, res);
+  }
+  // 对照：正常的响应照常写出
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    headersSent: false,
+    status: null,
+    body: null,
+    writeHead(status) { this.headersSent = true; this.status = status; },
+    end(body) { this.writableEnded = true; this.body = body; },
+  };
+  await handler(request, res);
+  assert.equal(res.status, 404, '作业不存在：对照的正常错误响应照常写出');
+  assert.equal(JSON.parse(res.body).error.code, 'usage.bad-argument');
 });
 
 test('pull-lease/0.1 客户端：响应协议不符拒收与请求超时中止', async (t) => {

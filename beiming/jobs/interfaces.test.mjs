@@ -1,10 +1,14 @@
-// 控制面三接口本地默认实现测试：FsJobStore（乐观并发与路径守卫）、LocalFsCas（去重/流式/LRU/硬链接与退回/符号链接守卫）、LocalPullQueue（幂等/匹配/租约/过期回队/持久化）。
+// 控制面三接口本地默认实现测试：FsJobStore（乐观并发与路径守卫）、LocalFsCas（去重/流式/短写循环/LRU/只读硬链接/隔离拷贝/符号链接守卫/跨进程锁）、
+// LocalPullQueue（幂等/匹配/租约/过期回队/持久化/多实例互斥）。每条回归都对着一个会出错的改法：把对应的那行守卫去掉，这条必须红。
 // 绝不导入 beiming/api/*；HTTP 状态映射对齐检查直接核对 envelope.mjs 文本里的前缀表。
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import {
@@ -35,6 +39,120 @@ function trySymlink(target, linkPath, type = 'file') {
   }
 }
 
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const isPlainError = (error) => error instanceof Error && !(error instanceof JobInterfaceError);
+const rejectedCode = (code) => (error) => error instanceof JobInterfaceError && error.code === code;
+const blobFileOf = (cas, entry) => path.join(cas.root, 'blobs', entry.sha256.slice(0, 2), entry.sha256);
+const POSIX = process.platform !== 'win32';
+// 断言一个 0o444 的文件写不进去：root 不看权限位，Windows 上不走只读分支
+const assertWriteDenied = (file, what) => {
+  if (!POSIX || process.getuid?.() === 0) return;
+  assert.throws(() => fs.writeFileSync(file, 'x'), (error) => error.code === 'EACCES', what);
+};
+const plainError = (pattern) => (error) => isPlainError(error) && pattern.test(error.message);
+
+const LEDGER_URL = new URL('./ledger.mjs', import.meta.url).href;
+const INTERFACES_URL = new URL('./interfaces.mjs', import.meta.url).href;
+// 起一个子进程占住 lockFile 的锁（锁文件是 lockFile.lock）达 holdMs 毫秒：占住后往 stdout 写一行 held。
+const HOLD_LOCK_SCRIPT = `
+import fs from 'node:fs';
+import { withFileLock } from ${JSON.stringify(LEDGER_URL)};
+withFileLock(process.argv[1], () => {
+  fs.writeSync(1, 'held\\n');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.argv[2]));
+});
+`;
+function holdLockElsewhere(t, lockFile, holdMs) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', HOLD_LOCK_SCRIPT, lockFile, String(holdMs)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => { child.kill(); });
+  const exited = once(child, 'exit');
+  const held = new Promise((resolve, reject) => {
+    let seen = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (text) => {
+      seen += text;
+      if (seen.includes('\n')) resolve();
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => { if (!seen.includes('\n')) reject(new Error(`占锁子进程没占上锁就退出了（退出码 ${code}）`)); });
+  });
+  return { held, exited };
+}
+// 起一个子进程打开持久化队列：收到 start 后反复 claim 到领空为止，把领到的 jobId 交回来。
+const CLAIM_STORM_SCRIPT = `
+import { createLocalPullQueue } from ${JSON.stringify(INTERFACES_URL)};
+const queue = createLocalPullQueue(process.argv[1], { defaultLeaseMs: 60_000 });
+process.send('ready');
+process.once('message', async () => {
+  const taken = [];
+  for (;;) {
+    const lease = await queue.claim({ workerId: process.argv[2], pools: ['p'], lanes: ['l'], localityGroup: 'local' });
+    if (!lease) break;
+    taken.push(lease.jobId);
+  }
+  process.send({ taken });
+});
+`;
+function claimStormChild(dir, workerId) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', CLAIM_STORM_SCRIPT, dir, workerId], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const ready = once(child, 'message');
+  const taken = new Promise((resolve, reject) => {
+    child.on('message', (message) => { if (message && Array.isArray(message.taken)) resolve(message.taken); });
+    child.once('error', reject);
+    child.once('exit', (code) => reject(new Error(`认领子进程 ${workerId} 没交回结果就退出了（退出码 ${code}）`)));
+  });
+  return {
+    child,
+    async start() {
+      await ready;
+      child.send('start');
+    },
+    async collect() {
+      const jobIds = await taken;
+      child.disconnect();
+      assert.deepEqual(await once(child, 'exit'), [0, null], `认领子进程 ${workerId} 应正常退出`);
+      return jobIds;
+    },
+  };
+}
+// 让 fs.promises.open 交回的句柄每次最多真写 limit 字节（模拟文件系统短写）；report 决定上报的 bytesWritten（不给就如实上报）。
+// 交回的函数用来换行为；用完恢复。每次写都让出一轮事件循环，和真写盘一样。
+function shortWrites(t) {
+  const realOpen = fs.promises.open;
+  let behavior = { limit: Infinity, report: null };
+  let aborted = false;
+  fs.promises.open = async (...args) => {
+    const handle = await realOpen(...args);
+    const realWrite = handle.write.bind(handle);
+    handle.write = async (buffer, offset = 0, length = buffer.byteLength - offset) => {
+      if (aborted) throw new Error('测试掐断了句柄');
+      const { limit, report } = behavior;
+      const { bytesWritten } = await realWrite(buffer, offset, Math.min(length, limit), null);
+      await new Promise((resolve) => setImmediate(resolve));
+      return { bytesWritten: report ? report({ asked: length, bytesWritten }) : bytesWritten, buffer };
+    };
+    return handle;
+  };
+  t.after(() => { fs.promises.open = realOpen; });
+  // 掐断之后每次写都会报错。put 若在没有进展时空转，靠这一下让它停下来，测试才能干净地红。
+  const abort = () => { aborted = true; };
+  // 等待至多 limitMs：到点先掐断句柄，再报错。
+  async function within(limitMs, work) {
+    let timer;
+    try {
+      return await Promise.race([work, new Promise((_, reject) => { timer = setTimeout(() => { abort(); reject(new Error(`超过 ${limitMs} 毫秒没有结束`)); }, limitMs); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return Object.assign((next) => { behavior = next; }, { within });
+}
+// 本进程活着时，锁文件里写着本进程 pid 的锁不会被当成陈旧锁清掉：用来稳定复现「等锁超时」。
+const fakeHeldLock = (t, lockFile) => {
+  fs.writeFileSync(lockFile, `${process.pid} ${randomUUID()}\n`);
+  t.after(() => fs.rmSync(lockFile, { force: true }));
+};
+
 async function readStream(stream) {
   const chunks = [];
   for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -49,6 +167,16 @@ test('错误码登记表与 HTTP 状态前缀表对齐', () => {
   assert.equal(httpStatusOf('auth.policy-denied'), 403);
   assert.equal(httpStatusOf('busy.lease-expired'), 409);
   assert.throws(() => new JobInterfaceError('unknown.code', 'x'), TypeError);
+
+  // 认不出的码不抛裸 TypeError：退出码按运行失败计，HTTP 状态按 500
+  for (const unknown of [undefined, null, 42, {}, '', 'nope.x']) {
+    assert.equal(exitCodeOf(unknown), 1, `exitCodeOf(${String(unknown)})`);
+    assert.equal(httpStatusOf(unknown), 500, `httpStatusOf(${String(unknown)})`);
+  }
+  assert.equal(httpStatusOf('nope.x'), 500);
+  assert.equal(exitCodeOf('failure.unregistered-code'), 1);
+  assert.equal(httpStatusOf('failure.unregistered-code'), 500, '前缀登记过的码仍按前缀表映射');
+  assert.equal(httpStatusOf('busy.unregistered-code'), 409);
 
   const envelopeSource = fs.readFileSync(new URL('../api/envelope.mjs', import.meta.url), 'utf8');
   const tableMatch = /HTTP_BY_PREFIX\s*=\s*\{([^}]+)\}/.exec(envelopeSource);
@@ -170,6 +298,52 @@ test('FsJobStore：作业状态机、轮次乐观锁、非法标识符与符号�
   }
 });
 
+test('FsJobStore：等锁超时报 busy.rev-conflict 且不动盘，作业 meta 必须是普通对象', async (t) => {
+  const store = createFsJobStore(path.join(makeTempDir(t, 'bm-store-lock-'), 'data'), { lockTimeoutMs: 40 });
+  const created = await store.createJob({ id: 'job-lock', filmId: 'film_01', kind: 'render', meta: { lane: 'gpu' } });
+  assert.deepEqual(created.meta, { lane: 'gpu' });
+
+  const jobFile = path.join(store.root, 'jobs', 'job-lock.json');
+  const beforeDisk = fs.readFileSync(jobFile, 'utf8');
+  const lockFile = `${jobFile}.lock`;
+  fakeHeldLock(t, lockFile);
+  await assert.rejects(
+    () => store.updateJobState('job-lock', 0, { state: 'running' }),
+    (err) => err instanceof JobInterfaceError && err.code === 'busy.rev-conflict' && err.cause?.code === 'ETIMEDOUT',
+  );
+  assert.equal(fs.readFileSync(jobFile, 'utf8'), beforeDisk, '等锁超时不得改盘');
+  fs.rmSync(lockFile);
+
+  for (const meta of ['abc', 7, null, [], { nested: Number.NaN }]) {
+    await assert.rejects(() => store.createJob({ id: 'job-meta', filmId: 'film_01', kind: 'render', meta }), rejectedCode('usage.bad-argument'), `createJob 应拒收 meta ${JSON.stringify(meta)}`);
+    await assert.rejects(() => store.updateJobState('job-lock', 0, { state: 'running', meta }), rejectedCode('usage.bad-argument'), `updateJobState 应拒收 meta ${JSON.stringify(meta)}`);
+  }
+  assert.equal(await store.getJob('job-meta'), null, 'meta 非法时不落盘');
+  assert.equal(fs.readFileSync(jobFile, 'utf8'), beforeDisk);
+  assert.throws(() => createFsJobStore(path.join(makeTempDir(t, 'bm-store-timeout-'), 'data'), { lockTimeoutMs: 0 }), rejectedCode('usage.bad-argument'));
+
+  // createJob 交回的就是刚写下去的那份，写完不再回读盘（回读到的可能已是别人改过的版本）：数一数为读而打开作业文件的次数
+  const freshFile = path.join(store.root, 'jobs', 'job-fresh.json');
+  const realOpenSync = fs.openSync;
+  let reads = 0;
+  fs.openSync = (file, ...rest) => {
+    if (file === freshFile) reads += 1;
+    return realOpenSync(file, ...rest);
+  };
+  let fresh;
+  try {
+    fresh = await store.createJob({ id: 'job-fresh', filmId: 'film_01', kind: 'render', meta: { a: 1 } });
+  } finally {
+    fs.openSync = realOpenSync;
+  }
+  assert.deepEqual(fresh.meta, { a: 1 });
+  assert.equal(reads, 0, 'createJob 不得在写入之后回读盘');
+  assert.deepEqual(await store.getJob('job-fresh'), fresh, '盘上那份与交回的一致');
+
+  const updated = await store.updateJobState('job-lock', 0, { state: 'running', meta: { worker: 'w1' } });
+  assert.deepEqual(updated.meta, { lane: 'gpu', worker: 'w1' });
+});
+
 test('LocalFsCas：流式与多输入写入、幂等去重、读取刷新与非法 URI 拒收', async (t) => {
   let now = 1000;
   const dir = makeTempDir(t, 'bm-cas-');
@@ -258,6 +432,160 @@ test('LocalFsCas：maxBytes LRU 回收不淘汰新对象、超限不落盘且不
   assert.equal(await cas.has(full.uri), true, '超限写入失败不得破坏已有对象');
 });
 
+test('LocalFsCas：时钟不前进时靠 keep 才不淘汰刚写入的对象', async (t) => {
+  // 找两份内容，让后写入的 B 摘要排在先写入的 A 之前：同一时刻只能按 hex 排，没有 keep 的话先被淘汰的正是刚写入的 B
+  let first = null;
+  let second = null;
+  for (let index = 0; second === null; index += 1) {
+    const hex = sha256(`same-ts-${index}`);
+    if (first === null) first = { index, hex };
+    else if (hex < first.hex) second = { index, hex };
+  }
+  const cas = createLocalFsCas(path.join(makeTempDir(t, 'bm-cas-same-ts-'), 'cas'), { maxBytes: 16, clock: () => 1000 });
+  const a = await cas.put(Buffer.from(`same-ts-${first.index}`));
+  const b = await cas.put(Buffer.from(`same-ts-${second.index}`));
+  assert.ok(a.bytes + b.bytes > 16 && a.bytes <= 16 && b.bytes <= 16);
+  assert.ok(b.sha256 < a.sha256, '前提：B 的摘要在排序上排在 A 前面');
+  assert.equal(await cas.has(b.uri), true, '刚写入的 B 有 keep 保护，不能被同时间戳的 A 挤掉');
+  assert.equal(await cas.has(a.uri), false, '预算只够留一个：被淘汰的是先写入的 A');
+});
+
+test('LocalFsCas：短写循环写满、零进展立即拒、落盘长度对不上不发布截断的 blob', { timeout: 10_000 }, async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-short-');
+  const behave = shortWrites(t);
+  const raw = Buffer.from('0123456789');
+  const uri = `cas://sha256/${sha256(raw)}`;
+  const tmpIsEmpty = (cas) => assert.deepEqual(fs.readdirSync(path.join(cas.root, 'tmp')), [], '失败的 put 不得遗留暂存文件');
+
+  // 文件系统一次只写 5 字节：接着写剩下的，交回的仍是完整内容的摘要
+  behave({ limit: 5 });
+  const honest = createLocalFsCas(path.join(dir, 'cas-honest'));
+  const entry = await honest.put(raw);
+  assert.equal(entry.sha256, sha256(raw));
+  assert.equal(entry.bytes, 10);
+  assert.equal(Buffer.compare(await readStream(await honest.getStream(entry.uri)), raw), 0);
+  tmpIsEmpty(honest);
+
+  // 如实上报「一个字节都没写」：立即拒，不空转（去掉零进展守卫这条会转到超时）
+  behave({ limit: 0 });
+  const stalled = createLocalFsCas(path.join(dir, 'cas-stalled'));
+  await assert.rejects(() => behave.within(3_000, stalled.put(raw)), plainError(/没有前进/));
+  assert.equal(await stalled.has(uri), false);
+  tmpIsEmpty(stalled);
+
+  // 谎报写满了、实际只落了一半：刷盘前核长度，拒且不发布截断的 blob
+  behave({ limit: 5, report: ({ asked }) => asked });
+  const lying = createLocalFsCas(path.join(dir, 'cas-lying'));
+  await assert.rejects(() => lying.put(raw), plainError(/落盘 5 字节，应为 10 字节/));
+  assert.equal(await lying.has(uri), false);
+  assert.deepEqual(fs.readdirSync(path.join(lying.root, 'blobs')), [], '截断的 blob 不得发布');
+  tmpIsEmpty(lying);
+
+  // 空输入不写：摘要与长度都对得上，照常发布
+  behave({ limit: 0 });
+  const empty = await honest.put(Buffer.alloc(0));
+  assert.equal(empty.bytes, 0);
+  assert.equal(empty.sha256, sha256(Buffer.alloc(0)));
+});
+
+test('LocalFsCas：POSIX 以只读发布、物化硬链接写不坏共享产物；writable 给隔离的可写副本', async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-ro-');
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const entry = await cas.put(Buffer.from('shared-frame-bytes'));
+  const blob = blobFileOf(cas, entry);
+  const content = () => fs.readFileSync(blob, 'utf8');
+  if (POSIX) assert.equal(fs.statSync(blob).mode & 0o777, 0o444, 'blob 以只读发布');
+  else assert.notEqual(fs.statSync(blob).mode & 0o200, 0, 'Windows 上 blob 不设只读');
+
+  const d1 = await cas.materializeLocal(entry.uri, path.join(dir, 'w1', 'frame.bin'));
+  const d2 = await cas.materializeLocal(entry.uri, path.join(dir, 'w2', 'frame.bin'));
+  assert.equal(d1.linked, POSIX);
+  assert.equal(d2.linked, POSIX);
+  assert.equal(fs.readFileSync(d1.path, 'utf8'), 'shared-frame-bytes');
+  assertWriteDenied(d1.path, '默认物化出的文件必须写不进去');
+  assert.equal(content(), 'shared-frame-bytes');
+  assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'shared-frame-bytes');
+
+  // 目标位已是一个 0o444 的文件：照样替换成功
+  fs.chmodSync(d1.path, 0o444);
+  const again = await cas.materializeLocal(entry.uri, d1.path);
+  assert.equal(again.bytes, entry.bytes);
+  assert.equal(fs.readFileSync(again.path, 'utf8'), 'shared-frame-bytes');
+
+  // 硬链接退回拷贝：副本同样只读
+  const realLinkSync = fs.linkSync;
+  fs.linkSync = () => {
+    const err = new Error('cross-device link');
+    err.code = 'EXDEV';
+    throw err;
+  };
+  let copied;
+  try {
+    copied = await cas.materializeLocal(entry.uri, path.join(dir, 'w4', 'frame.bin'));
+  } finally {
+    fs.linkSync = realLinkSync;
+  }
+  assert.equal(copied.linked, false);
+  assertWriteDenied(copied.path, '退回拷贝出的文件也必须写不进去');
+
+  // writable: true 跳过硬链接给隔离的可写副本：改写它，另一个副本与 getStream(uri) 都不受影响
+  const writable = await cas.materializeLocal(entry.uri, path.join(dir, 'w3', 'frame.bin'), { writable: true });
+  assert.equal(writable.linked, false);
+  fs.writeFileSync(writable.path, 'worker-rewrote');
+  assert.equal(fs.readFileSync(d2.path, 'utf8'), 'shared-frame-bytes');
+  assert.equal(content(), 'shared-frame-bytes');
+  assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'shared-frame-bytes');
+});
+
+test('LocalFsCas：Windows 分支不设只读、物化一律隔离拷贝、只读目标位先清只读再替换（任意平台按 win32 分支跑）', async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-win-');
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', platform));
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+
+  const entry = await cas.put(Buffer.from('win-branch'));
+  const blob = blobFileOf(cas, entry);
+  assert.notEqual(fs.statSync(blob).mode & 0o200, 0, 'Windows 上 blob 不设只读，之后 rmSync 与 renameSync 覆盖都走得通');
+
+  const realLinkSync = fs.linkSync;
+  let links = 0;
+  fs.linkSync = (...args) => { links += 1; return realLinkSync(...args); };
+  t.after(() => { fs.linkSync = realLinkSync; });
+  const d1 = await cas.materializeLocal(entry.uri, path.join(dir, 'w1', 'frame.bin'));
+  const d2 = await cas.materializeLocal(entry.uri, path.join(dir, 'w2', 'frame.bin'));
+  assert.equal(links, 0, 'Windows 上不建硬链接');
+  assert.equal(d1.linked, false);
+  assert.equal(d2.linked, false);
+  fs.writeFileSync(d1.path, 'worker-rewrote');
+  assert.equal(fs.readFileSync(d2.path, 'utf8'), 'win-branch', '隔离拷贝：改 d1 不影响 d2');
+  assert.equal(fs.readFileSync(blob, 'utf8'), 'win-branch', '隔离拷贝：改 d1 不污染共享产物');
+
+  // 目标位带只读属性时 NTFS 上 rename 覆盖报 EPERM：按这个语义挡 rename，必须先清掉只读才换得上
+  const target = path.join(dir, 'w3', 'frame.bin');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, 'old');
+  fs.chmodSync(target, 0o444);
+  const realRenameSync = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    const stat = fs.lstatSync(to, { throwIfNoEntry: false });
+    if (stat && !(stat.mode & 0o200)) {
+      const err = new Error('EPERM: operation not permitted, rename');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return realRenameSync(from, to);
+  };
+  try {
+    const replaced = await cas.materializeLocal(entry.uri, target);
+    assert.equal(replaced.linked, false);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'win-branch');
+  } finally {
+    fs.renameSync = realRenameSync;
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(target)).filter((name) => name.startsWith('.materialize-')), [], '暂存文件不遗留');
+});
+
 test('LocalFsCas：materializeLocal 硬链接、EXDEV 退回拷贝与符号链接拒收', async (t) => {
   const dir = makeTempDir(t, 'bm-cas-mat-');
   const cas = createLocalFsCas(path.join(dir, 'cas'));
@@ -268,7 +596,7 @@ test('LocalFsCas：materializeLocal 硬链接、EXDEV 退回拷贝与符号链�
   assert.equal(linked.uri, entry.uri);
   assert.equal(linked.path, path.resolve(dest));
   assert.equal(linked.bytes, entry.bytes);
-  assert.equal(linked.linked, true);
+  assert.equal(linked.linked, POSIX, 'POSIX 走硬链接，Windows 走隔离拷贝');
   assert.equal(fs.readFileSync(dest, 'utf8'), 'frame-rgba-bytes');
 
   const origLinkSync = fs.linkSync;
@@ -285,6 +613,7 @@ test('LocalFsCas：materializeLocal 硬链接、EXDEV 退回拷贝与符号链�
   }
   assert.equal(copied.linked, false);
   assert.equal(fs.readFileSync(copied.path, 'utf8'), 'frame-rgba-bytes');
+  assertWriteDenied(copied.path, '退回拷贝出的文件也必须写不进去');
 
   const dirTarget = path.join(dir, 'existing-dir');
   fs.mkdirSync(dirTarget);
@@ -438,4 +767,251 @@ test('LocalPullQueue：可重试失败回队、不可重试直接失败、磁盘
   fs.mkdirSync(brokenDir, { recursive: true });
   fs.writeFileSync(path.join(brokenDir, 'queue.json'), '{"format":"wrong","jobs":[]}\n');
   assert.throws(() => createLocalPullQueue(brokenDir), /队列文件损坏/);
+});
+
+test('LocalFsCas：构造期与发布前都验 blobs/meta/tmp，回收不吞路径错误，物化不得落进产物库', async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-guard-');
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(outside);
+
+  // blobs/meta/tmp 是普通文件：构造直接拒，不挪走也不盖掉
+  const asFile = path.join(dir, 'as-file');
+  fs.mkdirSync(asFile, { recursive: true });
+  fs.writeFileSync(path.join(asFile, 'meta'), 'x');
+  assert.throws(() => createLocalFsCas(asFile), rejectedCode('contract.bad-path'));
+  assert.equal(fs.readFileSync(path.join(asFile, 'meta'), 'utf8'), 'x', '不替调用方动那个文件');
+
+  // 是指向库外的符号链接：同样拒，也不往链接指向的目录里建东西
+  const linked = path.join(dir, 'linked');
+  fs.mkdirSync(linked);
+  const canSymlink = trySymlink(outside, path.join(linked, 'meta'), 'dir');
+  if (canSymlink) {
+    assert.throws(() => createLocalFsCas(linked), rejectedCode('contract.bad-path'));
+    assert.deepEqual(fs.readdirSync(outside), []);
+  } else {
+    assert.equal(typeof createLocalFsCas(linked).put, 'function');
+  }
+
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const first = await cas.put(Buffer.from('first'));
+  const secondHex = sha256('second');
+  const secondUri = `cas://sha256/${secondHex}`;
+  const metaDir = path.join(cas.root, 'meta');
+  const publishedNothing = async () => {
+    assert.equal(await cas.has(secondUri), false);
+    assert.equal(fs.existsSync(path.join(cas.root, 'blobs', secondHex.slice(0, 2), secondHex)), false, '被拒的 put 不留孤儿 blob');
+    assert.equal(await cas.has(first.uri), true);
+    assert.deepEqual(fs.readdirSync(path.join(cas.root, 'tmp')), []);
+  };
+  // 构造之后 meta 被换成普通文件：发布前再验一次路径链，put 必拒
+  fs.renameSync(metaDir, `${metaDir}.moved`);
+  fs.writeFileSync(metaDir, 'not a dir');
+  await assert.rejects(() => cas.put(Buffer.from('second')), rejectedCode('contract.bad-path'));
+  await publishedNothing();
+  fs.rmSync(metaDir);
+  fs.renameSync(`${metaDir}.moved`, metaDir);
+
+  // 换成指向库外的符号链接：同样拒（不然元数据就被写到了库外）
+  if (canSymlink) {
+    fs.renameSync(metaDir, `${metaDir}.moved`);
+    fs.symlinkSync(outside, metaDir, 'dir');
+    await assert.rejects(() => cas.put(Buffer.from('second')), rejectedCode('contract.bad-path'));
+    await publishedNothing();
+    assert.deepEqual(fs.readdirSync(outside), []);
+    fs.unlinkSync(metaDir);
+    fs.renameSync(`${metaDir}.moved`, metaDir);
+  }
+  const second = await cas.put(Buffer.from('second'));
+  assert.equal(second.uri, secondUri);
+
+  // 物化目标落在产物库里（已有的 blob、库里尚不存在的路径、库根本身）：一律拒，库里的字节完好
+  const blobOfFirst = blobFileOf(cas, first);
+  for (const inside of [blobOfFirst, path.join(cas.root, 'blobs', 'zz', 'new.bin'), path.join(cas.root, 'tmp', 'x.bin'), cas.root]) {
+    await assert.rejects(() => cas.materializeLocal(second.uri, inside), rejectedCode('contract.bad-path'), inside);
+  }
+  if (canSymlink) {
+    fs.symlinkSync(cas.root, path.join(dir, 'cas-link'), 'dir');
+    await assert.rejects(() => cas.materializeLocal(second.uri, path.join(dir, 'cas-link', 'meta', `${second.sha256}.json`)), rejectedCode('contract.bad-path'));
+  }
+  assert.equal(fs.readFileSync(blobOfFirst, 'utf8'), 'first');
+  assert.deepEqual(fs.readdirSync(path.join(cas.root, 'tmp')), []);
+
+  // 暂存文件在落到目标位之前被换成符号链接：拒收，目标位不留东西
+  if (canSymlink) {
+    const realLinkSync = fs.linkSync;
+    fs.linkSync = (source, destination) => fs.symlinkSync(source, destination, 'file');
+    try {
+      if (POSIX) await assert.rejects(() => cas.materializeLocal(second.uri, path.join(dir, 'swapped.bin')), rejectedCode('contract.bad-path'));
+      else fs.linkSync = realLinkSync;
+    } finally {
+      fs.linkSync = realLinkSync;
+    }
+    if (POSIX) {
+      assert.equal(fs.existsSync(path.join(dir, 'swapped.bin')), false);
+      assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith('.materialize-')), []);
+    }
+  }
+
+  // 目标的上一级是普通文件：ENOTDIR 归一成 contract.bad-path
+  const plain = path.join(dir, 'plain');
+  fs.writeFileSync(plain, 'x');
+  await assert.rejects(() => cas.materializeLocal(second.uri, path.join(plain, 'child.bin')), rejectedCode('contract.bad-path'));
+  // 检查之后、建目录之前上一级才变成普通文件（竞态）：ENOTDIR 同样归一成 contract.bad-path
+  const child = path.join(plain, 'child.bin');
+  const realLstatSync = fs.lstatSync;
+  fs.lstatSync = (file, options) => (file === child ? undefined : realLstatSync(file, options));
+  try {
+    await assert.rejects(() => cas.materializeLocal(second.uri, child), rejectedCode('contract.bad-path'));
+  } finally {
+    fs.lstatSync = realLstatSync;
+  }
+
+  // 回收途中元数据类型不对（目录，或符号链接）：原样上抛 contract.bad-path，不当成「最久没访问」静默回收
+  const small = createLocalFsCas(path.join(dir, 'small'), { maxBytes: 20 });
+  const old = await small.put(Buffer.alloc(12, 1));
+  const metaFile = path.join(small.root, 'meta', `${old.sha256}.json`);
+  fs.renameSync(metaFile, `${metaFile}.moved`);
+  fs.mkdirSync(metaFile);
+  await assert.rejects(() => small.put(Buffer.alloc(12, 2)), rejectedCode('contract.bad-path'));
+  assert.equal(await small.has(old.uri), true, '元数据类型不对的旧对象不被回收');
+  fs.rmdirSync(metaFile);
+  if (canSymlink) {
+    fs.symlinkSync(path.join(outside, 'nowhere.json'), metaFile, 'file');
+    await assert.rejects(() => small.put(Buffer.alloc(12, 3)), rejectedCode('contract.bad-path'));
+    assert.equal(await small.has(old.uri), true);
+    fs.unlinkSync(metaFile);
+  }
+  fs.renameSync(`${metaFile}.moved`, metaFile);
+  // 对照：元数据内容损坏的当作最久没访问，先回收它保住刚写入的
+  fs.writeFileSync(metaFile, '{broken');
+  const fresh = await small.put(Buffer.alloc(12, 4));
+  assert.equal(await small.has(old.uri), false);
+  assert.equal(await small.has(fresh.uri), true);
+});
+
+test('LocalFsCas：getStream 打开后核不出普通文件就拒收并关掉句柄，元数据坏了也不留句柄', async (t) => {
+  const cas = createLocalFsCas(path.join(makeTempDir(t, 'bm-cas-fd-'), 'cas'));
+  const entry = await cas.put(Buffer.from('fd-check'));
+  const blob = blobFileOf(cas, entry);
+  const assertClosed = (fd) => assert.throws(() => fs.fstatSync(fd), (error) => error.code === 'EBADF', '拒收时句柄必须关掉');
+
+  // lstat 之后、open 之前 blob 被换成了目录（竞态）：open 交回的句柄核不出普通文件 → contract.bad-path
+  const realOpenSync = fs.openSync;
+  let openedFd = null;
+  fs.openSync = (file, ...rest) => {
+    const fd = file === blob ? realOpenSync(path.join(cas.root, 'tmp'), 'r') : realOpenSync(file, ...rest);
+    if (file === blob) openedFd = fd;
+    return fd;
+  };
+  try {
+    await assert.rejects(() => cas.getStream(entry.uri), rejectedCode('contract.bad-path'));
+  } finally {
+    fs.openSync = realOpenSync;
+  }
+  assertClosed(openedFd);
+
+  // 元数据损坏：打开之后读元数据失败，同样不留句柄，也不留下「访问过」的记录
+  const metaFile = path.join(cas.root, 'meta', `${entry.sha256}.json`);
+  const metaText = fs.readFileSync(metaFile, 'utf8');
+  fs.writeFileSync(metaFile, '{broken');
+  try {
+    await assert.rejects(() => cas.getStream(entry.uri), plainError(/产物元数据损坏|合法 JSON/));
+    assert.equal(fs.readFileSync(metaFile, 'utf8'), '{broken', '拒收时不得改写元数据');
+  } finally {
+    fs.writeFileSync(metaFile, metaText);
+  }
+  assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'fd-check');
+});
+
+test('LocalFsCas 与 LocalPullQueue：发布与状态迁移真的在跨进程文件锁里，别的进程占着锁时要等它放行', { timeout: 20_000 }, async (t) => {
+  const dir = makeTempDir(t, 'bm-lock-wait-');
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const casHolder = holdLockElsewhere(t, path.join(cas.root, '.cas'), 600);
+  await casHolder.held;
+  let started = performance.now();
+  const entry = await cas.put(Buffer.from('after-lock'));
+  const casWaited = performance.now() - started;
+  assert.deepEqual(await casHolder.exited, [0, null]);
+  assert.ok(casWaited >= 250, `产物库被别的进程占着锁时 put 必须等它放行，实际等了 ${casWaited.toFixed(1)} 毫秒`);
+  assert.equal(await cas.has(entry.uri), true);
+
+  const qDir = path.join(dir, 'queue');
+  const queue = createLocalPullQueue(qDir);
+  const queueHolder = holdLockElsewhere(t, path.join(qDir, '.queue'), 600);
+  await queueHolder.held;
+  started = performance.now();
+  const { jobId } = await queue.enqueue({ idempotencyKey: 'after-lock', pool: 'p', lane: 'l', capsRequired: [], localityGroup: 'local', maxWallMs: 1000 });
+  const queueWaited = performance.now() - started;
+  assert.deepEqual(await queueHolder.exited, [0, null]);
+  assert.ok(queueWaited >= 250, `队列被别的进程占着锁时 enqueue 必须等它放行，实际等了 ${queueWaited.toFixed(1)} 毫秒`);
+  assert.equal((await queue.getJob(jobId)).state, 'queued');
+});
+
+test('LocalPullQueue：同一目录两个实例经文件锁互斥，认领恰有一方领到、入队互不覆盖', async (t) => {
+  const qDir = path.join(makeTempDir(t, 'bm-queue-two-'), 'queue');
+  const q1 = createLocalPullQueue(qDir, { defaultLeaseMs: 60_000 });
+  const q2 = createLocalPullQueue(qDir, { defaultLeaseMs: 60_000 });
+  const envelope = (key) => ({ idempotencyKey: key, pool: 'p', lane: 'l', capsRequired: [], localityGroup: 'local', maxWallMs: 1000 });
+  const claimArgs = { workerId: 'w', pools: ['p'], lanes: ['l'], localityGroup: 'local' };
+
+  // a 是在 q2 打开之后入的队：q2 必须读盘上最新的一份才领得到；领走之后 q1 再领必须落空
+  const a = await q1.enqueue(envelope('a'));
+  const leaseA = await q2.claim(claimArgs);
+  assert.equal(leaseA.jobId, a.jobId);
+  assert.equal(await q1.claim(claimArgs), null, '已被 q2 领走的作业 q1 再领必须落空');
+
+  // 反过来：b 由 q2 入队，q1 领到，q2 落空
+  const b = await q2.enqueue(envelope('b'));
+  const leaseB = await q1.claim(claimArgs);
+  assert.equal(leaseB.jobId, b.jobId);
+  assert.equal(await q2.claim(claimArgs), null);
+
+  // 两边同时入队互不覆盖：盘上四条都在，幂等键跨实例照样去重与冲突
+  const [c, d, dup] = [await q1.enqueue(envelope('c')), await q2.enqueue(envelope('d')), await q2.enqueue(envelope('c'))];
+  assert.equal(c.deduplicated, false);
+  assert.equal(d.deduplicated, false);
+  assert.equal(dup.deduplicated, true);
+  assert.equal(dup.jobId, c.jobId);
+  await assert.rejects(() => q2.enqueue({ ...envelope('c'), maxWallMs: 2000 }), (err) => err.code === 'busy.rev-conflict' && err.jobId === c.jobId);
+  const saved = JSON.parse(fs.readFileSync(path.join(qDir, 'queue.json'), 'utf8'));
+  const allIds = [a.jobId, b.jobId, c.jobId, d.jobId].sort();
+  assert.deepEqual(saved.jobs.map((job) => job.jobId).sort(), allIds, '盘上不得丢掉任何一方入的队');
+  for (const queue of [q1, q2]) {
+    assert.deepEqual((await queue.listJobs()).map((job) => job.jobId).sort(), allIds, '读操作读盘上最新的一份');
+    assert.deepEqual((await queue.listJobs({ state: 'leased' })).map((job) => job.jobId).sort(), [a.jobId, b.jobId].sort());
+  }
+
+  // 一边交的结果与心跳，另一边读得到；租约号只在持有它的那一边有效之外也认（都在盘上）
+  const part = { uri: `cas://sha256/${'1'.repeat(64)}` };
+  await q1.heartbeat(leaseB.leaseId, { progress: { done: 1 }, partialArtifacts: [part] });
+  assert.deepEqual((await q2.getJob(b.jobId)).partialArtifacts, [part]);
+  await q2.complete(leaseA.leaseId, { ok: true });
+  assert.equal((await q1.getJob(a.jobId)).state, 'succeeded');
+  await assert.rejects(() => q1.heartbeat(leaseA.leaseId, {}), rejectedCode('busy.lease-expired'));
+
+  // 等锁超时报 busy.rev-conflict，盘上不动
+  const lockFile = path.join(qDir, '.queue.lock');
+  const beforeDisk = fs.readFileSync(path.join(qDir, 'queue.json'), 'utf8');
+  fakeHeldLock(t, lockFile);
+  const impatient = createLocalPullQueue(qDir, { lockTimeoutMs: 40 });
+  await assert.rejects(() => impatient.enqueue(envelope('e')), (err) => err.code === 'busy.rev-conflict' && err.cause?.code === 'ETIMEDOUT');
+  assert.equal(fs.readFileSync(path.join(qDir, 'queue.json'), 'utf8'), beforeDisk);
+});
+
+test('LocalPullQueue：四个进程同时认领，每条作业恰好被领走一次', { timeout: 20_000 }, async (t) => {
+  const qDir = path.join(makeTempDir(t, 'bm-queue-storm-'), 'queue');
+  const queue = createLocalPullQueue(qDir);
+  const jobIds = new Set();
+  for (let index = 0; index < 24; index += 1) jobIds.add((await queue.enqueue({ idempotencyKey: `storm-${index}`, pool: 'p', lane: 'l', capsRequired: [], localityGroup: 'local', maxWallMs: 1000 })).jobId);
+
+  const workers = ['storm-a', 'storm-b', 'storm-c', 'storm-d'].map((workerId) => {
+    const worker = claimStormChild(qDir, workerId);
+    t.after(() => { worker.child.kill(); });
+    return worker;
+  });
+  await Promise.all(workers.map((worker) => worker.start()));
+  const taken = (await Promise.all(workers.map((worker) => worker.collect()))).flat();
+  assert.equal(taken.length, 24, '24 条作业每条恰好被领走一次');
+  assert.deepEqual([...new Set(taken)].sort(), [...jobIds].sort());
+  assert.equal((await queue.listJobs({ state: 'leased' })).length, 24);
 });
