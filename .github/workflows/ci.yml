@@ -25,6 +25,7 @@
 #   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，四路并行（matrix.part）：由 filter.outputs.run_windows 门控，
 #                  测试按域分四片，tests-rest 一路另跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）。
 #   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
+# 四个汇总门（unit、smoke-render、env-smoke、windows-paths）共用 tests/ci/gate-legs.mjs 逐路核对各路结果（按最新一次尝试判定；接口 5xx、429、网络错误有上限地重试，4xx 不重试）。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
 # 每个 job 在本机怎么复现、金标准首次采集后怎么提交清单、已知问题与隔离项：见 tests/ci/README.md。
 # 命令一律直接写 node <路径>，不经 npm 脚本（npm 脚本由集成负责人登记，名字变了也不影响 CI）。
@@ -181,6 +182,12 @@ jobs:
       contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: tests/ci/gate-legs.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: 工作流被取消时强制失败
         if: cancelled()
         run: |
@@ -206,99 +213,7 @@ jobs:
           esac
           test "$UNIT_RESULT" = success
           if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
-            check_legs() {
-              node --input-type=module -e '
-                import fs from "node:fs";
-                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
-                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
-                const latestByName = new Map();
-                allJobs.forEach((j, idx) => {
-                  const name = j?.name || "";
-                  if (!name) return;
-                  const attempt = Number(j.run_attempt) || 1;
-                  if (attempt > maxAttempt) return;
-                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
-                  const prev = latestByName.get(name);
-                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
-                    latestByName.set(name, { attempt, id, job: j });
-                  }
-                });
-                const jobs = [...latestByName.values()].map(x => x.job);
-                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
-                const prefix = process.env.GATE_PREFIX;
-                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
-                const hardProblems = [];
-                const pendingProblems = [];
-                const classifyJob = j => {
-                  if (j.status === "completed" && j.conclusion === "success") return;
-                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
-                  const target = isPendingOnly ? pendingProblems : hardProblems;
-                  if (!target.includes(msg)) target.push(msg);
-                };
-                for (const leg of expected) {
-                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) classifyJob(j);
-                }
-                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
-                for (const j of jobs) {
-                  if (!prefRe.test(j.name || "")) continue;
-                  classifyJob(j);
-                }
-                if (hardProblems.length) {
-                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-                if (pendingProblems.length) {
-                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
-                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
-                    process.exit(75);
-                  }
-                  for (const p of pendingProblems) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-              '
-            }
-            if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
-            else
-              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
-              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
-              attempt=0
-              tmp_jobs=""
-              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
-              while true; do
-                allow_retry=0
-                if [ "$attempt" -lt "$max_retries" ]; then
-                  allow_retry=1
-                fi
-                tmp_jobs=$(mktemp)
-                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
-                  rm -f "$tmp_jobs"
-                  tmp_jobs=""
-                  echo "::error::查询 GitHub Actions 运行作业状态失败"
-                  exit 1
-                fi
-                rc=0
-                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
-                rm -f "$tmp_jobs"
-                tmp_jobs=""
-                if [ "$rc" -eq 0 ]; then
-                  break
-                fi
-                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
-                  attempt=$((attempt + 1))
-                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
-                  sleep "$poll_interval"
-                  continue
-                fi
-                exit 1
-              done
-            fi
+            node tests/ci/gate-legs.mjs
           fi
 
   unit-node24:
@@ -577,6 +492,12 @@ jobs:
       contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: tests/ci/gate-legs.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: 工作流被取消时强制失败
         if: cancelled()
         run: |
@@ -614,99 +535,7 @@ jobs:
           test "$UNIT_NODE24_RESULT" = success
           test "$RENDER_RESULT" = success
           if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
-            check_legs() {
-              node --input-type=module -e '
-                import fs from "node:fs";
-                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
-                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
-                const latestByName = new Map();
-                allJobs.forEach((j, idx) => {
-                  const name = j?.name || "";
-                  if (!name) return;
-                  const attempt = Number(j.run_attempt) || 1;
-                  if (attempt > maxAttempt) return;
-                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
-                  const prev = latestByName.get(name);
-                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
-                    latestByName.set(name, { attempt, id, job: j });
-                  }
-                });
-                const jobs = [...latestByName.values()].map(x => x.job);
-                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
-                const prefix = process.env.GATE_PREFIX;
-                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
-                const hardProblems = [];
-                const pendingProblems = [];
-                const classifyJob = j => {
-                  if (j.status === "completed" && j.conclusion === "success") return;
-                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
-                  const target = isPendingOnly ? pendingProblems : hardProblems;
-                  if (!target.includes(msg)) target.push(msg);
-                };
-                for (const leg of expected) {
-                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) classifyJob(j);
-                }
-                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
-                for (const j of jobs) {
-                  if (!prefRe.test(j.name || "")) continue;
-                  classifyJob(j);
-                }
-                if (hardProblems.length) {
-                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-                if (pendingProblems.length) {
-                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
-                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
-                    process.exit(75);
-                  }
-                  for (const p of pendingProblems) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-              '
-            }
-            if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
-            else
-              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
-              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
-              attempt=0
-              tmp_jobs=""
-              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
-              while true; do
-                allow_retry=0
-                if [ "$attempt" -lt "$max_retries" ]; then
-                  allow_retry=1
-                fi
-                tmp_jobs=$(mktemp)
-                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
-                  rm -f "$tmp_jobs"
-                  tmp_jobs=""
-                  echo "::error::查询 GitHub Actions 运行作业状态失败"
-                  exit 1
-                fi
-                rc=0
-                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
-                rm -f "$tmp_jobs"
-                tmp_jobs=""
-                if [ "$rc" -eq 0 ]; then
-                  break
-                fi
-                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
-                  attempt=$((attempt + 1))
-                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
-                  sleep "$poll_interval"
-                  continue
-                fi
-                exit 1
-              done
-            fi
+            node tests/ci/gate-legs.mjs
           fi
 
   # 三平台按锁文件装环境、跑环境自检（tools/env 是环境工作包的入口，还没合入时这两步跳过，job 照样绿）
@@ -794,6 +623,12 @@ jobs:
       contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: tests/ci/gate-legs.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: 工作流被取消时强制失败
         if: cancelled()
         run: |
@@ -825,99 +660,7 @@ jobs:
           fi
           test "$ENV_RESULT" = success
           if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
-            check_legs() {
-              node --input-type=module -e '
-                import fs from "node:fs";
-                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
-                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
-                const latestByName = new Map();
-                allJobs.forEach((j, idx) => {
-                  const name = j?.name || "";
-                  if (!name) return;
-                  const attempt = Number(j.run_attempt) || 1;
-                  if (attempt > maxAttempt) return;
-                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
-                  const prev = latestByName.get(name);
-                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
-                    latestByName.set(name, { attempt, id, job: j });
-                  }
-                });
-                const jobs = [...latestByName.values()].map(x => x.job);
-                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
-                const prefix = process.env.GATE_PREFIX;
-                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
-                const hardProblems = [];
-                const pendingProblems = [];
-                const classifyJob = j => {
-                  if (j.status === "completed" && j.conclusion === "success") return;
-                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
-                  const target = isPendingOnly ? pendingProblems : hardProblems;
-                  if (!target.includes(msg)) target.push(msg);
-                };
-                for (const leg of expected) {
-                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) classifyJob(j);
-                }
-                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
-                for (const j of jobs) {
-                  if (!prefRe.test(j.name || "")) continue;
-                  classifyJob(j);
-                }
-                if (hardProblems.length) {
-                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-                if (pendingProblems.length) {
-                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
-                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
-                    process.exit(75);
-                  }
-                  for (const p of pendingProblems) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-              '
-            }
-            if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
-            else
-              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
-              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
-              attempt=0
-              tmp_jobs=""
-              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
-              while true; do
-                allow_retry=0
-                if [ "$attempt" -lt "$max_retries" ]; then
-                  allow_retry=1
-                fi
-                tmp_jobs=$(mktemp)
-                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
-                  rm -f "$tmp_jobs"
-                  tmp_jobs=""
-                  echo "::error::查询 GitHub Actions 运行作业状态失败"
-                  exit 1
-                fi
-                rc=0
-                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
-                rm -f "$tmp_jobs"
-                tmp_jobs=""
-                if [ "$rc" -eq 0 ]; then
-                  break
-                fi
-                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
-                  attempt=$((attempt + 1))
-                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
-                  sleep "$poll_interval"
-                  continue
-                fi
-                exit 1
-              done
-            fi
+            node tests/ci/gate-legs.mjs
           fi
 
   windows-paths-matrix:
@@ -1018,6 +761,12 @@ jobs:
       contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          sparse-checkout: tests/ci/gate-legs.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: 工作流被取消时强制失败
         if: cancelled()
         run: |
@@ -1050,97 +799,5 @@ jobs:
           fi
           test "$WINDOWS_RESULT" = success
           if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
-            check_legs() {
-              node --input-type=module -e '
-                import fs from "node:fs";
-                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
-                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
-                const latestByName = new Map();
-                allJobs.forEach((j, idx) => {
-                  const name = j?.name || "";
-                  if (!name) return;
-                  const attempt = Number(j.run_attempt) || 1;
-                  if (attempt > maxAttempt) return;
-                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
-                  const prev = latestByName.get(name);
-                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
-                    latestByName.set(name, { attempt, id, job: j });
-                  }
-                });
-                const jobs = [...latestByName.values()].map(x => x.job);
-                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
-                const prefix = process.env.GATE_PREFIX;
-                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
-                const hardProblems = [];
-                const pendingProblems = [];
-                const classifyJob = j => {
-                  if (j.status === "completed" && j.conclusion === "success") return;
-                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
-                  const target = isPendingOnly ? pendingProblems : hardProblems;
-                  if (!target.includes(msg)) target.push(msg);
-                };
-                for (const leg of expected) {
-                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) classifyJob(j);
-                }
-                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
-                for (const j of jobs) {
-                  if (!prefRe.test(j.name || "")) continue;
-                  classifyJob(j);
-                }
-                if (hardProblems.length) {
-                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-                if (pendingProblems.length) {
-                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
-                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
-                    process.exit(75);
-                  }
-                  for (const p of pendingProblems) console.error(`::error::${p}`);
-                  process.exit(1);
-                }
-              '
-            }
-            if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
-            else
-              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
-              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
-              attempt=0
-              tmp_jobs=""
-              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
-              while true; do
-                allow_retry=0
-                if [ "$attempt" -lt "$max_retries" ]; then
-                  allow_retry=1
-                fi
-                tmp_jobs=$(mktemp)
-                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
-                  rm -f "$tmp_jobs"
-                  tmp_jobs=""
-                  echo "::error::查询 GitHub Actions 运行作业状态失败"
-                  exit 1
-                fi
-                rc=0
-                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
-                rm -f "$tmp_jobs"
-                tmp_jobs=""
-                if [ "$rc" -eq 0 ]; then
-                  break
-                fi
-                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
-                  attempt=$((attempt + 1))
-                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
-                  sleep "$poll_interval"
-                  continue
-                fi
-                exit 1
-              done
-            fi
+            node tests/ci/gate-legs.mjs
           fi
