@@ -3,7 +3,7 @@
 // 进程外部分只起 process.execPath（参考实现 sources/ipc-demo-plugin.mjs），不依赖 FFmpeg、浏览器、Blender；临时路径比较用 realpathSync.native。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { computeFrameCacheKey, openShotCache } from '../jobs/index.mjs';
 import { CAPS, EXECUTOR_DIGEST, NAME, planRender } from '../sources/ipc-demo-plugin.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver } from '../sources/index.mjs';
+import { readExr } from '../verify/exr/exr.mjs';
 import * as pipeline from './pipeline.mjs';
 
 const PLUGIN = realpathSync.native(fileURLToPath(new URL('../sources/ipc-demo-plugin.mjs', import.meta.url)));
@@ -492,12 +493,15 @@ test('外部插件交自定义文件名的层：files 按通道名登记成规�
   const lock = lockOf(['s01']);
   const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
   const plan = [{ shot, frames: [0, 1] }];
-  // 转换那一步和 auxChannels 一样只认规范名：depth.f32、objectId.u32
-  const convert = async (records) => {
+  // 转码只留写 EXR 的那一步（默认转换 convertShot 写的就是 frameExr；出预览 PNG 的那一步要 FFmpeg，不碰层，这里不跑）：
+  // 和层文件的登记一样只认规范名：depth.f32、objectId.u32
+  const exrs = new Map();
+  const convert = async (records, _shot, opts) => {
     for (const rec of records) {
       assert.deepEqual(Object.keys(rec.files).sort(), ['depth.f32', 'objectId.u32'], '层文件按通道名登记');
       assert.equal(readFileSync(rec.files['depth.f32']).byteLength, SIZE[0] * SIZE[1] * 4);
       assert.equal(readFileSync(rec.files['objectId.u32']).byteLength, SIZE[0] * SIZE[1] * 4);
+      exrs.set(rec, pipeline.frameExr(rec, { width: SIZE[0], height: SIZE[1], embed: opts.embed }));
     }
   };
 
@@ -511,6 +515,9 @@ test('外部插件交自定义文件名的层：files 按通道名登记成规�
     assert.equal(real(rec.files['depth.f32']), real(join(frameDir, 'sub', 'z.bin')), '规范名指向插件自己交的那个文件');
     assert.equal(real(rec.files['objectId.u32']), real(join(frameDir, 'sub', 'ids.bin')));
     assert.equal(real(rec.color), real(join(frameDir, 'c', 'px.bin')));
+    const channels = readExr(exrs.get(rec)).channels;
+    assert.deepEqual(Object.keys(channels).sort(), ['A', 'B', 'G', 'R', 'depth.Z'], '默认转换把点名的 depth 层写进 EXR');
+    assert.equal(channels['depth.Z'][0], Math.fround(0.5 + rec.frame), 'EXR 里的 depth.Z 就是插件那份 z.bin 里的数');
   }
   const coldDepth = cold.records.map((rec) => readFileSync(rec.files['depth.f32']));
 
@@ -527,28 +534,140 @@ test('外部插件交自定义文件名的层：files 按通道名登记成规�
     assert.equal(real(rec.files['depth.f32']), real(join(sub, 'depth.f32')));
     assert.equal(real(rec.files['objectId.u32']), real(join(sub, 'objectId.u32')));
     assert.equal(sha256(readFileSync(rec.files['depth.f32'])), sha256(coldDepth[i]), '还原的深度层和真渲的逐字节一样');
+    assert.deepEqual(exrs.get(rec), exrs.get(cold.records[i]), '默认转换从还原的层写出的 EXR 和真渲那次逐字节相同');
   }
   assert.deepEqual(await pool.stop(), OK_STOP);
   assert.deepEqual(await hotPool.stop(), OK_STOP);
 });
 
-/** 交分灯组层的外部插件：lightgroup:<名> 的层文件名是它自己定的（子目录里的 lamp.bin） */
+/** 交分灯组层和运动矢量的外部插件：层文件名是它自己定的（子目录里的 lamp.bin、mv.bin），层里的数每帧、每个分量都不一样 */
 const litRegistry = () => mockRegistry('ext.lit', {
   caps: () => ({ id: 'ext.lit', determinism: 'hash-same-machine', final: { samples: 1 } }),
   planRender: () => ({ size: SIZE }),
   start: () => ({
     open: async (input, env) => ({
       render: async (frame) => {
-        const [w, h] = input.output.size;
+        const [w, h] = input.output.size, n = w * h;
         const d = `f${String(frame).padStart(4, '0')}/sub`;
         const sub = join(env.workspace, d);
         mkdirSync(sub, { recursive: true });
-        const color = Buffer.alloc(w * h * 16);
-        const files = { color: ['px.bin', color], objectId: ['ids.bin', Buffer.alloc(w * h * 4)], 'lightgroup:key': ['lamp.bin', Buffer.alloc(w * h * 12)] };
+        const color = Buffer.alloc(n * 16), ids = Buffer.alloc(n * 4), lamp = Buffer.alloc(n * 12), motion = Buffer.alloc(n * 8);
+        color.writeFloatLE(frame + 1, 0);
+        for (let i = 0; i < n; i++) {
+          // lightgroup:key 的 R、G、B 和 motion 的 X、Y：带帧号和像素序号，几个分量各不相同
+          lamp.writeFloatLE(frame + i / n, i * 12); lamp.writeFloatLE(i, i * 12 + 4); lamp.writeFloatLE(1 - frame, i * 12 + 8);
+          motion.writeFloatLE(frame * 100 + i, i * 8); motion.writeFloatLE(-frame - i / n, i * 8 + 4);
+        }
+        const files = { color: ['px.bin', color], objectId: ['ids.bin', ids], 'lightgroup:key': ['lamp.bin', lamp], motion: ['mv.bin', motion] };
         for (const [, [name, bytes]] of Object.entries(files)) writeFileSync(join(sub, name), bytes);
         return {
           meta: { format: 'meta/0.1', shot: input.shot.id, frame, shotFrame: frame, size: [w, h], source: { id: 'ext.lit', tier: 'final' }, hash: { color: `sha256:${sha256(color)}` } },
-          layers: { color: { file: `${d}/px.bin`, shape: [h, w, 4] }, objectId: { file: `${d}/ids.bin`, shape: [h, w, 1] }, 'lightgroup:key': { file: `${d}/lamp.bin`, shape: [h, w, 3] } },
+          layers: {
+            color: { file: `${d}/px.bin`, shape: [h, w, 4] }, objectId: { file: `${d}/ids.bin`, shape: [h, w, 1] },
+            'lightgroup:key': { file: `${d}/lamp.bin`, shape: [h, w, 3] }, motion: { file: `${d}/mv.bin`, shape: [h, w, 2] },
+          },
+        };
+      },
+      close: async () => {},
+    }),
+    stop: async () => OK_STOP,
+  }),
+});
+/** 点名的层的数：第 at 个像素在某一帧的 lightgroup:key.R/G/B、motion.X/Y（照插件写进层文件的算） */
+const litPixel = (frame, at) => ({
+  'lightgroup:key.R': frame + at / (SIZE[0] * SIZE[1]), 'lightgroup:key.G': at, 'lightgroup:key.B': 1 - frame,
+  'motion.X': frame * 100 + at, 'motion.Y': -frame - at / (SIZE[0] * SIZE[1]),
+});
+/** 默认转换写出的这一帧的 EXR：通道名照契约写（分灯组带冒号），数就是层文件里那个帧、那个分量的 */
+const checkLitExr = (rec, exrBytes) => {
+  const channels = readExr(exrBytes).channels;
+  assert.deepEqual(Object.keys(channels).sort(), ['A', 'B', 'G', 'R', 'lightgroup:key.B', 'lightgroup:key.G', 'lightgroup:key.R', 'motion.X', 'motion.Y'], 'EXR 里有点名的两层的每个分量');
+  const at = Math.floor((SIZE[0] * SIZE[1]) / 3);
+  for (const [name, value] of Object.entries(litPixel(rec.frame, at))) {
+    assert.equal(channels[name].length, SIZE[0] * SIZE[1], `${name} 是一个平面`);
+    assert.equal(channels[name][at], Math.fround(value), `${name} 第 ${at} 个像素是层文件里那个分量的数`);
+  }
+};
+
+test('分灯组、运动矢量这类 3.1 登记的层从外部插件交来：规范名不带冒号，默认转换写进 EXR，帧缓存二次命中还原', { timeout: 120000 }, async (t) => {
+  const dir = join(root, 'odd-lightgroup');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  const shot = { ...extShot, source: 'ext.lit' };
+  const film = filmOf([shot], { delivery: { layers: ['lightgroup:key', 'motion'] } });
+  const lock = lockOf(['s01']);
+  const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
+  // 转码只留写 EXR 的那一步：默认转换 convertShot 写的就是 frameExr；出预览 PNG 的那一步要 FFmpeg，不碰层，这里不跑
+  const convert = async (records, _shot, opts) => { for (const rec of records) rec.exrBytes = pipeline.frameExr(rec, { width: SIZE[0], height: SIZE[1], embed: opts.embed }); };
+  const plan = [{ shot, frames: [0, 1] }];
+
+  const pool = pipeline.sourcePool({ registry: litRegistry() });
+  t.after(() => pool.stop());
+  const outDir = join(dir, 'job-1');
+  const cold = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan, outDir, pool, cache, convert });
+  assert.deepEqual([cold.renderedFrames, cold.cachedFrames], [2, 0]);
+  for (const rec of cold.records) {
+    assert.deepEqual(Object.keys(rec.files).sort(), ['lightgroup-key.f32', 'motion.f32', 'objectId.u32'], '层文件按通道名登记，分灯组的冒号换成连字符');
+    assert.ok(Object.keys(rec.files).every((name) => name === basename(name) && !name.includes(':')), '规范名是单段、不带冒号的文件名');
+    // 规范名还原缓存时就是文件名：Windows 的文件名不收冒号，照 core-render write_passes 的写法换成连字符
+    const sub = join(outDir, 's01', 'layers', `f${String(rec.frame).padStart(4, '0')}`, 'sub');
+    assert.equal(real(rec.files['lightgroup-key.f32']), real(join(sub, 'lamp.bin')), '规范名指向插件自己交的那个文件');
+    assert.equal(real(rec.files['motion.f32']), real(join(sub, 'mv.bin')));
+    checkLitExr(rec, rec.exrBytes);
+  }
+  assert.deepEqual(await pool.stop(), OK_STOP);
+
+  // 二次：全命中。还原的层按规范名落盘、和真渲的逐字节一样，默认转换从还原的层写出的 EXR 和真渲那次逐字节相同
+  const hotPool = pipeline.sourcePool({ registry: litRegistry() });
+  t.after(() => hotPool.stop());
+  const outDir2 = join(dir, 'job-2');
+  const hot = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan, outDir: outDir2, pool: hotPool, cache, convert });
+  assert.deepEqual([hot.renderedFrames, hot.cachedFrames], [0, 2], '二次全部命中');
+  assert.equal(hotPool.activeCount(), 0, '全命中不起帧源');
+  for (const [i, rec] of hot.records.entries()) {
+    assert.equal(rec.cached, true);
+    const sub = join(outDir2, 's01', 'layers', `cache-f${String(rec.frame).padStart(4, '0')}`);
+    assert.equal(real(rec.files['lightgroup-key.f32']), real(join(sub, 'lightgroup-key.f32')), '还原的层文件名就是规范名');
+    assert.equal(real(rec.files['motion.f32']), real(join(sub, 'motion.f32')));
+    for (const name of Object.keys(cold.records[i].files)) assert.equal(sha256(readFileSync(rec.files[name])), sha256(readFileSync(cold.records[i].files[name])), `${name} 还原的逐字节一样`);
+    checkLitExr(rec, rec.exrBytes);
+    assert.deepEqual(rec.exrBytes, cold.records[i].exrBytes, '默认转换从还原的层写出的 EXR 和真渲那次逐字节相同');
+  }
+  assert.deepEqual(await hotPool.stop(), OK_STOP);
+});
+
+test('默认转换点名了一帧没有的层、或者不在 3.1 登记表里的通道：报 contract.bad-value，不漏原生 TypeError', () => {
+  const dir = join(root, 'exr-no-layer');
+  mkdirSync(dir, { recursive: true });
+  const color = join(dir, 'color.f32');
+  writeFileSync(color, Buffer.alloc(SIZE[0] * SIZE[1] * 16));
+  const [w, h] = SIZE;
+  // 什么层都没有的一帧：点名的层取不到
+  assert.throws(() => pipeline.frameExr({ frame: 0, color, files: {} }, { width: w, height: h, embed: ['depth'] }), coded('contract.bad-value'));
+  // 不在登记表里的通道名：没有层布局可按
+  const bogus = join(dir, 'bogus.f32');
+  writeFileSync(bogus, Buffer.alloc(w * h * 4));
+  assert.throws(() => pipeline.frameExr({ frame: 0, color, files: { 'bogus.f32': bogus } }, { width: w, height: h, embed: ['bogus'] }), coded('contract.bad-value'));
+  // 层文件的大小和分量数对不上
+  const short = join(dir, 'motion.f32');
+  writeFileSync(short, Buffer.alloc(w * h * 4));
+  assert.throws(() => pipeline.frameExr({ frame: 0, color, files: { 'motion.f32': short } }, { width: w, height: h, embed: ['motion'] }), coded('contract.bad-value'));
+});
+
+/** 编号层交了两个分量（id 加覆盖率）的假驱动：契约里带覆盖率的装法待定，出片链路和核验按每像素一个 u32 读编号 */
+const wideIdRegistry = () => mockRegistry('ext.wide', {
+  caps: () => ({ id: 'ext.wide', determinism: 'hash-same-machine', final: { samples: 1 } }),
+  planRender: () => ({ size: SIZE }),
+  start: () => ({
+    open: async (input, env) => ({
+      render: async (frame) => {
+        const [w, h] = input.output.size, color = Buffer.alloc(w * h * 16), sub = `f${String(frame).padStart(4, '0')}`;
+        mkdirSync(join(env.workspace, sub), { recursive: true });
+        writeFileSync(join(env.workspace, sub, 'color.f32'), color);
+        writeFileSync(join(env.workspace, sub, 'objectId.u32'), Buffer.alloc(w * h * 8));
+        return {
+          meta: { format: 'meta/0.1', shot: input.shot.id, frame, shotFrame: frame, size: [w, h], source: { id: 'ext.wide', tier: 'final' }, hash: { color: `sha256:${sha256(color)}` } },
+          layers: { color: { file: `${sub}/color.f32`, shape: [h, w, 4] }, objectId: { file: `${sub}/objectId.u32`, shape: [h, w, 2], components: ['id', 'coverage'] } },
         };
       },
       close: async () => {},
@@ -557,26 +676,24 @@ const litRegistry = () => mockRegistry('ext.lit', {
   }),
 });
 
-test('分灯组层登记成规范名时通道名里的冒号换成连字符：lightgroup-key.f32，规范名当得出文件名', { timeout: 120000 }, async (t) => {
-  const dir = join(root, 'odd-lightgroup');
+test('回包的编号层交了两个分量（id 加覆盖率）：出片链路报 contract.bad-value，不按每像素一个 u32 误读，不入帧缓存', { timeout: 60000 }, async (t) => {
+  const dir = join(root, 'wide-ids');
   const filmDir = join(dir, 'film');
   mkdirSync(join(filmDir, 'shots'), { recursive: true });
-  const shot = { ...extShot, source: 'ext.lit' };
-  const film = filmOf([shot], { delivery: { layers: ['lightgroup:key'] } });
-  const lock = lockOf(['s01']);
+  const shot = { ...extShot, source: 'ext.wide' };
+  const film = filmOf([shot]);
   const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
-  const outDir = join(dir, 'job-1');
-  // 规范名还原缓存时就是文件名：Windows 的文件名不收冒号，照 core-render write_passes 的写法换成连字符
-  const convert = async (records) => {
-    for (const rec of records) {
-      assert.deepEqual(Object.keys(rec.files).sort(), ['lightgroup-key.f32', 'objectId.u32'], '层文件按通道名登记，冒号换成连字符');
-      assert.ok(Object.keys(rec.files).every((name) => name === basename(name) && !name.includes(':')), '规范名是单段、不带冒号的文件名');
-      assert.equal(real(rec.files['lightgroup-key.f32']), real(join(outDir, 's01', 'layers', 'f0000', 'sub', 'lamp.bin')), '规范名指向插件自己交的那个文件');
-    }
-  };
-  const pool = pipeline.sourcePool({ registry: litRegistry() });
+  const pool = pipeline.sourcePool({ registry: wideIdRegistry() });
   t.after(() => pool.stop());
-  const res = await pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan: [{ shot, frames: [0] }], outDir, pool, cache, convert });
-  assert.deepEqual([res.renderedFrames, res.cachedFrames], [1, 0]);
+  const outDir = join(dir, 'job-1');
+  const render = () => pipeline.renderPlan({ film, lock: lockOf(['s01']), filmDir, tier: 'final', plan: [{ shot, frames: [0] }], outDir, pool, cache, convert: recordingConvert().convert });
+  const wide = (e) => coded('contract.bad-value')(e) && /编号层只带 id 一个分量/.test(e.message);
+  await assert.rejects(render(), wide);
+  // 没进缓存：同样的请求再来一次还是去问帧源，照样拒
+  await assert.rejects(render(), wide);
+  assert.equal(pool.renders.s01, 2);
+  assert.deepEqual(readdirSync(join(outDir, 's01', 'layers')), ['f0000'], '只有帧源写的那一份层文件，没有从缓存还原的');
+  assert.equal(pool.activeCount(), 1, '帧源还开着，池停的时候收掉');
   assert.deepEqual(await pool.stop(), OK_STOP);
+  assert.equal(pool.activeCount(), 0);
 });

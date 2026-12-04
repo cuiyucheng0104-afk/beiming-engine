@@ -507,12 +507,15 @@ export function createIpcSourceDriver(options) {
   /**
    * 回包里的元数据和层引用逐项核过才交出去（写盘、入帧缓存之前）：声明了每帧元数据就要交回普通对象；
    * layers 恰好是这次计划要的那些层；每个层引用的 file 是工作区里的相对路径，真实位置（解掉符号链接）也在工作区里、不是符号链接，
-   * shape 是这次出帧的画幅、分量数和通道对得上，文件字节数和 shape 算出来的一样，带了 hash 就要和文件内容的哈希一样。
+   * shape 是这次出帧的画幅、分量数和通道对得上（编号层只收 id 一个分量：带覆盖率的装法契约待定），文件字节数和 shape 算出来的一样，带了 hash 就要和文件内容的哈希一样。
+   * 顶层只认 meta 和 layers（通用口径「未知字段」）：别的字段拒收，不核的字段也不透传给出片链路。
    * 只要元数据、一层不交的回包（这次要的就只有 meta）不碰工作区：没有层引用要核，工作区目录还没建出来也照收。
    */
   const frameResult = (caps, result, plan, workspace) => {
     const why = (reason) => broken(`帧源 ${name} 的 render 回包不成形：${reason}`);
     if (!plain(result)) throw why(`要带 meta（声明了 meta 时）和 layers，是 ${show(result)}`);
+    const stray = Object.keys(result).filter((k) => k !== 'meta' && k !== 'layers');
+    if (stray.length) throw why(`不得带契约没定义的字段：${stray.join('、')}`);
     if (caps?.outputs?.meta === true && !plain(result.meta)) throw why(`声明了每帧元数据，meta 要是普通对象，是 ${show(result.meta)}`);
     if (!plain(result.layers)) throw why(`layers 要是对象，是 ${show(result.layers)}`);
     const got = Object.keys(result.layers).sort();
@@ -528,6 +531,8 @@ export function createIpcSourceDriver(options) {
       const key = outputKeyOf(channel);
       const known = Object.hasOwn(COMPONENTS, key) ? COMPONENTS[key] : undefined;
       if (known !== undefined && shape[2] !== known) throw why(`${channel} 层有 ${shape[2]} 个分量，这个通道是 ${known} 个`);
+      // 带覆盖率的编号层怎么装进一个文件契约待定（id 是 u32、coverage 是 f32，一个层文件里各分量的类型要相同）：只收 id 一个分量
+      if (key === 'objectId' && shape[2] !== 1) throw why(`${channel} 层有 ${shape[2]} 个分量：带覆盖率的装法待定，只收 id 一个分量`);
       const okComponents = Array.isArray(components) && components.length === shape[2] && components.every((c) => typeof c === 'string' && c) && new Set(components).size === components.length;
       if (!okComponents) throw why(`${channel} 层的 components 要和 shape 的第三个数一样多的不重复非空字符串，是 ${show(components)}`);
       const abs = join(root, ref.file);

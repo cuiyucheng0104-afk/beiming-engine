@@ -205,7 +205,8 @@ for await (const line of lines) {
     const layers = {};
     for (const name of params.want) {
       if (name === 'meta') continue;
-      const parts = keyOf(name) === 'lightgroup:*' && MODE === 'light-four' ? 4 : PARTS[keyOf(name)];
+      // light-four：3 个分量的灯组层交 4 个分量；id-two：编号层交 2 个分量（id 加覆盖率）
+      const parts = keyOf(name) === 'lightgroup:*' && MODE === 'light-four' ? 4 : keyOf(name) === 'objectId' && MODE === 'id-two' ? 2 : PARTS[keyOf(name)];
       // 层文件名把输出名里不能进文件名的字符（冒号）换成下划线：层引用的 file 是工作区里的相对路径
       const file = 'f0000/' + name.replace(/[^A-Za-z0-9_-]/g, '_') + '.f32';
       const bytes = Buffer.alloc(w * h * parts * 4);
@@ -237,6 +238,8 @@ for await (const line of lines) {
       case 'missing-file': rmSync(join(workspace, color.file)); break;
       case 'symlink-file': rmSync(join(workspace, color.file)); symlinkSync(join(OUTSIDE, 'color.f32'), join(workspace, color.file)); break;
       case 'symlink-dir': rmSync(join(workspace, 'f0000'), { recursive: true }); symlinkSync(OUTSIDE, join(workspace, 'f0000'), process.platform === 'win32' ? 'junction' : 'dir'); break;
+      // 顶层带了契约没定义的字段（页面宿主场景参考通路另交的那两个键）：拒收，不透传
+      case 'stray': result.exr = { file: '../outside.f32' }; result.objectId2x = { file: 'f0000/objectId_u32.f32' }; break;
     }
     send({ id, ok: true, result });
   }
@@ -900,7 +903,7 @@ test('插件报的帧数必须就是镜头要的帧数：对不上报故障，�
   assert.deepEqual(await source.stop(), OK_STOP, '拒收之后进程照常能停');
 });
 
-test('render 回包逐项核过才交出去：meta 必须是对象，层引用不许越出工作区（相对路径、不是符号链接、真实位置在工作区里），形状、分量数、字节数、哈希都要对得上', { timeout: 180000 }, async (t) => {
+test('render 回包逐项核过才交出去：meta 必须是对象，层引用不许越出工作区（相对路径、不是符号链接、真实位置在工作区里），形状、分量数（编号层只收 id 一个分量）、字节数、哈希都要对得上，顶层不得带契约没定义的字段', { timeout: 180000 }, async (t) => {
   const outside = mkdtempSync(join(real(root), 'outside-'));
   const colorBytes = SIZE[0] * SIZE[1] * 16;
   // 工作区外的那份层文件和工作区里的字节完全一样：符号链接两种情形只因为「真实位置在工作区外」被拒
@@ -917,6 +920,8 @@ test('render 回包逐项核过才交出去：meta 必须是对象，层引用�
     ['components', /components 要和 shape 的第三个数一样多的不重复非空字符串/], ['bytes', new RegExp(`color 层的文件是 \\d+ 字节，shape \\[${SIZE[1]}, ${SIZE[0]}, 4\\] 算出来应该是 ${colorBytes} 字节`)],
     ['hash', /hash 不是层文件内容的哈希/], ['missing-file', /color 层的文件 f0000\/color\.f32 不存在/],
     ['symlink-file', /不是普通文件（不能是符号链接）/], ['symlink-dir', /真实位置不在工作区里/],
+    ['id-two', /objectId 层有 2 个分量：带覆盖率的装法待定，只收 id 一个分量/],
+    ['stray', /不得带契约没定义的字段：exr、objectId2x/],
   ];
   for (const [mode, pattern] of cases) {
     const workspace = mkdtempSync(join(real(root), `craft-${mode}-`));
@@ -929,8 +934,9 @@ test('render 回包逐项核过才交出去：meta 必须是对象，层引用�
       const frame = await session.render(0, {}, ['color', 'objectId', 'depth', 'normal', 'meta']);
       assert.deepEqual(Object.keys(frame.layers).sort(), ['color', 'depth', 'normal', 'objectId'], '照实写的回包原样交回');
       assert.deepEqual(frame.layers.normal.shape, [SIZE[1], SIZE[0], 3]);
+      assert.deepEqual(Object.keys(frame).sort(), ['layers', 'meta'], '回包顶层只有核过的两个字段');
     } else {
-      const error = await session.render(0, {}, ['color']).then(() => null, (e) => e);
+      const error = await session.render(0, {}, mode === 'id-two' ? ['color', 'objectId'] : ['color']).then(() => null, (e) => e);
       assert.equal(error?.code, 'failure.source-worker', `${mode}: ${error?.message}`);
       assert.match(error.message, /render 回包不成形/);
       assert.match(error.message, pattern);

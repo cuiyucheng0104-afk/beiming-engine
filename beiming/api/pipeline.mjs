@@ -4,7 +4,7 @@
 //   kernel/eval 的事件表与镜头输入；verify 的 L1、L2（纯函数门、包围盒核对门）、L3（谓词求值、防削弱）；
 //   comp 的分流拼接、混音、编码、六件套；observe 的成片量测、联系表与切点条带。
 // 帧落盘的布局（每个作业一个目录，在工作区 deliver/ 下，不进修订快照）：
-//   <镜头>/layers/r###-f####/{color.f32, objectId.u32}   帧源写的层文件；终渲档另有 delivery.layers 点名的层（depth.f32、normal.f32）
+//   <镜头>/layers/r###-f####/{color.f32, objectId.u32}   帧源写的层文件；终渲档另有 delivery.layers 点名的层（depth.f32、normal.f32、lightgroup-<名>.f32 …，规范名）
 //   <镜头>/f<全片帧号>.meta.json                          每帧元数据 meta/0.1
 //   <镜头>/exr/l<镜头局部帧号>.exr                         场景线性颜色 R、G、B、A（comp 的输入）；终渲档另带 delivery.layers 点名的通道（depth.Z、normal.X…）
 //   <镜头>/png/f<全片帧号>.png                             过显示变换的预览（联系表的输入）
@@ -28,6 +28,7 @@ import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
 import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
+import { outputKeyOf } from '../kernel/contracts/source/check.mjs';
 import { eventsTable, renderingOf, shotInput, shutterSubs } from '../kernel/eval/index.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYdif, deliverSpec, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
 import { createBuiltinRegistry, executorDigestOf } from '../sources/index.mjs';
@@ -290,26 +291,51 @@ function planar(buf, w, h, paperLinear = null) {
   return Buffer.from(out.buffer);
 }
 
-// 能随帧落盘的辅助层：层文件的类型和分量（输出通道契约 3.1；两个帧源的编号层都不带覆盖率）
-const AUX = { objectId: ['u32', ['id']], depth: ['f32', ['Z']], normal: ['f32', ['X', 'Y', 'Z']] };
-const auxFile = (name) => `${name}.${AUX[name][0]}`;
+// 能随帧落盘的辅助层：层文件的类型和分量，照输出通道契约 3.1 的登记表。编号层不带覆盖率（层引用只带 id 一个分量，覆盖率另放一个文件）
+const RGB = ['R', 'G', 'B'], XYZ = ['X', 'Y', 'Z'];
+/** 3.1 登记表里的八个光路通道（可选） */
+const LIGHT_PATHS = ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment'];
+const AUX = {
+  objectId: ['u32', ['id']], depth: ['f32', ['Z']], normal: ['f32', XYZ], motion: ['f32', ['X', 'Y']],
+  denoiseAlbedo: ['f32', RGB], denoiseNormal: ['f32', XYZ],
+  ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, ['f32', RGB]])),
+  'lightgroup:*': ['f32', RGB],
+};
+/** 一个输出通道的层布局 [类型, 分量]：具体的分灯组 lightgroup:<名> 看 lightgroup:* 那一行（和能力声明、规划出帧用的是同一个判法）；不在 3.1 登记表里的名字交 null */
+const auxOf = (name) => { const key = outputKeyOf(name); return Object.hasOwn(AUX, key) ? AUX[key] : null; };
 /**
- * 一个输出通道在 files 里登记的名字：通道名加类型的扩展名。编号层是 u32，输出通道契约 3.1 登记的其余像素层都是 f32。
+ * 一个输出通道在 files 里登记的规范名：通道名加类型的扩展名（编号层 u32，3.1 登记的其余像素层都是 f32）。
  * 分灯组 lightgroup:<名> 里的冒号换成连字符（照 core-render write_passes 的写法）：这个名字还原缓存时就是文件名，Windows 的文件名不收冒号。
  * 外部帧源插件可以交任意工作区相对路径的层文件（source/CONTRACT.md §3.3），所以按通道名索引而不是照搬插件的文件名。
  */
-const layerFile = (channel) => `${channel.replaceAll(':', '-')}.${AUX[channel]?.[0] ?? 'f32'}`;
+const layerFile = (name) => `${name.replaceAll(':', '-')}.${auxOf(name)?.[0] ?? 'f32'}`;
 
-/** 一帧里点名的辅助层 → EXR 的通道 { 'depth.Z': 平面, … }，数就是层文件里的 */
+/**
+ * 一帧里点名的辅助层 → EXR 的通道 { 'depth.Z': 平面, 'lightgroup:key.R': 平面, … }，数就是层文件里的；通道名照契约的原样写，层文件按规范名取。
+ * 点名的通道不在 3.1 登记表里、这一帧没有这一层、层的大小和分量数对不上：帧源规划出帧时就该报 contract.unsupported-output，真到了这里报登记过的错误码
+ */
 function auxChannels(rec, names, n) {
   const out = {};
   for (const name of names) {
-    const [type, components] = AUX[name], b = readFileSync(rec.files[auxFile(name)]);
+    const layout = auxOf(name), file = layerFile(name);
+    if (!layout || typeof rec.files?.[file] !== 'string') throw coded('contract.bad-value', `帧 ${rec.frame} 没有 ${name} 层`);
+    const [type, components] = layout, b = readFileSync(rec.files[file]);
     if (b.length !== n * components.length * 4) throw coded('contract.bad-value', `帧 ${rec.frame} 的 ${name} 层大小不对`);
     const data = new (type === 'u32' ? Uint32Array : Float32Array)(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
     components.forEach((c, at) => { out[`${name}.${c}`] = components.length === 1 ? data : data.filter((_, i) => i % components.length === at); });
   }
   return out;
+}
+
+/**
+ * 一帧的场景线性 EXR（ZIPS，32 位），verify/exr 的写入器写、读取器读得回来（FFmpeg 的 EXR 编码器不写 pixelAspectRatio，那边读不了）。
+ * 通道是 R、G、B、A，加上 embed（delivery.layers 点名的辅助层）的 <层>.<分量>，comp 和预览只读颜色；
+ * 通道名照契约的原样写（分灯组是 lightgroup:<名>.R），层文件按规范名（lightgroup-<名>.f32）从 rec.files 里取。
+ */
+export function frameExr(rec, { width, height, paperLinear = null, embed = [] }) {
+  const p = planar(readFileSync(rec.color), width, height, paperLinear), n = width * height;
+  const [G, B, R, A] = [0, 1, 2, 3].map((at) => new Float32Array(p.buffer, p.byteOffset + at * n * 4, n));
+  return writeExr({ width, height, compression: 2, channels: { R, G, B, A, ...auxChannels(rec, embed, n) } });
 }
 
 function runFfmpegAsync(bin, args, { what = bin, timeoutMs = 600000, signal } = {}) {
@@ -368,9 +394,7 @@ function runFfmpegAsync(bin, args, { what = bin, timeoutMs = 600000, signal } = 
 
 /**
  * 一个镜头渲好的帧：颜色转 EXR（场景线性，comp 的输入）和 PNG（过 comp 同一条显示变换，给联系表）。
- * EXR 由 verify/exr 的写入器写（ZIPS，32 位），verify/exr 的读取器读得回来（FFmpeg 的 EXR 编码器不写 pixelAspectRatio，那边读不了）；
- * 通道是 R、G、B、A，加上 embed（delivery.layers 点名的辅助层）的 <层>.<分量>，comp 和预览只读颜色。
- * 异步执行 FFmpeg 并响应 signal 中止，避免同步阻塞服务主线程导致停机超时失守。
+ * EXR 由 frameExr 写；异步执行 FFmpeg 出 PNG 并响应 signal 中止，避免同步阻塞服务主线程导致停机超时失守。
  */
 async function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [], signal }) {
   if (!records.length) return;
@@ -384,9 +408,7 @@ async function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperL
   mkdirSync(join(dir, 'png'), { recursive: true });
   for (const [i, r] of records.entries()) {
     signal?.throwIfAborted();
-    const p = planar(readFileSync(r.color), w, h, paperLinear), n = w * h;
-    const [G, B, R, A] = [0, 1, 2, 3].map((at) => new Float32Array(p.buffer, p.byteOffset + at * n * 4, n));
-    writeFileSync(join(seq, `${pad(i)}.exr`), writeExr({ width: w, height: h, compression: 2, channels: { R, G, B, A, ...auxChannels(r, embed, n) } }));
+    writeFileSync(join(seq, `${pad(i)}.exr`), frameExr(r, { width: w, height: h, paperLinear, embed }));
   }
   const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chain: viewChain } : {}) } });
   await runFfmpegAsync(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
@@ -627,7 +649,9 @@ function validNativeExr(bytes, w, h, aux, layers) {
     const exr = readExr(bytes);
     const has = (name, type = Float32Array) => exr.channels[name] instanceof type && exr.channels[name].length === w * h;
     const same = (name) => {
-      const [type, components] = AUX[name], bytes = layers[auxFile(name)];
+      const layout = auxOf(name), bytes = layout && layers[layerFile(name)];
+      if (!layout || !bytes) return false;
+      const [type, components] = layout;
       const ArrayType = type === 'u32' ? Uint32Array : Float32Array;
       // 文件在缓存载荷中的偏移可能未对齐。
       const data = new ArrayType(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
@@ -774,9 +798,11 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       const elapsed = Math.max(0, monotonicMs() - t0);
       gpuMs += elapsed;
       onFrame?.(elapsed / 1000);
-      // 回包在写盘、入缓存之前先核成形：meta 要是对象（jsonBytes 吃得下），颜色层、编号层的层引用要带 file 和 shape
-      if (!isRecord(r?.meta) || !isLayerRef(r?.layers?.color) || !isLayerRef(r?.layers?.objectId)) {
-        throw coded('contract.bad-value', `帧源 ${source} 第 ${frame} 帧的回包不成形：meta 要是对象，color、objectId 层引用要带 file 和 shape`);
+      // 回包在写盘、入缓存之前先核成形：meta 要是对象（jsonBytes 吃得下），颜色层、编号层的层引用要带 file 和 shape；
+      // 编号层只收 id 一个分量：出片链路和核验都按每像素一个 u32 读它，带覆盖率的装法契约待定（source/CONTRACT.md 3.3）
+      const ids = r?.layers?.objectId;
+      if (!isRecord(r?.meta) || !isLayerRef(r?.layers?.color) || !isLayerRef(ids) || ids.shape[2] !== 1) {
+        throw coded('contract.bad-value', `帧源 ${source} 第 ${frame} 帧的回包不成形：meta 要是对象，color、objectId 层引用要带 file 和 shape，编号层只带 id 一个分量`);
       }
       const metaPath = join(dir, `f${pad(frame)}.meta.json`);
       writeFileSync(metaPath, jsonBytes(r.meta));
@@ -808,7 +834,8 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       if ((m.source?.renderer ?? m.source?.id) !== source || (m.source?.id !== source && m.source?.id !== shot.source) || m.source?.tier !== tier || made?.key !== entry.key) return null;
       const [w, h] = size;
       if (hit.colorBytes.length !== w * h * 16 || m.hash?.color !== `sha256:${hit.colorSha256}`) return null;
-      if (aux.some((name) => !AUX[name] || hit.layers?.[auxFile(name)]?.length !== w * h * 4 * AUX[name][1].length)) return null;
+      // 要的辅助层一层不缺、大小对（布局照 3.1；不在登记表里的通道名帧源交不出，这一帧不会有它，当作缺层）
+      if (aux.some((name) => { const layout = auxOf(name); return !layout || hit.layers?.[layerFile(name)]?.length !== w * h * 4 * layout[1].length; })) return null;
       if (native && Object.entries(NATIVE).some(([name, perPixel]) => !hit.layers?.[name]?.length || (perPixel && hit.layers[name].length !== w * h * perPixel))) return null;
       if (!isDeepStrictEqual(made.layers, digestsOf(hit.layers))) return null;
       if (native && !validNativeExr(hit.layers['frame.exr'], w, h, aux, hit.layers)) return null;
