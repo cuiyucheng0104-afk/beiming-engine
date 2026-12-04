@@ -1052,12 +1052,12 @@ test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线�
 
   const t0 = performance.now();
   // 等进程退出且 stdout/stderr 管道关掉再读 stderr：标记是在主线程里同步写的，进程被 SIGKILL 就永远写不出来。
-  // 管道万一被别的进程拖着不关，退出 5 秒后也按已收集的 stderr 判，不让测试挂着。
+  // 管道万一被别的进程拖着不关，退出 5 秒后也按已收集的 stderr 判，不让测试挂着；closed 记下走的是正常关管道还是这个兜底。
   const exited = new Promise((resolve) => {
     let done = false, timer = null;
-    const finish = (code, signal) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, signal }); };
-    child.once('close', (code, signal) => finish(code, signal));
-    child.once('exit', (code, signal) => { timer = setTimeout(() => finish(code, signal), 5000); });
+    const finish = (code, signal, closed) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, signal, closed }); };
+    child.once('close', (code, signal) => finish(code, signal, true));
+    child.once('exit', (code, signal) => { timer = setTimeout(() => finish(code, signal, false), 5000); });
   });
   process.kill(child.pid, 'SIGTERM');
   const exitRes = await exited;
@@ -1065,6 +1065,8 @@ test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线�
 
   assert.equal(exitRes.signal, null, stderr);
   assert.equal(exitRes.code, 143, stderr);
+  // 管道跟着进程一起关掉才算干净退出：走了 5 秒兜底说明有子进程还拖着 stdout/stderr 没放
+  assert.equal(exitRes.closed, true, `退出后 5 秒内 stdout/stderr 管道没有关掉（退出用时 ${elapsed.toFixed(1)}ms）\n${stderr}`);
   // 因果断言而不是墙钟上界：80ms 硬截止强退的是被阻塞的工作进程，它活不过 700ms 的同步循环；出现 SYNC_BLOCK_ENDED 就说明强退晚于阻塞结束。
   // 监督进程退出前还要起 node 写兜底回执，并发负载下这段耗时没有可靠上界，不再用固定毫秒死线判。
   assert.ok(!stderr.includes('SYNC_BLOCK_ENDED'), `80ms 硬截止必须在 700ms 主线程阻塞结束前强退，但工作进程活到了阻塞结束（退出用时 ${elapsed.toFixed(1)}ms）\n${stderr}`);
