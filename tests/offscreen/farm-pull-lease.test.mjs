@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { planShards, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
 import { assertShardId, createPullLeaseFarmServer, resolveSafeWorkPath, runPullLeaseWorker, schedulePullLeaseShards } from '../../tools/offscreen/pull-lease-farm.mjs';
-import { createPullLeaseClient, PullLeaseError } from '../../beiming/jobs/index.mjs';
+import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer, PullLeaseError } from '../../beiming/jobs/index.mjs';
 import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -231,12 +231,16 @@ test('端到端：双工作节点经 pull-lease 并行出片 + CAS 上传 + merg
   assert.equal(merged.verify.md5Continuous, true);
 });
 
-test('CLI 参数契约与回归：非法参数退出 2、错令牌退出 4、缺 FFmpeg（默认 retries=1）退出 3 不挂死', async (t) => {
+test('CLI 参数契约与回归：非法参数/daemon 拒收退出 2、错令牌退出 4、缺 FFmpeg 退出 3、空队列 worker 存活到 idleExitMs', async (t) => {
   for (const [args, code] of [
     [['worker', '--json'], 'usage.missing-coordinator'],
     [['worker', '--coordinator', 'not-a-url', '--json'], 'usage.bad-argument'],
+    [['worker', '--coordinator', 'http://127.0.0.1:1', '--daemon', 'on', '--json'], 'usage.bad-value'],
+    [['worker', '--coordinator', 'http://127.0.0.1:1', '--socket', '/tmp/s.sock', '--json'], 'usage.bad-value'],
     [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'ssh', '--json'], 'usage.bad-value'],
     [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'pull-lease', '--listen', 'bad', '--json'], 'usage.bad-value'],
+    [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'pull-lease', '--daemon', 'auto', '--json'], 'usage.bad-value'],
+    [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'pull-lease', '--socket', '/tmp/s.sock', '--json'], 'usage.bad-value'],
   ]) {
     const r = spawnSync(process.execPath, [FARM, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
     assert.equal(r.status, 2, `${args.join(' ')}\n${r.stderr}`);
@@ -249,8 +253,59 @@ test('CLI 参数契约与回归：非法参数退出 2、错令牌退出 4、缺
   const badAuth = await new Promise((res) => execFile(process.execPath, [FARM, 'worker', '--coordinator', server.url, '--auth-token', 'wrong-tok', '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 15_000 }, (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr })));
   assert.equal(badAuth.status, 4, badAuth.stderr);
   assert.equal(JSON.parse(badAuth.stdout).error.code, 'auth.policy-denied');
+  // P1 回归：空队列独立 worker 必须保持轮询定时器引用，存活 >= 1000ms 并返回合法 JSON 汇总
+  const t0 = Date.now();
+  const idleRes = await new Promise((res) => execFile(process.execPath, [FARM, 'worker', '--coordinator', server.url, '--auth-token', 'good-tok', '--idle-exit-ms', '1200', '--poll-ms', '100', '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 15_000 }, (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr })));
+  const elapsed = Date.now() - t0;
+  assert.equal(idleRes.status, 0, idleRes.stderr);
+  assert.ok(elapsed >= 1000, `空队列 worker 提前退出：${elapsed}ms < 1000ms`);
+  const idleEnv = JSON.parse(idleRes.stdout);
+  assert.equal(idleEnv.ok, true);
+  assert.equal(idleEnv.data.completed, 0);
   const missing = path.join(dir, 'no-ffmpeg');
   const envFail = await new Promise((res) => execFile(process.execPath, [FARM, 'render', 'lab/offscreen/ink.mjs', '--out', path.join(dir, 'o.mp4'), '--frames', '0:2', '--size', '64x64', '--slots', '1', '--transport', 'pull-lease', '--poll-ms', '50', '--work-dir', dir, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 15_000, env: { ...process.env, FFMPEG: missing, FFPROBE: missing } }, (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr })));
   assert.equal(envFail.status, 3, envFail.stderr);
   assert.match(JSON.parse(envFail.stdout).error.code, /^env\./);
+});
+
+test('双向 HTTP 线协议互操作：beiming/jobs 客户端 ↔ farm 服务端，以及 farm worker ↔ beiming/jobs 服务端', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // ① beiming/jobs createPullLeaseClient → tools/offscreen createPullLeaseFarmServer
+  const farmSrv = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q1'), casDir: path.join(dir, 'c1'), authToken: 'interop-tok', defaultLeaseMs: 5000 });
+  t.after(() => farmSrv.close());
+  const jobsClient = createPullLeaseClient({ baseUrl: farmSrv.url, authToken: 'interop-tok', workerId: 'jobs-cli-1' });
+  const enq1 = await jobsClient.enqueue({ idempotencyKey: 'io-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000006', from: 0, to: 6 } });
+  const l1 = await jobsClient.claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local', leaseMs: 5000 });
+  assert.equal(l1.jobId, enq1.jobId);
+  const hb1 = await jobsClient.heartbeat(l1.leaseId, { progress: { pct: 50 }, extendMs: 5000 });
+  assert.equal(hb1.leaseId, l1.leaseId);
+  const body = Buffer.from('interop-mp4-bytes');
+  const sha = sha256Buf(body);
+  const up = await fetch(`${farmSrv.url}/farm/v0.1/artifacts/shard-000000-000006`, { method: 'PUT', headers: { authorization: 'Bearer interop-tok', 'x-lease-id': l1.leaseId, 'x-shard-sha256': sha }, body });
+  assert.equal(up.status, 200);
+  const { data: stored } = await up.json();
+  const done1 = await jobsClient.complete(l1.leaseId, { from: 0, to: 6, frames: 6, sha256: sha, artifactUri: stored.uri, encode: { encoder: 'x264', mode: 'pro', pixFmt: 'yuv420p' } });
+  assert.equal(done1.state, 'succeeded');
+  assert.equal((await jobsClient.getJob(enq1.jobId)).state, 'succeeded');
+
+  // ② tools/offscreen runPullLeaseWorker → beiming/jobs createPullLeaseServer
+  const jobsQueue = createLocalPullQueue(path.join(dir, 'q2'), { defaultLeaseMs: 5000, maxAttempts: 2 });
+  const jobsCas = createLocalFsCas(path.join(dir, 'c2'));
+  const jobsSrv = await createPullLeaseServer({ queue: jobsQueue, authToken: 'interop-tok' });
+  t.after(() => jobsSrv.close());
+  const enq2 = await jobsQueue.enqueue({ idempotencyKey: 'io-2', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000008', from: 0, to: 8 } });
+  let hb2 = 0;
+  const sum = await runPullLeaseWorker({
+    baseUrl: jobsSrv.url, authToken: 'interop-tok', workerId: 'farm-w-1', leaseMs: 5000, heartbeatMs: 80, pollMs: 25, idleExitMs: 300,
+    executor: fakeExecutor({ delayMs: 200 }),
+    uploadArtifact: async ({ filePath }) => jobsCas.put(fs.createReadStream(filePath), { mime: 'video/mp4', localityGroup: 'local' }),
+    onEvent: (ev) => { if (ev.type === 'heartbeat') hb2++; },
+  });
+  assert.equal(sum.completed, 1);
+  assert.ok(hb2 >= 1);
+  const snap2 = await jobsQueue.getJob(enq2.jobId);
+  assert.equal(snap2.state, 'succeeded');
+  assert.equal(snap2.outcome.frames, 8);
+  assert.equal(await jobsCas.has(snap2.outcome.artifactUri), true);
 });

@@ -287,8 +287,8 @@ export const command = defineCommand({
     const parseCaps = (raw) => String(raw || '').split(',').map(s => s.trim()).filter(Boolean);
     if (ctx.args.sub === 'worker') {
       if (!o.coordinator) throw usageError('missing-coordinator', 'worker 需要 --coordinator <url>', '例如 --coordinator http://127.0.0.1:8787');
-      if (o.socket && (!o.daemon || o.daemon === 'off')) {
-        throw usageError('socket-without-daemon', `--socket ${o.socket} 只在接入守护进程时有用，当前 --daemon 为 off`, '加 --daemon on（连不上就失败）或 --daemon auto（连不上退回冷启动）');
+      if ((o.daemon && o.daemon !== 'off') || o.socket) {
+        throw usageError('bad-value', 'pull-lease 暂不支持 --daemon / --socket（租约失效时无法取消守护进程内渲染）', '去掉 --daemon / --socket（使用默认独立子进程）');
       }
       const { createOffscreenSubprocessExecutor, runPullLeaseWorker } = await loadPullLeaseFarm();
       const abort = new AbortController();
@@ -303,7 +303,7 @@ export const command = defineCommand({
           leaseMs: o['lease-ms'], ...(o['heartbeat-ms'] ? { heartbeatMs: o['heartbeat-ms'] } : {}),
           pollMs: o['poll-ms'], idleExitMs: o['idle-exit-ms'], maxConsecutiveFailures: o['max-worker-failures'],
           workDir: o['work-dir'] ?? null,
-          executor: createOffscreenSubprocessExecutor({ daemonOverride: o.daemon !== 'off' ? o.daemon : null, socketOverride: o.socket ?? null }),
+          executor: createOffscreenSubprocessExecutor(),
           signal: abort.signal,
           onEvent: ev => {
             if (ev.type === 'claimed') ctx.log.info(`节点 ${ev.workerId} 认领 ${ev.shardId}（第 ${ev.attempt} 轮）`);
@@ -338,6 +338,9 @@ export const command = defineCommand({
     if (stitchable && o.encoder !== 'auto' && o.encoder !== 'x264') throw usageError('bad-value', '--stitchable 只支持 x264 编码器', '例如 --encoder x264');
     if (stitchable && ((o.daemon && o.daemon !== 'off') || o.socket)) {
       throw usageError('bad-value', '--stitchable 与 --daemon / --socket 互斥（切片协议要求独立冷启动进程）', '去掉 --daemon / --socket 或改用非 --stitchable 模式');
+    }
+    if (o.transport === 'pull-lease' && ((o.daemon && o.daemon !== 'off') || o.socket)) {
+      throw usageError('bad-value', '--transport pull-lease 暂不支持 --daemon / --socket（租约失效时无法取消守护进程内渲染）', '去掉 --daemon / --socket 或改用 --transport local');
     }
     if (!stitchable && o.socket && (!o.daemon || o.daemon === 'off')) {
       throw usageError('socket-without-daemon', `--socket ${o.socket} 只在接入守护进程时有用，当前 --daemon 为 off`, '加 --daemon on（连不上就失败）或 --daemon auto（连不上退回冷启动）');
@@ -429,7 +432,7 @@ export const command = defineCommand({
             '--worker-id', `local-${process.pid}-${i + 1}`, '--pool', o.pool, '--lane', o.lane, '--locality-group', o['locality-group'],
             '--caps', capsList.join(','), '--lease-ms', String(o['lease-ms']), ...(o['heartbeat-ms'] ? ['--heartbeat-ms', String(o['heartbeat-ms'])] : []),
             '--poll-ms', String(o['poll-ms']), '--idle-exit-ms', String(o['idle-exit-ms']), '--max-worker-failures', String(o['max-worker-failures']),
-            '--work-dir', workDir, ...(o.daemon && o.daemon !== 'off' ? ['--daemon', o.daemon, ...(o.socket ? ['--socket', o.socket] : [])] : []),
+            '--work-dir', workDir,
           ];
           const child = spawn(process.execPath, wArgv, { cwd: ROOT, windowsHide: true, stdio: 'ignore' });
           live.add(child); liveLocal++;
@@ -443,8 +446,7 @@ export const command = defineCommand({
           hasLiveWorkers: localOnly ? () => liveLocal > 0 : null,
           basePayload: {
             work: repoRel(file), size: `${width}x${height}`, width, height, fps, inflight, mode: o.mode, encoder, pixFmt: o['pix-fmt'] ?? null,
-            crf: o.crf, cq: o.cq, qp: o.qp, preset: o.preset, query: o.query, gop, timescale, stitchable,
-            daemon: stitchable ? 'off' : o.daemon, socket: stitchable ? null : (o.socket ?? null),
+            crf: o.crf, cq: o.cq, qp: o.qp, preset: o.preset, query: o.query, gop, timescale, stitchable, daemon: 'off', socket: null,
           },
           onShardDone: r => {
             if (r.ok) ctx.log.info(`切片 ${r.from}:${r.to} 完成（节点 ${r.workerId ?? '-'}，${r.frames} 帧，${r.seconds}s${r.attempts > 1 ? `，第 ${r.attempts} 轮` : ''}）`);
