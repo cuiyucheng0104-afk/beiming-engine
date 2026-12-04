@@ -141,6 +141,17 @@ def _valid_lic(raw: Any) -> str | None:
     try: lic = sfx_library.validate_license(raw)
     except sfx_library.SfxConfigError: return None
     return lic if lic in ALLOWED_LICENSES else None
+def _probe_via_ffmpeg_duration_s(path: Path) -> float:
+    try:
+        import numpy as np
+        from . import sfx_library
+        raw, rate = sfx_library._decode_via_ffmpeg(str(path), 48000)
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0: return 0.0
+        arr = np.asarray(raw)
+        if arr.ndim == 0 or arr.size == 0 or len(arr) == 0 or not np.all(np.isfinite(arr)): return 0.0
+        d = len(arr) / float(rate)
+    except Exception: return 0.0
+    return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
 def _probe_audio_duration_s(path: Path) -> float:
     if not _is_nonempty_file(path): return 0.0
     try:
@@ -150,7 +161,7 @@ def _probe_audio_duration_s(path: Path) -> float:
     if len(hdr) == 12 and hdr[:4] == b'RIFF' and hdr[8:12] == b'WAVE' and (rsz := struct.unpack('<I', hdr[4:8])[0]) != 0xFFFFFFFF and rsz + 8 > st_size: return 0.0
     try: import numpy as np, soundfile as sf  # noqa: E401
     except ImportError:
-        if path.suffix.lower() != '.wav': return 0.0
+        if path.suffix.lower() != '.wav': return _probe_via_ffmpeg_duration_s(path)
         try:
             with wave.open(str(path), 'rb') as wf:
                 sr, decl, sw, nc, tot_b = wf.getframerate(), wf.getnframes(), wf.getsampwidth(), wf.getnchannels(), 0
@@ -159,15 +170,19 @@ def _probe_audio_duration_s(path: Path) -> float:
                 d = (decl / float(sr)) if tot_b == decl * sw * nc else 0.0
         except Exception: return 0.0
         return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
+    opened = False
     try:
         with sf.SoundFile(str(path)) as f:
+            opened = True
             sr, decl, total_frames = int(f.samplerate), int(f.frames), 0
             if sr <= 0: return 0.0
             while len(blk := f.read(65536, always_2d=True)) > 0:
                 if not np.all(np.isfinite(blk)): return 0.0
                 total_frames += len(blk)
             d = (total_frames / float(sr)) if total_frames > 0 and (decl <= 0 or total_frames >= decl) else 0.0
-    except Exception: return 0.0
+    except Exception as exc:
+        if opened or getattr(exc, 'code', None) in (2, 3): return 0.0
+        return _probe_via_ffmpeg_duration_s(path)
     return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
 def _stage_file(cache_dir: Path, tier: str, tag: str, src: Path, *, move: bool = False) -> tuple[str, Path, str]:
     digest, safe, ext = _sha256_file(src), re.sub(r'[^0-9A-Za-z._-]+', '_', str(tag)).strip('._')[:48] or 'asset', src.suffix.lower() or '.wav'
@@ -415,8 +430,14 @@ def resolve_sfx(query: str, *, cue_id: str | None = None, category: str | None =
     if lock_obj is not None:
         if lock_path is not None and _persist_lock:
             with _lock_file(lp := Path(lock_path)):
-                disk = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=lock_obj.policy); merged = {**lock_obj.entries, **disk.entries, key: entry}
-                AudioLock.save_lock(lp, AudioLock(merged, policy=lock_obj.policy, schema=lock_obj.schema)); lock_obj.entries.update(merged)
+                disk = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=lock_obj.policy)
+                if key in disk.entries:
+                    existing = disk.entries[key]; existing_path = AudioLock.verify_entry(existing, eff_cache)
+                    lock_obj.entries.update(disk.entries)
+                    if isinstance(lock, dict): lock.setdefault('entries', {}).update(disk.entries)
+                    return _locked_result(existing, existing_path, eff_policy)
+                merged = {**lock_obj.entries, **disk.entries, key: entry}
+                AudioLock.save_lock(lp, AudioLock(merged, policy=disk.policy, schema=lock_obj.schema)); lock_obj.entries.update(merged)
                 if isinstance(lock, dict): lock.setdefault('entries', {}).update(merged)
         else:
             lock_obj.entries[key] = entry
@@ -427,15 +448,21 @@ def prepare_audio_lock(cues: list[dict[str, Any]] | dict[str, Any], lock_path: s
     eff_policy, lp = _resolve_policy(kwargs.get('policy')), Path(lock_path)
     with _lock_file(lp): lock_obj = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
     items = [(cid, {'query': s} if isinstance(s, str) else dict(s)) for cid, s in cues.items()] if isinstance(cues, dict) else [(s.get('cue_id'), {k: v for k, v in s.items() if k != 'cue_id'}) for s in cues]
-    results: dict[str, ResolvedSfx] = {}
+    results: dict[str, ResolvedSfx] = {}; cue_caches: dict[str, Path] = {}
     for cid, spec in items:
         q, merged = spec.pop('query', None), {k: v for k, v in {**kwargs, **spec}.items() if k not in ('lock', 'lock_path', '_persist_lock')}
         if not isinstance(q, str) or not q.strip(): raise ValueError(f'query 须为非空字符串：{q!r}')
         eff_cid = _cue_key(q, cid, merged.get('category'), merged.get('seed', 0), merged.get('duration_s', 0.6), merged.get('sr', 48000))
+        cue_caches[eff_cid] = _default_cache_dir(lp, merged.get('cache_dir'), merged.get('sfx_config'))
         results[eff_cid] = resolve_sfx(q, cue_id=eff_cid, lock=lock_obj, lock_path=lp, _persist_lock=False, **merged)
     with _lock_file(lp):
         disk = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
-        AudioLock.save_lock(lp, AudioLock({**disk.entries, **{k: lock_obj.entries[k] for k in results}}, policy=eff_policy))
+        new_entries: dict[str, dict[str, Any]] = {}
+        for k in results:
+            if k in disk.entries:
+                existing = disk.entries[k]; results[k] = _locked_result(existing, AudioLock.verify_entry(existing, cue_caches[k]), eff_policy)
+            else: new_entries[k] = lock_obj.entries[k]
+        if new_entries or not lp.is_file(): AudioLock.save_lock(lp, AudioLock({**new_entries, **disk.entries}, policy=disk.policy))
     return results
 def resolve_from_lock_only(lock_path: str | os.PathLike, cue_id: str, cache_dir: str | os.PathLike | None = None) -> ResolvedSfx:
     """渲染期严格读锁：零网络、零扫盘、零重合成；缺锁、缺条目或哈希不匹配一律 Fail-Closed。"""
