@@ -834,9 +834,18 @@
       "external": "MiniMax"
     },
     {
+      "name": "BEIMING_SFX_CONFIG",
+      "group": "声音",
+      "purpose": "通用 BYO 音效库配置文件路径（支持多目录 roots、许可白名单与缓存目录设置）",
+      "default": "~/.config/beiming/sfx.json",
+      "readBy": [
+        "engine/audio/sfx_library.py"
+      ]
+    },
+    {
       "name": "BEIMING_SFX_ROOT",
       "group": "声音",
-      "purpose": "音效库可选本机挂载根目录（向后兼容；解析顺序优先本机缓存，再查此目录，最后按需拉取）",
+      "purpose": "BYO 音效库本地/内网共享盘根目录覆盖（优先级高于 sfx.json；支持多路径分隔）",
       "default": "不设",
       "readBy": [
         "engine/audio/sfx_library.py"
@@ -845,17 +854,8 @@
     {
       "name": "BEIMING_SFX_CACHE",
       "group": "声音",
-      "purpose": "音效库本机缓存目录（tools/sfx_library.py 的 --cache-dir 优先）",
+      "purpose": "音效库本地 SQLite FTS5 索引与音频缓存目录（tools/sfx_library.py 的 --cache-dir 优先）",
       "default": "~/.cache/beiming/sfx",
-      "readBy": [
-        "engine/audio/sfx_library.py"
-      ]
-    },
-    {
-      "name": "BEIMING_SFX_REMOTE",
-      "group": "声音",
-      "purpose": "音效库按需拉取使用的 rclone 远端名（--remote 优先；未设时回退到索引清单 sfx_library_manifest.json 配置）",
-      "default": "不设（按清单配置或 gid 直链拉取）",
       "readBy": [
         "engine/audio/sfx_library.py"
       ]
