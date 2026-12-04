@@ -557,29 +557,31 @@
     },
     {
       "id": "R16",
-      "title": "商用音效库（rog-5090 · BOOM Library / SoundMorph / Pro Sound Effects，音频本体不入仓）",
+      "title": "通用 BYO 商用/本地音效库接入框架（音频本体与私有索引均不入仓）",
       "kind": "commercial-license",
-      "holder": "BOOM Library GbR；SoundMorph Sound Libraries Inc.；Pro Sound Effects, Inc.（各自 EULA 的版权人）",
-      "holderBasis": "库内 EULA 文件：SoundMorph/Mechanicals Designed/00_BOOMlibrary_EULA.pdf、SoundMorph/SoundMorph.Mechanism/SoundMorph_EULA_2016.pdf（rog-5090 /mnt/data1/共享盘/音效库/）",
-      "licensor": "同权利方（商用许可，主人 2026-11-24 告知为已购可用）",
-      "scope": "BOOM 与 SoundMorph 的 MEDIA / MEDIA PRODUCER LICENSE：允许在成片（影视、广播、游戏等多媒体成品）中商用，含同步权与机械权，无署名义务；禁止再分发、并入素材库或采样回放系统转售；派生转换产物（拟合参数文件等）只作内部制作中间体，不入仓、不分发。Pro Sound Effects 两子库库内无 EULA，范围待核",
-      "term": "BOOM：worldwide、无期限；SoundMorph：至按条款终止；Pro Sound Effects：待补",
-      "writtenEvidence": "库内 EULA 原文（路径见 holderBasis，许可证正文不进仓库）；Pro Sound Effects 的官方 EULA 或购买凭证：待补",
+      "holder": "各 BYO 音效库对应版权方（例如 BOOM Library GbR、SoundMorph Sound Libraries Inc.、Pro Sound Effects, Inc. 或使用者自有/CC0 库）",
+      "holderBasis": "使用者本机/内网共享盘中自行持有的 EULA 与购买凭证（不入仓）",
+      "licensor": "由使用者按各自商用/CC0 许可在本地配置声明（白名单：cc0 / byo-commercial / owner-confirmed / procedural-generated / mit / apache-2.0）",
+      "scope": "仅允许在制作机本地或内网共享盘只读挂载并建立本机 FTS5 索引用于成片混音（同步权/机械权以对应库 EULA 为准）；禁止将第三方音频本体、私有静态索引或派生回放素材库提交进公仓或对外再分发",
+      "term": "依各 BYO 音效库书面 EULA 为准",
+      "writtenEvidence": "各 BYO 商用库的购买凭证与官方 EULA 由使用者自行留存归档（不提交进仓库）",
       "status": "user-declared",
-      "statusNote": "主人 2026-11-24 确认全部子库持有授权（owner-confirmed，item 37 留痕；Portals / Inner Circle 另确认在正版购买范围内），书面凭据（购买记录、官方 EULA）待补；来源注记：Future Weapons 1/2、Portals、Inner Circle 盘内有第三方渠道残留文件（About.zip/LookAE 声明、下载.url、TM DISCOVER.nfo），建议以官方原盘替换拷贝，不阻塞使用，其余 12 个 SoundMorph 子库未逐文件扫描；待补书面项：SoundMorph 单用户许可与 NAS 共享口径、Pro Sound Effects 无库内 EULA；详见 docs/rights/sfx-library.md 第三节",
+      "statusNote": "公仓已彻底移除静态私有索引（sfx_library_index.jsonl / sfx_library_gids.json.gz）与云盘硬编码，改为通用 BYO 扫盘建本地 FTS5 架构；由 tools/verify_provenance.py 实施 Step 0 溯源与许可白名单门禁；详见 docs/rights/sfx-library.md",
       "evidence": [
-        "docs/rights/sfx-library.md（逐子库核验、EULA 原文要点、来源注记与待补书面项）",
-        "rog-5090 /mnt/data1/共享盘/音效库/（库本体，只读挂载使用）",
-        "engine/audio/sfx_library_index.jsonl（元数据索引，无音频本体）"
+        "docs/rights/sfx-library.md（BYO 接入规范、许可白名单与红线）",
+        "engine/audio/sfx_library_manifest.json（通用 BYO 清单骨架 beiming.sfx-manifest/2，零私有统计与云盘字段）",
+        "tools/verify_provenance.py（Step 0 溯源与合规门禁）"
       ],
-      "obligations": "音频本体不入仓、不复制；派生参数文件与处理中间体留制作机本地；不把库内文件或其修改版做成素材库、回放系统再分发；全部子库按 owner-confirmed 可用于成片；带来源注记的 4 个子库建议先用官方原盘替换拷贝",
-      "agentRule": "检索用 engine/audio/sfx_library.py（BEIMING_SFX_ROOT 指库根，未设时走程序化合成）；选素材前先查 docs/rights/sfx-library.md 第三节；检索候选的 rights 字段全部为 owner-confirmed，ℹ来源注记（索引 source_residue 字段）只提示不排除，拿不准的先问主人",
-      "distribution": "不随 git 仓库分发（rog-5090 挂载或 sshfs，只读）",
+      "obligations": "音频本体与本地 FTS5 索引不入仓、不复制、不分发；派生参数文件与处理中间体留制作机本地；配置根目录时须如实声明白名单许可并遵守对应单用户/多用户 EULA",
+      "agentRule": "检索与扫盘用 engine/audio/sfx_library.py 与 tools/sfx_library.py（读 ~/.config/beiming/sfx.json、BEIMING_SFX_CONFIG 或 BEIMING_SFX_ROOT）；无外库时优雅空索引降级不联网；提交前必过 tools/verify_provenance.py",
+      "distribution": "音频本体与本地 FTS5 索引均不随 git 仓库分发（仅本机/内网只读挂载）",
       "gitPaths": [
         "engine/audio/sfx_library.py",
-        "engine/audio/sfx_library_index.jsonl",
+        "engine/audio/sfx_library_manifest.json",
         "tools/sfx_library.py",
-        "tests/audio/test_sfx_library.py"
+        "tools/verify_provenance.py",
+        "tests/audio/test_sfx_library.py",
+        "tests/audio/test_verify_provenance.py"
       ]
     },
     {

@@ -197,9 +197,9 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `FREESOUND_TOKEN` | 声音（Freesound） | Freesound API Key；仅在用 `tools/fetch_sfx.py` 搜索或下载 CC0 真实录音音效（供 `audio/mix.py --real-sfx`）时需要 | 不设（默认合成音效不需要） |
 | `MINIMAX_API_KEY` | 声音（MiniMax） | MiniMax 云端语音合成（`engine.audio.voice`，`provider=minimax`）的 API Key；也可存入系统钥匙串 `beiming-minimax` | 不设（离线 `synthetic`/`say`/`command` 不需要） |
 | `BEIMING_MINIMAX_KEY` | 声音（MiniMax） | `MINIMAX_API_KEY` 的备用名；未设 `MINIMAX_API_KEY` 时由 MiniMax 配音适配层读取 | 不设 |
-| `BEIMING_SFX_ROOT` | 声音 | 音效库可选本机挂载根目录（向后兼容；解析顺序优先本机缓存，再查此目录，最后按需拉取） | 不设 |
-| `BEIMING_SFX_CACHE` | 声音 | 音效库本机缓存目录（`tools/sfx_library.py` 的 `--cache-dir` 优先） | `~/.cache/beiming/sfx` |
-| `BEIMING_SFX_REMOTE` | 声音 | 音效库按需拉取使用的 rclone 远端名（`--remote` 优先；未设时回退到索引清单配置） | 不设（按清单配置或 gid 直链拉取） |
+| `BEIMING_SFX_CONFIG` | 声音 | 通用 BYO 音效库配置文件路径（支持多目录 `roots`、许可白名单与缓存目录设置） | `~/.config/beiming/sfx.json` |
+| `BEIMING_SFX_ROOT` | 声音 | BYO 音效库本地/内网共享盘根目录覆盖（优先级高于 `sfx.json`；支持多路径分隔） | 不设 |
+| `BEIMING_SFX_CACHE` | 声音 | 音效库本地 SQLite FTS5 索引与音频缓存目录（`tools/sfx_library.py` 的 `--cache-dir` 优先） | `~/.cache/beiming/sfx` |
 | `BEIMING_FONT_CACHE` | 字体（tools/fonts） | 原始 OFL 字体的缓存目录（`fetch` 下载、`subset` 子集化都读它）；多个检出可以共用一份 | 仓库根的 `.cache/fonts`（已被 git 忽略） |
 | `BEIMING_SH` | 过渡期 sh | POSIX sh 的完整路径（Windows 上 Git for Windows 装在非默认位置时用）；常规出片已默认走 Node / Python，仅直接调用 `.sh` 兼容壳或 `.sh` 声音脚本时需要 | PATH 里的 sh；Windows 上自动查找 Git for Windows 的 `bin\sh.exe` |
 | `RAEA_BIN` | B 路线 | 原生运行时可执行文件的完整路径；安装包要保留 `bin/` 与 `share/` | 不设（B 路线必需） |

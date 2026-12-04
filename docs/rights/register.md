@@ -30,7 +30,7 @@
 | R13 | 上游原生运行时 RAEA（B 路线 · 北冥原生 · BNE 调用，不随仓库分发） | Shane Murphy（上游仓库 shinyobjectz/raea 的版权人） | 同权利方（按 FSL-1.1-ALv2 公开许可） | FSL-1.1-ALv2：允许内部使用、为本身持有许可的客户提供专业服务；排除竞争性使用（对外提供替代 RAEA 或功能实质相似的商业产品或服务）；每个版本发布满两年转为 Apache-2.0 | 实际运行的 v0.1.4（2026-11-15 发布）于 2028-11-15 转为 Apache-2.0；升级版本时按新版本的发布日另算 | 公开许可，以上游固定提交的 LICENSE 为准；若要对外商业化，所需的书面商业许可或法律意见：待补 | 公开许可，按许可义务使用 | — |
 | R14 | 上游光追渲染器 vork（B 路线光追外部后端 rt 调用，不随仓库分发，实验阶段） | Nullframe, Inc.（上游仓库 voyager-so/vork 的版权人） | 同权利方（按其公开的预览许可） | vork Preview License（自定义许可，不是开源许可）：允许任何用途的使用、自用修改、原样分发未改动的副本；未经书面许可不得出售、出租、再许可、分发改动过的版本，不得做成他人提交场景或任务来渲染的托管服务；对用它做出的场景、代码与媒体不主张权利 | 许可只覆盖 0.5.1 这一版；以后的版本可以改用别的条款（含收费），已取得版本的权利不因此收回 | 公开许可，以发行包里的 LICENSE 为准；条款没有单列的情形（例如复制代码片段进 MIT 仓库）是否允许：待补（需向上游书面确认或取得法律意见） | 公开许可，按许可义务使用 | — |
 | R15 | 上游路径追踪运行时 ThreeRT（D 路线 · 北冥光追 · 物理路径追踪调用，运行时二进制不入 git 仓库） | Meshy LLC（上游仓库 meshy-dev/ThreeRT 的版权人，2026） | 同权利方（按 MIT 公开开源许可） | MIT 许可：允许商业与非商业使用、复制、修改、合并、发布与分发，须在软件副本或重要部分保留版权与许可声明；若外部运行包启用 --features oidn，动态链接的 Intel Open Image Denoise 按 Apache-2.0 履行许可与 NOTICE 义务 | 公开开源许可，无期限 | 公开许可，以上游固定提交（记录于 engine/pathtrace/runtime.lock.json）的 MIT LICENSE 与仓库 LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
-| R16 | 商用音效库（rog-5090 · BOOM Library / SoundMorph / Pro Sound Effects，音频本体不入仓） | BOOM Library GbR；SoundMorph Sound Libraries Inc.；Pro Sound Effects, Inc.（各自 EULA 的版权人） | 同权利方（商用许可，主人 2026-11-24 告知为已购可用） | BOOM 与 SoundMorph 的 MEDIA / MEDIA PRODUCER LICENSE：允许在成片（影视、广播、游戏等多媒体成品）中商用，含同步权与机械权，无署名义务；禁止再分发、并入素材库或采样回放系统转售；派生转换产物（拟合参数文件等）只作内部制作中间体，不入仓、不分发。Pro Sound Effects 两子库库内无 EULA，范围待核 | BOOM：worldwide、无期限；SoundMorph：至按条款终止；Pro Sound Effects：待补 | 库内 EULA 原文（路径见 holderBasis，许可证正文不进仓库）；Pro Sound Effects 的官方 EULA 或购买凭证：待补 | 用户声明已获授权，书面证据待补 | — |
+| R16 | 通用 BYO 商用/本地音效库接入框架（音频本体与私有索引均不入仓） | 各 BYO 音效库对应版权方（例如 BOOM Library GbR、SoundMorph Sound Libraries Inc.、Pro Sound Effects, Inc. 或使用者自有/CC0 库） | 由使用者按各自商用/CC0 许可在本地配置声明（白名单：cc0 / byo-commercial / owner-confirmed / procedural-generated / mit / apache-2.0） | 仅允许在制作机本地或内网共享盘只读挂载并建立本机 FTS5 索引用于成片混音（同步权/机械权以对应库 EULA 为准）；禁止将第三方音频本体、私有静态索引或派生回放素材库提交进公仓或对外再分发 | 依各 BYO 音效库书面 EULA 为准 | 各 BYO 商用库的购买凭证与官方 EULA 由使用者自行留存归档（不提交进仓库） | 用户声明已获授权，书面证据待补 | — |
 | R17 | 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发） | Intel Corporation（Open Image Denoise 与 oneTBB 的版权人）；Will Usher（oidn crate 的版权人） | 同权利方（OIDN 与 oneTBB 按 Apache-2.0，oidn crate 按 MIT 公开开源许可） | Apache-2.0（OIDN、oneTBB）：允许商业与非商业使用、复制、修改与分发，分发时须随附许可全文与 NOTICE、标明改动；MIT（oidn crate）：允许商业与非商业使用、复制、修改与分发，须保留版权与许可声明 | 公开开源许可，无期限 | 公开许可，以 Blender 安装里的第三方许可说明、oidn crate 包内 LICENSE.md 与仓库 LICENSES/Apache-2.0.txt、LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
 | R18 | 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选 | CCORE（数据集发布者） | 同权利方（公开许可） | MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实 | 公开许可，无期限 | beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382 | 公开许可，按许可义务使用 | — |
 | R19 | Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发） | 待补 | 待补 | 待补 | 待补 | 待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文） | 授权状态待用户确认 | — |
@@ -469,22 +469,22 @@
 - **对外分发点**：D 路线的运行包不随 git 仓库分发（本机缓存 ~/.cache/beiming/pathtrace/<版本>/ 或由 BEIMING_PT_BIN 指向）；核心帧源的分叉源码随本仓库以 MIT 公开，随附上游许可全文
 - **仓库主体里的相关文件**：`routes/d-pathtrace/**`、`docs/routes/pathtrace.md`、`tools/repo-check/rules/route-d/**`、`beiming/sources/core/path/**`
 
-## R16 商用音效库（rog-5090 · BOOM Library / SoundMorph / Pro Sound Effects，音频本体不入仓）
+## R16 通用 BYO 商用/本地音效库接入框架（音频本体与私有索引均不入仓）
 
-- **权利方**：BOOM Library GbR；SoundMorph Sound Libraries Inc.；Pro Sound Effects, Inc.（各自 EULA 的版权人）（依据：库内 EULA 文件：SoundMorph/Mechanicals Designed/00_BOOMlibrary_EULA.pdf、SoundMorph/SoundMorph.Mechanism/SoundMorph_EULA_2016.pdf（rog-5090 /mnt/data1/共享盘/音效库/））
-- **授权方**：同权利方（商用许可，主人 2026-11-24 告知为已购可用）
-- **授权范围**：BOOM 与 SoundMorph 的 MEDIA / MEDIA PRODUCER LICENSE：允许在成片（影视、广播、游戏等多媒体成品）中商用，含同步权与机械权，无署名义务；禁止再分发、并入素材库或采样回放系统转售；派生转换产物（拟合参数文件等）只作内部制作中间体，不入仓、不分发。Pro Sound Effects 两子库库内无 EULA，范围待核
-- **期限**：BOOM：worldwide、无期限；SoundMorph：至按条款终止；Pro Sound Effects：待补
-- **书面证据存放位置**：库内 EULA 原文（路径见 holderBasis，许可证正文不进仓库）；Pro Sound Effects 的官方 EULA 或购买凭证：待补
-- **状态**：用户声明已获授权，书面证据待补；主人 2026-11-24 确认全部子库持有授权（owner-confirmed，item 37 留痕；Portals / Inner Circle 另确认在正版购买范围内），书面凭据（购买记录、官方 EULA）待补；来源注记：Future Weapons 1/2、Portals、Inner Circle 盘内有第三方渠道残留文件（About.zip/LookAE 声明、下载.url、TM DISCOVER.nfo），建议以官方原盘替换拷贝，不阻塞使用，其余 12 个 SoundMorph 子库未逐文件扫描；待补书面项：SoundMorph 单用户许可与 NAS 共享口径、Pro Sound Effects 无库内 EULA；详见 docs/rights/sfx-library.md 第三节
+- **权利方**：各 BYO 音效库对应版权方（例如 BOOM Library GbR、SoundMorph Sound Libraries Inc.、Pro Sound Effects, Inc. 或使用者自有/CC0 库）（依据：使用者本机/内网共享盘中自行持有的 EULA 与购买凭证（不入仓））
+- **授权方**：由使用者按各自商用/CC0 许可在本地配置声明（白名单：cc0 / byo-commercial / owner-confirmed / procedural-generated / mit / apache-2.0）
+- **授权范围**：仅允许在制作机本地或内网共享盘只读挂载并建立本机 FTS5 索引用于成片混音（同步权/机械权以对应库 EULA 为准）；禁止将第三方音频本体、私有静态索引或派生回放素材库提交进公仓或对外再分发
+- **期限**：依各 BYO 音效库书面 EULA 为准
+- **书面证据存放位置**：各 BYO 商用库的购买凭证与官方 EULA 由使用者自行留存归档（不提交进仓库）
+- **状态**：用户声明已获授权，书面证据待补；公仓已彻底移除静态私有索引（sfx_library_index.jsonl / sfx_library_gids.json.gz）与云盘硬编码，改为通用 BYO 扫盘建本地 FTS5 架构；由 tools/verify_provenance.py 实施 Step 0 溯源与许可白名单门禁；详见 docs/rights/sfx-library.md
 - **证据位置**：
-  - docs/rights/sfx-library.md（逐子库核验、EULA 原文要点、来源注记与待补书面项）
-  - rog-5090 /mnt/data1/共享盘/音效库/（库本体，只读挂载使用）
-  - engine/audio/sfx_library_index.jsonl（元数据索引，无音频本体）
-- **义务与做法**：音频本体不入仓、不复制；派生参数文件与处理中间体留制作机本地；不把库内文件或其修改版做成素材库、回放系统再分发；全部子库按 owner-confirmed 可用于成片；带来源注记的 4 个子库建议先用官方原盘替换拷贝
-- **agent 规则**：检索用 engine/audio/sfx_library.py（BEIMING_SFX_ROOT 指库根，未设时走程序化合成）；选素材前先查 docs/rights/sfx-library.md 第三节；检索候选的 rights 字段全部为 owner-confirmed，ℹ来源注记（索引 source_residue 字段）只提示不排除，拿不准的先问主人
-- **对外分发点**：不随 git 仓库分发（rog-5090 挂载或 sshfs，只读）
-- **仓库主体里的相关文件**：`engine/audio/sfx_library.py`、`engine/audio/sfx_library_index.jsonl`、`tools/sfx_library.py`、`tests/audio/test_sfx_library.py`
+  - docs/rights/sfx-library.md（BYO 接入规范、许可白名单与红线）
+  - engine/audio/sfx_library_manifest.json（通用 BYO 清单骨架 beiming.sfx-manifest/2，零私有统计与云盘字段）
+  - tools/verify_provenance.py（Step 0 溯源与合规门禁）
+- **义务与做法**：音频本体与本地 FTS5 索引不入仓、不复制、不分发；派生参数文件与处理中间体留制作机本地；配置根目录时须如实声明白名单许可并遵守对应单用户/多用户 EULA
+- **agent 规则**：检索与扫盘用 engine/audio/sfx_library.py 与 tools/sfx_library.py（读 ~/.config/beiming/sfx.json、BEIMING_SFX_CONFIG 或 BEIMING_SFX_ROOT）；无外库时优雅空索引降级不联网；提交前必过 tools/verify_provenance.py
+- **对外分发点**：音频本体与本地 FTS5 索引均不随 git 仓库分发（仅本机/内网只读挂载）
+- **仓库主体里的相关文件**：`engine/audio/sfx_library.py`、`engine/audio/sfx_library_manifest.json`、`tools/sfx_library.py`、`tools/verify_provenance.py`、`tests/audio/test_sfx_library.py`、`tests/audio/test_verify_provenance.py`
 
 ## R17 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发）
 
