@@ -179,6 +179,8 @@ PowerShell 调 `npm.ps1` 时会吞掉单独的 `--`，参数传不到脚本里�
 - **显卡任务跑什么**：先确认无头浏览器可用，再真起停一次 three 帧源（只有空的浏览器版本目录时第一步也会过，而 `render.test.mjs` 起不了帧源就 `t.skip`、整步照绿；两步任一不过都 exit 3），再跑一致性套件、校准检查和帧源实渲测试（`beiming/sources/three`、`beiming/sources/blender`、`beiming/host/page`）；three 实渲测试用 TAP 报告单独跑并落盘，再由 Node 读回核对：读不到文件、没有用例、汇总里跳过数非零或出现 `# SKIP` 都不过（exit 3；预检之后测试自己再起帧源仍可能起不来而 `t.skip`，`node --test` 照样退出 0；不用 `tee` / `grep`，缺命令或文件读不了时 `if grep` 会当成没有跳过放行；Blender 测试在没有 Blender 的机器上可以跳过，不查）；只读表的测试把 Three 的 `render()` 改坏也全绿，实渲测试会红。
 - **显卡队**：运行器标签 `[self-hosted, linux, x64, rtx5090]`，`concurrency: gpu-5090` 串行、不取消进行中的任务。仓库变量 `BEIMING_5090_RUNNER` 设为 `true`（运行器注册好之后由维护者设置）之前，显卡任务一律跳过，不会卡在排队里。同组最多一个在跑、一个在排（pending），再来的会顶掉排着的那个，所以只有 `conformance-5090` 进这个组。
 
+- **夜间治理采集与跨夜预算缓存**：`exam` 启动即锁定最近一个已结束的 UTC 日历日写入 `out/exam/nightly-date.txt` 随 `nightly-exam-report` 产物下传，`nightly-rebuild` 检出采用 `fetch-depth: 0`、重活前校验完整历史与 `git log --since-as-filter`，并显式传 `--date "$NIGHTLY_DATE" --governance` 采集该日窗全部非合并提交（对齐提交占比自动计算；契约变更明细、日预算、看板历史与打回样本在未传 `--governance-input` / `--board-out` 时显式标为未录入或未接入）。产物全部落于 `out/nightly-rebuild/`（`report.json`、`report.md`、`board-controllability.json`、`controllability.jsonl`）随 `nightly-rebuild-report` 上传；跨夜预算状态通过独立的 `actions/cache/restore` 与 `actions/cache/save`（键含 `github.run_attempt`）保存 `.nightly-state/prev-report.json`，仅在产生有效实测样本（含超预算红灯，排除早退短耗时与错误退出）时写回，并在恢复前校验缓存避免坏缓存持续阻断。
+
 ```sh
 git diff -z --name-only --no-renames origin/main...HEAD | node tests/ci/conformance-filter.mjs --null   # 本 PR 会不会排显卡队
 node beiming/bench/exam.mjs                                                                             # 夜间第一步：公开题库校验与离线基准考试核验
@@ -190,7 +192,7 @@ node --test 'beiming/kernel/conformance/*.test.mjs' 'beiming/calib/*.test.mjs' \
   node --test --test-reporter=tap 'beiming/sources/three/*.test.mjs' > "$TAP" || rc=$?
   TAP="$TAP" node --input-type=module -e "import fs from 'node:fs'; const tap = fs.readFileSync(process.env.TAP, 'utf8'); process.stdout.write(tap); if (!/^# tests [1-9]/m.test(tap) || /^# skipped [1-9]/m.test(tap) || /# SKIP\b/.test(tap)) { console.error('::error::5090 上 three 实渲测试有被跳过或未产出有效 TAP，不能当绿灯'); process.exit(3); }" || exit $?
   test "$rc" -eq 0 || exit "$rc" )
-node tools/nightly/rebuild.mjs                                                                          # 夜间第三步：带锁基准探针样片两次独立实渲逐位重建核验
+node tools/nightly/rebuild.mjs --date "$(node -e 'const d=new Date();console.log(new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()-1)).toISOString().slice(0,10))')" --governance --out out/nightly-rebuild   # 夜间第三步：按最近已结束 UTC 日窗执行加锁探针重建与治理遥测（完整 5 阶段另加 --run-pipeline --published --backend linux-vulkan-5090 --stage-results ...）
 ```
 
 ## 金标准首次采集

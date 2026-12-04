@@ -82,7 +82,21 @@ export function readGitCommitsSince(options = {}) {
     requireValue(count(maxCount), 'maxCount 必须为非负整数');
     args.push(`--max-count=${maxCount}`);
   }
-  const output = execFileSync('git', [...args, '--'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  let output;
+  try {
+    output = execFileSync('git', [...args, '--'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    const detail = typeof error?.status === 'number'
+      ? `退出码 ${error.status}`
+      : typeof error?.signal === 'string'
+        ? `信号 ${error.signal}`
+        : typeof error?.code === 'string'
+          ? `错误码 ${error.code}`
+          : '执行失败';
+    throw Object.assign(new Error(`git 提交记录读取失败（${detail}）`), {
+      code: 'nightly.governance-git-failed',
+    });
+  }
   const parts = output.split('\0');
   parts.pop();
   const rows = [];

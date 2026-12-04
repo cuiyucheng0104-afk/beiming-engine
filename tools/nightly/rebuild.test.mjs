@@ -1851,17 +1851,45 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n', 'exit 2 用法错误绝不得覆写既有 report.json');
 
   const gitFailDir = path.join(dir, 'git-fail-out');
+  const fakeEmail = ['private-leak', 'corp-mail.org'].join('@');
   const gitFailRes = await runNightlyRebuild({
     outDir: gitFailDir,
     date: '2026-12-07',
     collectGovernance: true,
-    readGitCommits: () => { throw new Error('fatal: not a git repository'); },
+    readGitCommits: () => { throw Object.assign(new Error(`fatal: bad author ${fakeEmail} in /tmp/repo`), { status: 128 }); },
     renderLocked: makeSyntheticRenderer(),
   });
   assert.equal(gitFailRes.ok, false);
   assert.equal(gitFailRes.exitCode, 1);
   assert.equal(gitFailRes.error.code, 'nightly.governance-git-failed');
+  assert.equal(gitFailRes.error.message, '无法读取治理所需的 git 提交记录：退出码 128');
+  assert.equal(gitFailRes.error.message.includes(fakeEmail), false);
   assert.equal(fs.existsSync(path.join(gitFailDir, 'report.json')), true, 'git 采集运行失败应落盘红灯报告');
+  const gitFailRaw = fs.readFileSync(path.join(gitFailDir, 'report.json'), 'utf8');
+  const gitFailMd = fs.readFileSync(path.join(gitFailDir, 'report.md'), 'utf8');
+  assert.equal(gitFailRaw.includes(fakeEmail), false, '红灯 report.json 不得透传 git stderr 个人邮箱');
+  assert.equal(gitFailMd.includes(fakeEmail), false, '红灯 report.md 不得透传 git stderr 个人邮箱');
+  // 真实 CLI 走 git 子进程失败（注入含个人邮箱的坏 git 配置），CLI 输出与落盘报告均不得泄露 stderr
+  const gitCliFailDir = path.join(dir, 'git-cli-fail-out');
+  const gitCliFail = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--date', '2026-12-07', '--governance', '--out', gitCliFailDir, '--json'],
+    {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.bare',
+        GIT_CONFIG_VALUE_0: `bad-${fakeEmail}`,
+      },
+    },
+  );
+  assert.equal(gitCliFail.status, 1);
+  assert.equal(gitCliFail.stdout.includes(fakeEmail), false);
+  assert.equal(gitCliFail.stderr.includes(fakeEmail), false);
+  assert.equal(JSON.parse(gitCliFail.stdout).error.code, 'nightly.governance-git-failed');
+  assert.match(JSON.parse(gitCliFail.stdout).error.message, /^无法读取治理所需的 git 提交记录：git 提交记录读取失败（退出码 \d+）$/);
 
   // 6. 真实 CLI：--help 与坏 --governance-input（重复键/目录）返回 exit 2
   const helpCli = spawnSync(process.execPath, [REBUILD_CLI, '--help'], { encoding: 'utf8', timeout: 15_000 });

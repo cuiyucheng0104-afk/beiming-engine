@@ -68,14 +68,18 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: 锁定本次夜间流水线采集窗口（最近一个已结束的 UTC 日历日，防止跨午夜排队或重跑偏移）
+        run: node --input-type=module -e "import fs from 'node:fs'; fs.mkdirSync('out/exam', { recursive: true }); const now = new Date(); const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)).toISOString().slice(0, 10); fs.writeFileSync('out/exam/nightly-date.txt', day + '\n', 'utf8');"
       - name: 考试
         run: npm ci && node beiming/bench/exam.mjs --out out/exam
-      - name: 上传小卷考试报告供夜间重建流水线消费
+      - name: 上传小卷考试报告与锁定的夜间采集日期供夜间重建流水线消费
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-exam-report
-          path: out/exam/report.json
+          path: |
+            out/exam/report.json
+            out/exam/nightly-date.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -174,43 +178,68 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
           cache: npm
-      - name: 恢复并跨夜保存上次夜间重建报告（供次日 2 小时预算与轮跑一半调度使用）
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: 恢复上次夜间重建预算状态（供次日 2 小时预算与轮跑一半调度使用）
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .nightly-state
-          key: nightly-rebuild-state-${{ github.ref_name }}-${{ github.run_id }}
+          key: nightly-rebuild-state-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             nightly-rebuild-state-${{ github.ref_name }}-
-          save-always: true
-      - name: 下载上游小卷考试报告
+      - name: 下载上游小卷考试报告与锁定采集日期
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-exam-report
           path: out/exam
-      - name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验与实验室状态汇总）
+      - id: nightly
+        name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验、治理遥测采集与实验室状态汇总）
         env:
           BEIMING_ANGLE: vulkan
           CONFORMANCE_RESULT: ${{ needs['conformance-5090'].result }}
         run: |
           set -euo pipefail
           npm ci
+          git rev-parse --verify HEAD >/dev/null
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "::error::nightly-rebuild 处于浅克隆状态，无法完整采集当日治理提交"
+            exit 3
+          fi
+          git log --since-as-filter=1970-01-01T00:00:00Z --max-count=0 -- >/dev/null
+          NIGHTLY_DATE="$(node --input-type=module -e "import fs from 'node:fs'; import { isCalendarDate } from './tools/nightly/published.mjs'; const raw = fs.readFileSync('out/exam/nightly-date.txt', 'utf8').trim(); if (!isCalendarDate(raw)) { console.error('::error::无效的夜间采集日期'); process.exit(2); } process.stdout.write(raw);")"
           node --input-type=module -e "import fs from 'node:fs'; const exam = JSON.parse(fs.readFileSync('out/exam/report.json', 'utf8')); const ok = exam.ok === true; fs.mkdirSync('out', { recursive: true }); fs.writeFileSync('out/nightly-stage-results.json', JSON.stringify([{ id: 'mini-exam', ok, status: ok ? 'pass' : 'fail', wallMs: Number(exam.wallMs ?? 0), summary: ok ? '上游 exam 作业通过' : '上游 exam 作业未通过' }], null, 2));"
           PREV_ARGS=()
           if [ -f .nightly-state/prev-report.json ]; then
-            PREV_ARGS=(--prev-report .nightly-state/prev-report.json)
+            if node --input-type=module -e "import { readPreviousNightlyTiming } from './tools/nightly/rebuild.mjs'; const t = readPreviousNightlyTiming({ prevReportFile: '.nightly-state/prev-report.json' }); if (!t || (t.actualWallSec === null && t.withinBudget === null)) process.exit(1);" 2>/dev/null; then
+              PREV_ARGS=(--prev-report .nightly-state/prev-report.json)
+            else
+              echo "::warning::忽略损坏或无有效耗时的历史缓存 .nightly-state/prev-report.json"
+            fi
           fi
           rc=0
-          node tools/nightly/rebuild.mjs --run-pipeline --published --backend linux-vulkan-5090 --stage-results out/nightly-stage-results.json --out out/nightly-rebuild "${PREV_ARGS[@]}" || rc=$?
-          if [ -f out/nightly-rebuild/report.json ]; then
+          node tools/nightly/rebuild.mjs --run-pipeline --published --backend linux-vulkan-5090 --date "$NIGHTLY_DATE" --stage-results out/nightly-stage-results.json --governance --out out/nightly-rebuild "${PREV_ARGS[@]}" || rc=$?
+          valid_budget=0
+          if [ -f out/nightly-rebuild/report.json ] && REPORT_PATH="out/nightly-rebuild/report.json" node --input-type=module -e "import fs from 'node:fs'; const r = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8')); const earlyErr = r.exitCode === 2 || r.exitCode === 3 || r.error?.code === 'nightly.governance-git-failed'; const hasMeasuredWork = r.ok === true || r.budget?.withinBudget === false || r.budget?.deadlineExceeded === true || (r.published != null && typeof r.published.wallMs === 'number'); const valid = !earlyErr && hasMeasuredWork && r.format === 'nightly-rebuild-report/0.1' && typeof r.budget?.actualWallSec === 'number' && Number.isFinite(r.budget.actualWallSec); process.exit(valid ? 0 : 1);" 2>/dev/null; then
+            valid_budget=1
+          fi
+          if [ "$valid_budget" -eq 1 ]; then
             mkdir -p .nightly-state
             cp out/nightly-rebuild/report.json .nightly-state/prev-report.json
+            echo "budget_state_valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "budget_state_valid=false" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
+      - name: 跨夜保存有效夜间预算状态（含超预算红灯，排除早退短耗时样本）
+        if: always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nightly-state
+          key: nightly-rebuild-state-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 上传夜间重建每日报告与看板可控栏产物
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

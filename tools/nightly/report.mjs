@@ -698,10 +698,10 @@ export function renderNightlyMarkdownReport(report) {
   if (governance) {
     const { breakingChanges: b, alignmentCommits: a, usageBudget: u, capability: c, boardRejectionCorrelation: r } = governance;
     lines.push('## 治理与风控摘要', '',
-      `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}。`,
+      `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}${Array.isArray(b.entries) && b.entries.length === 0 ? '（未录入变更明细）' : ''}。`,
       `- 对齐提交 ${a.alignmentCount}/${a.totalCount}（${fmtPct(a.ratio)}）${a.fanoutPaused ? '，暂停扇出' : ''}。`,
       `- 日预算（万 token）计划 ${u?.totalPlanned ?? '未测量'}，实耗 ${u?.totalActual ?? '未测量'}${u?.totalActual === null && u.knownSpent > 0 ? `（已知至少 ${u.knownSpent}）` : ''}，余量 ${fmtPct(u?.remainingRatio)}${u?.overBudget ? '，已超预算' : ''}${u?.reserveWarning ? '，停止派发新任务' : ''}。`,
-      `- 连续观测 ${c.observedDays}/${c.windowDays} 天，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，能力停滞，停止非能力事项' : ''}。`,
+      `- 连续观测 ${c.observedDays}/${c.windowDays} 天${c.observedDays === 0 ? '（未接入看板历史）' : ''}，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，能力停滞，停止非能力事项' : ''}。`,
       `- 看板与打回率相关系数 ${r.pearsonR ?? '未测量'}（${r.sampleCount} 个样本）。`, '');
   }
   return `${lines.join('\n')}`;

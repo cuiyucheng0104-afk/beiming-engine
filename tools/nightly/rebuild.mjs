@@ -1001,7 +1001,18 @@ function resolveNightlyGovernance({
         noMerges: true,
       });
     } catch (e) {
-      throw Object.assign(new Error(`无法读取治理所需的 git 提交记录：${redactGovernanceText(e?.message ?? 'git 执行失败')}`), {
+      const safeDetail = e?.code === 'nightly.governance-git-failed'
+        && typeof e?.message === 'string'
+        && /^git 提交记录读取失败（(?:退出码 \d+|信号 [A-Z0-9_]+|错误码 [A-Z0-9_]+|执行失败)）$/.test(e.message)
+        ? e.message
+        : (typeof e?.status === 'number'
+          ? `退出码 ${e.status}`
+          : typeof e?.signal === 'string' && /^[A-Z0-9_]+$/.test(e.signal)
+            ? `信号 ${e.signal}`
+            : typeof e?.code === 'string' && /^[A-Z0-9_.-]+$/i.test(e.code)
+              ? `错误码 ${e.code}`
+              : 'git 执行失败');
+      throw Object.assign(new Error(`无法读取治理所需的 git 提交记录：${safeDetail}`), {
         code: 'nightly.governance-git-failed',
         exitCode: 1,
       });

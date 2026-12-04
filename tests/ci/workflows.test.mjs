@@ -57,7 +57,7 @@ test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库�
 test('同一个 action 在各处用同一个哈希（dependabot 升级时不会只改一半）', () => {
   const seen = new Map();
   for (const f of WORKFLOWS) {
-    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)@([0-9a-f]{40})/g)) {
+    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)(?:\/[\w./-]+)?@([0-9a-f]{40})/g)) {
       if (seen.has(m[1])) assert.equal(m[2], seen.get(m[1]), `${m[1]} 在 ${f} 里用了不同的哈希`);
       seen.set(m[1], m[2]);
     }
@@ -871,14 +871,64 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   for (const entry of ['beiming/bench/exam.mjs', 'tools/nightly/rebuild.mjs']) {
     assert.ok(fs.existsSync(path.join(REPO, entry)), `定时任务入口 ${entry} 必须真实存在`);
   }
+  assert.match(jobs.exam, /out\/exam\/nightly-date\.txt/, 'exam 需在触发初期锁定最近一个已结束 UTC 日历日供夜间重建消费');
   assert.match(jobs.exam, /run:\s*npm ci && node beiming\/bench\/exam\.mjs\b/);
   assert.match(jobs.exam, /uses:\s*actions\/upload-artifact@/);
   assert.match(nightly, /timeout-minutes:\s*130\b/, 'nightly-rebuild 作业超时需为 130 分钟（120 分钟预算 + 10 分钟红灯落盘余量）');
-  assert.match(nightly, /uses:\s*actions\/cache@/, 'nightly-rebuild 需跨夜缓存 .nightly-state 供次日轮跑调度');
-  assert.match(nightly, /save-always:\s*true\b/, 'nightly-rebuild 缓存需开启 save-always 保证预算超限红灯也能落盘供次日切半');
+  assert.doesNotMatch(nightly, /\bsave-always:\s*true\b/, 'actions/cache post-if 受 success() 限制，不得依赖 save-always: true 保存红灯预算缓存');
+  const nightlySteps = nightly.split(/\n {6}- /).slice(1).map(s => `- ${s}`);
+  const nightlyCheckout = nightlySteps.find(s => /uses:\s*actions\/checkout@/.test(s));
+  assert.ok(nightlyCheckout, 'nightly-rebuild 缺 actions/checkout 步骤');
+  const checkoutWith = /\n {8}with:\n([\s\S]*?)(?:\n {8}\S|$)/.exec(nightlyCheckout)?.[1] ?? '';
+  assert.match(checkoutWith, /^ {10}fetch-depth: 0(?:[ \t]+#.*)?$/m, 'nightly-rebuild 检出的 with 块需精确设置 fetch-depth: 0 以便 --governance 采集当日全部非合并提交');
+  const cacheRestoreStep = nightlySteps.find(s => /uses:\s*actions\/cache\/restore@/.test(s));
+  const cacheSaveStep = nightlySteps.find(s => /uses:\s*actions\/cache\/save@/.test(s));
+  assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 恢复 .nightly-state 预算缓存');
+  assert.ok(cacheSaveStep, 'nightly-rebuild 需用独立 actions/cache/save 保存有效预算状态（含超预算红灯）');
+  assert.match(cacheRestoreStep, /key:\s*nightly-rebuild-state-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(cacheSaveStep, /key:\s*nightly-rebuild-state-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}/);
+  assert.match(cacheSaveStep, /if:\s*always\(\) && !cancelled\(\) && steps\.nightly\.outputs\.budget_state_valid == 'true'/);
   assert.match(nightly, /uses:\s*actions\/download-artifact@/, 'nightly-rebuild 需下载上游 exam 考试报告');
-  assert.match(nightly, /node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --stage-results out\/nightly-stage-results\.json\b/);
-  assert.match(nightly, /--prev-report \.nightly-state\/prev-report\.json/);
+  const nightlyRunStep = nightlySteps.find(s => /^- id: nightly\b/.test(s));
+  assert.ok(nightlyRunStep, 'nightly-rebuild 缺 id: nightly 执行步骤');
+  const nightlyRunBlock = runBlocks(nightlyRunStep, '.github/workflows/conformance-5090.yml')[0];
+  assert.ok(nightlyRunBlock, 'id: nightly 步骤缺 run 脚本');
+  const activeNightlyLines = nightlyRunBlock.text.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n');
+  assert.match(activeNightlyLines, /git rev-parse --verify HEAD\b/, '重活前需核验 HEAD 可用');
+  assert.match(activeNightlyLines, /git rev-parse --is-shallow-repository\b/, '重活前需拦截浅克隆');
+  assert.match(activeNightlyLines, /git log --since-as-filter=1970-01-01T00:00:00Z --max-count=0 --/, '重活前需核验自托管 Git 支持 --since-as-filter');
+  assert.match(activeNightlyLines, /readPreviousNightlyTiming\(/, '恢复历史缓存前需先校验内容，防止坏缓存持续阻断');
+  assert.match(
+    activeNightlyLines,
+    /^\s*node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --date "\$NIGHTLY_DATE" --stage-results out\/nightly-stage-results\.json --governance --out out\/nightly-rebuild "\$\{PREV_ARGS\[@\]\}" \|\| rc=\$\?\s*$/m,
+    'nightly-rebuild 实际执行命令需显式传 --date "$NIGHTLY_DATE" 与 --governance 并保留退出码 rc',
+  );
+  assert.match(activeNightlyLines, /--prev-report \.nightly-state\/prev-report\.json/);
+  assert.match(activeNightlyLines, /^\s*exit "\$rc"\s*$/m, 'nightly-rebuild 需原样返回 rebuild 退出码，不得吞掉红灯');
+  // 真实执行脚本中的预算样本筛选逻辑：通过/超预算红灯/完成已发布作品实测保留，早退短耗时样本一律排除
+  const budgetPredicate = /REPORT_PATH="out\/nightly-rebuild\/report\.json" node --input-type=module -e "([^"\n]+)"/.exec(activeNightlyLines)?.[1];
+  assert.ok(budgetPredicate && !/[$`]/.test(budgetPredicate), 'nightly-rebuild 需在拷贝缓存前由 Node 核验预算样本有效性');
+  const budgetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-budget-check-'));
+  try {
+    const base = { format: 'nightly-rebuild-report/0.1', exitCode: 0, ok: true, budget: { actualWallSec: 600, withinBudget: true, deadlineExceeded: false }, published: { wallMs: 500000 } };
+    for (const [label, payload, want] of [
+      ['正常通过', base, 0],
+      ['超预算红灯', { ...base, ok: false, exitCode: 1, budget: { actualWallSec: 7500, withinBudget: false, deadlineExceeded: false }, published: null }, 0],
+      ['截止超时红灯', { ...base, ok: false, exitCode: 1, budget: { actualWallSec: 7201, withinBudget: false, deadlineExceeded: true }, published: null }, 0],
+      ['已发布作品跑完但容差红灯', { ...base, ok: false, exitCode: 1, budget: { actualWallSec: 450, withinBudget: true, deadlineExceeded: false }, published: { wallMs: 420000 } }, 0],
+      ['Git 治理采集早退', { ...base, ok: false, exitCode: 1, error: { code: 'nightly.governance-git-failed' }, budget: { actualWallSec: 0.05, withinBudget: true, deadlineExceeded: false }, published: null }, 1],
+      ['参数错误早退', { ...base, ok: false, exitCode: 2, budget: { actualWallSec: 0.01, withinBudget: true, deadlineExceeded: false }, published: null }, 1],
+      ['无头浏览器缺失早退', { ...base, ok: false, exitCode: 3, budget: { actualWallSec: 0.2, withinBudget: true, deadlineExceeded: false }, published: null }, 1],
+      ['上游阶段早败未跑已发布作品', { ...base, ok: false, exitCode: 1, budget: { actualWallSec: 3.2, withinBudget: true, deadlineExceeded: false }, published: null }, 1],
+    ]) {
+      const fp = path.join(budgetDir, `${label}.json`);
+      fs.writeFileSync(fp, JSON.stringify(payload), 'utf8');
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', budgetPredicate], { env: { ...process.env, REPORT_PATH: fp }, encoding: 'utf8' });
+      assert.equal(res.status, want, `${label}：${res.stderr}`);
+    }
+  } finally {
+    fs.rmSync(budgetDir, { recursive: true, force: true });
+  }
   assert.doesNotMatch(text, /hashFiles\(|还没有合入|还没合入|::notice::/, 'conformance-5090.yml 不得保留缺入口假绿跳过回退');
   // 只有一致性任务进显卡队：别的 job 用了 gpu-5090 会挤掉排队中的那个
   assert.equal((text.match(/group: gpu-5090/g) || []).length, 1);
