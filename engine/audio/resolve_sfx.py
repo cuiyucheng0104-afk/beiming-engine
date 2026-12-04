@@ -204,13 +204,15 @@ def _try_tier1_byo(query: str, category: str | None, cache_dir: Path, sfx_config
 
 def _try_tier1_bne(query: str, cue_id: str | None, category: str | None, bne_bank_dir: Any, cache_dir: Path, seed: int, sr: int, judge_fn: Any) -> dict[str, Any] | None:
     if not bne_bank_dir or not Path(bne_bank_dir).expanduser().is_dir(): return None
-    bank, q_toks = Path(bne_bank_dir).expanduser(), {t.lower() for t in _TOK_RE.findall(f'{cue_id or ""} {query} {category or ""}') if len(t) >= 2}
+    bank, q_toks = Path(bne_bank_dir).expanduser().resolve(), {t.lower() for t in _TOK_RE.findall(f'{cue_id or ""} {query} {category or ""}') if len(t) >= 2}
     cands = []
     for p in sorted(bank.rglob('*.bne')):
         stem = p.stem.lower()
         if stem.endswith('_evt') and p.with_name(p.stem[:-4] + '_tex.bne').is_file(): continue
-        sc = len(q_toks & {t.lower() for t in _TOK_RE.findall(p.relative_to(bank).as_posix()[:-4]) if len(t) >= 2}) + (10 if cue_id and cue_id.strip().lower() == stem else 0)
-        if sc > 0: cands.append((sc, p.relative_to(bank).as_posix(), p))
+        try: rel_bne = p.resolve().relative_to(bank).as_posix()
+        except ValueError: continue
+        sc = len(q_toks & {t.lower() for t in _TOK_RE.findall(rel_bne[:-4]) if len(t) >= 2}) + (10 if cue_id and cue_id.strip().lower() == stem else 0)
+        if sc > 0: cands.append((sc, rel_bne, p))
     if not cands: return None
     import numpy as np; from scipy.signal import resample_poly; from . import bne
     s0 = int(seed) & 0x7FFFFFFF

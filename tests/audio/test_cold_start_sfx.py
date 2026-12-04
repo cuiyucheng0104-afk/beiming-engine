@@ -104,7 +104,7 @@ class ColdStartSfxTest(unittest.TestCase):
                 data['entries']['c1'].update({'sha256': orig_sha, 'cache_path': '../escape.wav'})
                 lock_p.write_text(json.dumps(data), encoding='utf-8')
                 with self.assertRaises(AudioLockError): AudioLock.load_lock(lock_p)
-                data['entries']['c1']['cache_path'] = Path(r1.path).relative_to(cache_d).as_posix()
+                data['entries']['c1']['cache_path'] = Path(r1.path).resolve().relative_to(Path(cache_d).resolve()).as_posix()
                 AudioLock.save_lock(lock_p, data)
                 Path(r1.path).write_bytes(Path(r1.path).read_bytes() + b'tamper')
                 with self.assertRaises(AudioLockError): resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
