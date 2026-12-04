@@ -5,11 +5,15 @@
 // 2) run_windows：当且仅当全部变更路径均落入非跨平台文档/许可/作品站静态资源/样式元数据/案例说明白名单，且不触及任何代码、
 //    脚本、构建、依赖、测试、工作流或跨平台敏感入口时输出 run_windows=false，跳过 4 路 Windows Server 2025 矩阵（必需汇总门
 //    windows-paths 仍正常执行并打印跳过原因退出 0）；其余任何路径或空变更一律 fail-closed（run_windows=true）。
-//   git diff -z --name-only --no-renames <base>...<head> | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
+// 3) plan：unit-matrix、render、windows-paths-matrix 三个矩阵各跑哪几路（分片表与分流规则见 tests/ci/shards.mjs），输出成一行 plan=<JSON>：
+//    只改测试文件、或只改可分流区域里的代码文件时只跑受影响的分片，其余任何路径、空变更、读不到目标树一律全量（fail-closed）；
+//    --full 不读标准输入，直接给全量计划（push main、workflow_call、手动触发，或仓库变量 CI_FULL_ONLY=true）。
+//   git diff -z --name-only --no-renames <base>...<head> | node tests/ci/ci-filter.mjs --null --tree-ref HEAD >> "$GITHUB_OUTPUT"
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, planCi, beimingHalf, domainOf } from './shards.mjs';
 
 export const ROOT_PURE_DOCS = new Set([
   'README.md',
@@ -42,7 +46,9 @@ export const DOCS_EXCLUDED_PREFIXES = [
 ];
 
 // 与 tools/run-tests.mjs 的 NODE_TEST / PY_TEST 口径一致（含点开头文件名，且大小写不敏感）
-const DISCOVERED_TEST_RE = /(?:^|\/)(?:[^/]*\.test\.(?:mjs|js|cjs)|test_[^/]*\.py)$/i;
+export const DISCOVERED_TEST_RE = /(?:^|\/)(?:[^/]*\.test\.(?:mjs|js|cjs)|test_[^/]*\.py)$/i;
+// 可分流区域里只有代码文件按依赖分流；同目录下的配置、数据、字体等其余文件改了一律全量。被别的域的测试当数据读的测试文件（清单在 shards.mjs）同样全量
+const ROUTABLE_CODE_RE = /\.(?:mjs|js|cjs|py)$/i;
 const CHANGELOG_FRAGMENT_RE = /^changelog\.d\/[^/]+\.md$/;
 const ISSUE_TEMPLATE_RE = /^\.github\/ISSUE_TEMPLATE\/[^/]+\.(?:md|ya?ml)$/;
 const LICENSE_TEXT_RE = /^(?:LICENSES|cases\/licenses)\/[^/]+\.(?:txt|md)$/;
@@ -220,7 +226,39 @@ export function isWindowsSkippablePath(raw, { gitNull = false } = {}) {
   return false;
 }
 
-export function classifyCiPaths(paths, { gitNull = false, treePaths = null, treeError = false } = {}) {
+// 触发渲染的改动（blocking）→ 分流结果；返回 null 表示不可分流，一律全量。
+// 全是测试文件：只跑这些测试所在的域与分片（testOnly，冒烟出片不跑；被别的域的测试读的测试文件除外，它们一律全量）。代码文件落在 ROUTABLE 区域里：跑该区域受影响的域与分片。
+// 其余任何一条路径（根配置、工作流、共享脚本、未知目录、tests/ 下的非测试文件、区域里的非代码文件、读不出规范路径的条目）都返回 null
+export function routeChanges(blocking, { gitNull = false } = {}) {
+  if (!blocking.length) return null;
+  const domains = new Set(), halves = new Set();
+  let testOnly = true;
+  for (const raw of blocking) {
+    const p = normalizeRepoPath(raw, { gitNull });
+    const area = p && Object.keys(ROUTABLE).find(a => p.startsWith(a));
+    if (p && DISCOVERED_TEST_RE.test(p)) {
+      if (TEST_ALWAYS_FULL_RE.test(p) || TESTS_READ_BY_OTHERS.includes(p)) return null;
+      domains.add(domainOf(p));
+      if (domainOf(p) === 'beiming') halves.add(beimingHalf(p));
+    } else if (p && area && ROUTABLE_CODE_RE.test(p)) {
+      testOnly = false;
+      ROUTABLE[area].domains.forEach(d => domains.add(d));
+      (ROUTABLE[area].halves ?? ['a', 'b']).forEach(h => halves.add(h));
+    } else return null;
+  }
+  return { domains: [...domains].sort(), halves: halves.size === 2 ? null : [...halves].sort(), testOnly };
+}
+
+const FULL_PLAN = planCi({ full: true });
+
+// classify 的结果之外附带 route（分流结果，不可分流时为 null）与 plan（三个矩阵各跑哪几路；不可分流、纯文档、大小写冲突、读不到目标树时都是全量计划）
+export function classifyCiPaths(paths, opts = {}) {
+  const r = classify(paths, opts);
+  const route = r.blocking.length && !r.tree_error && !r.case_collisions.length ? routeChanges(r.blocking, opts) : null;
+  return { ...r, route, plan: route ? planCi(route) : FULL_PLAN };
+}
+
+function classify(paths, { gitNull = false, treePaths = null, treeError = false } = {}) {
   const cleaned = [];
   for (const raw of paths) {
     const s = String(raw);
@@ -301,11 +339,12 @@ if (isEntry()) {
     if (loaded.ok) treePaths = loaded.paths;
     else { treeError = true; treeErrMsg = loaded.error; }
   }
-  const raw = fs.readFileSync(0, 'utf8');
-  const items = gitNull ? raw.split('\0') : raw.split(/\r?\n/);
+  const full = args.includes('--full');
+  const raw = full ? '' : fs.readFileSync(0, 'utf8');
+  const items = full ? [] : gitNull ? raw.split('\0') : raw.split(/\r?\n/);
   const r = classifyCiPaths(items, { gitNull, treePaths, treeError });
   if (!r.total) {
-    process.stderr.write('未收到变更路径（fail-closed）：执行全套 CI（含 Windows 矩阵）\n');
+    process.stderr.write(`${full ? '非直接 PR 或仓库变量 CI_FULL_ONLY=true：' : '未收到变更路径（fail-closed）：'}三个矩阵一律全量\n`);
   } else if (treeError) {
     process.stderr.write(`无法读取目标树清单（fail-closed，${treeErrMsg}）：执行全套 CI（含 Windows 矩阵）\n`);
   } else {
@@ -314,6 +353,9 @@ if (isEntry()) {
     }
     if (r.docs_or_site_only) {
       process.stderr.write(`纯文档/作品站 PR（共 ${r.total} 个路径）：跳过 unit-node24 / render / env-smoke-matrix，保留 check 与 unit\n`);
+    } else if (r.route) {
+      const names = m => r.plan[m].map(l => l.part).join(' ');
+      process.stderr.write(`分流（${r.route.testOnly ? '只改了测试文件' : '可分流区域'}，受影响的测试域：${r.route.domains.join(', ') || '无'}）：unit-matrix [${names('unit')}]；render [${names('render')}]；windows [${names('windows')}]}\n`);
     } else {
       for (const p of r.blocking.slice(0, 20)) process.stderr.write(`触发渲染与全量检查：${p}\n`);
       if (r.blocking.length > 20) process.stderr.write(`… 另有 ${r.blocking.length - 20} 个渲染触发路径\n`);
@@ -325,5 +367,5 @@ if (isEntry()) {
       if (r.windows_blocking.length > 20) process.stderr.write(`… 另有 ${r.windows_blocking.length - 20} 个 Windows 触发路径\n`);
     }
   }
-  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\nrun_windows=${r.run_windows}\n`);
+  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\nrun_windows=${r.run_windows}\nplan=${JSON.stringify(r.plan)}\n`);
 }

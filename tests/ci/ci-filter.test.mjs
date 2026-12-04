@@ -2,6 +2,7 @@
 // 1) 纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke-matrix（run_render=false）；
 // 2) 非跨平台文档 / 许可 / 作品站静态资源 / 样式元数据 / 案例说明 PR 跳过 windows-paths-matrix（run_windows=false）；
 // 3) 其余任何代码、脚本、构建、依赖、契约、规则、工作流、测试或空差异一律 fail-closed（run_render=true / run_windows=true）。
+// 4) plan（三个矩阵各跑哪几路）的核对在 ci-plan.test.mjs。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -381,7 +382,10 @@ test('空变更列表 fail-closed：输出 run_render=true 与 run_windows=true�
   assert.equal(r2.run_windows, true);
 });
 
-test('CLI：--null 与真实 git diff -z 管道兼容中文路径并只输出三行 GITHUB_OUTPUT 键值', t => {
+// 前三行是 GITHUB_OUTPUT 键值，第四行 plan=<JSON>（分片计划，由 ci-plan.test.mjs 核对）
+const threeLines = r => r.stdout.replace(/^plan=.*\n/m, '');
+
+test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行 GITHUB_OUTPUT 键值与一行 plan=', t => {
   const { root, cleanup } = makeRepo({
     'README.md': '初版\n',
     'docs/中文说明.md': '初版\n',
@@ -402,12 +406,12 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并只输出三
   const diffBuf = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head}`]);
   const r1 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf, encoding: 'utf8' });
   assert.equal(r1.status, 0, r1.stderr);
-  assert.equal(r1.stdout, 'docs_or_site_only=true\nrun_render=false\nrun_windows=false\n');
+  assert.equal(threeLines(r1), 'docs_or_site_only=true\nrun_render=false\nrun_windows=false\n');
 
   // --tree-ref 指向不存在引用时 fail-closed（不得跳过）
   const rBadRef = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'refs/heads/does-not-exist'], { cwd: root, input: diffBuf, encoding: 'utf8' });
   assert.equal(rBadRef.status, 0, rBadRef.stderr);
-  assert.equal(rBadRef.stdout, 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(threeLines(rBadRef), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
 
   // 真实 git 树中同时存在 docs/CLI.md 与 docs/cli.md/readme.md（经索引构树，兼容大小写不敏感宿主文件系统）→ --tree-ref 必须拦截
   const blobCli = execFileSync('git', ['-C', root, 'hash-object', '-w', '--stdin'], { input: '# CLI\n', encoding: 'utf8' }).trim();
@@ -429,7 +433,7 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并只输出三
   const diffCol = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${baseColCommit}...${headColCommit}`]);
   const rCol = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', headColCommit], { cwd: root, input: diffCol, encoding: 'utf8' });
   assert.equal(rCol.status, 0, rCol.stderr);
-  assert.equal(rCol.stdout, 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(threeLines(rCol), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
   assert.match(rCol.stderr, /大小写/);
 
   // 混入许可/导演文档/案例说明 → 触发渲染与全量检查，但仍安全跳过 Windows CI
@@ -444,7 +448,7 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并只输出三
   const diffBuf2 = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head2}`]);
   const r2 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf2, encoding: 'utf8' });
   assert.equal(r2.status, 0, r2.stderr);
-  assert.equal(r2.stdout, 'docs_or_site_only=false\nrun_render=true\nrun_windows=false\n');
+  assert.equal(threeLines(r2), 'docs_or_site_only=false\nrun_render=true\nrun_windows=false\n');
 
   // 再混入一个代码文件 → 必须切回 run_render=true 且 run_windows=true
   fs.mkdirSync(path.join(root, 'tools'), { recursive: true });
@@ -455,5 +459,5 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并只输出三
   const diffBuf3 = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head3}`]);
   const r3 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf3, encoding: 'utf8' });
   assert.equal(r3.status, 0, r3.stderr);
-  assert.equal(r3.stdout, 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(threeLines(r3), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
 });

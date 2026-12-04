@@ -1,0 +1,80 @@
+// tests/ci/shards.mjs 的分片表与 tests/ci/shard-tests.mjs（beiming 域 a / b 两片的执行器）。全部离线，不在本机跑真实的渲染测试：
+// 1) beiming 二分：并集 = 当前仓库 beiming 域的全部测试文件（0 遗漏）、交集为空（0 重复）、两片都非空、结果确定，新目录自动落 b；
+// 2) 耗时均衡：每个一级子目录都登记了 main 实跑的耗时（新目录 → 红），两片的串行耗时和相差不超过 15%；
+// 3) planCi：全量 = 三张分片表；分流是全量的子集，未认领的域由兜底片接住，只改测试不跑冒烟，空矩阵退回全量；
+// 4) shard-tests.mjs 在夹具仓库上真跑：只跑本片的文件，另一片的失败不影响本片，参数错误退出码 2。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { discover } from '../../tools/run-tests.mjs';
+import { makeRepo, runNode, REPO } from './helpers.mjs';
+import { UNIT_LEGS, RENDER_LEGS, WINDOWS_LEGS, BEIMING_WEIGHT, BEIMING_SPLIT, splitBeiming, beimingHalf, planCi } from './shards.mjs';
+
+const BEIMING = discover(REPO).find(s => s.id === 'beiming:node')?.files ?? [];
+const parts = (plan, m) => plan[m].map(l => l.part);
+
+test('beiming 域按一级子目录分 a / b 两片：并集 = 全集（0 遗漏）、交集为空（0 重复）、两片都非空、结果确定，新目录自动落 b', () => {
+  assert.ok(BEIMING.length > 200, `beiming 域应有两百多个测试文件，现在是 ${BEIMING.length}`);
+  const { a, b } = splitBeiming(BEIMING);
+  assert.deepEqual([...a, ...b].sort(), [...BEIMING].sort(), '两片并起来要恰好等于原 tests-beiming 的测试集合');
+  assert.equal(a.length + b.length, BEIMING.length, '同一个文件不能同时落进两片');
+  assert.ok(a.length > 40 && b.length > 40, `两片都要有分量：a ${a.length} 个文件、b ${b.length} 个文件`);
+  const sorted = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, [...v].sort()]));
+  assert.deepEqual(sorted(splitBeiming([...BEIMING].reverse())), sorted({ a, b }), '分片只看路径，与输入顺序无关');
+  for (const f of BEIMING) assert.ok((beimingHalf(f) === 'a' ? a : b).includes(f), `${f} 应落在 beimingHalf 指定的片里`);
+  assert.equal(beimingHalf('beiming/new-dir/x.test.mjs'), 'b', '没登记的新目录落 b 片，不会漏');
+  assert.equal(beimingHalf('beiming/cards/x.test.mjs'), 'a');
+});
+
+test('两片耗时均衡：每个一级子目录都登记了 main 实跑的耗时（新目录 → 红，先登记再挪片），两片的串行耗时和相差不超过 15%', () => {
+  const dirs = [...new Set(BEIMING.map(f => f.split('/')[1]))].sort();
+  assert.deepEqual(Object.keys(BEIMING_WEIGHT).sort(), dirs, 'BEIMING_WEIGHT 要恰好覆盖 beiming 的一级子目录：新目录先在 main 实跑后登记耗时，删掉的目录要清掉');
+  const sum = half => dirs.filter(d => (BEIMING_SPLIT.a.includes(d) ? 'a' : 'b') === half).reduce((s, d) => s + BEIMING_WEIGHT[d], 0);
+  const [a, b] = [sum('a'), sum('b')];
+  assert.ok(Math.abs(a - b) < 0.15 * Math.max(a, b), `a 片 ${a.toFixed(0)} 秒、b 片 ${b.toFixed(0)} 秒，相差超过 15%：挪目录或更新耗时后再定 BEIMING_SPLIT`);
+});
+
+test('planCi：全量 = 三张分片表；分流是全量的子集、未认领的域由兜底片接住、beiming 按 halves 收窄、只改测试不跑冒烟、空矩阵退回全量', () => {
+  const full = planCi({ full: true });
+  for (const [m, legs] of [['unit', UNIT_LEGS], ['render', RENDER_LEGS], ['windows', WINDOWS_LEGS]]) assert.deepEqual(parts(full, m), legs.map(l => l.part), `${m} 全量就是分片表`);
+  assert.equal(full.full, true);
+  const shape = p => [parts(p, 'unit'), parts(p, 'render'), parts(p, 'windows')];
+  assert.deepEqual([planCi({ domains: ['beiming'], halves: ['b'], testOnly: true }), planCi({ domains: ['audio'] })].map(shape), [
+    [['tests-beiming'], ['tests-beiming-b'], ['core', 'tests-beiming']],
+    [['tests-audio'], ['tests-audio', 'smoke'], ['core', 'tests-audio']],
+  ]);
+  // 不属于任何分片的域：unit 与 windows 由兜底片接住，render 没有可跑的路就退回全量
+  assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['tests-rest', 'smoke'], ['core', 'tests-rest']], '改了代码就照跑冒烟');
+  assert.equal(planCi({ domains: ['ci'], testOnly: true }).full, true, 'render 矩阵为空（只改了纯单测域的测试）时退回全量');
+  assert.deepEqual(planCi({ domains: ['ci'], testOnly: true }), full);
+  for (const p of [planCi({ domains: ['beiming', 'audio', 'tools'], testOnly: true }), planCi({ domains: ['render', 'env'] })]) {
+    assert.deepEqual(p.windows.map(l => l.part), ['core', ...p.windows.map(l => l.part).slice(1)], 'core 始终排在 windows 计划里');
+    for (const m of ['unit', 'render', 'windows']) assert.ok(parts(p, m).every(part => parts(full, m).includes(part)), `${m} 的分流计划必须是全量的子集`);
+    assert.ok(!p.render.includes('smoke') || !p.test_only);
+  }
+});
+
+const PASS = name => `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('${name}', () => assert.ok(true));\n`;
+const FAIL = name => `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('${name}', () => assert.fail('${name} 故意失败'));\n`;
+
+test('shard-tests.mjs：在夹具仓库上真跑——只跑本片的文件，另一片的失败不影响本片，串行名单单独跑，参数错误退出码 2', async t => {
+  const { root, cleanup } = makeRepo({
+    'beiming/cards/a.test.mjs': PASS('a 片并发'),
+    'beiming/calib/s.test.mjs': `export const BEIMING_TEST_SERIAL = 's 要独占';\n${PASS('a 片串行')}`,
+    'beiming/jobs/b.test.mjs': FAIL('b 片故意失败'),
+  });
+  t.after(cleanup);
+  const report = name => path.join(root, 'out', `${name}.json`);
+  const shard = (part, name) => runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--root', root, '--domain', 'beiming', '--part', part, '--report', report(name)]);
+  const a = await shard('a', 'a');
+  assert.equal(a.code, 0, a.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(report('a'), 'utf8')).suites[0].files.sort(), ['beiming/calib/s.test.mjs', 'beiming/cards/a.test.mjs'], 'a 片只跑 a 片的文件');
+  assert.match(a.stderr, /a 片 串行阶段（Node，1 个文件，不与其他测试同时跑）/);
+  const b = await shard('b', 'b');
+  assert.equal(b.code, 1, 'b 片的测试失败，退出码要是 1');
+  assert.deepEqual(JSON.parse(fs.readFileSync(report('b'), 'utf8')).suites[0].files, ['beiming/jobs/b.test.mjs'], 'b 片只跑 b 片的文件');
+  const bad = [await shard('c', 'c'), ...await Promise.all([['--part', 'a'], ['--domain', 'audio', '--part', 'a'], ['--bogus'], ['--part', 'a', '--require', 'no-such-cap']].map(args => runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--root', root, ...args])))];
+  assert.deepEqual(bad.map(r => r.code), [2, 2, 2, 2, 2], bad.map(r => r.stderr).join('\n'));
+  assert.equal((await runNode(path.join(REPO, 'tests/ci/shard-tests.mjs'), ['--help'])).code, 0);
+});
