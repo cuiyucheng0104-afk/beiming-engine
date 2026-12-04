@@ -195,6 +195,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.match(jobs[jobName], /node tests\/ci\/gate-legs\.mjs\n/, `${jobName} 要调用共用的 tests/ci/gate-legs.mjs，不再各抄一份逻辑`);
     assert.doesNotMatch(jobs[jobName], /gh api|check_legs/, `${jobName} 里不得再内联查询与判定逻辑`);
     assert.match(jobs[jobName], /sparse-checkout: tests\/ci\/gate-legs\.mjs/, `${jobName} 要检出共用脚本`);
+    assert.match(jobs[jobName], /ref: \$\{\{ github\.sha \}\}/, `${jobName} 要从与工作流定义同一提交取脚本（旧标签里没有它）`);
     assert.doesNotMatch(read('tests/ci/gate-legs.mjs'), /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
     for (const leg of expectedLegs) {
       assert.ok(jobs[jobName].includes(leg), `${jobName} 的 EXPECTED_LEGS 缺少矩阵一路：${leg}`);
@@ -444,6 +445,8 @@ fi
         assert.equal(r502.status, 1, `${jobName} [接口一直 502] 必须失败`);
         assert.equal(r502.calls, 4, `${jobName} [接口一直 502] 首次加 3 次重试，共 4 次查询`);
         assert.match(r502.stderr, /::error::GitHub 接口问题/, `${jobName} [接口一直 502] 报错要写明是接口问题`);
+        const r408 = runLivePoll('api-408', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: request timed out (HTTP 408)' });
+        assert.equal(r408.calls, 1, `${jobName} [HTTP 408] 有明确的 4xx 状态，不得因含 timed out 字样而重试`);
         const r403 = runLivePoll('api-403', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Resource not accessible by integration (HTTP 403)' });
         assert.equal(r403.status, 1, `${jobName} [403] 必须失败`);
         assert.equal(r403.calls, 1, `${jobName} [403] 不得重试`);

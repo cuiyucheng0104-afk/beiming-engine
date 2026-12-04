@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 汇总门（unit (Node 22)、smoke-render、env-smoke、windows-paths）共用的「逐路核对」：
-// 查本次运行的全部 job，按名字取每一路最新一次尝试，拒绝缺一路、多一路、失败、超时、被取消、跳过或未完成。
+// 查本次运行的全部 job，按名字取每一路最新一次尝试，拒绝缺一路、失败、超时、被取消、跳过或未完成；同前缀多出来的一路只要没通过也拒（成功的多余一路不拦）。
 // 环境变量：GATE_PREFIX（矩阵各路名字的前缀）、EXPECTED_LEGS（每行一路的完整检查名）、
 //   JOBS_JSON_FILE（离线：读这份 jobs JSON，零轮询，测试用）；否则用 gh api 实时查 GITHUB_REPOSITORY / GITHUB_RUN_ID，
 //   GITHUB_RUN_ATTEMPT 之后的尝试不采信。
@@ -50,12 +50,13 @@ export function evaluate(raw, { prefix, expected, maxAttempt = Infinity }) {
   return { hard, pending };
 }
 
-const HTTP_TRANSIENT = /\bHTTP (5\d\d|429)\b/i;
 const NET_TRANSIENT = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|connection reset|connection refused|i\/o timeout|timed out|no such host|TLS handshake|network is unreachable|temporary failure|unexpected EOF|\bEOF\b/i;
 /** 接口故障是否值得重试：5xx、429、网络错误 */
 export function isTransient(stderr, spawnError) {
   if (spawnError) return spawnError.code === 'ETIMEDOUT';
-  return HTTP_TRANSIENT.test(stderr) || NET_TRANSIENT.test(stderr);
+  const http = /\bHTTP (\d{3})\b/i.exec(stderr);
+  if (http) return /^(5\d\d|429)$/.test(http[1]); // 有明确的 HTTP 状态就只按状态判定（408 等 4xx 不重试）
+  return NET_TRANSIENT.test(stderr);
 }
 
 const sleep = sec => (sec > 0 ? Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sec * 1000) : undefined);

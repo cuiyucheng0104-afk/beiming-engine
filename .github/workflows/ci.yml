@@ -184,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}   # 取与本工作流定义同一提交的脚本：被测的旧标签（inputs.ref）里可能还没有它
           sparse-checkout: tests/ci/gate-legs.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -494,7 +494,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}   # 取与本工作流定义同一提交的脚本：被测的旧标签（inputs.ref）里可能还没有它
           sparse-checkout: tests/ci/gate-legs.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -625,7 +625,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}   # 取与本工作流定义同一提交的脚本：被测的旧标签（inputs.ref）里可能还没有它
           sparse-checkout: tests/ci/gate-legs.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -763,7 +763,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}   # 取与本工作流定义同一提交的脚本：被测的旧标签（inputs.ref）里可能还没有它
           sparse-checkout: tests/ci/gate-legs.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
