@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// 北冥仓库 · 推送前 3 秒硬包（Fail-Closed）：五条检查并行跑，任一条不过、或总耗时超预算，都退出 4。
-//   node tools/pre-push-check.mjs
-//   npm run check:pre-push
+// 北冥仓库 · 推送前硬包（Fail-Closed）：几条检查并行跑，任一条不过、或总耗时超预算，都退出 4。
+//   node tools/pre-push-check.mjs [--budget-ms <毫秒>]
+//   npm run check:pre-push [-- --budget-ms <毫秒>]
 // 纯 Node、零第三方依赖；不 import beiming/（守 no-reverse-import），架构守卫按子进程跑。
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +15,12 @@ export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const POLICY = '.orca/track-policy.json';
 const FORBIDDEN = '.orca/bot-tools.json';
 const PRE_PUSH_CMD = 'npm run check:pre-push';
-const BUDGET_MS = 3000;
+/** 硬超时默认 15000ms：4 核宿主机也跑得完 1,635 个文件的架构守卫、CI 分流单测、合规扫描与 eslint，不误杀；--budget-ms 可调。 */
+export const DEFAULT_BUDGET_MS = 15000;
+/** 快轨软告警线：总耗时超过它只记 slowWarning（stderr 一条警告 + 信封 warnings），不影响退出码。 */
+export const WARN_MS = 3000;
+const GIT_TIMEOUT_MS = 10000;
+const ESLINT = 'node_modules/eslint/bin/eslint.js';
 const KINDS = ['command-exit', 'test-count', 'diff-stat', 'log-excerpt'];
 /** Track 1 的上限（docs/dev-pre-push-and-gpu-smoke.md）：策略里的值只能等于或低于它，调高即视为放宽轨道。 */
 const TRACK1_MAX = { max_files: 5, max_loc: 250, max_imports: 3 };
@@ -51,7 +57,9 @@ export function validateTrackPolicy(root = REPO) {
   if (p.pre_push_cmd !== PRE_PUSH_CMD) bad(`pre_push_cmd 须为 ${PRE_PUSH_CMD}`);
   const env = obj(p.blind_judge_envelope, 'blind_judge_envelope');
   if (env.max_evidences !== 4) bad('blind_judge_envelope.max_evidences 须为 4');
-  if (!Array.isArray(env.allowed_kinds) || env.allowed_kinds.length !== 4 || env.allowed_kinds.some(k => !KINDS.includes(k))) bad(`blind_judge_envelope.allowed_kinds 须恰为四项硬证据：${KINDS.join(' / ')}`);
+  const kinds = env.allowed_kinds;
+  // 四项硬证据必须互不重复：同一个证据交四遍不算信封（Set 去重后不足四项即拒绝）
+  if (!Array.isArray(kinds) || kinds.length !== 4 || new Set(kinds).size !== 4 || kinds.some(k => !KINDS.includes(k))) bad(`blind_judge_envelope.allowed_kinds 须为互不重复的四项硬证据：${KINDS.join(' / ')}`);
   return { ok: errors.length === 0, errors };
 }
 
@@ -61,57 +69,184 @@ export const testCounts = out => Object.fromEntries([...out.matchAll(/^(?:ℹ |#
 /** CI 分流单测的通过条件：退出码 0 还不够，pass 要大于 0，fail 与 skipped 都必须是 0（被改成 test.skip 的用例不能静默过门）。 */
 export const ciPassed = c => c.pass > 0 && !c.fail && !c.skipped;
 
+// ───────────────────────── 待检文件：暂存区 ∪ 待推送提交 ─────────────────────────
+
+// 一条只读 git 查询，输出按 \0 切成文件名（-z：中文、空格文件名不被转义或拆开）。git 失败时 ok=false 并带原因，由调用方 Fail-Closed。
+export function gitFiles(args, { cwd = REPO } = {}) {
+  const r = spawnSync('git', args, { cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  if (r.error) return { ok: false, files: [], error: r.error.code === 'ENOENT' ? '找不到 git 命令' : `git ${args[0]} 没跑完：${r.error.message}` };
+  if (r.status !== 0) return { ok: false, files: [], error: `git ${args.join(' ')} 退出码 ${r.status}：${(r.stderr?.toString() ?? '').trim().split('\n').pop() ?? ''}` };
+  return { ok: true, files: r.stdout.toString('utf8').split('\0').filter(Boolean), error: null };
+}
+
+/** 待推送提交的基点：有上游取 @{u}，没有上游退回 origin/main；都没有（本地新分支、CI 的浅克隆）时返回 null，只查暂存区。 */
+export function pushBase(root = REPO) {
+  for (const ref of ['@{u}', 'refs/remotes/origin/main']) {
+    const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: root, timeout: GIT_TIMEOUT_MS, encoding: 'utf8', windowsHide: true });
+    if (!r.error && r.status === 0 && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(r.stdout.trim())) return { ref, sha: r.stdout.trim() };
+  }
+  return null;
+}
+
+/** 待检文件：暂存区（git diff --cached）与待推送提交（git diff <基点>...HEAD）的去重并集，两边都只要 A/C/M/R。
+ *  error 非空表示有一步 git 读不到（不能当成「没有文件」放过去）。 */
+export function collectFiles(root = REPO) {
+  const base = pushBase(root);
+  const staged = gitFiles(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR'], { cwd: root });
+  const pushed = base ? gitFiles(['diff', '--name-only', '-z', '--diff-filter=ACMR', `${base.sha}...HEAD`], { cwd: root }) : { ok: true, files: [], error: null };
+  const error = [staged.error && `读不到暂存区：${staged.error}`, pushed.error && `读不到待推送提交（${base.ref}...HEAD）：${pushed.error}`].filter(Boolean).join('；') || null;
+  return { base, staged: staged.files, pushed: pushed.files, files: [...new Set([...staged.files, ...pushed.files])], error };
+}
+
+// 给「待推送提交」造一个一次性的 git 目录，让合规扫描的 --staged 正好扫到 <基点>...HEAD 的内容：
+//   HEAD 指向基点、索引读入当前 HEAD 的树、对象库借用本仓库（alternates）。扫描器按「索引 vs HEAD」列文件、按索引读内容，
+//   于是列出的就是待推送的改动，读到的就是将要推送的那一份。工作区与真正的暂存区都不碰；返回 { dir, env }，调用方用完删掉 dir。
+export function pushRangeGitdir(base, root = REPO) {
+  const git = (args, env = process.env) => spawnSync('git', args, { cwd: root, env, timeout: GIT_TIMEOUT_MS, encoding: 'utf8', windowsHide: true });
+  const head = git(['rev-parse', 'HEAD']);
+  const common = git(['rev-parse', '--git-common-dir']);
+  if (head.error || head.status !== 0 || common.error || common.status !== 0) throw new Error(`读不到 HEAD 或 git 公共目录：${(head.stderr || common.stderr || '').trim()}`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-pre-push-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'refs'));
+    fs.mkdirSync(path.join(dir, 'objects', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'HEAD'), `${base.sha}\n`);
+    fs.writeFileSync(path.join(dir, 'objects', 'info', 'alternates'), `${path.resolve(root, common.stdout.trim(), 'objects')}\n`);
+    // 继承的环境里可能带着钩子给的 GIT_DIR、GIT_INDEX_FILE、GIT_OBJECT_DIRECTORY 等，全部清掉再指到这个临时目录
+    const inherited = Object.fromEntries(Object.entries(childEnv()).filter(([k]) => !k.toUpperCase().startsWith('GIT_')));
+    const env = { ...inherited, GIT_DIR: dir, GIT_WORK_TREE: root };
+    const tree = git(['read-tree', head.stdout.trim()], env);
+    if (tree.error || tree.status !== 0) throw new Error(`git read-tree 没成功：${(tree.stderr || tree.error?.message || '').trim()}`);
+    return { dir, env };
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/** 把待检文件分派成要跑的检查（纯函数，便于单测）。每项是 { label, args }（起子进程）、{ label, skipped }（没有可查的，照实说）或 { label, fail }（Fail-Closed）。 */
+export function planChecks({ staged, pushed, base, mjs, eslintOk, error = null }) {
+  const jobs = [{ label: '架构守卫', args: ['beiming/kernel/guard.mjs'] },
+    { label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed }];
+  if (error) jobs.push({ label: '待检文件', fail: error });
+  // 合规扫描：暂存区与待推送提交各扫一遍，提交之后推送之前（暂存区已空）查的就是将要推送的那批文件，不空检
+  if (staged.length) jobs.push({ label: `合规扫描（暂存区 ${staged.length} 个文件）`, args: ['tools/compliance/scan.mjs', '--staged'] });
+  if (pushed.length) {
+    // 待推送提交的扫描要先造临时 git 目录（prepare），跑完删掉（cleanup）
+    const job = { label: `合规扫描（待推送提交 ${pushed.length} 个文件）`, args: ['tools/compliance/scan.mjs', '--staged'] };
+    job.prepare = () => {
+      const range = pushRangeGitdir(base);
+      return { env: range.env, cleanup: () => fs.rmSync(range.dir, { recursive: true, force: true }) };
+    };
+    jobs.push(job);
+  }
+  if (!staged.length && !pushed.length) jobs.push({ label: '合规扫描', skipped: '暂存区与待推送提交都没有文件，没有要扫的内容' });
+  // eslint：有暂存或待推送的 .mjs 却找不到 eslint 时判失败，不静默放行
+  if (!mjs.length) jobs.push({ label: 'ESLint（待检 .mjs）', skipped: '暂存区与待推送提交都没有 .mjs，不需要检查' });
+  else if (!eslintOk) jobs.push({ label: `ESLint（待检 .mjs ${mjs.length} 个）`, fail: `有 ${mjs.length} 个待检 .mjs 但找不到 ${ESLINT}：先 npm install，再重跑` });
+  else jobs.push({ label: `ESLint（待检 .mjs ${mjs.length} 个）`, args: [path.join(REPO, ESLINT), ...mjs] });
+  return jobs;
+}
+
+// ───────────────────────── 子进程：超时与进程树 ─────────────────────────
+
+const live = new Set();
+/** 子进程的环境：去掉 NODE_TEST_CONTEXT。硬包本身被测试嵌套调用时（端到端回归），这个变量会让里面再起的 node --test
+ *  以为自己在测试文件里递归调用 run()，一个文件都不跑、还退出 0。 */
+export const childEnv = () => { const e = { ...process.env }; delete e.NODE_TEST_CONTEXT; return e; };
+// 结束整棵进程树（对齐 tools/run-tests.mjs 的 killTree）：POSIX 下子进程是进程组长（detached），向整组发信号，孙进程一起结束；
+// Windows 用 taskkill.exe /PID <pid> /T /F。子进程自己已经退出、孙进程还攥着管道时也要向整组补一刀，所以这里不先判它退没退。
+export function killTree(child, signal = 'SIGKILL') {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    const res = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    if (res.error || (res.status !== 0 && child.exitCode === null && child.signalCode === null)) { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }
+    return;
+  }
+  try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* 已退出 */ } }
+}
+
 // 跑一个子进程；到 deadline（绝对时间戳）还没结束就连同它的整棵进程树一起终止，按失败（code = null）返回，不让单个检查挂死整个硬包。
-export function runWithDeadline(args, deadline) {
+export function runWithDeadline(args, deadline, { env = childEnv() } = {}) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, args, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
-    let out = '', timedOut = false;
+    const child = spawn(process.execPath, args, { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
+    live.add(child);
+    let out = '', settled = false, timer;
     const collect = d => { out += d; };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
-    const timer = setTimeout(() => { timedOut = true; out += '\n超过剩余预算，已终止\n'; try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }, Math.max(0, deadline - Date.now()));
-    child.on('close', code => { clearTimeout(timer); resolve({ code: timedOut ? null : code, out }); });
+    const finish = r => { clearTimeout(timer); live.delete(child); if (!settled) { settled = true; resolve(r); } };
+    timer = setTimeout(() => {
+      killTree(child);
+      // 不等 close：逃出进程组的孙进程只要还攥着管道，close 就永远不来；销毁管道后它们再写就 EPIPE
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish({ code: null, out: `${out}\n超过剩余预算，已终止\n` });
+    }, Math.max(0, deadline - Date.now()));
+    child.on('error', e => finish({ code: null, out: `${out}\n启动失败：${e.message}\n` }));
+    child.on('close', code => finish({ code, out }));
   });
 }
 
+/** 主进程收到信号时，由这里登记的清理把还在跑的子进程树全部结束。 */
+export const killLive = () => { for (const c of live) killTree(c); };
+
 async function run(ctx) {
-  const t0 = Date.now(), deadline = t0 + BUDGET_MS;
-  const staged = (spawnSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR'], { cwd: REPO, encoding: 'utf8', timeout: BUDGET_MS }).stdout ?? '').split('\n').filter(f => f.endsWith('.mjs'));
-  const eslint = path.join(REPO, 'node_modules/eslint/bin/eslint.js');
-  const lintArgs = staged.length && fs.existsSync(eslint) ? [eslint, ...staged] : null;
-  const jobs = [
-    { label: '架构守卫', args: ['beiming/kernel/guard.mjs'] },
-    { label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed },
-    { label: '合规扫描（暂存区）', args: ['tools/compliance/scan.mjs', '--staged'] },
-    { label: 'ESLint（暂存 .mjs）', args: lintArgs, skipped: staged.length ? '找不到 eslint，跳过' : '无暂存 .mjs，跳过' },
-  ];
+  const budgetMs = ctx.opts['budget-ms'];
+  const t0 = Date.now(), deadline = t0 + budgetMs;
+  const off = ctx.onCleanup(killLive);
+  try { return await runChecks(ctx, { budgetMs, t0, deadline }); } finally { off(); }
+}
+
+/** 跑完全部检查并给出 { data } 或 { exitCode: 4, data, error }。files 与 eslintOk 平时现取，测试可以注入（比如模拟「有待检 .mjs 却没有 eslint」）。 */
+export async function runChecks(ctx, { budgetMs, t0, deadline, files = collectFiles(), eslintOk = fs.existsSync(path.join(REPO, ESLINT)) }) {
+  const mjs = files.files.filter(f => f.endsWith('.mjs') && fs.existsSync(path.join(REPO, f)));   // eslint 读工作区，已删掉的文件不传
+  const jobs = planChecks({ staged: files.staged, pushed: files.pushed, base: files.base, mjs, eslintOk, error: files.error });
   const results = await Promise.all(jobs.map(async j => {
-    if (!j.args) return { label: j.label, ok: true, code: 0, summary: j.skipped };
-    const { code, out } = await runWithDeadline(j.args, deadline);
-    const c = testCounts(out);
-    return { label: j.label, ok: code === 0 && (!j.gate || j.gate(c)), code, summary: (j.gate ? `pass ${c.pass ?? 0} / fail ${c.fail ?? 0} / skipped ${c.skipped ?? 0}` : tail(out)) || `退出码 ${code}`, detail: out.trim().split('\n').slice(-15).join('\n') };
+    const start = Date.now();
+    const done = r => ({ label: j.label, ms: Date.now() - start, ...r });
+    if (j.fail) return done({ ok: false, code: 4, summary: j.fail });
+    if (j.skipped) return done({ ok: true, code: 0, summary: j.skipped });
+    let cleanup = null, offCleanup = null;
+    try {
+      if (j.prepare) { ({ cleanup } = j.prepare()); offCleanup = ctx.onCleanup(cleanup); }
+      const { code, out } = await runWithDeadline(j.args, deadline);
+      const c = testCounts(out);
+      const summary = code === null ? tail(out) : (j.gate ? `pass ${c.pass ?? 0} / fail ${c.fail ?? 0} / skipped ${c.skipped ?? 0}` : tail(out)) || `退出码 ${code}`;
+      return done({ ok: code === 0 && (!j.gate || j.gate(c)), code, summary, detail: out.trim().split('\n').slice(-15).join('\n') });
+    } catch (e) {
+      return done({ ok: false, code: null, summary: `没跑起来：${e.message}` });
+    } finally {
+      offCleanup?.();
+      cleanup?.();
+    }
   }));
   const policy = validateTrackPolicy();
-  results.push({ label: '轨道策略', ok: policy.ok, code: policy.ok ? 0 : 4, summary: policy.ok ? `${POLICY} 合法，${FORBIDDEN} 不存在` : policy.errors.join('；'), detail: '' });
+  results.push({ label: '轨道策略', ms: 0, ok: policy.ok, code: policy.ok ? 0 : 4, summary: policy.ok ? `${POLICY} 合法，${FORBIDDEN} 不存在` : policy.errors.join('；') });
   const failed = results.filter(r => !r.ok);
-  const ms = Date.now() - t0, over = ms > BUDGET_MS;
+  const ms = Date.now() - t0, over = ms > budgetMs, slowWarning = ms > WARN_MS;
   results.forEach((r, i) => {
-    ctx.out(`[${i + 1}/${results.length}] ${r.ok ? 'pass' : 'FAIL'}  ${r.label} · ${r.summary}`);
+    ctx.out(`[${i + 1}/${results.length}] ${r.ok ? 'pass' : 'FAIL'}  ${r.label} · ${r.ms}ms · ${r.summary}`);
     if (!r.ok && r.detail) ctx.out(`${r.detail}\n`);
   });
-  ctx.out(`推送前硬包：${results.length - failed.length}/${results.length} 通过，总耗时 ${ms}ms（预算 ${BUDGET_MS}ms）${over ? ' · 超预算' : ''}\n`);
-  const data = { passed: results.length - failed.length, total: results.length, ms, budgetMs: BUDGET_MS, overBudget: over, results: results.map(({ detail, ...r }) => r) };
+  ctx.out(`推送前硬包：${results.length - failed.length}/${results.length} 通过，总耗时 ${ms}ms（预算 ${budgetMs}ms，快轨软告警线 ${WARN_MS}ms）${over ? ' · 超预算' : slowWarning ? ' · 超快轨线（只告警）' : ''}\n`);
+  if (slowWarning && !over) ctx.warn('pre-push.slow', `总耗时 ${ms}ms，超过快轨软告警线 ${WARN_MS}ms（预算 ${budgetMs}ms 之内仍算通过）`, '各步耗时见上面的汇总；机器慢或待检文件多时属正常，要恢复 3 秒硬线加 --budget-ms 3000');
+  const data = { passed: results.length - failed.length, total: results.length, ms, budgetMs, warnMs: WARN_MS, slowWarning, overBudget: over,
+    files: { staged: files.staged.length, pushed: files.pushed.length, base: files.base?.ref ?? null }, results: results.map(({ detail, ...r }) => r) };
   if (!failed.length && !over) return { data };
   return { exitCode: 4, data, error: new CliError('contract.pre-push', `${failed.length} 项检查未通过${over ? '，总耗时超预算' : ''}`, { hint: '按上面 FAIL 项的输出修完再推送；规范见 docs/dev-pre-push-and-gpu-smoke.md' }) };
 }
 
 export const command = defineCommand({
   name: 'pre-push-check',
-  summary: '推送前 3 秒硬包：架构守卫、CI 分流单测、暂存区合规扫描、暂存 .mjs 的 eslint 与轨道策略并行跑，任一条不过或超预算即失败（Fail-Closed）',
-  usage: ['node tools/pre-push-check.mjs', 'npm run check:pre-push'],
-  description: ['子进程到 3000ms 预算还没结束就被终止并判为失败；总耗时超过预算同样失败。',
-    'CI 分流单测要求退出码 0 且 pass 大于 0、fail 与 skipped 都是 0；轨道策略校验 .orca/track-policy.json（Track 1 上限、红线正则没有被弱化）且 .orca/bot-tools.json 不存在。',
+  summary: '推送前硬包：架构守卫、CI 分流单测、合规扫描（暂存区与待推送提交）、待检 .mjs 的 eslint 与轨道策略并行跑，任一条不过或总耗时超预算即失败（Fail-Closed）',
+  usage: ['node tools/pre-push-check.mjs [--budget-ms <毫秒>]', 'npm run check:pre-push [-- --budget-ms <毫秒>]'],
+  description: [`硬超时默认 ${DEFAULT_BUDGET_MS}ms：子进程到预算还没结束，就连同整棵进程树一起终止并判为失败；总耗时超过预算同样失败。超过 ${WARN_MS}ms 快轨软告警线只告警（slowWarning），不影响退出码。`,
+    '待检文件 = 暂存区（git diff --cached）∪ 待推送提交（基点取上游 @{u}，没有上游时取 origin/main，都没有时只看暂存区），只算新增、复制、修改、改名。合规扫描对暂存区走 --staged，对待推送提交按 <基点>...HEAD 扫将要推送的内容。',
+    '存在待检 .mjs 而本地没有 eslint 时判失败，不静默放行。',
+    'CI 分流单测要求退出码 0 且 pass 大于 0、fail 与 skipped 都是 0；轨道策略校验 .orca/track-policy.json（Track 1 上限、红线正则没有被弱化、四项硬证据互不重复）且 .orca/bot-tools.json 不存在。',
     '规范见 docs/dev-pre-push-and-gpu-smoke.md。'],
+  options: { 'budget-ms': { type: 'integer', arg: '<毫秒>', default: DEFAULT_BUDGET_MS, min: 100, describe: `硬超时：子进程超时被终止、总耗时超过即退出 4（默认 ${DEFAULT_BUDGET_MS}；写 ${WARN_MS} 即 3 秒硬线）` } },
   exitCodes: { 0: '全部通过', 2: '用法错误', 4: '有检查未通过、子进程超预算被终止，或总耗时超预算' },
   run,
 });
