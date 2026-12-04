@@ -1,0 +1,1 @@
+- 修复 Windows 上进程外帧源插件的 `stop()` 在并发 CI 负载下偶发报 `source-stop-descendants`：核实后代时枚举进程表改用 PowerShell 内置的 `[wmisearcher]` 直连 WMI、只取 pid、父 pid、创建时刻三列，不再冷启 `Get-CimInstance` 的 CimCmdlets 模块并拉全部属性（常常耗时 4 到 7 秒，打穿 5 秒的 `stopTimeoutMs` 预算）；`stopTimeoutMs` 默认值、重试与 `descendantsOf` 的 pid 复用守卫都没变，枚举不到或回包解析不了照样如实报核实不了，对作品画面与混音无影响。

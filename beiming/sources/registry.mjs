@@ -135,6 +135,35 @@ export const descendantsOf = (table, root, { bornMs, spawnedMs, diedMs }) => {
   return table.filter((p) => born.has(p.id));
 };
 
+/**
+ * Windows 上枚举进程表的 PowerShell 脚本（sweepDescendants 用），每行交回 `pid|父pid|创建时刻的 epoch 毫秒`；查不到就交一行 `ERROR=…` 并以非零码退出（核实不了，Fail-Closed）。
+ * 用内置的 [wmisearcher] 直连 WMI、只要这三列：不加载 CimCmdlets 模块，也不 Add-Type（Get-CimInstance 在并发负载下光冷启模块、拉全部属性就要几秒，打穿 stop 的 5 秒预算）。
+ * CreationDate 是 WMI 的 DMTF 时间串，转成本地时间再换成 UTC；读不到创建时刻的进程认不了，不列。
+ */
+export const WINDOWS_PROCESS_LISTING = [
+  '$ErrorActionPreference = "Stop"',
+  '$epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
+  '$searcher = [wmisearcher]"SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process"',
+  'try {',
+  '  foreach ($p in $searcher.Get()) {',
+  '    $cd = $p["CreationDate"]',
+  '    if ($cd -is [string]) { $cd = [System.Management.ManagementDateTimeConverter]::ToDateTime($cd) }',
+  '    if ($cd -isnot [datetime]) { continue }',
+  '    "{0}|{1}|{2}" -f $p["ProcessId"], $p["ParentProcessId"], [long](($cd.ToUniversalTime() - $epoch).TotalMilliseconds)',
+  '  }',
+  '} catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 } finally { $searcher.Dispose() }',
+].join('\n');
+
+/**
+ * 解析 WINDOWS_PROCESS_LISTING 的回包（纯函数）：每行 `pid|父pid|创建时刻的 epoch 毫秒`，交回 { id, parent, born } 的数组。
+ * 报错行（`ERROR=`）或有一行解析不了就是核实不了，返回 null，不把解析不了的回包当成进程表。
+ */
+export const parseWindowsListing = (out) => {
+  if (typeof out !== 'string' || out.includes('ERROR=')) return null;
+  const table = out.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => line.match(/^(\d+)\|(\d+)\|(-?\d+)$/));
+  return table.some((m) => m === null) ? null : table.map((m) => ({ id: Number(m[1]), parent: Number(m[2]), born: Number(m[3]) }));
+}
+
 const checkLanes = (lanes) => {
   if (!Array.isArray(lanes) || !lanes.length || new Set(lanes).size !== lanes.length || lanes.some((lane) => !LANES.includes(lane))) {
     throw bad(`lanes 必须是 ${LANES.join('、')} 里不重复的至少一项，给的是 ${show(lanes)}`);
@@ -653,7 +682,7 @@ export function createIpcSourceDriver(options) {
       return !groupAlive();
     }
     // PowerShell 只枚举（pid、父 pid、创建时刻），认后代在 Node 这边做（descendantsOf），杀用 taskkill /T /F，最多三轮，每轮重新枚举核实。
-    // 枚举不到（Get-CimInstance 报错）、回包有一行解析不了、根认不出来，都是核实不了，返回 false，不把查不到进程当成没有进程。
+    // 枚举不到（脚本报错、超时）、回包有一行解析不了、根认不出来，都是核实不了，返回 false，不把查不到进程当成没有进程。
     // 进程的创建时刻和这边记的起进程窗口、退出时刻是同一个系统时钟：根 pid 上创建时刻落在 [起之前 100 毫秒, 起之后 100 毫秒] 的才是插件
     const powershell = (script, ms) => new Promise((resolve) => {
       let proc;
@@ -662,7 +691,7 @@ export function createIpcSourceDriver(options) {
       const finish = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
       const timer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* 已经退了 */ } finish(null); }, Math.max(1, Math.ceil(ms)));
       try {
-        proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        proc = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
       } catch {
         return finish(null);
       }
@@ -670,23 +699,17 @@ export function createIpcSourceDriver(options) {
       proc.once('error', () => finish(null));
       proc.once('close', (code) => finish(code === 0 && !out.includes('ERROR=') ? out : null));
     });
-    // 没有创建时刻的行（读不到的进程）认不了，直接不列
-    const listing = [
-      '$ErrorActionPreference = "Stop"',
-      '$epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
-      'try { Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CreationDate -is [datetime] } | ForEach-Object { "{0}|{1}|{2}" -f $_.ProcessId, $_.ParentProcessId, [long](($_.CreationDate.ToUniversalTime() - $epoch).TotalMilliseconds) } } catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 }',
-    ].join('\n');
-    const killThenList = (ids) => [`foreach ($id in ${ids.join(', ')}) { & taskkill.exe /PID $id /T /F | Out-Null }`, 'Start-Sleep -Milliseconds 150', listing].join('\n');
+    const killThenList = (ids) => [`foreach ($id in ${ids.join(', ')}) { & taskkill.exe /PID $id /T /F | Out-Null }`, 'Start-Sleep -Milliseconds 150', WINDOWS_PROCESS_LISTING].join('\n');
     const deadline = performance.now() + budget;
-    let script = listing;
+    let script = WINDOWS_PROCESS_LISTING;
     for (let round = 0; round < 3; round++) {
       const left = deadline - performance.now();
       if (left <= 0) return false;
       const out = await powershell(script, left);
       if (out === null) return false;
-      const table = out.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => line.match(/^(\d+)\|(\d+)\|(-?\d+)$/));
-      if (table.some((m) => m === null)) return false;
-      const mine = descendantsOf(table.map((m) => ({ id: Number(m[1]), parent: Number(m[2]), born: Number(m[3]) })), pid, ctl);
+      const table = parseWindowsListing(out);
+      if (table === null) return false;
+      const mine = descendantsOf(table, pid, ctl);
       if (mine === null) return false;
       if (mine.length === 0) return true;
       script = killThenList(mine.map((p) => p.id));
