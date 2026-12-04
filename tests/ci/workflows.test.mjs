@@ -525,6 +525,178 @@ test('ci.yml：unit-node24 与 render 的 tests 五片和 smoke 并行且互不�
   assert.match(read('.github/workflows/release.yml'), /name: smoke-render\n\s+path: smoke/);
 });
 
+// render 的运行器路由（默认关闭，仓库变量 ENABLE_ISOLATED_CI_RUNNERS 一键打开）：filter 的 id: runner 步骤与 render 的 runs-on 共用这几个常量，改 ci.yml 时一起改
+const RENDER_RUNS_ON_EXPR = "needs.filter.outputs.use_isolated_render == 'true' && fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"ci-isolated-cpu\"]') || 'ubuntu-24.04'";
+const ISOLATED_LABELS = ['self-hosted', 'linux', 'x64', 'ci-isolated-cpu'];
+const HOSTED_ONLY_IF = "matrix.setup_browser && runner.environment != 'self-hosted'";
+const ISOLATED_ONLY_IF = "matrix.setup_browser && runner.environment == 'self-hosted'";
+const RUNNER_STEP_ENV = {
+  ENABLE_ISOLATED_CI_RUNNERS: '${{ vars.ENABLE_ISOLATED_CI_RUNNERS }}',
+  EVENT_NAME: '${{ github.event_name }}',
+  FROM_CALL: '${{ inputs.from_call }}',
+  GITHUB_REPOSITORY: '${{ github.repository }}',
+  GITHUB_REF: '${{ github.ref }}',
+  PR_HEAD_REPO: '${{ github.event.pull_request.head.repo.full_name }}',
+  PR_AUTHOR_ASSOC: '${{ github.event.pull_request.author_association }}',
+};
+// 取出 filter 里 id: runner 的步骤：纯内联 bash（非 pull_request 触发时 filter 不检出，不能依赖仓库脚本），外部上下文先进 env
+function runnerStepOf(parsed) {
+  const steps = parsed.jobs.filter.steps;
+  const found = steps.filter(s => s.id === 'runner');
+  assert.equal(found.length, 1, 'filter 要恰有一个 id: runner 的运行器判定步骤');
+  assert.equal(steps[steps.indexOf(found[0]) - 1]?.id, 'classify', 'id: runner 要紧跟 id: classify');
+  return found[0];
+}
+
+test('ci.yml：render 的运行器路由默认关闭、可按仓库变量一键打开：filter 用不依赖检出的内联步骤给出 use_isolated_render，render 的 runs-on 只认字符串 true 且默认落回托管 ubuntu-24.04，自托管分支无 sudo 与 --with-deps', () => {
+  const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
+  const parsed = parseYaml(text, { strict: true, uniqueKeys: true });
+
+  // filter：原有三个输出、classify 步骤与时限都不动，只追加第四个输出与紧跟 classify 的 runner 步骤
+  assert.match(jobs.filter, /timeout-minutes: 5\b/);
+  for (const k of ['docs_or_site_only', 'run_render', 'run_windows']) {
+    assert.equal(parsed.jobs.filter.outputs[k], `\${{ steps.classify.outputs.${k} }}`, `${k} 仍由 classify 给出`);
+  }
+  assert.deepEqual(Object.keys(parsed.jobs.filter.outputs).sort(), ['docs_or_site_only', 'run_render', 'run_windows', 'use_isolated_render']);
+  assert.match(jobs.filter, /use_isolated_render: \$\{\{ steps\.runner\.outputs\.use_isolated_render \}\}/);
+  assert.match(jobs.filter, /\n {8}id: runner\n/);
+  const runner = runnerStepOf(parsed);
+  for (const k of ['ENABLE_ISOLATED_CI_RUNNERS', 'PR_HEAD_REPO', 'PR_AUTHOR_ASSOC', 'GITHUB_REF']) assert.ok(k in runner.env, `runner 步骤的 env 缺 ${k}`);
+  assert.equal(runner.if, undefined, 'runner 步骤不得带 if：非 PR 触发时 filter 不检出，也要每次给出 use_isolated_render');
+  // 外部上下文只经 env 进脚本，七个键一个不多一个不少
+  assert.deepEqual(runner.env, RUNNER_STEP_ENV);
+  // 不依赖检出：脚本里不碰 git、node 与仓库脚本
+  assert.doesNotMatch(runner.run, /\b(?:git|node|npm)\b|tests\/ci\//);
+  // fail-closed 骨架：默认 false；开关恰为字符串 "true" 且非 workflow_call 才进入判定；只有三处放行
+  assert.match(runner.run, /^set -euo pipefail\nuse=false\n/);
+  assert.match(runner.run, /if \[ "\$ENABLE_ISOLATED_CI_RUNNERS" = "true" \] && \[ "\$FROM_CALL" != "true" \]; then\n/);
+  assert.match(runner.run, /if \[ "\$EVENT_NAME" = "workflow_dispatch" \]; then\n\s+use=true\n/);
+  assert.match(runner.run, /elif \[ "\$EVENT_NAME" = "push" \] && \[ "\$GITHUB_REF" = "refs\/heads\/main" \]; then\n\s+use=true\n/);
+  // PR：仓库非空且完全同名（拦 fork），作者关联只认 OWNER / MEMBER / COLLABORATOR；then 与 case 之间只许夹注释
+  assert.match(runner.run, /elif \[ "\$EVENT_NAME" = "pull_request" \] && \[ -n "\$GITHUB_REPOSITORY" \] && \[ "\$PR_HEAD_REPO" = "\$GITHUB_REPOSITORY" \]; then\n(?:\s*#[^\n]*\n)*\s+case "\$PR_AUTHOR_ASSOC" in\n\s+OWNER\|MEMBER\|COLLABORATOR\) use=true ;;\n\s+esac\n\s+fi\n\s*fi\n/);
+  assert.equal((runner.run.match(/\buse=true\b/g) || []).length, 3, '恰好三处放行：workflow_dispatch、push main、同仓维护者 PR');
+  assert.match(runner.run, /echo "use_isolated_render=\$use" >> "\$GITHUB_OUTPUT"\n/);
+
+  // render：runs-on 由 use_isolated_render 决定；自托管标签纯中性（无显卡等硬件标签），默认落回托管 ubuntu-24.04
+  const runsOn = parsed.jobs.render['runs-on'];
+  assert.equal(runsOn, `\${{ ${RENDER_RUNS_ON_EXPR} }}`);
+  assert.deepEqual(JSON.parse(/fromJSON\('(\[[^\]]*\])'\)/.exec(runsOn)[1]), ISOLATED_LABELS, '自托管标签只能是中性标签，不许夹带显卡等硬件标签');
+  // GitHub 表达式的 && / || 与 JS 一样返回操作数，字符串 == 也一致：直接对表达式求值，只有字符串 'true' 才路由
+  const evalRunsOn = new Function('needs', 'fromJSON', `return ${RENDER_RUNS_ON_EXPR};`);
+  for (const [value, want] of [['true', ISOLATED_LABELS], ['false', 'ubuntu-24.04'], ['', 'ubuntu-24.04'], ['TRUE', 'ubuntu-24.04'], ['1', 'ubuntu-24.04']]) {
+    assert.deepEqual(evalRunsOn({ filter: { outputs: { use_isolated_render: value } } }, JSON.parse), want, `use_isolated_render=${JSON.stringify(value)} 时 render 应跑在 ${JSON.stringify(want)}`);
+  }
+
+  // 浏览器安装分两条互斥分支：apt / --with-deps 四步只面向 GitHub 托管 runner（托管上与拆分前等价），自托管容器另走无 sudo 的一步
+  const steps = parsed.jobs.render.steps;
+  const hostedOnly = steps.filter(s => s.if === HOSTED_ONLY_IF);
+  assert.deepEqual(hostedOnly.map(s => s.name), [
+    '记下 runner 镜像版本（apt 缓存键）',
+    '准备 apt 下载缓存目录',
+    '缓存 apt 包（Chromium 的系统依赖）',
+    '安装 headless shell（playwright-core 锁定版本自带的那一版）与系统依赖',
+  ], 'apt 缓存与系统依赖四步都要带 runner.environment != \'self-hosted\'');
+  assert.ok(hostedOnly.some(s => s.run?.includes('--with-deps')), '--with-deps 安装步骤必须排除自托管');
+  const isolatedOnly = steps.filter(s => s.if === ISOLATED_ONLY_IF);
+  assert.equal(isolatedOnly.length, 1, 'render 恰有一步只面向自托管隔离容器');
+  const [isolated] = isolatedOnly;
+  assert.equal(steps[steps.findIndex(s => s.run?.includes('--with-deps')) + 1], isolated, '自托管安装步骤要紧跟在托管的 --with-deps 安装步骤之后');
+  assert.equal(isolated.run.trim(), './node_modules/.bin/playwright-core install chromium-headless-shell');
+  assert.doesNotMatch(`${isolated.name}\n${isolated.run}`, /\bsudo\b|--with-deps|\bapt(?:-get)?\b/, '自托管隔离容器无 sudo、/etc/apt 只读：只装 headless shell，系统依赖由镜像预装');
+  // 任何要 sudo、--with-deps 或写 /etc/apt 的步骤都必须明确排除自托管
+  for (const s of steps) {
+    if (/\bsudo\b|--with-deps|\/etc\/apt/.test(`${s.name}\n${s.run ?? ''}`)) assert.equal(s.if, HOSTED_ONLY_IF, `${s.name} 依赖 sudo / apt，只能跑在 GitHub 托管 runner`);
+  }
+
+  // 矩阵六路、超时、软件渲染、门控与汇总门全部不变；其余 job 的 runs-on 不许被顺手改掉
+  assert.deepEqual(renderMatrixLegs(jobs.render).map(l => l.part), ['tests-beiming', 'tests-beiming-api', 'tests-beiming-bench', 'tests-engine', 'tests-rest']);
+  assert.match(jobs.render, /- part: smoke\n\s+setup_browser: true\n/);
+  assert.match(jobs.render, /timeout-minutes: 30\b/);
+  assert.match(jobs.render, /fail-fast: false/);
+  assert.match(jobs.render, /BEIMING_ANGLE: swiftshader/);
+  assert.match(jobs.render, /BEIMING_GPU: software-ok/);
+  assert.match(jobs.render, /\n {4}if: needs\.filter\.outputs\.run_render == 'true'\n/);
+  assert.match(jobs['smoke-render'], /needs: \[filter, unit-node24, render\]/);
+  for (const k of ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'smoke-render', 'env-smoke', 'windows-paths']) {
+    assert.equal(parsed.jobs[k]['runs-on'], 'ubuntu-24.04', `${k} 仍固定在 GitHub 托管 ubuntu-24.04`);
+  }
+  assert.equal(parsed.jobs['windows-paths-matrix']['runs-on'], 'windows-2025');
+  assert.equal(parsed.jobs['env-smoke-matrix']['runs-on'], '${{ matrix.os }}');
+  for (const [k, v] of Object.entries(jobs)) {
+    if (k !== 'filter' && k !== 'render') assert.doesNotMatch(v, /use_isolated_render/, `只有 render 按 use_isolated_render 路由，${k} 不得引用`);
+  }
+});
+
+test('ci.yml：真实执行 filter 的运行器判定脚本：只有开关为字符串 true、非 workflow_call 且来源可信（同仓维护者 PR / push main / workflow_dispatch）才路由，其余一律 false', () => {
+  if (process.platform === 'win32') return;   // bash 脚本只在 POSIX 平台执行，结构由上一条测试守卫
+  const runner = runnerStepOf(parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true }));
+  const PUSH_MAIN = { EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main' };
+  const DISPATCH = { EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main' };
+  // 默认是一笔会放行的同仓 MEMBER PR，每条用例只改其中几个变量
+  const ALLOWED_PR = {
+    ENABLE_ISOLATED_CI_RUNNERS: 'true', EVENT_NAME: 'pull_request', FROM_CALL: '',
+    GITHUB_REPOSITORY: 'owner/repo', GITHUB_REF: 'refs/pull/7/merge',
+    PR_HEAD_REPO: 'owner/repo', PR_AUTHOR_ASSOC: 'MEMBER',
+  };
+  const cases = [
+    // 开关：没设、false、大小写变体、1、带空白都算关
+    ['开关未设', { ENABLE_ISOLATED_CI_RUNNERS: '' }, false],
+    ['开关为 false', { ENABLE_ISOLATED_CI_RUNNERS: 'false' }, false],
+    ['开关为大写 TRUE', { ENABLE_ISOLATED_CI_RUNNERS: 'TRUE' }, false],
+    ['开关为 1', { ENABLE_ISOLATED_CI_RUNNERS: '1' }, false],
+    ['开关为 " true"', { ENABLE_ISOLATED_CI_RUNNERS: ' true' }, false],
+    // workflow_call 复用（release.yml 发版）：开关开、事件可信也不路由
+    ['workflow_call 复用 + push main', { ...PUSH_MAIN, FROM_CALL: 'true' }, false],
+    ['workflow_call 复用 + workflow_dispatch', { ...DISPATCH, FROM_CALL: 'true' }, false],
+    ['workflow_call 复用 + 同仓 OWNER PR', { PR_AUTHOR_ASSOC: 'OWNER', FROM_CALL: 'true' }, false],
+    ['FROM_CALL=false 不算复用', { FROM_CALL: 'false' }, true],
+    // fork PR：head 仓库与本仓不完全同名，作者关联再高也不接
+    ['fork PR + OWNER', { PR_HEAD_REPO: 'someone-else/fork', PR_AUTHOR_ASSOC: 'OWNER' }, false],
+    ['fork PR + CONTRIBUTOR', { PR_HEAD_REPO: 'someone-else/fork', PR_AUTHOR_ASSOC: 'CONTRIBUTOR' }, false],
+    ['fork PR + 作者关联为空', { PR_HEAD_REPO: 'someone-else/fork', PR_AUTHOR_ASSOC: '' }, false],
+    ['fork PR（本仓的复刻，只是名字前缀相同）+ MEMBER', { PR_HEAD_REPO: 'owner/repository' }, false],
+    ['fork PR（大小写不同）+ COLLABORATOR', { PR_HEAD_REPO: 'Owner/Repo', PR_AUTHOR_ASSOC: 'COLLABORATOR' }, false],
+    // 同仓 PR 但仓库身份缺失：无从判断是不是 fork，一律 false
+    ['PR_HEAD_REPO 为空 + OWNER', { PR_HEAD_REPO: '', PR_AUTHOR_ASSOC: 'OWNER' }, false],
+    ['GITHUB_REPOSITORY 为空 + OWNER', { GITHUB_REPOSITORY: '', PR_AUTHOR_ASSOC: 'OWNER' }, false],
+    ['PR_HEAD_REPO 与 GITHUB_REPOSITORY 都为空 + MEMBER', { PR_HEAD_REPO: '', GITHUB_REPOSITORY: '' }, false],
+    // 同仓 PR 但作者关联不在白名单
+    ...['CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', 'NONE', '', 'FIRST_TIMER', 'owner', 'OWNER ', ' MEMBER'].map(a => [`同仓 PR + 作者关联 ${JSON.stringify(a)}`, { PR_AUTHOR_ASSOC: a }, false]),
+    // 放行：同仓 + 白名单关联 + 开关 true
+    ...['OWNER', 'MEMBER', 'COLLABORATOR'].map(a => [`同仓 PR + ${a}`, { PR_AUTHOR_ASSOC: a }, true]),
+    // push：只有 main
+    ['push main', PUSH_MAIN, true],
+    ['push 其他分支', { EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/feat/x' }, false],
+    ['push 标签', { EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v1.0.0' }, false],
+    ['push main 的子分支 ref', { EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main/x' }, false],
+    ['push 但 ref 为空', { EVENT_NAME: 'push', GITHUB_REF: '' }, false],
+    // 手动触发
+    ['workflow_dispatch', DISPATCH, true],
+    ['workflow_dispatch（任意 ref）', { EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/feat/x' }, true],
+    // 其余事件一律 false；事件名的空白与大小写变体不算
+    ...['schedule', 'workflow_call', 'merge_group', 'issue_comment', ''].map(e => [`事件 ${JSON.stringify(e)}`, { EVENT_NAME: e, GITHUB_REF: 'refs/heads/main' }, false]),
+    ['事件 " push"', { EVENT_NAME: ' push', GITHUB_REF: 'refs/heads/main' }, false],
+    ['事件 Push', { EVENT_NAME: 'Push', GITHUB_REF: 'refs/heads/main' }, false],
+  ];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-ci-runner-'));
+  try {
+    const output = path.join(tmp, 'output.txt');
+    for (const [label, overrides, want] of cases) {
+      const vars = { ...ALLOWED_PR, ...overrides };
+      // 只带脚本自己声明的 env 键与 GITHUB_OUTPUT，不继承本机环境（CI 里就有 GITHUB_REPOSITORY / GITHUB_REF），也在空目录里跑：证明不依赖检出
+      const env = Object.fromEntries(Object.keys(runner.env).map(k => [k, vars[k] ?? '']));
+      fs.writeFileSync(output, '');
+      const r = spawnSync('bash', ['-c', runner.run], { cwd: tmp, env: { GITHUB_OUTPUT: output, ...env }, encoding: 'utf8' });
+      assert.equal(r.status, 0, `[${label}] 判定步骤不得失败：${r.stdout} ${r.stderr}`);
+      assert.equal(r.stderr, '', `[${label}] 不应有 stderr 输出`);
+      assert.equal(fs.readFileSync(output, 'utf8'), `use_isolated_render=${want}\n`, `[${label}] 的 use_isolated_render`);
+      assert.match(r.stdout, want ? /render → 隔离自托管运行器/ : /render → GitHub 托管 ubuntu-24\.04/, `[${label}] 日志要写明路由结果`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 // 分片的测试全集：按矩阵每一路的 tests_args 让 run-tests 只列不跑，取出各路实际会跑的测试文件
 function listSuites(args) {
   const r = spawnSync(process.execPath, [path.join(REPO, 'tools/run-tests.mjs'), '--list', '--json', ...args], { cwd: REPO, encoding: 'utf8' });
