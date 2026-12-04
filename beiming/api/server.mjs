@@ -1,8 +1,12 @@
+import { Buffer } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
+import process from 'node:process';
 import { pipeline } from 'node:stream/promises';
+import { clearTimeout, setTimeout } from 'node:timers';
+import { URL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { createCardRegistry } from '../cards/index.mjs';
@@ -23,7 +27,7 @@ import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { layerL1 } from './pipeline.mjs';
 import { ensureLut, ensureViewChain, loadCardLibrary, monotonicMs } from './runtime.mjs';
 import { createStore } from './store.mjs';
-import { createWork, formatErrorForLog, hasSceneShots, planOf } from './work.mjs';
+import { assertValidPlanArgs, createWork, formatErrorForLog, hasSceneShots, planOf } from './work.mjs';
 
 const bad = message => new ApiError('usage.bad-argument', message);
 const missing = message => new ApiError('usage.bad-argument', message, { status: 404 });
@@ -39,6 +43,15 @@ const scriptPath = /^shots\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.(?:py|mjs|js)$/
 const HOOK_NAMES = ['beforeEnqueue', 'resolvePoolTarget', 'afterSettle'];
 const DEP_NAMES = ['store', 'artifacts', 'queue', 'registry', 'sourceRegistry', 'infer', 'hooks'];
 const POOL_TARGET_KEYS = new Set(['pool', 'lane', 'localityGroup', 'tags']);
+// 外部队列驱动错误出站白名单：仅允许保留安全的已登记 code 与固定脱敏 message/hint，绝不透传驱动原文 message/hint/data/diagnostics
+const QUEUE_MIRROR_ERRORS = Object.freeze({
+  'busy.rev-conflict': Object.freeze({ message: '作业队列拒绝入队：幂等键或状态冲突', hint: '请稍后重试，或查看服务端日志' }),
+  'busy.lease-expired': Object.freeze({ message: '作业队列租约已过期', hint: '请稍后重试，或查看服务端日志' }),
+  'auth.policy-denied': Object.freeze({ message: '作业队列拒绝本次入队', hint: '请核对服务端队列授权配置' }),
+  'contract.over-budget': Object.freeze({ message: '作业超出队列预算或配额限制', hint: '请调整预算后重试' }),
+  'contract.bad-value': Object.freeze({ message: '作业队列拒绝了入队规格', hint: '请查看服务端日志' }),
+  'timeout.budget': Object.freeze({ message: '作业队列入队超时', hint: '请稍后重试，或查看服务端日志' }),
+});
 // 没声明墙钟预算的作业镜像进拉取租约队列时用这个数：和核心预算里 maxWallMs 的上限一样大，等于不限时
 const NO_WALL_LIMIT_MS = 2 ** 31 - 1;
 const isPlainObject = (v) => {
@@ -139,7 +152,7 @@ async function runHook(hook, name, reqCtx, envelope) {
     return await hook(reqCtx, envelope);
   } catch (e) {
     if (e instanceof ApiError) throw e;
-    console.error(`[policy-hook] ${name} 抛出未预期的异常：${formatErrorForLog(e)}`);
+    globalThis.console.error(`[policy-hook] ${name} 抛出未预期的异常：${formatErrorForLog(e)}`);
     throw new ApiError('usage.bad-argument', '服务端处理失败', { status: 500, hint: '策略钩子执行出错，请看服务端日志' });
   }
 }
@@ -155,7 +168,7 @@ async function admitJob(hooks, reqCtx, envelope, { wantPoolTarget = true } = {})
   // 给钩子的是深拷贝：原地改动不生效，要改只能返回补丁
   let next = envelope;
   if (hooks?.beforeEnqueue) {
-    const patch = await runHook(hooks.beforeEnqueue, 'beforeEnqueue', reqCtx, structuredClone(envelope));
+    const patch = await runHook(hooks.beforeEnqueue, 'beforeEnqueue', reqCtx, globalThis.structuredClone(envelope));
     if (patch !== undefined && patch !== null) {
       if (!isPlainObject(patch)) throw new ApiError('contract.bad-value', 'beforeEnqueue 只能返回普通对象补丁或不返回');
       // 用深拷贝冻结后的快照入队：钩子留着原对象的引用、事后异步再改，改不到已经合并的信封
@@ -171,14 +184,15 @@ async function admitJob(hooks, reqCtx, envelope, { wantPoolTarget = true } = {})
   if (['film', 'poolTarget', 'plan'].some((key) => Object.hasOwn(next.payload, key)) || next.payload.tier !== envelope.payload.tier || next.payload.rev !== envelope.payload.rev) {
     throw new ApiError('contract.bad-value', 'beforeEnqueue 不能改作业的 film、poolTarget、plan、tier、rev（payload 里也不行）');
   }
-  const poolTarget = wantPoolTarget && hooks?.resolvePoolTarget ? normalizePoolTarget(await runHook(hooks.resolvePoolTarget, 'resolvePoolTarget', reqCtx, structuredClone(next))) : null;
+  if (next.kind === 'render' || next.kind === 'verify') assertValidPlanArgs(next.payload);
+  const poolTarget = wantPoolTarget && hooks?.resolvePoolTarget ? normalizePoolTarget(await runHook(hooks.resolvePoolTarget, 'resolvePoolTarget', reqCtx, globalThis.structuredClone(next))) : null;
   return { envelope: next, poolTarget };
 }
 
 /** 注入了 QueueDriver 时把这次准入镜像进拉取租约队列：一次请求一条（幂等键带 requestId），本地照旧执行。镜像不进去就不入队；
  *  调用方先过 work.preadmit，payload 是归一化后的：镜像与本地作业消费同一份预算与准入结果。
- *  ApiError 与 jobs 层带已登记码的 Error（JobInterfaceError / PullLeaseError，比如幂等键撞了的 busy.rev-conflict）原样交回，
- *  别的异常包成 500（信封错误码同服务端其他未预期异常）且不回传原文 */
+ *  外部队列驱动抛出的错误一律过白名单收敛：仅保留安全的已登记 code 与固定脱敏 message/hint（绝不透传外部驱动原样 message/hint/data），
+ *  不在白名单内的异常统一包成 500（信封错误码同服务端其他未预期异常），脱敏摘要只进服务端日志 */
 async function mirrorToQueue(queue, reqCtx, envelope, poolTarget) {
   if (!queue) return null;
   // tier、rev 取信封顶层的：作业路由里它们与 payload 里的受保护一致，委托作业的修订号只在顶层
@@ -199,8 +213,12 @@ async function mirrorToQueue(queue, reqCtx, envelope, poolTarget) {
   try {
     return await queue.enqueue(entry);
   } catch (e) {
-    if (e instanceof ApiError || isRegistered(e?.code)) throw e;
-    console.error(`[queue] 作业镜像进队列失败：${formatErrorForLog(e)}`);
+    const code = typeof e?.code === 'string' && Object.hasOwn(QUEUE_MIRROR_ERRORS, e.code) && isRegistered(e.code) ? e.code : null;
+    globalThis.console.error(`[queue] 作业镜像进队列失败${code ? `（${code}）` : ''}：${formatErrorForLog(e)}`);
+    if (code) {
+      const mapped = QUEUE_MIRROR_ERRORS[code];
+      throw new ApiError(code, mapped.message, { status: httpStatusOf(code), hint: mapped.hint });
+    }
     throw new ApiError('usage.bad-argument', '服务端处理失败', { status: 500, hint: '作业队列不可用，请看服务端日志' });
   }
 }
@@ -704,10 +722,13 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
           }
           return;
         }
-        const code = isRegistered(e.code) ? e.code : 'usage.bad-argument';
-        status = e.status ?? (isRegistered(e.code) || e instanceof TypeError ? httpStatusOf(code) : 500);
+        const registered = isRegistered(e?.code);
+        const code = registered ? e.code : 'usage.bad-argument';
+        status = e?.status ?? (registered || e instanceof TypeError ? httpStatusOf(code) : 500);
+        const exposeDetails = status !== 500 || e instanceof ApiError;
         result = {
-          ok: false, code, message: status === 500 ? '服务端处理失败' : e.message, hint: e.hint, data: e.data, diagnostics: e.diagnostics,
+          ok: false, code, message: status === 500 ? '服务端处理失败' : e?.message,
+          ...(exposeDetails ? { hint: e?.hint, data: e?.data, diagnostics: e?.diagnostics } : {}),
           ...(frames > 0 ? { frames } : {}),
           ...(gpuSeconds > 0 ? { gpuSeconds, cost: { gpuSeconds } } : {}),
           ...(tokens > 0 ? { tokens } : {}),
