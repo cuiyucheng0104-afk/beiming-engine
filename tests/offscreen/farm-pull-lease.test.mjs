@@ -1,0 +1,256 @@
+// 离屏出片 · pull-lease/0.1 分布式切片离线单测（PBT、心跳续租、超时回收、坏节点 Fail-Closed 隔离、安全边界与 FFmpeg 端到端；零 GPU、零跳过）
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFile, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { planShards, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
+import { assertShardId, createPullLeaseFarmServer, resolveSafeWorkPath, runPullLeaseWorker, schedulePullLeaseShards } from '../../tools/offscreen/pull-lease-farm.mjs';
+import { createPullLeaseClient, PullLeaseError } from '../../beiming/jobs/index.mjs';
+import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const FARM = path.join(ROOT, 'tools/offscreen/farm.mjs');
+const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-farm-pl-'));
+const sha256Buf = (buf) => createHash('sha256').update(buf).digest('hex');
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+const randInt = (rng, lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
+
+const stubPayload = (extra = {}) => ({
+  work: 'lab/offscreen/ink.mjs', size: '160x96', width: 160, height: 96, fps: 24, inflight: 2,
+  mode: 'pro', encoder: 'x264', pixFmt: 'yuv420p', crf: 14, cq: 7, qp: 12, preset: 'ultrafast',
+  query: '', gop: 24, timescale: 12288, stitchable: false, daemon: 'off', socket: null, ...extra,
+});
+
+function fakeExecutor({ delayMs = 0, failWorker = null, failOnceShard = null, writeRealMp4 = false } = {}) {
+  const seen = new Set();
+  return async (payload, { outFile, lease, signal }) => {
+    const count = payload.to - payload.from;
+    const ms = typeof delayMs === 'function' ? delayMs(payload, lease) : delayMs;
+    if (ms > 0) {
+      await new Promise((res, rej) => {
+        const t = setTimeout(res, ms); t.unref?.();
+        signal?.addEventListener('abort', () => { clearTimeout(t); rej(Object.assign(new Error('aborted'), { code: 'busy.lease-expired' })); }, { once: true });
+      });
+    }
+    if (failWorker && lease.workerId === failWorker) throw Object.assign(new Error(`injected failure on ${lease.workerId}`), { code: 'failure.source-worker' });
+    if (failOnceShard && payload.shardId === failOnceShard && !seen.has(payload.shardId)) {
+      seen.add(payload.shardId);
+      throw Object.assign(new Error(`transient failure on ${payload.shardId}`), { code: 'failure.source-worker' });
+    }
+    if (writeRealMp4) {
+      const r = spawnSync(FFMPEG(), [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', `testsrc2=size=${payload.width}x${payload.height}:rate=${payload.fps}`,
+        '-frames:v', String(count), '-vf', 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+        '-c:v', 'libx264', '-crf', '14', '-profile:v', 'high', '-g', String(payload.gop),
+        '-video_track_timescale', String(payload.timescale), '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', outFile,
+      ], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    } else {
+      fs.writeFileSync(outFile, Buffer.from(`MP4:${payload.from}:${payload.to}:${lease.workerId}:${lease.attempt}\n`));
+    }
+    return {
+      frames: count, seconds: 0.05, renderFps: count / 0.05,
+      encode: { encoder: 'x264', mode: 'pro', pixFmt: 'yuv420p', cq: null, qp: null },
+      adapter: `sim-${lease.workerId}`, frameHashes: Array.from({ length: count }, (_, i) => `f-${payload.from + i}`),
+    };
+  };
+}
+
+test('PBT：100 组随机 [from,to)/seams/block/target 切分满足 100% 覆盖、零重叠与长度上界', () => {
+  const rng = mulberry32(20261204);
+  for (let trial = 0; trial < 100; trial++) {
+    const from = randInt(rng, 0, 500), len = randInt(rng, 1, 1500), to = from + len;
+    const block = randInt(rng, 1, 300), target = randInt(rng, 1, 24);
+    const seams = Array.from({ length: randInt(rng, 0, 12) }, () => randInt(rng, from - 20, to + 20));
+    const shards = planShards({ from, to, target, seams, block });
+    assert.ok(shards.length >= Math.min(target, len));
+    const covered = new Uint8Array(len);
+    let cursor = from;
+    for (const [a, b] of shards) {
+      assert.equal(a, cursor);
+      assert.ok(b > a && b - a <= block);
+      for (let f = a; f < b; f++) { assert.equal(covered[f - from], 0); covered[f - from] = 1; }
+      cursor = b;
+    }
+    assert.equal(cursor, to);
+    assert.ok(covered.every((v) => v === 1));
+  }
+});
+
+test('PBT：随机帧段与异构速度多节点 pull-lease 抢单，汇总帧哈希 100% 连续无重叠', async (t) => {
+  const rng = mulberry32(99887766);
+  for (let round = 0; round < 5; round++) {
+    const dir = mkTmp();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const from = randInt(rng, 0, 40), len = randInt(rng, 18, 72), to = from + len;
+    const shards = planShards({ from, to, target: randInt(rng, 3, 8), seams: [from + Math.floor(len / 3)], block: randInt(rng, 6, 18) });
+    const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 4000, maxAttempts: 3 });
+    t.after(() => server.close());
+    const workers = [10, 35, 60].map((delayMs, idx) => runPullLeaseWorker({
+      baseUrl: server.url, authToken: server.authToken, workerId: `node-${idx}`, leaseMs: 4000, pollMs: 20, idleExitMs: 3000, executor: fakeExecutor({ delayMs }),
+    }));
+    const results = await schedulePullLeaseShards({ server, shards, basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 4000, retries: 1, pollMs: 25 });
+    await Promise.all(workers);
+    assert.equal(results.length, shards.length);
+    assert.ok(results.every((r) => r.ok && fs.existsSync(r.file)));
+    assert.deepEqual(results.flatMap((r) => r.frameHashes), Array.from({ length: len }, (_, i) => `f-${from + i}`));
+  }
+});
+
+test('pull-lease 心跳续租：渲染耗时超过 leaseMs 时心跳自动延寿，一次完成不重派', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 350, maxAttempts: 2 });
+  t.after(() => server.close());
+  let heartbeats = 0;
+  const wp = runPullLeaseWorker({
+    baseUrl: server.url, authToken: server.authToken, workerId: 'node-hb', leaseMs: 350, heartbeatMs: 90, pollMs: 20, idleExitMs: 2000,
+    executor: fakeExecutor({ delayMs: 750 }), onEvent: (ev) => { if (ev.type === 'heartbeat') heartbeats++; },
+  });
+  const results = await schedulePullLeaseShards({ server, shards: [[0, 12]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 350, retries: 1, pollMs: 40 });
+  await wp;
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].attempts, 1);
+  assert.ok(heartbeats >= 3, `应至少续租 3 次，实测 ${heartbeats}`);
+});
+
+test('pull-lease 租约过期自动回收重派：假死节点超时被回收，健康节点接管完成且迟到提交被拒', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = 1_000_000;
+  const reaped = [];
+  const server = await createPullLeaseFarmServer({
+    queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), clock: () => now, defaultLeaseMs: 500, maxAttempts: 3, maxWorkerFailures: 2, onReap: (ev) => reaped.push(ev),
+  });
+  t.after(() => server.close());
+  const sched = schedulePullLeaseShards({ server, shards: [[0, 12], [12, 24]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 500, retries: 2, pollMs: 20 });
+  const stalled = createPullLeaseClient({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-stalled' });
+  const staleLease = await stalled.claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local', leaseMs: 500 });
+  assert.ok(staleLease);
+  now += 600;
+  const healthy = await runPullLeaseWorker({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-healthy', leaseMs: 500, heartbeatMs: 150, pollMs: 20, idleExitMs: 1000, executor: fakeExecutor({ delayMs: 5 }) });
+  const results = await sched;
+  assert.equal(healthy.completed, 2);
+  assert.equal(reaped.length, 1);
+  assert.equal(reaped[0].workerId, 'node-stalled');
+  assert.ok(results.every((r) => r.ok && r.workerId === 'node-healthy'));
+  assert.equal(results[0].attempts, 2);
+  await assert.rejects(
+    () => stalled.complete(staleLease.leaseId, { from: 0, to: 12, frames: 12, sha256: '0'.repeat(64), artifactUri: `cas://sha256/${'0'.repeat(64)}`, encode: {} }),
+    (err) => err instanceof PullLeaseError && err.code === 'busy.lease-expired' && err.status === 409,
+  );
+});
+
+test('Fail-Closed 隔离：坏节点连续失败被隔离，篡改摘要被拒收，健康节点接管完成全片', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const quarantinedEvents = [];
+  const server = await createPullLeaseFarmServer({
+    queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 3000, maxAttempts: 4, maxWorkerFailures: 2, onQuarantine: (ev) => quarantinedEvents.push(ev),
+  });
+  t.after(() => server.close());
+  const sched = schedulePullLeaseShards({ server, shards: [[0, 8], [8, 16], [16, 24]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 3000, retries: 3, pollMs: 25 });
+  const rogue = createPullLeaseClient({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-rogue' });
+  for (let i = 0; i < 2; i++) {
+    const l = await rogue.claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local' });
+    assert.ok(l);
+    await assert.rejects(
+      () => rogue.complete(l.leaseId, { from: l.envelope.payload.from, to: l.envelope.payload.to, frames: 8, sha256: 'f'.repeat(64), artifactUri: `cas://sha256/${'f'.repeat(64)}`, encode: { encoder: 'x264' } }),
+      (err) => err instanceof PullLeaseError && err.code === 'contract.delivery-mismatch' && err.status === 422,
+    );
+  }
+  await assert.rejects(
+    () => rogue.claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local' }),
+    (err) => err instanceof PullLeaseError && err.code === 'auth.policy-denied' && err.status === 403,
+  );
+  assert.ok(quarantinedEvents.some((e) => e.workerId === 'node-rogue'));
+  const [badSum, goodSum] = await Promise.all([
+    runPullLeaseWorker({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-broken', leaseMs: 3000, pollMs: 20, idleExitMs: 2000, maxConsecutiveFailures: 2, executor: fakeExecutor({ failWorker: 'node-broken' }) }),
+    runPullLeaseWorker({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-good', leaseMs: 3000, pollMs: 20, idleExitMs: 2000, executor: fakeExecutor({ delayMs: 15 }) }),
+  ]);
+  const results = await sched;
+  assert.equal(badSum.completed, 0);
+  assert.ok(goodSum.completed >= 3);
+  assert.ok(results.every((r) => r.ok && r.workerId === 'node-good'));
+  assert.ok(server.queue.isQuarantined('node-rogue'));
+});
+
+test('安全边界：路径穿越、越界符号链接、缺令牌、摘要不符与超体积上传全部 Fail-Closed 拦截', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const outside = path.join(dir, 'outside.mjs');
+  fs.writeFileSync(outside, 'export default {};\n');
+  fs.mkdirSync(path.join(dir, 'root'), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, 'root', 'escape.mjs'));
+  for (const badPath of ['../outside.mjs', '/etc/passwd', 'a\0b.mjs', 'escape.mjs', '']) {
+    assert.throws(() => resolveSafeWorkPath(path.join(dir, 'root'), badPath), (e) => e?.code === 'contract.bad-path');
+  }
+  for (const badId of ['../evil', 'a/b', 'a..b', '', 'x'.repeat(129)]) {
+    assert.throws(() => assertShardId(badId), (e) => e?.code === 'contract.bad-path');
+  }
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), authToken: 'secret-token-123', maxArtifactBytes: 64 });
+  t.after(() => server.close());
+  await server.queue.enqueue({
+    idempotencyKey: 'sec-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 60_000, maxAttempts: 2,
+    payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  const lease = await createPullLeaseClient({ baseUrl: server.url, authToken: 'secret-token-123', workerId: 'node-sec' }).claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local' });
+  assert.equal((await fetch(`${server.url}/farm/v0.1/artifacts/shard-000000-000004`, { method: 'PUT', body: 'abc' })).status, 403);
+  assert.equal((await fetch(`${server.url}/farm/v0.1/artifacts/shard-000000-000004`, { method: 'PUT', headers: { authorization: 'Bearer secret-token-123', 'x-lease-id': lease.leaseId, 'x-shard-sha256': sha256Buf(Buffer.from('other')) }, body: 'actual-bytes' })).status, 422);
+  assert.equal((await fetch(`${server.url}/farm/v0.1/artifacts/shard-000000-000004`, { method: 'PUT', headers: { authorization: 'Bearer secret-token-123', 'x-lease-id': lease.leaseId }, body: 'x'.repeat(128) })).status, 413);
+});
+
+test('端到端：双工作节点经 pull-lease 并行出片 + CAS 上传 + mergeAndVerify 无接缝通过', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 15_000, maxAttempts: 2 });
+  t.after(() => server.close());
+  const shards = planShards({ from: 0, to: 48, target: 4, seams: [24], block: 24 });
+  const workOut = path.join(dir, 'work');
+  fs.mkdirSync(workOut, { recursive: true });
+  const workers = [
+    runPullLeaseWorker({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-a', leaseMs: 15_000, pollMs: 25, idleExitMs: 5000, executor: fakeExecutor({ writeRealMp4: true, failOnceShard: 'shard-000012-000024' }) }),
+    runPullLeaseWorker({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-b', leaseMs: 15_000, pollMs: 25, idleExitMs: 5000, executor: fakeExecutor({ writeRealMp4: true }) }),
+  ];
+  const results = await schedulePullLeaseShards({ server, shards, basePayload: stubPayload(), workDir: workOut, leaseMs: 15_000, retries: 2, pollMs: 30 });
+  await Promise.all(workers);
+  assert.ok(results.every((r) => r.ok));
+  const merged = await mergeAndVerify({ files: results.map((r) => r.file), out: path.join(dir, 'final.mp4'), from: 0, to: 48, fps: 24, width: 160, height: 96, timescale: 12288, workDir: workOut });
+  assert.equal(merged.verify.frames, 48);
+  assert.equal(merged.verify.pts.ok, true);
+  assert.equal(merged.verify.colorOk, true);
+  assert.equal(merged.verify.md5Continuous, true);
+});
+
+test('CLI 参数契约与回归：非法参数退出 2、错令牌退出 4、缺 FFmpeg（默认 retries=1）退出 3 不挂死', async (t) => {
+  for (const [args, code] of [
+    [['worker', '--json'], 'usage.missing-coordinator'],
+    [['worker', '--coordinator', 'not-a-url', '--json'], 'usage.bad-argument'],
+    [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'ssh', '--json'], 'usage.bad-value'],
+    [['render', 'lab/offscreen/ink.mjs', '--out', 'o.mp4', '--frames', '0:4', '--transport', 'pull-lease', '--listen', 'bad', '--json'], 'usage.bad-value'],
+  ]) {
+    const r = spawnSync(process.execPath, [FARM, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 2, `${args.join(' ')}\n${r.stderr}`);
+    assert.equal(JSON.parse(r.stdout).error.code, code);
+  }
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), authToken: 'good-tok' });
+  t.after(() => server.close());
+  const badAuth = await new Promise((res) => execFile(process.execPath, [FARM, 'worker', '--coordinator', server.url, '--auth-token', 'wrong-tok', '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 15_000 }, (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr })));
+  assert.equal(badAuth.status, 4, badAuth.stderr);
+  assert.equal(JSON.parse(badAuth.stdout).error.code, 'auth.policy-denied');
+  const missing = path.join(dir, 'no-ffmpeg');
+  const envFail = await new Promise((res) => execFile(process.execPath, [FARM, 'render', 'lab/offscreen/ink.mjs', '--out', path.join(dir, 'o.mp4'), '--frames', '0:2', '--size', '64x64', '--slots', '1', '--transport', 'pull-lease', '--poll-ms', '50', '--work-dir', dir, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 15_000, env: { ...process.env, FFMPEG: missing, FFPROBE: missing } }, (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr })));
+  assert.equal(envFail.status, 3, envFail.stderr);
+  assert.match(JSON.parse(envFail.stdout).error.code, /^env\./);
+});

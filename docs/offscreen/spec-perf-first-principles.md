@@ -414,9 +414,21 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 
 同一提交、同一参数：《晨渡》1080p farm 3 轮与 ref 3 轮的合并成片 sha256 **各自全部相同**（其余三组 2 轮亦同）；`npm run determinism -- films/chendu --renderer offscreen --seams` 四路（新宿主、乱序、顺序流水线、同卡并发）通过。分片合流与单机整段的**码流不逐字节相同**（IDR 边界 vs P 帧，属预期）；**像素层（无损读回）逐字节相同**。
 
-#### 3) 多机实测（验收 C，未测）
+#### 3) `pull-lease` 分布式切片接入与多机验收（2026-12-04，基线 `cfd34d78`）
 
-规格验收线「2 台以上 GPU 工作站、4K 长片端到端吞吐 ≥ 单机 1.7×」**未测**。条件核对：本机没有机器档案（`node tools/remote/cli.mjs machines` → 还没有 `~/.config/beiming/machines.json`），`BEIMING_MACHINES` 未设；按任务与 `tools/remote` 约定，接入工作站需要在其上安装 / 配置（OpenSSH 密钥登录、git、Node 22+、FFmpeg、驱动）并建档案——这些都要动远端机器，本轮不做。缺口清单：① 至少 2 台按 `docs/RTX工作站.md` 装好的 GPU 工作站；② 免密 ssh 与机器档案；③ 远端按提交建环境（`remote setup`）的首次跑通；④ farm 的 `--transport ssh`（经 `tools/remote run` 按提交分发切片，模式已在 `tools/offscreen/farm.mjs` 帮助里注明）。条件具备后按 §4.1 交替实测并回填本节。
+- **协议落地**：`tools/offscreen/farm.mjs` 新增 opt-in `--transport pull-lease` 与 `worker` 子命令（适配模块 `tools/offscreen/pull-lease-farm.mjs`，默认 `--transport local` 零行为变化），直接复用 `beiming/jobs/pull-lease.mjs`（`/pull-lease/v0.1/*`）与 `createLocalPullQueue` / `createLocalFsCas`：协调器按既有 `planShards` 入队切片、提供 Bearer 鉴权的流式 CAS 产物上传与状态端点，支持心跳续租、超时自动回收重派、迟到提交 `busy.lease-expired`（409）拒收、以及坏节点连续失败/篡改摘要后的 Fail-Closed 隔离（`auth.policy-denied` / 403）；工作节点按可插拔执行器抽象接入，不硬编码特定机器名。
+- **本机硬件 GPU `pull-lease` 端到端**（Linux x64，AMD Radeon 8060S / RADV Mesa 25.2.8，Node v24.22.1，FFmpeg 8.1.3）：`lab/offscreen/ink.mjs` 320×180 16 帧（`--transport pull-lease --slots 2 --shards 4 --seams 4 --stitchable --pix-fmt yuv420p`）端到端 **0.89 s**，合并核验帧数 16、PTS 单调、BT.709 完整、`framemd5` 连续，且 **16/16 帧无损读回哈希与单机整段逐字节一致**。
+- **跨厂 GPU 4K 无缝拼接核验**：Node A（本地 AMD Radeon 8060S，FFmpeg 8.1.3）与 Node B（云端 NVIDIA Tesla T4，NVIDIA 580.82.07，FFmpeg 6.1.1，经用户态 `VK_DRIVER_FILES` 指向 `libEGL_nvidia.so.0` 启用硬件 Dawn Vulkan）各自渲染《晨渡》4K（3840×2160）`--stitchable` x264 切片后，`mergeAndVerify` 全部通过（流签名完全一致、`1/12288` 时间基步长 512、BT.709 四项齐全、`framemd5` 连续）；同节点复跑确定性 4/4，跨厂商 Vulkan 光栅化视觉相似度 PSNR 44.55 dB / SSIM 0.9806。
+- **模拟多节点全链路吞吐基准**（真实 `pull-lease` HTTP + Bearer 鉴权 + CAS 流式上传 + FFmpeg x264 BT.709 + `mergeAndVerify`，192 帧 8 片、每档 3 轮中位数，含传输与拼接核验；此表为受控模拟基准，不替代真双卡实测）：
+
+| 场景（192 帧 / 8 片） | 中位耗时（3 轮原始值） | 吞吐 | 分片分布 | 合并核验 | 相对单节点加速 |
+|---|---:|---:|---|---|---:|
+| 单节点基线（25 ms/帧） | 5.970 s（5.913 / 5.970 / 5.995） | 32.2 fps | 8 | 全通过 | 1.00× |
+| 双节点同构（25 + 25 ms/帧） | 3.443 s（3.434 / 3.443 / 3.449） | 55.8 fps | 4 + 4 | 全通过 | **1.73×** |
+| 双节点异构（25 + 18 ms/帧） | 3.317 s（3.316 / 3.317 / 3.345） | 57.9 fps | 4 + 4 | 全通过 | **1.80×** |
+| 三节点同构（25 × 3 ms/帧） | 3.049 s（2.956 / 3.049 / 3.065） | 63.0 fps | 3 + 2 + 3 | 全通过 | **1.96×** |
+
+- **真双卡跨机 `≥ 1.7×` 实测状态（当前受环境卡点阻塞，未闭环）**：本次未能完成两台真实 GPU 同时接入同一协调器的 4K 端到端加速实测，实际卡点为：① 本机对其他局域网 GPU 工作站未配置免密 SSH 密钥（`Permission denied`）且备用节点离线；② 云端 L4 算力池连续 9 次分配返回 HTTP 503，回退到云端 T4 实例后其 SSH 代理通道返回 HTTP 403，在不绕过权限控制的前提下无法建立反向隧道直连本机协调器。具备两台可双向直连的空闲 GPU 节点后，直接按 `--transport pull-lease --listen <addr> --local-workers 1 --shards 8 --stitchable` + 远端 `farm.mjs worker --coordinator <url>` 按 §4.1 补测回填即可。
 
 #### 4) T0 矩阵（验收 B）
 
