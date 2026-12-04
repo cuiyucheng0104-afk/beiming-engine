@@ -1,0 +1,1 @@
+- 新增推送前 3 秒硬包 `npm run check:pre-push`（架构守卫、CI 分流单测、暂存区合规扫描、暂存 `.mjs` 的 eslint、轨道策略校验并行跑，Fail-Closed）与轨道策略 `.orca/track-policy.json`；规范见 `docs/dev-pre-push-and-gpu-smoke.md`。

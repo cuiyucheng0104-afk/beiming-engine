@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "track1": { "max_files": 5, "max_loc": 250, "max_imports": 3 },
+  "track3_whitelist": [
+    "unknown-root-cause",
+    "gpu-perf-proto",
+    "novel-shader",
+    "2-round-breaker",
+    "high-ticket-creative"
+  ],
+  "redline_regex": "beiming/(kernel|api|jobs|sources/core)|auth|secret|cred|token|schema|migration|lock|policy|errors\\.json|shader|wgsl|gpu|cuda|metal|\\.github/workflows|tests/ci/(shards|ci-plan|ci-filter)",
+  "semantic_triggers": [
+    { "id": "unref", "pattern": "\\.unref\\(\\)", "note": "句柄引用计数变化会改资源释放时机" },
+    { "id": "timer-process-lifecycle", "pattern": "setTimeout|setInterval|setImmediate|process\\.(on|once|exit)|SIG[A-Z]+|AbortController", "note": "定时器与进程生命周期" },
+    { "id": "qa-contract", "pattern": "qa\\.intentional", "note": "QA 契约字段：刻意画面登记" },
+    { "id": "cross-process-json-schema", "pattern": "JSON\\.(parse|stringify)", "note": "跨进程 JSON schema" },
+    { "id": "weakened-assertions", "pattern": "assert\\.|expect\\(|\\.skip\\(|\\.todo\\(|--no-verify", "note": "断言被削弱或删除" }
+  ],
+  "track_budgets": {
+    "track1": { "multi_candidate_fan_out": 0 },
+    "track2": { "mode": "read-only-test", "max_candidates": 3, "max_depth": 1 },
+    "track3": { "max_candidates": 3, "time_cap_hours": 48 }
+  },
+  "pre_push_cmd": "npm run check:pre-push",
+  "blind_judge_envelope": {
+    "max_evidences": 4,
+    "allowed_kinds": ["command-exit", "test-count", "diff-stat", "log-excerpt"]
+  }
+}
