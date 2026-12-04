@@ -672,6 +672,22 @@ fn lp_picked_singular_eval(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f3
     }
 }
 
+@if(ser) fn ser_reorder_surface(hit: Hit, depth: u32) {
+    let proc_hit = is_proc(hit);
+    var mi = 0u;
+    if (!proc_hit) {
+        mi = bitcast<u32>(tri_attr(hit.tri).uv.w);
+    } else if (has(F_PROC)) {
+        let base = instance_at(hit.inst).info.x;
+        mi = pword(pword(base + 7u) + min((hit.tri >> 23u) & 0xffu, pword(base + 3u) - 1u));
+    }
+    let m = material_at(mi);
+    let mat_class = (m.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT;
+    let has_func = u32(has(F_FUNC) && m.tex1.w > 0);
+    let has_pattern = u32(has(F_PATTERN) && m.pattern_count > 0u);
+    let hint = (u32(proc_hit) << 15u) | ((mat_class & 0xfu) << 11u) | (has_func << 10u) | (has_pattern << 9u) | ((mi & 0x3fu) << 3u) | min(depth, 7u);
+    reorderThread(hint, 16u);
+}
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = P.size.x;
@@ -994,6 +1010,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
         }
+        @if(ser) if (depth > 0u && !skip_seg) { ser_reorder_surface(hit, depth); }
         @if(!n2_subsurface) let width = ray.cone_w + ray.cone_a * hit.t;
         @if(n2_subsurface) let width = select(ray.cone_w + ray.cone_a * hit.t, sss_exit_width, sss_on_exit);
         // 北冥：材质求值分三步（shader.wgsl）：几何量、材质输入值、闭包。主循环碰材质只经 shader.wgsl 的这三步与

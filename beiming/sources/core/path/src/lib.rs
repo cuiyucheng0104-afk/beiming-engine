@@ -18,6 +18,7 @@ pub mod pack;
 pub mod post;
 pub mod procasset;
 pub mod scene;
+pub mod ser;
 #[cfg(all(not(target_arch = "wasm32"), feature = "script-runtime"))]
 pub mod script;
 pub mod skin;

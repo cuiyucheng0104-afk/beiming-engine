@@ -54,6 +54,12 @@ pub struct Gpu {
     /// Kernel variants by (feature mask, material-function code hash, 北冥：要不要辅助层, 入口): `FEAT` compiles out the
     /// features a scene does not use (they cost registers even when idle).
     pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, FilmSwitches, &'static str), wgpu::ComputePipeline>>,
+    /// Opt-in SER ray-tracing pipelines (`ser.active == true`; color entry compiled as `@ray_generation`).
+    rt_pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, FilmSwitches, &'static str), wgpu::RayTracingPipeline>>,
+    /// Trivial `@miss` module shared by SER ray-tracing pipelines (`None` when SER is inactive).
+    ser_miss: Option<wgpu::ShaderModule>,
+    /// Resolved opt-in hardware SER state (`SerMode::Off` by default).
+    pub ser: crate::ser::SerState,
     layout: wgpu::BindGroupLayout,
     /// Group 1, the live viewport's: primary visibility (texture_2d<u32>), the radiance cache (`CacheBuffers`) and
     /// what the live passes read of a trace (`KernelBufs`). Offline renders bind `no_vis` (1x1 texture `no_vis_view`,
@@ -443,10 +449,12 @@ pub(crate) struct LayoutShape {
     /// No views of the tables' sections (`Gpu::whole_tables`).
     pub whole_tables: bool,
     pub guard: bool,
+    /// Stage visibility: `COMPUTE` by default; `COMPUTE | RAY_GENERATION` when SER is active.
+    pub visibility: wgpu::ShaderStages,
 }
 
-fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None }
+fn layout_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
 }
 fn storage_buffer(read_only: bool) -> wgpu::BindingType {
     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }
@@ -462,51 +470,53 @@ const ACCELERATION_STRUCTURE: wgpu::BindingType = wgpu::BindingType::Acceleratio
 /// variant of the kernel's source declares (`the_kernels_layouts_are_its_declarations`).
 pub(crate) fn kernel_layout_entries(shape: LayoutShape) -> [Vec<wgpu::BindGroupLayoutEntry>; 2] {
     use crate::merged::{DEFERRED_BINDING, GUARD_BINDING, LISTS_BINDING, LIVE_BINDING, TABLE_VIEWS, UNIFORM_TABLES};
-    let LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard } = shape;
+    let LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard, visibility } = shape;
+    let vis = if visibility.is_empty() { wgpu::ShaderStages::COMPUTE } else { visibility };
+    let entry = |b: u32, ty: wgpu::BindingType| layout_entry(b, vis, ty);
     let (read, write) = (storage_buffer(true), storage_buffer(false));
     // Group 0: the parameters; triangles and their attributes; the tables' heap, the words' heap; the dynamic
     // triangles' previous vertices; the texture pages and their sampler, the environment, the density grids' atlas
     // (a 1-cell texture in scenes without grids, whose kernel does not read it); the accumulation buffer.
     let mut scene = vec![
-        layout_entry(0, UNIFORM_BUFFER),
-        layout_entry(1, read),
-        layout_entry(2, read),
-        layout_entry(4, read),
-        layout_entry(5, read),
-        layout_entry(6, read),
-        layout_entry(7, float_texture(wgpu::TextureViewDimension::D2Array)),
-        layout_entry(8, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-        layout_entry(9, float_texture(wgpu::TextureViewDimension::D2)),
-        layout_entry(10, float_texture(wgpu::TextureViewDimension::D3)),
-        layout_entry(11, write),
+        entry(0, UNIFORM_BUFFER),
+        entry(1, read),
+        entry(2, read),
+        entry(4, read),
+        entry(5, read),
+        entry(6, read),
+        entry(7, float_texture(wgpu::TextureViewDimension::D2Array)),
+        entry(8, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+        entry(9, float_texture(wgpu::TextureViewDimension::D2)),
+        entry(10, float_texture(wgpu::TextureViewDimension::D3)),
+        entry(11, write),
     ];
     // Software traversal's trees.
     if !hwrt {
-        scene.push(layout_entry(3, read));
+        scene.push(entry(3, read));
     }
     // The tables the kernel reads at every hit or light, bound again as typed views of their sections (the merged
     // layout has no binding for them, nor has a device that reads them from the buffer whole), four of them uniform
     // copies where a driver needs it.
     if !merged && !whole_tables {
         let copied = |b: u32| uniform_tables && UNIFORM_TABLES.iter().any(|t| t.binding == b);
-        scene.extend(TABLE_VIEWS.iter().map(|&(_, b)| layout_entry(b, if copied(b) { UNIFORM_BUFFER } else { read })));
+        scene.extend(TABLE_VIEWS.iter().map(|&(_, b)| entry(b, if copied(b) { UNIFORM_BUFFER } else { read })));
     }
     if hwrt {
-        scene.push(layout_entry(ACC_BINDING, ACCELERATION_STRUCTURE));
+        scene.push(entry(ACC_BINDING, ACCELERATION_STRUCTURE));
     }
     // Group 1: the raster pass's visibility; then, merged, the one buffer (`heap::Live`, the loop guard's count in
     // it); as written, the radiance cache's three, the light tiles' lists, the specular rays, the motion vectors, the
     // direct light, the pixels left for `finish`, and the loop guard's count where a kernel of this device may have
     // the guard (one without it does not name the binding).
-    let mut live = vec![layout_entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false })];
+    let mut live = vec![entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Uint, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false })];
     if merged {
-        live.push(layout_entry(LIVE_BINDING, write));
+        live.push(entry(LIVE_BINDING, write));
     } else {
-        live.extend([1, 2, 3, 5, 6, 7].map(|b| layout_entry(b, write)));
-        live.push(layout_entry(LISTS_BINDING, read));
-        live.push(layout_entry(DEFERRED_BINDING, write));
+        live.extend([1, 2, 3, 5, 6, 7].map(|b| entry(b, write)));
+        live.push(entry(LISTS_BINDING, read));
+        live.push(entry(DEFERRED_BINDING, write));
         if guard {
-            live.push(layout_entry(GUARD_BINDING, write));
+            live.push(entry(GUARD_BINDING, write));
         }
     }
     [scene, live]
@@ -629,6 +639,7 @@ fn grid_texture(d: &wgpu::Device, label: &str, dims: [u32; 3], written: bool) ->
         format: GRID_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | if written { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -810,6 +821,8 @@ pub struct KernelVariant {
     pub light_passes: bool,
     /// 北冥：三角形属性按完整的存法读，不看特性（`Kernel::compact_attrs`：场景有拼进内核的体积函数、几何函数时）。
     pub full_attrs: bool,
+    /// Opt-in Vulkan hardware Shader Execution Reordering (`src/ser.rs`, default `false`).
+    pub ser: bool,
 }
 
 /// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
@@ -840,7 +853,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 19] {
+    pub fn flags(&self) -> [(&'static str, bool); 20] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -862,6 +875,7 @@ impl KernelVariant {
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
             ("compact_attrs", compact_attrs(self.features) && !self.full_attrs),
+            ("ser", self.ser),
         ]
     }
 
@@ -901,6 +915,9 @@ pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     };
     if v.guard.is_some() {
         guard_loops(&mut out);
+    }
+    if v.ser {
+        crate::ser::rewrite_main_as_raygen(&mut out);
     }
     Ok(out.to_string())
 }
@@ -1105,6 +1122,8 @@ pub struct GpuOptions {
     /// A directory to keep compiled pipelines in between runs (pipeline_cache.rs). None: nothing is kept.
     pub pipeline_cache: Option<std::path::PathBuf>,
     pub kernel: KernelSwitches,
+    /// Opt-in hardware SER policy (`src/ser.rs`, defaults to `SerMode::Off`).
+    pub ser: crate::ser::SerMode,
 }
 
 impl GpuOptions {
@@ -1121,6 +1140,7 @@ impl GpuOptions {
             table_views: var("THREERT_TABLE_VIEWS").map(|v| v == "1"),
             pipeline_cache: var("THREERT_PIPELINE_CACHE").filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             kernel: KernelSwitches::from_vars(var, android),
+            ser: crate::ser::SerMode::from_vars(var).unwrap_or(crate::ser::SerMode::Off),
         }
     }
 
@@ -1960,11 +1980,14 @@ impl Gpu {
         limits.max_blas_primitive_count = al.max_blas_primitive_count;
         limits.max_tlas_instance_count = al.max_tlas_instance_count;
         let hwrt = !merged && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var("THREERT_HWRT").map(|v| v != "0").unwrap_or(true);
+        let ser = crate::ser::probe_and_resolve(&adapter, &adapter_info, options.ser, hwrt, merged)?;
+        ser.apply_limits(&mut limits, &al);
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let mut features = if hwrt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
+        features |= ser.required_features(adapter.features(), timestamps);
         // Compiled pipelines kept between runs, where a host gave a directory and the backend has a cache.
         let cache_feature = options.pipeline_cache.as_ref().and_then(|_| crate::pipeline_cache::PipelineCache::feature(&adapter, &adapter_info));
         features |= cache_feature.unwrap_or(wgpu::Features::empty());
@@ -1972,8 +1995,8 @@ impl Gpu {
             label: Some("threert"),
             required_features: features,
             required_limits: limits,
-            // Ray queries are still flagged experimental in wgpu 30.
-            experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+            // Ray queries and invocation reorder are flagged experimental in wgpu.
+            experimental_features: if hwrt || ser.active { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             ..Default::default()
         }).await?;
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info));
@@ -1983,10 +2006,11 @@ impl Gpu {
         let src = kernel_template();
         // Bounds checks are not needed: all indices come from our own BVH / scene builder.
         let module = unsafe {
-            let wgsl = kernel_wgsl(&src, &KernelVariant { merged, uniform_tables, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
+            let wgsl = kernel_wgsl(&src, &KernelVariant { merged, uniform_tables, whole_tables, guard: loop_guard_of(false), ser: ser.active, ..KernelVariant::new(hwrt, switches, 0) });
             device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks())
         };
-        let [entries, vis_entries] = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: guard_room(hwrt) });
+        let ser_miss = ser.active.then(|| crate::ser::create_miss_module(&device));
+        let [entries, vis_entries] = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: guard_room(hwrt), visibility: ser.stage_visibility() });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let vis_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("vis"), entries: &vis_entries });
         let one = device.create_texture(&wgpu::TextureDescriptor {
@@ -1998,13 +2022,14 @@ impl Gpu {
             format: wgpu::TextureFormat::R32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let no_vis_view = one.create_view(&Default::default());
         let no_grid_view = grid_texture(&device, "no grid", [1, 1, 1], false).create_view(&Default::default());
         let no_vis_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
         let no_vis = vis_bind_group(&device, &vis_layout, &no_vis_view, &no_vis_bufs, true);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&vis_layout)], immediate_size: 0 });
-        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default(), #[cfg(test)] keep_blases: false })
+        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), rt_pipelines: Default::default(), ser_miss, ser, layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default(), #[cfg(test)] keep_blases: false })
     }
 
     /// 北冥：`core-render info --limits` 打的全文：适配器的信息、上限与特性，加上这台设备实际申请到的上限与特性
@@ -2016,6 +2041,7 @@ impl Gpu {
             "adapter": { "name": i.name, "vendor": i.vendor, "device": i.device, "deviceType": format!("{:?}", i.device_type), "driver": i.driver, "driverInfo": i.driver_info, "backend": format!("{:?}", i.backend), "subgroupMinSize": i.subgroup_min_size, "subgroupMaxSize": i.subgroup_max_size },
             "hwrt": self.hwrt,
             "merged": self.merged,
+            "ser": self.ser.report_json(),
             "adapterLimits": limits_json(&self.adapter.limits()),
             "adapterFeatures": features_json(self.adapter.features()),
             "deviceLimits": limits_json(&self.device.limits()),
@@ -2067,9 +2093,22 @@ impl Gpu {
         })
     }
 
+    /// Opt-in SER ray-tracing pipeline for `COLOR_ENTRY` (`self.ser.active == true`).
+    pub fn rt_pipeline_of(&self, k: &Kernel, film: FilmSwitches, entry: &'static str) -> wgpu::RayTracingPipeline {
+        let miss = self.ser_miss.as_ref().expect("rt_pipeline_of called without active SER");
+        let mut cache = self.rt_pipelines.lock().unwrap();
+        cached(&mut cache, (k.features, k.hash, film, entry), || {
+            let module = self.kernel_module(k, film);
+            let constants = k.constants();
+            let p = crate::ser::create_rt_pipeline(&self.device, &self.pipeline_layout, &module, miss, entry, &constants, self.cache());
+            self.save_pipeline_cache();
+            p
+        })
+    }
+
     /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
     pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
-        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ser: self.ser.active, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
@@ -2103,7 +2142,7 @@ impl Gpu {
     /// 北冥：测试用：内核模板换成 `src`，共用的模块照它重编（比对两种内核写法渲出来是否逐位相同的测试用）。
     #[cfg(test)]
     pub(crate) fn with_template(mut self, src: String) -> Gpu {
-        let wgsl = kernel_wgsl(&src, &KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(self.hwrt, self.switches, 0) });
+        let wgsl = kernel_wgsl(&src, &KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), ser: self.ser.active, ..KernelVariant::new(self.hwrt, self.switches, 0) });
         self.module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
         self.source = src;
         self
@@ -2191,6 +2230,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         for (z, chain) in packed.layers.iter().enumerate() {
             for (lvl, img) in chain.iter().enumerate() {
@@ -2513,7 +2553,7 @@ impl Gpu {
                 }
                 // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
                 let custom = if huge_scene { i as u32 } else { first as u32 };
-                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask));
+                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
                 base += 1;
             }
             for (k, inst) in scene.instances.iter().enumerate() {
@@ -2521,7 +2561,7 @@ impl Gpu {
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
@@ -2556,7 +2596,7 @@ impl Gpu {
                 let record = (scene.gpu_instances.len() + j) as u32;
                 anyhow::ensure!(record < INSTANCE_BIT, "too many instances for 23-bit custom data");
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
+                t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             let entries: Vec<wgpu::BlasBuildEntry> = proc_new
                 .iter()
@@ -2733,6 +2773,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.write_env_texels(&t, env);
         t
@@ -2951,8 +2992,12 @@ impl Gpu {
             },
         };
         // 北冥：颜色与光路通道（请求了光路通道时）合在同一个管线里一趟出图，见 `FilmSwitches`
+        if self.ser.active {
+            crate::ser::check_dispatch_dims(w, h, d.limits().max_ray_dispatch_count)?;
+        }
         let film = FilmSwitches::of(&base, aux);
-        let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
+        let color_pipeline = (!self.ser.active).then(|| self.pipeline_of(&up.kernel, film, COLOR_ENTRY));
+        let ser_pipeline = self.ser.active.then(|| self.rt_pipeline_of(&up.kernel, film, COLOR_ENTRY));
         let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
         let b_film = up.film.clone();
         let (b_params, bg) = (&up.params, &up.bg);
@@ -2995,7 +3040,10 @@ impl Gpu {
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         // 北冥：设备支持 TIMESTAMP_QUERY 时为每批颜色 pass 按 2*count 槽一次性 resolve 硬件时间戳，零额外 submit/sync。
-        let gpu_timer = d.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+        // SER 路径通过 CommandEncoder::write_timestamp 夹住 ray-tracing pass，需 TIMESTAMP_QUERY_INSIDE_ENCODERS。
+        let can_gpu_timer = d.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+            && (!self.ser.active || d.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
+        let gpu_timer = can_gpu_timer.then(|| {
             let slots = capacity * 2;
             let bytes = u64::from(slots) * std::mem::size_of::<u64>() as u64;
             let query_set = d.create_query_set(&wgpu::QuerySetDescriptor {
@@ -3020,7 +3068,7 @@ impl Gpu {
         let mut gpu_trace_ticks: u128 = 0;
         let mut batch = fixed_batch.unwrap_or(4);
         // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 一趟渲出颜色与请求的分层
-        let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
+        let mut run = |up: &Uploaded, compute: Option<&wgpu::ComputePipeline>, rt: Option<&wgpu::RayTracingPipeline>, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
             let mut s = start;
             while s < end {
                 let start = Instant::now();
@@ -3034,12 +3082,17 @@ impl Gpu {
                 let mut enc = d.create_command_encoder(&Default::default());
                 for k in 0..count {
                     enc.copy_buffer_to_buffer(&staging, u64::from(k) * param_size, &up.params, 0, param_size);
-                    let timestamp_writes = gpu_timer.as_ref().map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(k * 2),
-                        end_of_pass_write_index: Some(k * 2 + 1),
-                    });
-                    dispatch(&mut enc, pipeline, &up.bg, timestamp_writes);
+                    if let Some(rt_pipe) = rt {
+                        let ts = gpu_timer.as_ref().map(|(query_set, _, _)| (query_set, k * 2, k * 2 + 1));
+                        crate::ser::dispatch_raygen(&mut enc, rt_pipe, &up.bg, &self.no_vis, w, h, ts);
+                    } else {
+                        let timestamp_writes = gpu_timer.as_ref().map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(k * 2),
+                            end_of_pass_write_index: Some(k * 2 + 1),
+                        });
+                        dispatch(&mut enc, compute.expect("compute pipeline"), &up.bg, timestamp_writes);
+                    }
                 }
                 let ts_bytes = u64::from(count) * 2 * std::mem::size_of::<u64>() as u64;
                 if let Some((query_set, resolve, read)) = &gpu_timer {
@@ -3072,7 +3125,7 @@ impl Gpu {
         };
         match shutter {
             None => {
-                run(&*up, &pipeline, p, 0, spp, &mut submits, &mut syncs)?;
+                run(&*up, color_pipeline.as_ref(), ser_pipeline.as_ref(), p, 0, spp, &mut submits, &mut syncs)?;
             }
             Some(next) => {
                 let mut end = 0u32;
@@ -3112,7 +3165,9 @@ impl Gpu {
                     p.integrator.pass_kind = PASS_KIND_COLOR;
                     let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    run(moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
+                    let c_pipe = (!self.ser.active).then(|| self.pipeline_of(&moment.kernel, film, COLOR_ENTRY));
+                    let r_pipe = self.ser.active.then(|| self.rt_pipeline_of(&moment.kernel, film, COLOR_ENTRY));
+                    run(moment, c_pipe.as_ref(), r_pipe.as_ref(), p, start, end, &mut submits, &mut syncs)?;
                 }
                 timings.push(("shutter_upload_ms".into(), upload_ms));
                 timings.push(("shutter_in_place".into(), f64::from(in_place)));
@@ -3629,7 +3684,7 @@ mod tests {
         let mut checked = 0;
         for (hwrt, merged, uniform_tables, whole_tables) in [(true, false, false, false), (true, false, true, false), (true, false, false, true), (false, false, false, false), (false, false, true, false), (false, false, false, true), (false, true, false, false)] {
             for room in [false, true] {
-                let mut layout: Vec<Entry> = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: room }).iter().enumerate().flat_map(|(g, es)| es.iter().map(move |e| (g as u32, e.binding, e.ty))).collect();
+                let mut layout: Vec<Entry> = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: room, visibility: wgpu::ShaderStages::COMPUTE }).iter().enumerate().flat_map(|(g, es)| es.iter().map(move |e| (g as u32, e.binding, e.ty))).collect();
                 layout.sort_by_key(|e| (e.0, e.1));
                 for guard in [None, Some(1 << 16)] {
                     // (As written, a kernel with the guard needs the room.)
@@ -4914,7 +4969,7 @@ mod tests {
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff));
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
         let entry = wgpu::BlasBuildEntry {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
@@ -5137,5 +5192,167 @@ mod tests {
         eprintln!("gpu_trace_ms [{} / {:?}] trace_ms={trace_ms:.3}ms gpu_trace_ms={gpu_trace_ms:.3}ms", g.adapter_info.name, g.adapter_info.backend);
         assert!(trace_ms.is_finite() && trace_ms > 0.0, "trace_ms={trace_ms}");
         assert!(gpu_trace_ms.is_finite() && gpu_trace_ms > 0.0, "gpu_trace_ms={gpu_trace_ms}");
+    }
+
+    /// Guarantee ②: 关闭 SER 时生成的 WGSL 与不含任何 `@if(ser)` 片段的基线逐字节完全相同（对 PR 变基免疫），
+    /// 且所有变体均不含任何 SER 扩展、重排调用或 ray_generation 阶段声明。
+    #[test]
+    fn ser_off_matches_pre_ser_baseline_byte_for_byte() {
+        let template = kernel_template();
+        // 剥离所有 `@if(ser)` 语句块构造等价无 SER 基线模板，验证 `ser=false` 下 WESL 输出与无 SER 基线逐字节一致
+        let mut baseline_lines = Vec::new();
+        let mut skipping_fn = false;
+        for line in template.lines() {
+            let trimmed = line.trim_start();
+            if skipping_fn {
+                if line == "}" {
+                    skipping_fn = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("@if(ser) fn ") {
+                skipping_fn = true;
+                continue;
+            }
+            if trimmed.starts_with("@if(ser) ") {
+                continue;
+            }
+            baseline_lines.push(line);
+        }
+        let baseline = baseline_lines.join("\n");
+
+        for hwrt in [false, true] {
+            for features in [0u32, F_VOL_HOMO, F_SOURCE] {
+                for aux in [false, true] {
+                    for light_passes in [false, true] {
+                        let v = KernelVariant { aux, light_passes, ..KernelVariant::new(hwrt, KernelSwitches::default(), features) };
+                        assert!(!v.ser);
+                        let src = kernel_wgsl(&template, &v);
+                        let base_src = kernel_wgsl(&baseline, &v);
+                        assert_eq!(src, base_src, "ser=false WGSL must be byte-identical to pre-SER baseline (hwrt={hwrt}, features={features:#x}, aux={aux}, light_passes={light_passes})");
+                        for forbidden in [
+                            "wgpu_ray_tracing_invocation_reorder",
+                            "wgpu_ray_tracing_pipeline",
+                            "ser_reorder_surface",
+                            "reorderThread",
+                            "@ray_generation",
+                            "ray_invocation_id",
+                        ] {
+                            assert!(!src.contains(forbidden), "ser=false variant unexpectedly contains {forbidden}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 开启 SER 时（Vulkan HWRT 非合并布局），所有核心变体通过 naga 校验并生成合法 SPIR-V 1.4，
+    /// 携带 `SPV_EXT_shader_invocation_reorder`、`ShaderInvocationReorderEXT`、`RayGenerationKHR` 与 `OpReorderThreadWithHintEXT`，
+    /// 且零新增资源绑定、`aux_sample` 仍保留 `@compute`。
+    #[test]
+    fn ser_on_variants_validate_and_emit_spirv_reorder_opcodes() {
+        const SPV_MAGIC: u32 = 0x0723_0203;
+        const OP_EXTENSION: u16 = 10;
+        const OP_ENTRY_POINT: u16 = 15;
+        const OP_CAPABILITY: u16 = 17;
+        const EXEC_RAY_GENERATION_KHR: u32 = 5313;
+        const CAP_SHADER_INVOCATION_REORDER_EXT: u32 = 5388;
+        const OP_REORDER_THREAD_WITH_HINT_EXT: u16 = 5314;
+
+        let decode_spv_str = |words: &[u32]| -> String {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                for b in w.to_le_bytes() {
+                    if b == 0 {
+                        return String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                    bytes.push(b);
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        let template = kernel_template();
+        let all_sw = KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true };
+        let variants = [
+            KernelVariant { ser: true, ..KernelVariant::new(true, KernelSwitches::default(), 0) },
+            KernelVariant { ser: true, ..KernelVariant::new(true, KernelSwitches::default(), F_VOL_HOMO) },
+            KernelVariant { ser: true, ..KernelVariant::new(true, KernelSwitches::default(), F_SOURCE) },
+            KernelVariant { ser: true, aux: true, ..KernelVariant::new(true, KernelSwitches::default(), F_SOURCE) },
+            KernelVariant { ser: true, aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..KernelVariant::new(true, KernelSwitches::default(), F_SOURCE) },
+            KernelVariant { ser: true, whole_tables: true, ..KernelVariant::new(true, KernelSwitches::default(), F_SOURCE) },
+            KernelVariant { ser: true, uniform_tables: true, ..KernelVariant::new(true, KernelSwitches::default(), F_SOURCE) },
+            KernelVariant { ser: true, guard: Some(1 << 16), ..KernelVariant::new(true, all_sw, F_SOURCE) },
+        ];
+
+        for v in variants {
+            let src = kernel_wgsl(&template, &v);
+            let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("SER WGSL parse failed ({v:?}): {}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&m)
+                .unwrap_or_else(|e| panic!("SER WGSL validate failed ({v:?}): {}", e.emit_to_string(&src)));
+
+            // Entry point stages: `main` is RayGeneration; `aux_sample` (if present) stays Compute.
+            let stages: Vec<(&str, naga::ShaderStage)> = m.entry_points.iter().map(|e| (e.name.as_str(), e.stage)).collect();
+            assert!(stages.contains(&(COLOR_ENTRY, naga::ShaderStage::RayGeneration)), "main must be RayGeneration: {stages:?}");
+            if v.aux {
+                assert!(stages.contains(&(AUX_ENTRY, naga::ShaderStage::Compute)), "aux_sample must stay Compute: {stages:?}");
+            }
+
+            // Bindings match the `ser = false` variant identically (zero extra bindings).
+            let off_src = kernel_wgsl(&template, &KernelVariant { ser: false, ..v });
+            let off_m = naga::front::wgsl::parse_str(&off_src).unwrap();
+            let bindings = |md: &naga::Module| {
+                let mut b: Vec<(u32, u32)> = md.global_variables.iter().filter_map(|(_, g)| g.binding.as_ref().map(|x| (x.group, x.binding))).collect();
+                b.sort();
+                b
+            };
+            assert_eq!(bindings(&m), bindings(&off_m), "SER must add zero bindings ({v:?})");
+
+            // SPIR-V 1.4 codegen & opcode inspection
+            let (m, info) = naga::back::pipeline_constants::process_overrides(&m, &info, None, &Default::default()).expect("SER overrides");
+            let spv_opts = naga::back::spv::Options { lang_version: (1, 4), fake_missing_bindings: true, ..Default::default() };
+            let words = naga::back::spv::write_vec(&m, &info, &spv_opts, None).unwrap_or_else(|e| panic!("SER SPIR-V codegen failed ({v:?}): {e}"));
+            assert!(words.len() > 5 && words[0] == SPV_MAGIC, "invalid SPIR-V header");
+
+            let (mut has_ext, mut has_cap, mut has_raygen_main, mut has_reorder) = (false, false, false, false);
+            let mut idx = 5usize;
+            while idx < words.len() {
+                let head = words[idx];
+                let wc = (head >> 16) as usize;
+                let op = (head & 0xffff) as u16;
+                assert!(wc >= 1 && idx + wc <= words.len(), "malformed SPIR-V instruction at word {idx}");
+                let operands = &words[idx + 1..idx + wc];
+                match op {
+                    OP_EXTENSION => {
+                        if decode_spv_str(operands) == "SPV_EXT_shader_invocation_reorder" {
+                            has_ext = true;
+                        }
+                    }
+                    OP_CAPABILITY => {
+                        if operands.first().copied() == Some(CAP_SHADER_INVOCATION_REORDER_EXT) {
+                            has_cap = true;
+                        }
+                    }
+                    OP_ENTRY_POINT => {
+                        if operands.first().copied() == Some(EXEC_RAY_GENERATION_KHR)
+                            && operands.len() >= 3
+                            && decode_spv_str(&operands[2..]) == COLOR_ENTRY
+                        {
+                            has_raygen_main = true;
+                        }
+                    }
+                    OP_REORDER_THREAD_WITH_HINT_EXT => {
+                        has_reorder = true;
+                    }
+                    _ => {}
+                }
+                idx += wc;
+            }
+            assert!(has_ext, "missing SPV_EXT_shader_invocation_reorder ({v:?})");
+            assert!(has_cap, "missing ShaderInvocationReorderEXT capability ({v:?})");
+            assert!(has_raygen_main, "missing RayGenerationKHR entry point `main` ({v:?})");
+            assert!(has_reorder, "missing OpReorderThreadWithHintEXT instruction ({v:?})");
+        }
     }
 }

@@ -66,6 +66,8 @@
 @if(merged || guard) import constants::GUARD_WORDS;
 @if(guard) import constants::LOOP_GUARD_LIMIT;
 @if(hwrt) enable wgpu_ray_query;
+@if(ser) enable wgpu_ray_tracing_pipeline;
+@if(ser) enable wgpu_ray_tracing_invocation_reorder;
 
 const PI: f32 = 3.14159265358979;
 const INF: f32 = 3.0e38;

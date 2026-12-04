@@ -46,7 +46,7 @@
 
 #[cfg(feature = "script-runtime")]
 use beiming_core_path::script::ScriptHost;
-use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare_once, scene};
+use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare_once, scene, ser};
 
 use anyhow::{anyhow, Context, Result};
 use glam::Vec3;
@@ -242,6 +242,11 @@ fn override_camera(c: &mut scene::CameraData, v: &serde_json::Value) -> Result<(
     Ok(())
 }
 
+fn open_gpu(args: &[String]) -> Result<gpu::Gpu> {
+    let ser_mode = ser::SerMode::resolve_cli_and_env(args, &|k| std::env::var(k).ok())?;
+    gpu::Gpu::new_with(gpu::GpuOptions { ser: ser_mode, ..gpu::GpuOptions::from_env() })
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
@@ -249,13 +254,13 @@ fn main() -> Result<()> {
     let presets = flag("--presets").map(PathBuf::from).unwrap_or_else(default_presets_dir);
     match cmd {
         "info" => {
-            let g = gpu::Gpu::new()?;
+            let g = open_gpu(&args)?;
             // 北冥：--limits 打适配器与设备的上限、特性全文（`Gpu::limits_report`），不加时照旧一行
             if args.iter().any(|a| a == "--limits") {
                 println!("{}", serde_json::to_string(&g.limits_report())?);
                 return Ok(());
             }
-            println!("{}", serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt, "device_type": format!("{:?}", g.adapter_info.device_type), "driver": g.adapter_info.driver }));
+            println!("{}", serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "ser": g.ser.active, "backend": format!("{:?}", g.adapter_info.backend), "device_type": format!("{:?}", g.adapter_info.device_type), "driver": g.adapter_info.driver }));
         }
         // 北冥：--pack-only（纯数据模式）下命令行的 render 同样拒绝脚本；没有编特性 script-runtime 的构建恒为纯数据模式。
         #[cfg(feature = "script-runtime")]
@@ -266,7 +271,7 @@ fn main() -> Result<()> {
         "render" => {
             let (max_bounces, max_glossy_bounces) = parse_bounce_flags(&args).unwrap_or_else(|e| exit_pack_error(&e));
             let t0 = Instant::now();
-            let g = gpu::Gpu::new()?;
+            let g = open_gpu(&args)?;
             let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let job = Job {
                 game: GameJob {
@@ -370,12 +375,12 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let pack_only = !cfg!(feature = "script-runtime") || args.iter().any(|a| a == "--pack-only");
             // pack-info 和场景包校验只用 CPU；取不到设备的错随渲染请求交回。
-            let g = gpu::Gpu::new();
+            let g = open_gpu(&args);
             let mut init_ms = t0.elapsed().as_secs_f64() * 1000.0;
             #[cfg(feature = "script-runtime")]
             let mut hosts = Hosts::default();
             let device = || g.as_ref().map_err(|e| anyhow!("{e:#}"));
-            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms, "pack_only": pack_only, "script_runtime": cfg!(feature = "script-runtime") }));
+            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "ser": g.as_ref().ok().map(|g| g.ser.active), "init_ms": init_ms, "pack_only": pack_only, "script_runtime": cfg!(feature = "script-runtime") }));
             for line in std::io::stdin().lock().lines() {
                 let line = line?;
                 if line.trim().is_empty() {
@@ -418,11 +423,11 @@ fn main() -> Result<()> {
                         Some("pack-info") => {
                             let args: PackOptions = serde_json::from_value(v.clone())?;
                             let frames: Vec<u32> = serde_json::from_value(v["frames"].clone())?;
-                            Ok(serde_json::json!({ "info": pack_infos(&args, &frames, &presets, None, None)? }))
+                            Ok(serde_json::json!({ "info": pack_infos(&args, &frames, &presets, None, None, ser::SerMode::Off)? }))
                         }
                         Some("render-pack") => {
                             let args: PackOptions = serde_json::from_value(v.clone())?;
-                            let stats = render_pack(args, &presets, Some((device(), init_ms)))?;
+                            let stats = render_pack(args, &presets, Some((device(), init_ms)), ser::SerMode::Off)?;
                             init_ms = 0.0;
                             Ok(serde_json::json!({ "stats": stats }))
                         }
@@ -750,20 +755,22 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?, shutter_position: flag("--shutter-position"),
     };
     if cmd == "render-pack" {
-        println!("{}", render_pack(args, presets, None)?);
+        let ser_mode = ser::SerMode::resolve_cli_and_env(argv, &|k| std::env::var(k).ok())?;
+        println!("{}", render_pack(args, presets, None, ser_mode)?);
     } else {
         let frames = match flag("--frames") {
             None => vec![args.frame.unwrap_or(0)],
             Some(list) => list.split(',').map(|s| integer("--frames", s)).collect::<Result<Vec<_>>>()?,
         };
-        for info in pack_infos(&args, &frames, presets, flag("--record").as_deref(), num("--upload")?)? {
+        let ser_mode = ser::SerMode::resolve_cli_and_env(argv, &|k| std::env::var(k).ok())?;
+        for info in pack_infos(&args, &frames, presets, flag("--record").as_deref(), num("--upload")?, ser_mode)? {
             println!("{info}");
         }
     }
     Ok(())
 }
 
-fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option<&str>, upload: Option<u32>) -> Result<Vec<serde_json::Value>> {
+fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option<&str>, upload: Option<u32>, ser_mode: ser::SerMode) -> Result<Vec<serde_json::Value>> {
     let size = args.size()?;
     args.film()?; // 单帧 pack-info 也校验命令行给的成像参数。
     let overrides = merge_bounce_overrides(args.overrides.clone(), args.max_bounces, args.max_glossy_bounces)?;
@@ -786,7 +793,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
                 return Err(usage("--upload", format!("要 1 到 {} 帧", p.count - frame)));
             }
             let t0 = Instant::now();
-            let mut g = gpu::Gpu::new()?;
+            let mut g = gpu::Gpu::new_with(gpu::GpuOptions { ser: ser_mode, ..gpu::GpuOptions::from_env() })?;
             g.time_tlas = true;
             let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut rows = vec![];
@@ -811,7 +818,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
     }).collect()
 }
 
-fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu>, f64)>) -> Result<serde_json::Value> {
+fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu>, f64)>, ser_mode: ser::SerMode) -> Result<serde_json::Value> {
     let size = args.size()?;
     let film = args.film()?;
     let denoise_device = args.denoise_device()?;
@@ -826,7 +833,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         Some((gpu, ms)) => (gpu?, ms),
         None => {
             let t = Instant::now();
-            cold = gpu::Gpu::new()?;
+            cold = gpu::Gpu::new_with(gpu::GpuOptions { ser: ser_mode, ..gpu::GpuOptions::from_env() })?;
             (&cold, t.elapsed().as_secs_f64() * 1000.0)
         }
     };
@@ -1236,7 +1243,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "width": w, "height": h, "spp": spp,
         "triangles": sc.stats.get("triangles").map_or(flat_triangles, |t| *t as usize), "instances": sc.instances.len(),
         "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": flat_triangles, "bvh_nodes": bvh_nodes, "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
-        "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt,
+        "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt, "ser": g.ser.report_json(),
         "ev100": ev100, "denoise": denoiser, "preset": preset.name,
         "samples_per_sec": (w * h) as f64 * spp as f64 / (trace_ms / 1000.0).max(1e-9),
         "timings_ms": timings.iter().map(|(k, v)| {
