@@ -75,7 +75,7 @@ export const TESTS_READ_BY_OTHERS = ['beiming/api/api.test.mjs', 'beiming/bench/
 export const ROUTABLE = {
   'audio/': { domains: ['audio', 'env', 'film', 'production', 'render'] },
   'beiming/api/': { domains: ['beiming', 'beiming-api', 'ci', 'env', 'style'] },
-  'beiming/jobs/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'env', 'style', 'tools'] },
+  'beiming/jobs/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'env', 'offscreen', 'style', 'tools'] },
   'beiming/calib/': { domains: ['beiming', 'ci'] },
   'beiming/infer/': { domains: ['beiming'], halves: ['b'] },
 };

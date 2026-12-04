@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError, CliError } from '../lib/cli.mjs';
 import { tryReadFilmDocument } from '../lib/film-json.mjs';
@@ -23,6 +23,8 @@ import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
 import { AMF_MASTER_QP, MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, selectStitchableH264Level, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { FFMPEG, FFPROBE, probe, streamSignature, frameMd5, run } from '../../engine/render/lib/ffmpeg.mjs';
+
+const loadPullLeaseFarm = () => import('./pull-lease-farm.mjs');
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const STITCHABLE_SHARD = '--render-stitchable-shard';
@@ -214,7 +216,8 @@ export const command = defineCommand({
   usage: [
     'node tools/offscreen/farm.mjs render <作品.mjs> --out <成片.mp4> --frames a:b [--slots 2] [--shards <n>] [--seams <帧,…>] [--block 240]',
     '                                   [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc|amf] [--pix-fmt rgba|yuv420p]',
-    '                                   [--crf 14] [--preset medium] [--cq 7] [--qp 12] [--daemon off|auto|on|<socket>] [--socket <路径>] [--query k=v&…] [--retries 1] [--transport local] [--stitchable] [--normalize-pts] [--work-dir <目录>] [--keep] [--json]',
+    '                                   [--crf 14] [--preset medium] [--cq 7] [--qp 12] [--daemon off|auto|on|<socket>] [--socket <路径>] [--query k=v&…] [--retries 1] [--transport local|pull-lease] [--stitchable] [--normalize-pts] [--work-dir <目录>] [--keep] [--json]',
+    'node tools/offscreen/farm.mjs worker --coordinator <url> [--worker-id <id>] [--auth-token <令牌>] [--pool offscreen] [--lane render] [--locality-group local] [--caps webgpu] [--lease-ms 60000] [--heartbeat-ms <ms>] [--poll-ms 300] [--idle-exit-ms 15000] [--max-worker-failures 3] [--json]',
   ],
   description: [
     '  切片规则：优先对齐镜头切点（--seams 显式给出，缺省读作品旁的 film.json 镜头表）；单镜超过 --block（默认 240 帧）按块长均分',
@@ -227,8 +230,8 @@ export const command = defineCommand({
     '  无接缝判据：各片 --frame-hashes on 的无损读回哈希拼起来（data.frameHashes）与单机整段渲染逐帧比对',
   ],
   positionals: [
-    { name: 'sub', label: '<render>', describe: '子命令', required: true },
-    { name: 'work', label: '<作品.mjs>', describe: '作品模块（仓库内）', required: true },
+    { name: 'sub', label: '<render|worker>', describe: '子命令（render 切片编排；worker 启动 pull-lease 拉单节点）', required: true },
+    { name: 'work', label: '[作品.mjs]', describe: '作品模块（render 必填，仓库内）', required: false },
   ],
   options: {
     out: { type: 'string', arg: '<路径>', describe: '合并成片输出（.mp4）' },
@@ -237,7 +240,24 @@ export const command = defineCommand({
     shards: { type: 'integer', min: 1, arg: '<n>', describe: '目标切片数（默认与 --slots 相同；单镜过长会自动多切）' },
     seams: { type: 'string', arg: '<帧,…>', describe: '镜头切点（逗号分隔帧号）；缺省读作品目录下 film.json 的镜头表' },
     block: { type: 'integer', default: 240, min: 1, arg: '<n>', describe: '单段最大帧数（默认 240；也是 -g 关键帧间隔）' },
-    transport: { type: 'string', default: 'local', choices: ['local'], arg: '<名>', describe: '分发通道：local（本机多进程模拟多节点）。多机经 tools/remote，接入条件见 docs/offscreen/spec-perf-first-principles.md §5.4' },
+    transport: { type: 'string', default: 'local', choices: ['local', 'pull-lease'], arg: '<名>', describe: '分发通道：local（本机多进程默认）；pull-lease（基于 beiming/jobs/pull-lease 无状态抢单、心跳续租与跨机切片分发）' },
+    listen: { type: 'string', default: '127.0.0.1:0', arg: '<host:port>', describe: 'pull-lease 协调器监听地址（默认 127.0.0.1:0）' },
+    coordinator: { type: 'string', arg: '<url>', describe: 'worker 连接的 pull-lease 协调器 URL' },
+    'auth-token': { type: 'string', arg: '<令牌>', describe: 'pull-lease Bearer 令牌（缺省自动生成）' },
+    'auth-token-file': { type: 'string', arg: '<路径>', describe: '从文件读取 Bearer 令牌（支持纯文本或 --ready-file JSON，避免令牌出现在命令行参数里）' },
+    'worker-id': { type: 'string', arg: '<id>', describe: 'worker 节点标识（缺省自动生成）' },
+    'local-workers': { type: 'integer', min: 0, arg: '<n>', describe: 'pull-lease 模式下本机拉起的工作节点数（默认同 --slots；0 表示只等外部节点）' },
+    'lease-ms': { type: 'integer', default: 60000, min: 1000, arg: '<毫秒>', describe: 'pull-lease 租约时长（默认 60000）' },
+    'heartbeat-ms': { type: 'integer', min: 200, arg: '<毫秒>', describe: 'worker 心跳续租间隔（默认 lease-ms / 3）' },
+    'poll-ms': { type: 'integer', default: 300, min: 50, arg: '<毫秒>', describe: 'pull-lease 轮询与超时回收间隔（默认 300）' },
+    pool: { type: 'string', default: 'offscreen', arg: '<名>', describe: 'pull-lease 调度池（默认 offscreen）' },
+    lane: { type: 'string', default: 'render', arg: '<名>', describe: 'pull-lease 车道（默认 render）' },
+    'locality-group': { type: 'string', default: 'local', arg: '<名>', describe: 'pull-lease 亲和域（默认 local）' },
+    caps: { type: 'string', default: 'webgpu', arg: '<能力,…>', describe: 'pull-lease 能力标签（逗号分隔，默认 webgpu）' },
+    'max-worker-failures': { type: 'integer', default: 3, min: 1, arg: '<n>', describe: '单个节点连续失败隔离阈值（默认 3）' },
+    'farm-timeout-ms': { type: 'integer', min: 1000, arg: '<毫秒>', describe: 'pull-lease 整场调度超时（可选）' },
+    'idle-exit-ms': { type: 'integer', default: 15000, min: 0, arg: '<毫秒>', describe: 'worker 空转退出时长（默认 15000；0 表示仅等协调器完成）' },
+    'ready-file': { type: 'string', arg: '<路径>', describe: 'pull-lease 协调器就绪后写入连接信息的 JSON 文件（权限 0600，结束时自动清理）' },
     stitchable: { type: 'boolean', describe: '使用跨系统 x264 MP4 切片协议（帧率必须整除 12288）' },
     'normalize-pts': { type: 'boolean', describe: '合片使用锁定时间基 12288 取整 PTS、DTS 与帧时长' },
     retries: { type: 'integer', default: 1, min: 0, arg: '<n>', describe: '单块失败后的重试次数（默认 1；只重试该块）' },
@@ -264,7 +284,53 @@ export const command = defineCommand({
   ],
   async run(ctx) {
     const o = ctx.opts;
-    if (ctx.args.sub !== 'render') throw usageError('bad-subcommand', `未知子命令 ${ctx.args.sub}`, '可用：render');
+    const parseCaps = (raw) => String(raw || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (ctx.args.sub === 'worker') {
+      if (!o.coordinator) throw usageError('missing-coordinator', 'worker 需要 --coordinator <url>', '例如 --coordinator http://127.0.0.1:8787');
+      if ((o.daemon && o.daemon !== 'off') || o.socket) {
+        throw usageError('bad-value', 'pull-lease 暂不支持 --daemon / --socket（租约失效时无法取消守护进程内渲染）', '去掉 --daemon / --socket（使用默认独立子进程）');
+      }
+      const { createOffscreenSubprocessExecutor, runPullLeaseWorker } = await loadPullLeaseFarm();
+      const abort = new AbortController();
+      let workerPromise = null;
+      const unregisterWorkerCleanup = ctx.onCleanup(async () => {
+        abort.abort();
+        if (!workerPromise) return;
+        let timer;
+        await Promise.race([
+          workerPromise.catch(() => {}),
+          new Promise(r => { timer = setTimeout(r, 1500); timer.unref?.(); }),
+        ]).finally(() => clearTimeout(timer));
+      });
+      const authToken = o['auth-token'] ?? readAuthTokenFile(o['auth-token-file']) ?? null;
+      let summary;
+      try {
+        workerPromise = runPullLeaseWorker({
+          baseUrl: o.coordinator, authToken,
+          ...(o['worker-id'] ? { workerId: o['worker-id'] } : {}),
+          pools: [o.pool], lanes: [o.lane], caps: parseCaps(o.caps), localityGroup: o['locality-group'],
+          leaseMs: o['lease-ms'], ...(o['heartbeat-ms'] ? { heartbeatMs: o['heartbeat-ms'] } : {}),
+          pollMs: o['poll-ms'], idleExitMs: o['idle-exit-ms'], maxConsecutiveFailures: o['max-worker-failures'],
+          workDir: o['work-dir'] ?? null,
+          executor: createOffscreenSubprocessExecutor(),
+          signal: abort.signal,
+          onEvent: ev => {
+            if (ev.type === 'claimed') ctx.log.info(`节点 ${ev.workerId} 认领 ${ev.shardId}（第 ${ev.attempt} 轮）`);
+            else if (ev.type === 'completed') ctx.log.info(`节点 ${ev.workerId} 完成 ${ev.shardId}（${ev.frames} 帧，${ev.seconds}s）`);
+            else if (ev.type === 'failed') ctx.log.warn(ev.code, `节点 ${ev.workerId} 失败 ${ev.shardId}：${ev.message}`, null);
+            else if (ev.type === 'quarantined') ctx.log.warn('auth.policy-denied', `节点 ${ev.workerId} 已被协调器隔离：${ev.message}`, null);
+          },
+        });
+        summary = await workerPromise;
+      } catch (e) { throw toCliError(e); } finally { unregisterWorkerCleanup(); }
+      if (summary.completed === 0 && summary.lastError && (String(summary.lastError.code).startsWith('env.') || summary.quarantined)) {
+        throw new CliError(summary.lastError.code, summary.lastError.message, null);
+      }
+      ctx.out(`工作节点 ${summary.workerId} 退出：完成 ${summary.completed} 片，失败 ${summary.failed} 次${summary.quarantined ? '（已隔离）' : ''}`);
+      return { data: summary };
+    }
+    if (ctx.args.sub !== 'render') throw usageError('bad-subcommand', `未知子命令 ${ctx.args.sub}`, '可用：render、worker');
+    if (!ctx.args.work) throw usageError('missing-work', 'render 需要 <作品.mjs>', '例如 node tools/offscreen/farm.mjs render lab/offscreen/ink.mjs --out out.mp4 --frames 0:48');
     if (!o.out) throw usageError('missing-out', 'render 需要 --out <成片.mp4>', null);
     if (!o.frames) throw usageError('missing-frames', 'render 需要 --frames a:b（含 a 不含 b 的整数帧号）', '例如 --frames 0:192');
     const fm = /^(\d+):(\d+)$/.exec(o.frames);
@@ -282,6 +348,9 @@ export const command = defineCommand({
     if (stitchable && o.encoder !== 'auto' && o.encoder !== 'x264') throw usageError('bad-value', '--stitchable 只支持 x264 编码器', '例如 --encoder x264');
     if (stitchable && ((o.daemon && o.daemon !== 'off') || o.socket)) {
       throw usageError('bad-value', '--stitchable 与 --daemon / --socket 互斥（切片协议要求独立冷启动进程）', '去掉 --daemon / --socket 或改用非 --stitchable 模式');
+    }
+    if (o.transport === 'pull-lease' && ((o.daemon && o.daemon !== 'off') || o.socket)) {
+      throw usageError('bad-value', '--transport pull-lease 暂不支持 --daemon / --socket（租约失效时无法取消守护进程内渲染）', '去掉 --daemon / --socket 或改用 --transport local');
     }
     if (!stitchable && o.socket && (!o.daemon || o.daemon === 'off')) {
       throw usageError('socket-without-daemon', `--socket ${o.socket} 只在接入守护进程时有用，当前 --daemon 为 off`, '加 --daemon on（连不上就失败）或 --daemon auto（连不上退回冷启动）');
@@ -307,7 +376,9 @@ export const command = defineCommand({
     const owner = `${process.pid}-${path.basename(workDir)}`;
     fs.writeFileSync(path.join(workDir, OWNER_MARK), owner);
     const live = new Set();
-    ctx.onCleanup(() => { for (const c of live) { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } } });
+    if (o.transport !== 'pull-lease') {
+      ctx.onCleanup(() => { for (const c of live) { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } } });
+    }
 
     const gop = block;
     const entry = stitchable ? [fileURLToPath(import.meta.url), STITCHABLE_SHARD] : [OFFSCREEN_CLI];
@@ -321,26 +392,121 @@ export const command = defineCommand({
       '--crf', String(o.crf), '--cq', String(o.cq), '--qp', String(o.qp), '--preset', o.preset, ...(o.query ? ['--query', o.query] : []),
       '--gop', String(gop), '--timescale', String(timescale), '--frame-hashes', 'on', '--json'];
     const t0 = process.hrtime.bigint();
-    ctx.out(`切片计划：${shards.length} 段 / ${slots} 槽位 / 块长上限 ${block}（${shards.map(([a, b]) => `${a}:${b}`).join('、')}）`);
+    ctx.out(`切片计划：${shards.length} 段 / ${slots} 槽位 / 块长上限 ${block} / 通道 ${o.transport}（${shards.map(([a, b]) => `${a}:${b}`).join('、')}）`);
 
-    const results = await runShards({
-      shards, slots, retries,
-      onStart: ([a, b], attempt) => { if (attempt > 0) ctx.log.info(`重试切片 ${a}:${b}（第 ${attempt} 次）`); },
-      runShard: async ([a, b], attempt) => {
-        const f = shardFile(a, b);
-        const r = await spawnNode(argvFor(a, b), { onSpawn: c => live.add(c), onExit: c => live.delete(c) });
-        if (r.code !== 0 || !existsSafe(f)) {
-          return { ok: false, from: a, to: b, file: f, error: { code: r.code === 3 ? 'env.shard' : 'failure.shard', message: `切片 ${a}:${b} 渲染失败（退出码 ${r.code}）：${tail3(r.stderr)}` } };
+    let results;
+    let quarantinedWorkers = [];
+    if (o.transport === 'pull-lease') {
+      const { createPullLeaseFarmServer, schedulePullLeaseShards } = await loadPullLeaseFarm();
+      const { host, port } = parseListen(o.listen);
+      const readyFile = o['ready-file'] ? path.resolve(o['ready-file']) : null;
+      if (readyFile && readyFile === out) throw usageError('bad-value', '--ready-file 不能与 --out 指向同一文件', '为 --ready-file 指定独立路径');
+      const authToken = o['auth-token'] ?? readAuthTokenFile(o['auth-token-file']) ?? randomBytes(24).toString('hex');
+      const runId = `${process.pid}-${randomBytes(4).toString('hex')}`;
+      const abort = new AbortController();
+      let server;
+      try {
+        server = await createPullLeaseFarmServer({
+          queueDir: path.join(workDir, 'queue'), casDir: path.join(workDir, 'cas'), host, port, authToken,
+          defaultLeaseMs: o['lease-ms'], maxAttempts: retries + 1, maxWorkerFailures: o['max-worker-failures'], localityGroup: o['locality-group'],
+          onQuarantine: ({ workerId, failures, reason }) => ctx.log.warn('auth.policy-denied', `工作节点 ${workerId} 连续失败 ${failures} 次（${reason}），已隔离`, null),
+          onReap: ({ shardId, workerId, nextState }) => ctx.log.warn('busy.lease-expired', `切片 ${shardId}（节点 ${workerId}）租约过期 → ${nextState}`, null),
+        });
+      } catch (e) { throw toCliError(e); }
+      const tokenFile = path.join(workDir, '.auth-token');
+      let tmpReady = null;
+      const localWorkerProcs = [];
+      let liveLocal = 0;
+      let cleaned = false;
+      const terminateWorkers = async () => {
+        const running = localWorkerProcs.filter(c => c.exitCode === null && c.signalCode === null);
+        if (!running.length) return;
+        for (const c of running) { try { c.kill('SIGTERM'); } catch { /* exited */ } }
+        await Promise.all(running.map(c => new Promise(resolve => {
+          if (c.exitCode !== null || c.signalCode !== null) return resolve();
+          const done = () => { clearTimeout(t); c.off('exit', done); c.off('close', done); resolve(); };
+          const t = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* exited */ } done(); }, 300);
+          t.unref?.();
+          c.once('exit', done);
+          c.once('close', done);
+        })));
+      };
+      const cleanupPullLease = async () => {
+        if (cleaned) return;
+        cleaned = true;
+        abort.abort();
+        try { fs.rmSync(tokenFile, { force: true }); } catch { /* ignore */ }
+        if (tmpReady) { try { fs.rmSync(tmpReady, { force: true }); } catch { /* ignore */ } }
+        if (readyFile) { try { fs.rmSync(readyFile, { force: true }); } catch { /* ignore */ } }
+        await terminateWorkers();
+        await server.close().catch(() => {});
+      };
+      const unregisterCleanup = ctx.onCleanup(cleanupPullLease);
+      try {
+        fs.writeFileSync(tokenFile, `${server.authToken}\n`, { mode: 0o600 });
+        if (readyFile) {
+          fs.mkdirSync(path.dirname(readyFile), { recursive: true });
+          tmpReady = `${readyFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+          fs.writeFileSync(tmpReady, `${JSON.stringify({ url: server.url, authToken: server.authToken, runId, shards }, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+          fs.renameSync(tmpReady, readyFile);
+          tmpReady = null;
         }
-        const env = parseEnvelope(r.stdout);
-        if (!env?.ok) return { ok: false, from: a, to: b, file: f, error: { code: 'failure.shard', message: `切片 ${a}:${b} 没有成功信封：${tail3(r.stderr) || tail3(r.stdout)}` } };
-        const d = env.data;
-        if (d.frames !== b - a) return { ok: false, from: a, to: b, file: f, error: { code: 'contract.frame-count', message: `切片 ${a}:${b} 编出来是 ${d.frames} 帧，应为 ${b - a} 帧` } };
-        return { ok: true, from: a, to: b, file: f, frames: d.frames, seconds: d.seconds, renderFps: d.renderFps,
-          encode: { encoder: d.encoder, mode: d.mode, pixFmt: d.pixFmt, cq: d.cq ?? null, qp: d.qp ?? null }, adapter: d.adapter ?? null, sha256: sha256File(f), frameHashes: d.frameHashes ?? null };
-      },
-      onDone: r => { if (r.ok) ctx.log.info(`切片 ${r.from}:${r.to} 完成（${r.frames} 帧，${r.seconds}s${r.attempts > 1 ? `，重试 ${r.attempts - 1} 次` : ''}）`); else ctx.log.warn('failure.shard', r.error.message, null); },
-    });
+        ctx.log.info(`pull-lease 协调器已就绪：${server.url}`);
+        const localCount = o['local-workers'] ?? slots;
+        const localCoordUrl = host === '0.0.0.0' ? `http://127.0.0.1:${server.port}` : host === '::' ? `http://[::1]:${server.port}` : server.url;
+        const capsList = parseCaps(o.caps);
+        for (let i = 0; i < localCount; i++) {
+          const wArgv = [
+            fileURLToPath(import.meta.url), 'worker', '--coordinator', localCoordUrl, '--auth-token-file', tokenFile,
+            '--worker-id', `local-${process.pid}-${i + 1}`, '--pool', o.pool, '--lane', o.lane, '--locality-group', o['locality-group'],
+            '--caps', capsList.join(','), '--lease-ms', String(o['lease-ms']), ...(o['heartbeat-ms'] ? ['--heartbeat-ms', String(o['heartbeat-ms'])] : []),
+            '--poll-ms', String(o['poll-ms']), '--idle-exit-ms', String(o['idle-exit-ms']), '--max-worker-failures', String(o['max-worker-failures']),
+            '--work-dir', workDir,
+          ];
+          const child = spawn(process.execPath, wArgv, { cwd: ROOT, windowsHide: true, stdio: 'ignore' });
+          liveLocal++;
+          child.once('close', () => { liveLocal = Math.max(0, liveLocal - 1); });
+          localWorkerProcs.push(child);
+        }
+        const localOnly = localCount > 0 && !readyFile && port === 0 && (host === '127.0.0.1' || host === '::1' || host === 'localhost');
+        results = await schedulePullLeaseShards({
+          server, shards, runId, pool: o.pool, lane: o.lane, capsRequired: capsList, localityGroup: o['locality-group'],
+          leaseMs: o['lease-ms'], retries, pollMs: o['poll-ms'], farmTimeoutMs: o['farm-timeout-ms'] ?? null, workDir, signal: abort.signal,
+          hasLiveWorkers: localOnly ? () => liveLocal > 0 : null,
+          basePayload: {
+            work: repoRel(file), size: `${width}x${height}`, width, height, fps, inflight, mode: o.mode, encoder, pixFmt: o['pix-fmt'] ?? null,
+            crf: o.crf, cq: o.cq, qp: o.qp, preset: o.preset, query: o.query, gop, timescale, stitchable, daemon: 'off', socket: null,
+          },
+          onShardDone: r => {
+            if (r.ok) ctx.log.info(`切片 ${r.from}:${r.to} 完成（节点 ${r.workerId ?? '-'}，${r.frames} 帧，${r.seconds}s${r.attempts > 1 ? `，第 ${r.attempts} 轮` : ''}）`);
+            else ctx.log.warn(r.error.code, r.error.message, null);
+          },
+        });
+        quarantinedWorkers = server.queue.quarantinedWorkers();
+      } catch (e) { throw toCliError(e); } finally {
+        unregisterCleanup();
+        await cleanupPullLease();
+      }
+    } else {
+      results = await runShards({
+        shards, slots, retries,
+        onStart: ([a, b], attempt) => { if (attempt > 0) ctx.log.info(`重试切片 ${a}:${b}（第 ${attempt} 次）`); },
+        runShard: async ([a, b]) => {
+          const f = shardFile(a, b);
+          const r = await spawnNode(argvFor(a, b), { onSpawn: c => live.add(c), onExit: c => live.delete(c) });
+          if (r.code !== 0 || !existsSafe(f)) {
+            return { ok: false, from: a, to: b, file: f, error: { code: r.code === 3 ? 'env.shard' : 'failure.shard', message: `切片 ${a}:${b} 渲染失败（退出码 ${r.code}）：${tail3(r.stderr)}` } };
+          }
+          const env = parseEnvelope(r.stdout);
+          if (!env?.ok) return { ok: false, from: a, to: b, file: f, error: { code: 'failure.shard', message: `切片 ${a}:${b} 没有成功信封：${tail3(r.stderr) || tail3(r.stdout)}` } };
+          const d = env.data;
+          if (d.frames !== b - a) return { ok: false, from: a, to: b, file: f, error: { code: 'contract.frame-count', message: `切片 ${a}:${b} 编出来是 ${d.frames} 帧，应为 ${b - a} 帧` } };
+          return { ok: true, from: a, to: b, file: f, frames: d.frames, seconds: d.seconds, renderFps: d.renderFps,
+            encode: { encoder: d.encoder, mode: d.mode, pixFmt: d.pixFmt, cq: d.cq ?? null, qp: d.qp ?? null }, adapter: d.adapter ?? null, sha256: sha256File(f), frameHashes: d.frameHashes ?? null };
+        },
+        onDone: r => { if (r.ok) ctx.log.info(`切片 ${r.from}:${r.to} 完成（${r.frames} 帧，${r.seconds}s${r.attempts > 1 ? `，重试 ${r.attempts - 1} 次` : ''}）`); else ctx.log.warn('failure.shard', r.error.message, null); },
+      });
+    }
 
     const failed = results.filter(r => !r.ok);
     if (failed.length) {
@@ -367,7 +533,9 @@ export const command = defineCommand({
     ctx.out(`核验：帧数精确 ✓  PTS 严格单调无空洞（步长 ${merged.verify.step}）✓  BT.709 标记完整 ✓  合并前后 framemd5 连续 ✓`);
     return {
       data: {
-        work: repoRel(file), from, to, width, height, fps, slots, gop, timescale, ...(normalizePts && { stitchable, normalizePts }), seconds: +seconds.toFixed(2),
+        work: repoRel(file), from, to, width, height, fps, slots, gop, timescale, transport: o.transport,
+        ...(o.transport === 'pull-lease' && { quarantinedWorkers }),
+        ...(normalizePts && { stitchable, normalizePts }), seconds: +seconds.toFixed(2),
         workDir: o.keep ? repoRel(workDir) : null,
         shards: results.map(({ frameHashes, file: shardPath, ...r }) => ({ ...r, file: path.basename(shardPath) })),
         frameHashes: results.flatMap(r => r.frameHashes ?? []),
@@ -381,6 +549,33 @@ export const command = defineCommand({
 });
 
 function existsSafe(p) { try { fs.accessSync(p); return true; } catch { return false; } }
+function parseListen(spec) {
+  const s = String(spec || '').trim();
+  const m = /^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/.exec(s);
+  const port = m ? Number(m[3]) : NaN;
+  if (!m || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw usageError('bad-value', `--listen 要写成 host:port（如 127.0.0.1:0 或 [::1]:8787），收到「${spec}」`, null);
+  }
+  return { host: m[1] || m[2], port };
+}
+function readAuthTokenFile(filePath) {
+  if (!filePath) return null;
+  let raw;
+  try { raw = fs.readFileSync(path.resolve(filePath), 'utf8').trim(); }
+  catch (e) { throw usageError('bad-value', `读不出 --auth-token-file：${filePath}（${e.message}）`, null); }
+  if (raw.startsWith('{')) {
+    try { const j = JSON.parse(raw); if (typeof j?.authToken === 'string' && j.authToken.trim()) return j.authToken.trim(); } catch { /* fall through */ }
+  }
+  if (!raw) throw usageError('bad-value', `--auth-token-file 内容为空：${filePath}`, null);
+  return raw;
+}
+function toCliError(err) {
+  if (err instanceof CliError) return err;
+  if (err && (err.name === 'JobInterfaceError' || err.name === 'PullLeaseError') && typeof err.code === 'string') {
+    return new CliError(err.code, err.message, { hint: err.hint ?? null, exitCode: err.exitCode });
+  }
+  return err;
+}
 // 只删本次运行建的子目录：所有权标记内容必须对得上，否则一个文件都不动
 function removeOwnedDir(dir, owner) {
   let mark = null;
