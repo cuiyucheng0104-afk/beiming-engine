@@ -5,13 +5,10 @@ from __future__ import annotations
 import json, os, sys, tempfile, time, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
-
-import numpy as np
-import soundfile as sf
+import numpy as np, soundfile as sf  # noqa: E401
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
 
 from engine.audio import (  # noqa: E402
     AudioLock, AudioLockError, POLICY_GPU_BNE_FIRST, POLICY_REAL_FIRST,
@@ -21,8 +18,7 @@ from engine.audio.bne.codec import pack_bne  # noqa: E402
 from tools.verify_provenance import _scan_text_for_private_leaks  # noqa: E402
 
 def _clean_env(tmp_cache: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items()
-           if k not in ('BEIMING_SFX_CONFIG', 'BEIMING_SFX_ROOT', 'BEIMING_SFX_REMOTE', 'FREESOUND_TOKEN', 'BEIMING_SFX_POLICY')}
+    env = {k: v for k, v in os.environ.items() if k not in ('BEIMING_SFX_CONFIG', 'BEIMING_SFX_ROOT', 'BEIMING_SFX_REMOTE', 'FREESOUND_TOKEN', 'BEIMING_SFX_POLICY')}
     env.update({'BEIMING_SFX_OFFLINE': '1', 'BEIMING_SFX_CACHE': str(tmp_cache)})
     return env
 
@@ -30,27 +26,18 @@ def _write_wav(path: Path, dur_s: float = 0.4, freq_hz: float = 520.0, sr: int =
     path.parent.mkdir(parents=True, exist_ok=True)
     t = np.arange(int(round(dur_s * sr))) / float(sr)
     st = dsp.fade(dsp.stereo(0.45 * np.sin(2.0 * np.pi * freq_hz * t) * np.exp(-4.5 * t), 0.0), 0.004, 0.015)
-    st[0], st[-1] = 0.0, 0.0
-    sf.write(str(path), st, sr, subtype='PCM_24')
-    return path
+    st[0], st[-1] = 0.0, 0.0; sf.write(str(path), st, sr, subtype='PCM_24'); return path
 
 def _write_minimal_bne(path: Path, n: int = 14400, seed: int = 7) -> Path:
     g = np.random.default_rng(seed)
-    z = {
-        'sr': np.int32(48000), 'n': np.int32(n), 'nfft': np.int32(2048), 'hop': np.int32(512),
-        'nb': np.int32(28), 'seed': np.int32(seed), 'use_modal': np.int32(1),
-        'exc': np.array(json.dumps([{'kind': 'white'}, {'kind': 'sparse', 'p': 0.01}])), 'env_group': np.array([0, 1], np.int32),
-        'noise_A_all': np.exp(g.standard_normal((2, 128)) * 0.3 - 4).astype(np.float16),
-        'noise_EQ': np.exp(g.standard_normal(1025) * 0.1).astype(np.float16),
-        'noise_Gg': (g.standard_normal((28, 8)) * 0.5 - 2).astype(np.float16),
-        'noise_Gs': (g.standard_normal((28, 8)) * 0.5 - 3).astype(np.float16),
-        'mod_f': np.array([320.0, 880.0, 2400.0], np.float32), 'mod_alpha': np.array([12.0, 18.0, 9.0], np.float16),
-        'mod_A': np.array([0.04, 0.03, 0.015], np.float16), 'mod_phi': np.array([0.2, 1.1, 2.3], np.float16),
-        'mod_tau': np.array([0.0, 0.001, 0.0005], np.float32), 'mod_t0': np.float32(0.0),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(pack_bne(z))
-    return path
+    z = {'sr': np.int32(48000), 'n': np.int32(n), 'nfft': np.int32(2048), 'hop': np.int32(512), 'nb': np.int32(28), 'seed': np.int32(seed), 'use_modal': np.int32(1),
+         'exc': np.array(json.dumps([{'kind': 'white'}, {'kind': 'sparse', 'p': 0.01}])), 'env_group': np.array([0, 1], np.int32),
+         'noise_A_all': np.exp(g.standard_normal((2, 128)) * 0.3 - 4).astype(np.float16), 'noise_EQ': np.exp(g.standard_normal(1025) * 0.1).astype(np.float16),
+         'noise_Gg': (g.standard_normal((28, 8)) * 0.5 - 2).astype(np.float16), 'noise_Gs': (g.standard_normal((28, 8)) * 0.5 - 3).astype(np.float16),
+         'mod_f': np.array([320.0, 880.0, 2400.0], np.float32), 'mod_alpha': np.array([12.0, 18.0, 9.0], np.float16),
+         'mod_A': np.array([0.04, 0.03, 0.015], np.float16), 'mod_phi': np.array([0.2, 1.1, 2.3], np.float16),
+         'mod_tau': np.array([0.0, 0.001, 0.0005], np.float32), 'mod_t0': np.float32(0.0)}
+    path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(pack_bne(z)); return path
 
 class ColdStartSfxTest(unittest.TestCase):
     def test_clean_room_cold_start_three_micro_scenes_qa_and_wallclock(self):
@@ -65,47 +52,32 @@ class ColdStartSfxTest(unittest.TestCase):
                                    ('outdoor_steps', 'gravel footsteps foley walking', 'foley', 0.35, 0.85, 32),
                                    ('outdoor_gust', 'distant wind whoosh passby', 'whoosh', 1.10, 0.75, 33)]),
         ]
-        dur_s, fps, frames = 2.0, 24, 48
-        n_samp = dsp.N(dur_s)
+        dur_s, fps, frames = 2.0, 24, 48; n_samp = dsp.N(dur_s)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.dict(os.environ, _clean_env(root / 'sfx_cache'), clear=True), \
                  mock.patch.object(sfx_library, 'default_config_path', return_value=root / 'none.json'):
                 for scene_name, specs in scenes:
-                    sc_dir = root / scene_name
-                    lock_p, cache_d = sc_dir / 'audio.lock.json', sc_dir / 'audio_cache'
+                    sc_dir = root / scene_name; lock_p, cache_d = sc_dir / 'audio.lock.json', sc_dir / 'audio_cache'
                     cues = [{'cue_id': c, 'query': q, 'category': cat, 'duration_s': d, 'seed': sd} for c, q, cat, _, d, sd in specs]
-                    t0_cold = time.perf_counter()
-                    resolved = prepare_audio_lock(cues, lock_p, cache_dir=cache_d)
-                    mix = np.zeros((n_samp, 2), dtype=np.float64)
+                    t0_cold = time.perf_counter(); resolved = prepare_audio_lock(cues, lock_p, cache_dir=cache_d); mix = np.zeros((n_samp, 2), dtype=np.float64)
                     for cid, _q, _cat, onset, _d, _sd in specs:
                         res = resolved[cid]
-                        self.assertIsInstance(res, ResolvedSfx)
-                        self.assertEqual((res.tier, res.license, res.cache_hit), ('tier3_procedural', 'procedural-generated', False))
-                        wav_data, sr = sf.read(res.path, dtype='float64', always_2d=True)
-                        self.assertEqual(sr, dsp.SR)
-                        mix += mixing.at(wav_data, onset, n_samp)
-                    master, _diag = mixing.master_chain(mix, target_lufs=-14.0, max_tp=-1.5)
-                    out_wav = sc_dir / f'{scene_name}_master.wav'
-                    sf.write(str(out_wav), master, dsp.SR, subtype='PCM_24')
-                    cold_ms = (time.perf_counter() - t0_cold) * 1000.0
-
+                        self.assertIsInstance(res, ResolvedSfx); self.assertEqual((res.tier, res.license, res.cache_hit), ('tier3_procedural', 'procedural-generated', False))
+                        wav_data, sr = sf.read(res.path, dtype='float64', always_2d=True); self.assertEqual(sr, dsp.SR); mix += mixing.at(wav_data, onset, n_samp)
+                    master, _diag = mixing.master_chain(mix, target_lufs=-14.0, max_tp=-1.5); out_wav = sc_dir / f'{scene_name}_master.wav'
+                    sf.write(str(out_wav), master, dsp.SR, subtype='PCM_24'); cold_ms = (time.perf_counter() - t0_cold) * 1000.0
                     self.assertEqual(_scan_text_for_private_leaks('audio.lock.json', lock_p.read_text(encoding='utf-8'), '.json'), [])
-                    checks, _info = qa.analyze(str(out_wav), fps=fps, frames=frames, target_lufs=-14.0, tol_lu=1.0, max_tp=-1.0)
-                    by_id = {c['id']: c for c in checks}
+                    checks, _info = qa.analyze(str(out_wav), fps=fps, frames=frames, target_lufs=-14.0, tol_lu=1.0, max_tp=-1.0); by_id = {c['id']: c for c in checks}
                     self.assertEqual([c['id'] for c in checks if c['severity'] == 'hard' and c['status'] == 'fail'], [])
                     lufs_v, tp_v, bal = by_id['audio.loudness']['evidence']['integrated'], by_id['audio.truepeak']['evidence']['truePeakDbTP'], by_id['audio.balance']
-                    self.assertTrue(-15.0 <= lufs_v <= -13.0)
-                    self.assertLessEqual(tp_v, -1.0)
-                    self.assertEqual((bal['status'], bal['evidence']['skewWindows']), ('pass', 0))
-
+                    self.assertTrue(-15.0 <= lufs_v <= -13.0); self.assertLessEqual(tp_v, -1.0); self.assertEqual((bal['status'], bal['evidence']['skewWindows']), ('pass', 0))
                     t0_lock = time.perf_counter()
                     for cid, *_ in specs:
                         hit = resolve_from_lock_only(lock_p, cid, cache_dir=cache_d)
                         self.assertEqual((hit.tier, hit.cache_hit, hit.sha256), ('tier0_lock', True, resolved[cid].sha256))
                     lock_ms = (time.perf_counter() - t0_lock) * 1000.0
-                    print(f'[COLD_START_QA] scene={scene_name} lufs={lufs_v:.2f} dBTP={tp_v:.2f} '
-                          f'bal_skew={bal["evidence"]["maxSustainedSkewDb"]:.2f}dB cold_ms={cold_ms:.1f} lock_hit_ms={lock_ms:.2f}')
+                    print(f'[COLD_START_QA] scene={scene_name} lufs={lufs_v:.2f} dBTP={tp_v:.2f} bal_skew={bal["evidence"]["maxSustainedSkewDb"]:.2f}dB cold_ms={cold_ms:.1f} lock_hit_ms={lock_ms:.2f}')
                     self.assertTrue(0.0 < lock_ms < cold_ms)
 
     def test_lock_reuse_zero_rescan_and_fail_closed_security(self):
@@ -122,28 +94,20 @@ class ColdStartSfxTest(unittest.TestCase):
                     r3 = resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
                 self.assertEqual((r2.tier, r2.cache_hit, r2.sha256), ('tier0_lock', True, r1.sha256))
                 self.assertEqual((r3.tier, r3.cache_hit, r3.sha256), ('tier0_lock', True, r1.sha256))
-                with self.assertRaises(AudioLockError):
-                    resolve_from_lock_only(lock_p, 'missing_cue', cache_dir=cache_d)
-
+                with self.assertRaises(AudioLockError): resolve_from_lock_only(lock_p, 'missing_cue', cache_dir=cache_d)
                 data = json.loads(lock_p.read_text(encoding='utf-8'))
                 orig_sha = data['entries']['c1']['sha256']
                 data['entries']['c1']['sha256'] = ('0' if orig_sha[0] != '0' else '1') + orig_sha[1:]
                 lock_p.write_text(json.dumps(data), encoding='utf-8')
-                with self.assertRaises(AudioLockError):
-                    resolve_sfx('mechanical latch click', cue_id='c1', lock_path=lock_p, cache_dir=cache_d, seed=5, duration_s=0.35)
-                with self.assertRaises(AudioLockError):
-                    resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
-
+                with self.assertRaises(AudioLockError): resolve_sfx('mechanical latch click', cue_id='c1', lock_path=lock_p, cache_dir=cache_d, seed=5, duration_s=0.35)
+                with self.assertRaises(AudioLockError): resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
                 data['entries']['c1'].update({'sha256': orig_sha, 'cache_path': '../escape.wav'})
                 lock_p.write_text(json.dumps(data), encoding='utf-8')
-                with self.assertRaises(AudioLockError):
-                    AudioLock.load_lock(lock_p)
-
+                with self.assertRaises(AudioLockError): AudioLock.load_lock(lock_p)
                 data['entries']['c1']['cache_path'] = Path(r1.path).relative_to(cache_d).as_posix()
                 AudioLock.save_lock(lock_p, data)
                 Path(r1.path).write_bytes(Path(r1.path).read_bytes() + b'tamper')
-                with self.assertRaises(AudioLockError):
-                    resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
+                with self.assertRaises(AudioLockError): resolve_from_lock_only(lock_p, 'c1', cache_dir=cache_d)
 
     def test_policy_routing_byo_bne_freesound_judge_and_invalid_policy(self):
         with tempfile.TemporaryDirectory() as td:
@@ -168,33 +132,68 @@ class ColdStartSfxTest(unittest.TestCase):
                 self.assertEqual((r_bne.tier, r_bne.source_id), ('tier1_bne', 'bne:iron_latch'))
 
                 fs_wav, calls = _write_wav(root / 'fs_src.wav', dur_s=0.3, freq_hz=440.0), []
-                def fake_fs(query, **_kw):
-                    calls.append(query)
-                    return {'path': str(fs_wav), 'source_id': 'fs_demo_1', 'license': 'cc0'}
+                def fake_fs(query, **_kw): calls.append(query); return {'path': str(fs_wav), 'source_id': 'fs_demo_1', 'license': 'cc0'}
                 self.assertEqual(resolve_sfx('unmatched_xyz', cache_dir=root / 'c_off', sfx_config=cfg_p, freesound_fetcher=fake_fs, offline=True).tier, 'tier3_procedural')
                 self.assertEqual(calls, [])
                 self.assertEqual(resolve_sfx('unmatched_xyz', cache_dir=root / 'c_on', sfx_config=cfg_p, freesound_fetcher=fake_fs, offline=False).tier, 'tier2_freesound')
                 self.assertEqual(len(calls), 1)
-                with self.assertRaises(ValueError):
-                    resolve_sfx('iron latch', policy='unknown_policy')
+                with self.assertRaises(ValueError): resolve_sfx('iron latch', policy='unknown_policy')
                 with mock.patch.dict(os.environ, {'BEIMING_SFX_POLICY': 'bad_env_policy'}):
-                    with self.assertRaises(ValueError):
-                        resolve_sfx('iron latch')
+                    with self.assertRaises(ValueError): resolve_sfx('iron latch')
 
     def test_sfx_library_strict_str_and_reject_bool_weight(self):
-        for bad in (
-            {'name': 'x', 'path': {'a': 1}, 'license': 'cc0', 'weight': True},
-            {'name': 'x', 'path': '/mnt/sfx', 'license': 'cc0', 'weight': True},
-            {'name': 'x', 'path': '/mnt/sfx', 'license': 'cc0', 'weight': False},
-            {'name': 123, 'path': '/mnt/sfx', 'license': 'cc0', 'weight': 1.0},
-            {'name': 'x', 'path': '/mnt/sfx', 'license': ['cc0'], 'weight': 1.0},
-        ):
-            with self.assertRaises(sfx_library.SfxConfigError, msg=repr(bad)):
-                sfx_library.validate_root_entry(bad)
+        for bad in ({'name': 'x', 'path': {'a': 1}, 'license': 'cc0', 'weight': True}, {'name': 'x', 'path': '/mnt/sfx', 'license': 'cc0', 'weight': True},
+                    {'name': 'x', 'path': '/mnt/sfx', 'license': 'cc0', 'weight': False}, {'name': 123, 'path': '/mnt/sfx', 'license': 'cc0', 'weight': 1.0},
+                    {'name': 'x', 'path': '/mnt/sfx', 'license': ['cc0'], 'weight': 1.0}):
+            with self.assertRaises(sfx_library.SfxConfigError, msg=repr(bad)): sfx_library.validate_root_entry(bad)
         for v in ({'a': 1}, ['p'], 42, True, None):
             with self.assertRaises(sfx_library.SfxConfigError): sfx_library.normalize_root_path(v)
             with self.assertRaises(sfx_library.SfxConfigError): sfx_library.validate_license(v)
 
+    def test_freesound_rejects_missing_or_disallowed_license_and_measures_duration(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); fs_wav, seen = _write_wav(root / 'fs_03.wav', dur_s=0.3, freq_hz=440.0), []
+            with mock.patch.dict(os.environ, _clean_env(root / 'c'), clear=True), \
+                 mock.patch.object(sfx_library, 'default_config_path', return_value=root / 'none.json'):
+                for idx, bad_ret in enumerate((str(fs_wav), fs_wav, {'path': str(fs_wav)}, {'path': str(fs_wav), 'license': ''}, {'path': str(fs_wav), 'license': 'cc-by-nc'})):
+                    lp = root / f'bad_{idx}.lock.json'
+                    r = resolve_sfx('unmatched_lic', cue_id=f'b{idx}', lock_path=lp, cache_dir=root / f'cb{idx}',
+                                    freesound_fetcher=lambda query, _r=bad_ret, **_kw: (seen.append(query) or _r), offline=False)
+                    self.assertEqual((r.tier, r.license), ('tier3_procedural', 'procedural-generated'))
+                    self.assertEqual(AudioLock.load_lock(lp).entries[f'b{idx}']['license'], 'procedural-generated')
+                self.assertEqual(len(seen), 5)
+                lp_ok, cd_ok = root / 'dur.lock.json', root / 'cd_ok'
+                r_ok = resolve_sfx('unmatched_dur', cue_id='fs_dur', lock_path=lp_ok, cache_dir=cd_ok, offline=False,
+                                   freesound_fetcher=lambda query, **_kw: {'path': str(fs_wav), 'source_id': 'fs_03', 'license': 'cc0'})
+                self.assertEqual((r_ok.tier, r_ok.license), ('tier2_freesound', 'cc0'))
+                self.assertAlmostEqual(r_ok.duration_s, 0.3, places=2)
+                self.assertAlmostEqual(resolve_from_lock_only(lp_ok, 'fs_dur', cache_dir=cd_ok).duration_s, 0.3, places=2)
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_content_addressed_cache_preserves_old_cue_and_honors_explicit_byo_roots(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); lib_a, lib_b = root / 'lib_a', root / 'lib_b'
+            wav_a = _write_wav(lib_a / 'Mechanical' / 'iron_latch_01.wav', dur_s=0.35, freq_hz=520.0)
+            _write_wav(lib_b / 'Mechanical' / 'iron_latch_02.wav', dur_s=0.45, freq_hz=760.0)
+            ra = {'name': 'lib_a', 'path': str(lib_a), 'license': 'cc0', 'weight': 1.0}
+            rb = {'name': 'lib_b', 'path': str(lib_b), 'license': 'byo-commercial', 'weight': 1.0}
+            lp, cd = root / 'audio.lock.json', root / 'cache'
+            sfx_library.scan_roots([ra], cache_dir=cd); sfx_library.scan_roots([ra], cache_dir=root / 'def_c')
+            with mock.patch.dict(os.environ, _clean_env(root / 'def_c'), clear=True), \
+                 mock.patch.object(sfx_library, 'default_config_path', return_value=root / 'none.json'):
+                r_old = resolve_sfx('iron latch', cue_id='old', lock_path=lp, cache_dir=cd, sfx_config={'roots': [ra]})
+                old_bytes = Path(r_old.path).read_bytes()
+                _write_wav(wav_a, dur_s=0.5, freq_hz=880.0)
+                r_new = resolve_sfx('iron latch', cue_id='new', lock_path=lp, cache_dir=cd, sfx_config={'roots': [ra]})
+                self.assertNotEqual(r_old.path, r_new.path); self.assertNotEqual(r_old.sha256, r_new.sha256)
+                self.assertIn(r_old.sha256[:16], Path(r_old.path).name); self.assertIn(r_new.sha256[:16], Path(r_new.path).name)
+                old_hit = resolve_from_lock_only(lp, 'old', cache_dir=cd)
+                self.assertEqual((old_hit.sha256, Path(old_hit.path).read_bytes()), (r_old.sha256, old_bytes))
+                self.assertAlmostEqual(resolve_from_lock_only(lp, 'new', cache_dir=cd).duration_s, 0.5, places=2)
+                r_b = resolve_sfx('iron latch', cache_dir=cd, sfx_config={'roots': [rb]})
+                self.assertEqual((r_b.tier, r_b.license, r_b.meta.get('source_root')), ('tier1_byo', 'byo-commercial', 'lib_b'))
+                cfg_b = sfx_library.write_config([rb], config_path=root / 'sfx_b.json')
+                r_bp = resolve_sfx('iron latch', cache_dir=cd, sfx_config=cfg_b)
+                self.assertEqual((r_bp.tier, r_bp.license, r_bp.meta.get('source_root')), ('tier1_byo', 'byo-commercial', 'lib_b'))
+                self.assertEqual(resolve_sfx('iron latch', cache_dir=cd, sfx_config={'roots': []}).tier, 'tier3_procedural')
+
+if __name__ == '__main__': unittest.main()
