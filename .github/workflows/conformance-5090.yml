@@ -245,15 +245,17 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ -n "${RESTORE_KEY:-}" ] && [ "${MATCHED_CACHE_KEY:-}" != "$RESTORE_KEY" ]; then
-            echo "::warning::缓存命中键与期望精确键不一致，清除非精确命中的 .nightly-state 目录"
+          if [ -z "${RESTORE_KEY:-}" ] || [ "${MATCHED_CACHE_KEY:-}" != "$RESTORE_KEY" ]; then
+            if [ -n "${RESTORE_KEY:-}" ]; then
+              echo "::warning::缓存命中键与期望精确键不一致，清除非精确命中的 .nightly-state 目录"
+            fi
             rm -rf .nightly-state
           fi
           npm ci
           node tools/nightly/ci-workflow.mjs preflight-git
           node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()
-          if [ -f .nightly-state/prev-report.json ]; then
+          if [ -n "${RESTORE_KEY:-}" ] && [ "${MATCHED_CACHE_KEY:-}" = "$RESTORE_KEY" ] && [ -f .nightly-state/prev-report.json ]; then
             if node tools/nightly/ci-workflow.mjs check-prev-cache --file .nightly-state/prev-report.json --current-date "$NIGHTLY_DATE"; then
               PREV_ARGS=(--prev-report .nightly-state/prev-report.json)
             fi

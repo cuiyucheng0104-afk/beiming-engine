@@ -174,6 +174,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     exitCode: 1,
     wallMs: 7_500_000,
     budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7500, withinBudget: false, deadlineExceeded: false },
+    alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'over-budget' }],
     published: null,
   });
   const deadlineRed = makeBaseReport({
@@ -199,7 +200,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     assert.equal(isValidBudgetSample(good), true);
   }
 
-  // 3. 负耗时、自相矛盾（含非超时超预算夹带截止告警、7200s 预算 1ms+1帧+截止告警、published.ok=true 且 published.deadlineExceeded=true、exitCode=99 等）均被拒绝
+  // 3. 负耗时、自相矛盾（含边界 wallMs=7200000 伪造超预算、缺显式超预算告警、非超时超预算夹带截止告警、7200s 预算 1ms+1帧+截止告警、published.ok=true 且 published.deadlineExceeded=true、exitCode=99 等）均被拒绝
   for (const bad of [
     { wallMs: -1, withinBudget: false },
     makeBaseReport({ exitCode: 2, ok: false, pass: false }),
@@ -208,6 +209,9 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     makeBaseReport({ ok: false, pass: false, exitCode: 1, error: { code: 'nightly.governance-git-failed', message: 'fail' }, published: null }),
     makeBaseReport({ budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: -1, withinBudget: false, deadlineExceeded: false } }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 100_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false }, published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200.001, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'boundary' }], published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'boundary' }], published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_001, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200.001, withinBudget: false, deadlineExceeded: false }, alerts: [], error: null, published: null }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1, budget: { date: '2026-12-01', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [], published: { ok: false, deadlineExceeded: false, works: [{ workId: 'du', ok: false, totalFramesRendered: 1 }] } }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'fake' }], published: { ok: false, deadlineExceeded: true, works: [{ workId: 'du', ok: false, totalFramesRendered: 1 }] } }),

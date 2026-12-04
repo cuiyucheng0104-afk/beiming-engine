@@ -199,11 +199,14 @@ export function isValidBudgetSample(report) {
   if (!isPlainObj(b)) return false;
   if (b.date !== report.date) return false;
   if (typeof b.actualWallSec !== 'number' || !Number.isFinite(b.actualWallSec) || b.actualWallSec < 0) return false;
-  if (Math.abs(b.actualWallSec - report.wallMs / 1000) > 0.002) return false;
+  const expectedActualWallSec = Math.round((report.wallMs / 1000) * 1000) / 1000;
+  if (Math.abs(b.actualWallSec - expectedActualWallSec) > 1e-9) return false;
   if (typeof b.maxWallSec !== 'number' || !Number.isFinite(b.maxWallSec) || b.maxWallSec <= 0) return false;
   if (typeof b.withinBudget !== 'boolean' || typeof b.deadlineExceeded !== 'boolean') return false;
-  if (b.withinBudget && (b.deadlineExceeded || b.actualWallSec > b.maxWallSec)) return false;
-  if (!b.withinBudget && !b.deadlineExceeded && !(b.actualWallSec > b.maxWallSec)) return false;
+  const budgetLimitMs = b.maxWallSec * 1000;
+  const expectedWithinBudget = !b.deadlineExceeded && report.wallMs <= budgetLimitMs;
+  if (b.withinBudget !== expectedWithinBudget) return false;
+  if (b.withinBudget && b.actualWallSec > b.maxWallSec) return false;
   if ((!b.withinBudget || b.deadlineExceeded) && (report.ok !== false || report.exitCode !== 1)) return false;
 
   const hasExplicitDeadlineAlert = report.error?.code === 'nightly.budget-deadline-exceeded'
@@ -225,7 +228,6 @@ export function isValidBudgetSample(report) {
   if (b.deadlineExceeded && hasOverBudgetAlert) return false;
   if (b.deadlineExceeded) {
     // 严格按 rebuild.mjs 生产截止时间公式（maxWallSec*1000 - min(30s, 5%)）校验 wallMs，且必须具备显式截止告警或错误码
-    const budgetLimitMs = b.maxWallSec * 1000;
     const flushReserveMs = Math.min(30_000, Math.floor(budgetLimitMs * 0.05));
     const minDeadlineMs = Math.max(1, budgetLimitMs - flushReserveMs);
     const meetsDeadlineFloor = report.wallMs >= minDeadlineMs;
@@ -237,7 +239,7 @@ export function isValidBudgetSample(report) {
     if (!validDeadlineEvidence) return false;
   }
   if (!b.withinBudget && !b.deadlineExceeded) {
-    if (!(b.actualWallSec > b.maxWallSec) || report.ok !== false || report.exitCode !== 1) return false;
+    if (!(report.wallMs > budgetLimitMs) || report.ok !== false || report.exitCode !== 1 || !hasOverBudgetAlert) return false;
   }
 
   const realBudgetRed = b.deadlineExceeded === true || b.withinBudget === false;
