@@ -94,7 +94,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/heap.rs` | `renderer/src/heap.rs` | 删去切掉的几类；多一张物体扩展表（见下一节末） |
 | `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块；薄透镜口径的出处注释（算式没改）；`prepare` 拼装顶点与属性的写法（见下一节「规模」） |
 | `src/ltree.rs` | `renderer/src/ltree.rs` | 删去切掉的几类 |
-| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`）；`render-pack` 的快门参数（`--shutter-angle`、`--shutter-samples`，见下一节「运动模糊」）；`render-pack` 传上显卡之后放掉处理器这边的三角形副本（见下一节「规模」） |
+| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`）；`render-pack` 的快门参数（`--shutter-angle`、`--shutter-samples`、`--shutter-position`，见下一节「运动模糊」）；`render-pack` 传上显卡之后放掉处理器这边的三角形副本（见下一节「规模」） |
 | `src/merged.rs` | `renderer/src/merged.rs` | 删去切掉的几类；加了锁住两侧格式与编号的测试（见下一节末与「四样内部结构的冻结」） |
 | `src/pipeline_cache.rs` | `renderer/src/pipeline_cache.rs` | 没改 |
 | `src/post.rs` | `renderer/src/post.rs` | 没改 |
@@ -380,12 +380,14 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 
 ### 运动模糊
 
-上游的离线渲染没有运动模糊。北冥加的一版不动内核的着色器与两种加速结构，全在宿主一侧（做法、口径与出处见 [README.md](README.md)「读场景包」的「运动模糊」一条）：
+上游的离线渲染没有运动模糊。北冥加的一版不动内核的求交与颜色样本，快门里的各个时刻全在宿主一侧建场景；只有 motion 层要内核的辅助样本多写一格（做法、口径与出处见 [README.md](README.md)「读场景包」的「运动模糊」一条）：
 
 - `src/cycles_transform.rs`（新文件，Apache-2.0）：照 Cycles 逐行移植的变换分解后插值；宏生成 32 位与双精度两份，双精度那份给 motion 层，小转角也走球面插值。
-- `src/pack.rs` 的 `build_at`：快门窗口里一个时刻的场景，实例与相机的矩阵取每帧状态表相邻两行的插值。
+- `src/pack.rs` 的 `build_at`：快门窗口里一个时刻的场景，实例与相机的矩阵取每帧状态表相邻两行的插值；变形网格（场景包的变形表）的顶点取相邻两行的线性插值，每角法线插值后归一化（同 Cycles `kernel/geom/motion_triangle.h` 的取法）。
 - `src/gpu.rs` 的 `Gpu::render_shutter`、`ShutterStep`：输出缓冲跨几份场景接着累加，样本号连着编。`Gpu::render` 是它不带快门的情形，调度的次序与写进缓冲的字节和改之前相同。
-- `src/main.rs`：`render-pack` 的 `--shutter-angle`、`--shutter-samples`（常驻进程的请求里是 `shutterAngle`、`shutterSamples`），`finish` 把一份场景的准备与全局参数收成一个闭包，每个时刻各做一遍。
+- `src/main.rs`：`render-pack` 的 `--shutter-angle`、`--shutter-samples`、`--shutter-position`（常驻进程的请求里是 `shutterAngle`、`shutterSamples`、`shutterPosition`），`finish` 把一份场景的准备与全局参数收成一个闭包，每个时刻各做一遍。
+- `src/gpu.rs` 的 `Gpu::update_shutter_step`：下一步只动了实例与变形网格的三角形时在传上去的那一份上原位改：重写实例记录、物体表与变形网格那一段顶点和属性，变形网格的 BLAS 每步新建、换进用它的 TLAS 实例，静止的 BLAS 不动，TLAS 重建；别的有变化整份重传。`src/scene.rs` 把变形网格排在实例化三角形池的开头。
+- `shaders/film.wgsl`、`shaders/integrator.wgsl`（冻结标记 1.2.16）：`aux_sample` 把命中的三角形号写进输出缓冲第 9 格 `FILM_AUX_PRIM`（`AuxSample` 加 `prim`），读回进 `AuxLayers::prim`；`src/motion.rs` 与 `src/pack.rs` 的 `DeformTris` 在宿主一侧把它换成网格里的三角形号，在辅助样本那一刻的三角形上求重心坐标、到另一时刻的三角形上取点。颜色样本与别的辅助层的写法没动。
 
 ### 材质节点图
 

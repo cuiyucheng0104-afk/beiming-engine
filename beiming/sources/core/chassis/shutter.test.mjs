@@ -89,6 +89,17 @@ for (const sw of [false, true]) {
   }
 }
 
+// 同一条细条，这回实例矩阵不动、网格逐帧变形（变形表，场景包契约 5.13：第 k 帧四个顶点平移 SPEED·k）：快门里顶点照相邻两帧线性插值，
+// 读数和刚体平移的一样
+for (const sw of [false, true]) {
+  test(`运动模糊：网格逐帧变形的细条（顶点每帧平移，实例矩阵不动），快门 180 度（${sw ? '软件求交' : '默认求交'}）：模糊带长 = 顶点速度 × 快门时长，顺着运动方向抹开`, { timeout: 900_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const got = readings(t, bin, ([px]) => ({ rect: [-0.01, -0.3, 0.01, 0.3], object: () => translate(-0.4 + px / PPM, 0, -Z), deform: (k) => translate(SPEED * k, 0, 0), camera: () => IDENTITY }), 180, alongX, { sw });
+    if (got) checkAlongX(t, got, SPEED * 0.5 * PPM, +1);
+  });
+}
+
 for (const [position, along] of [['center', 0], ['end', -1]]) {
   test(`运动模糊：快门位置 ${position}，匀速平移的细条，快门 180 度：模糊带长不变，重心${along ? '逆着运动方向挪半段' : '不挪'}（从帧起点打开的负对照不过）`, { timeout: 900_000 }, (t) => {
     const bin = renderer(t);

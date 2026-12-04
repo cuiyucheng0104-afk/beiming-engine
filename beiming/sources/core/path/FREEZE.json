@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.15",
-  "frozen": "2026-12-03",
+  "version": "1.2.16",
+  "frozen": "2026-12-04",
   "structures": [
     "材质记录",
     "光线负载",
@@ -281,7 +281,7 @@
     "shaders/film.wgsl": {
       "structs": {
         "SampleResult": "cc682c8c93a44399ef94c201d8cb9d032e0b8ca078e94df90aa68ecafb9e503f",
-        "AuxSample": "d08eb021ff7ecb88c1be4bc9c1abaa89941005b8e6ee28f078d50a306e396f66"
+        "AuxSample": "95fd582089e30a8a9deb7678399cc96097411a093adc18702881de781ff87896"
       },
       "constants": {
         "LIGHTGROUP_NONE": "u32 = 0xffffffffu",
@@ -306,7 +306,8 @@
         "FILM_LP_DIFFUSE_COLOR": "u32 = 8u",
         "FILM_LP_GLOSSY_COLOR": "u32 = 9u",
         "FILM_LP_TRANSMISSION_COLOR": "u32 = 10u",
-        "FILM_LIGHT_PATHS": "u32 = 11u"
+        "FILM_LIGHT_PATHS": "u32 = 11u",
+        "FILM_AUX_PRIM": "u32 = 9u"
       },
       "functions": {
         "film_pixel_first": "() -> u32",

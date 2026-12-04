@@ -161,7 +161,7 @@ const SHOT = obj({
   cards: O(arr(obj({ as: R(str(asOk, '实例名，不得是 tracks、host')), use: R(CARD_REF), params: R(map(FREE_KEY_RE)) }), { idKey: 'as', ok: asOk })),
   params: O(map(FREE_KEY_RE)),
   roles: O(obj({ hero: O(str(ENTITY_RE, '实体名')), mustSee: O(list((x) => typeof x === 'string' && ENTITY_RE.test(x), '不重复的实体名的数组', { unique: true })) })),
-  shutter: O(obj({ angleDeg: R(num((x) => x >= 0 && x <= 360, '[0, 360] 度', 'l1.unit')), samples: O(count) })),
+  shutter: O(obj({ angleDeg: R(num((x) => x >= 0 && x <= 360, '[0, 360] 度', 'l1.unit')), samples: O(count), position: O(oneOf('start', 'center', 'end')) })),
   tiers: O(obj({ draft: O(TIER), final: O(TIER) })),
   handles: O(obj({ head: R(frame(0)), tail: R(frame(0)) })),
   deliberate: O(arr(obj({ kind: R(oneOf('freeze', 'black')), in: R(frame(0)), out: R(frame(1)), why: R(NONEMPTY) }))),

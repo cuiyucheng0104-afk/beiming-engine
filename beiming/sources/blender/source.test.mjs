@@ -84,8 +84,13 @@ test('出帧计划：值域、快门自相矛盾、档位的默认值和草稿�
   assert.throws(() => plan('final', { scale: 2 }), code('usage.bad-argument'));
   assert.throws(() => plan('final', { samples: 1.5 }), code('usage.bad-argument'));
   assert.throws(() => plan('final', { shutter: { angleDeg: 0, samples: 4 } }), code('contract.shutter-conflict'));
-  assert.deepEqual(plan('final', {}), { angleDeg: 0, shutterSamples: 1, size: [640, 360], samples: 64, denoise: true, layers: ['color'] });
-  assert.deepEqual(plan('draft', {}), { angleDeg: 0, shutterSamples: 1, size: [320, 180], samples: 24, denoise: true, layers: ['color'] });
+  assert.deepEqual(plan('final', {}), { angleDeg: 0, position: 'start', shutterSamples: 1, size: [640, 360], samples: 64, denoise: true, layers: ['color'] });
+  assert.deepEqual(plan('draft', {}), { angleDeg: 0, position: 'start', shutterSamples: 1, size: [320, 180], samples: 24, denoise: true, layers: ['color'] });
+  // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start；不是三个词之一报 usage.bad-argument
+  assert.equal(plan('final', { shutter: { angleDeg: 180, samples: 1, position: 'end' } }).position, 'end');
+  assert.equal(plan('final', {}, ['color'], SIZE, { ...SHOT, shutter: { angleDeg: 180, position: 'center' } }).position, 'center');
+  assert.equal(plan('final', { shutter: { angleDeg: 90, samples: 1 } }, ['color'], SIZE, { ...SHOT, shutter: { angleDeg: 180, position: 'center' } }).position, 'center', '这次调用没写位置时照镜头条目的');
+  assert.throws(() => plan('final', { shutter: { angleDeg: 90, samples: 1, position: 'middle' } }), code('usage.bad-argument'));
   assert.deepEqual(plan('final', {}, ['meta']).layers, []);
   assert.deepEqual(plan('draft', {}, ['color'], [1920, 1080]).size, [960, 540]);
   const big = plan('draft', {}, ['color'], [3840, 2160]).size;
@@ -460,6 +465,17 @@ test('实跑：常驻 Blender 渲校准镜头，层文件、元数据、交并�
     const phase = (lumaCentroidX(await readLayer(env.workspace, blurred.layers.color, 'f32')) - lumaCentroidX(mid.color)) / pxPerFrame;
     t.diagnostic(`拖影中点的相位 f + ${phase.toFixed(4)}（期望 0.25）`);
     near(phase, 0.25, 0.03, '拖影中点的相位，帧');
+    // 快门位置（时间键契约 5.5）：以帧起点为中心时拖影中点在 f，在帧起点关上时在 f − 0.25；第 0 帧的窗口伸到镜头之前，报错
+    for (const [position, want] of [['center', 0], ['end', -0.25]]) {
+      const moved = await session.render(12, { samples: 32, shutter: { angleDeg: 180, samples: 1, position } }, ['color']);
+      const at = (lumaCentroidX(await readLayer(env.workspace, moved.layers.color, 'f32')) - lumaCentroidX(mid.color)) / pxPerFrame;
+      t.diagnostic(`快门位置 ${position}：拖影中点的相位 f + ${at.toFixed(4)}（期望 ${want}）`);
+      near(at, want, 0.03, `快门位置 ${position} 的拖影中点相位，帧`);
+    }
+    await assert.rejects(() => session.render(0, { samples: 8, shutter: { angleDeg: 180, samples: 1, position: 'center' } }, ['color']), code('usage.bad-argument'));
+    // 换过快门位置之后从帧起点打开的照旧（帧源出完颜色就把位置换回去）
+    const again2 = await session.render(12, { samples: 32, shutter: { angleDeg: 180, samples: 1 } }, ['color']);
+    near((lumaCentroidX(await readLayer(env.workspace, again2.layers.color, 'f32')) - lumaCentroidX(mid.color)) / pxPerFrame, 0.25, 0.03, '换回帧起点打开之后的相位，帧');
 
     // 只要元数据：不出像素
     const only = await session.render(3, {}, ['meta']);

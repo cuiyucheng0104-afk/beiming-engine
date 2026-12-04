@@ -4,10 +4,12 @@
 //! 的屏幕位置减它在第 F 帧的屏幕位置，像素每帧，原点左上、y 向下；最后一帧向后差分（第 F 帧减第 F − 1 帧），只有一帧的包
 //! 写 0；按场景包的帧号判最后一帧。另一帧里实例被隐藏（左上 3×3 九个数全是 0）时那个像素写 0。开着快门：命中点在快门关上
 //! 那一刻的屏幕位置减它在快门打开那一刻的，再除以快门角 ÷ 360（两个时刻的矩阵照颜色样本的快门取，见 pack.rs `motion_step`）。
-//! 内核的辅助样本只写命中点（世界坐标）与物体号（输出缓冲 `FILM_AUX_HIT`），另一时刻的位置与两次投影在这里用双精度算：
-//! 刚体是 M_G × M_F⁻¹ × X；动态网格是命中三角形的重心坐标在另一帧的同一个三角形上取点（`dynamic_point`）。
+//! 内核的辅助样本只写命中点（世界坐标）、物体号（输出缓冲 `FILM_AUX_HIT`）与命中的三角形（`FILM_AUX_PRIM`），另一时刻的位置
+//! 与两次投影在这里用双精度算：刚体是 M_G × M_F⁻¹ × X；逐帧变形的网格（`Deform`）是命中点在命中三角形上的重心坐标在另一时刻的
+//! 同一个三角形上取点，再用那一刻的实例矩阵变到世界坐标。
 use glam::{DMat4, DVec2, DVec3, Mat4};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 一帧的相机，照 `scene::camera_data` 的取法建基（前方 = 矩阵 × (0, 0, −1)，上 = 矩阵 × (0, 1, 0)，右 = 前 × 上，
 /// 再上 = 右 × 前），全用双精度；投影是辅助样本那条射线（integrator.wgsl `aux_sample`）的反算。
@@ -56,6 +58,33 @@ pub struct Step {
     /// （到 here 那一刻的变换，None 是命中点原样：快门角为 0 时 here 就是第 F 帧；到 there 那一刻的变换）。
     /// None：另一时刻的位置没有定义（见 `rigid`），motion 写 0。
     pub objects: HashMap<u32, Option<(Option<DMat4>, DMat4)>>,
+    /// 北冥：逐帧变形的实例（物体表下标 → 它的网格在两个时刻的顶点）。`objects` 里同一个物体照旧有一项，是 None 时照样写 0。
+    pub deform: HashMap<u32, Deform>,
+}
+
+/// 北冥：逐帧变形的实例：命中点跟着命中三角形的三个顶点走，不跟着矩阵走。
+#[derive(Clone, Debug)]
+pub struct Deform {
+    /// 实例表的哪一行（找命中的三角形用，见 pack.rs `DeformTris`）。
+    pub row: usize,
+    /// 几何文件里这个网格的下标，三个一组。
+    pub indices: Arc<[u32]>,
+    /// 辅助样本那一刻（第 F 帧起点）实例矩阵的逆，与网格自己坐标里的顶点：命中点在命中三角形上的重心坐标照它们求。
+    pub here: (DMat4, Arc<Vec<DVec3>>),
+    /// 两个时刻的实例矩阵与网格自己坐标里的顶点，同 `Step::objects`：第一个是 None 时取命中点原样（快门角为 0）。
+    pub at: (Option<(DMat4, Arc<Vec<DVec3>>)>, (DMat4, Arc<Vec<DVec3>>)),
+}
+
+/// 点 `x` 投到三角形 `t` 所在平面上的重心坐标（对 t[0]、t[1]、t[2]）。三角形退化（面积是 0）时 None。
+fn barycentric(t: [DVec3; 3], x: DVec3) -> Option<[f64; 3]> {
+    let (e0, e1, e2) = (t[1] - t[0], t[2] - t[0], x - t[0]);
+    let (d00, d01, d11, d20, d21) = (e0.dot(e0), e0.dot(e1), e1.dot(e1), e2.dot(e0), e2.dot(e1));
+    let den = d00 * d11 - d01 * d01;
+    if !(den > 0.0) {
+        return None;
+    }
+    let (v, w) = ((d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den);
+    Some([1.0 - v - w, v, w])
 }
 
 /// 第 F 帧的实例矩阵（列主序 f32，原样）与另一时刻的矩阵给出的刚体变换 M_G × M_F⁻¹。返回 None：M_F 的行列式是 0（这个实例
@@ -67,18 +96,17 @@ pub fn rigid(m_f: Mat4, m_g: DMat4) -> Option<DMat4> {
     (f.determinant() != 0.0 && !hidden).then(|| m_g * f.inverse())
 }
 
-/// 动态网格的命中点在另一帧的位置：另一帧同一个三角形的三个顶点（网格自己的坐标）按命中的重心坐标取点（`u` 对第二个顶点、
-/// `v` 对第三个，第一个是 1 − u − v，同 shader.wgsl `shader_setup_from_hit`），再用另一帧的矩阵 `m_g` 变到世界坐标。
-/// 场景包契约的动态网格文件写法还没定，读入器不收带 `dynamic` 的包，所以这个函数现在只有库测试调。
-pub fn dynamic_point(tri_g: [DVec3; 3], u: f64, v: f64, m_g: DMat4) -> DVec3 {
-    m_g.transform_point3(tri_g[0] * (1.0 - u - v) + tri_g[1] * u + tri_g[2] * v)
-}
-
 impl Step {
     /// 一个像素的 motion：`hit` 是 `FILM_AUX_HIT` 的原值（xyz 命中点，w 物体表下标加 1，没打到是 0）。没打到、或者命中点
     /// 在某一时刻落到相机平面上或背后、或者另一帧里这个实例被隐藏：(0, 0)。命中的物体不在 `objects` 里是读入器的毛病，报错，
-    /// 不编一个数。
+    /// 不编一个数。只有刚体的场景用它；有变形网格时用 `motion_prim`。
     pub fn motion(&self, hit: [f32; 4], w: u32, h: u32) -> Result<[f32; 2], String> {
+        self.motion_prim(hit, 0, w, h, &|_, _| None)
+    }
+
+    /// 北冥：`motion`，命中的是变形网格时另要命中的三角形：`prim` 是 `FILM_AUX_PRIM` 合起来的内核全局号，`locate`（物体表下标、
+    /// 全局号）给出它是几何文件里这个网格的第几个三角形。找不到、或三角形退化，报错，不编一个数。
+    pub fn motion_prim(&self, hit: [f32; 4], prim: u32, w: u32, h: u32, locate: &dyn Fn(u32, u32) -> Option<usize>) -> Result<[f32; 2], String> {
         if hit[3] == 0.0 {
             return Ok([0.0, 0.0]);
         }
@@ -86,7 +114,21 @@ impl Step {
         let d = self.objects.get(&object).ok_or_else(|| format!("辅助样本打到了物体 {object}，它不是场景包实例表里画出来的行"))?;
         let Some((o, d)) = d else { return Ok([0.0, 0.0]) };
         let x = DVec3::new(hit[0] as f64, hit[1] as f64, hit[2] as f64);
-        let (Some(a), Some(b)) = (self.here.screen(o.map_or(x, |o| o.transform_point3(x)), w, h), self.there.screen(d.transform_point3(x), w, h)) else {
+        let (pa, pb) = match self.deform.get(&object) {
+            None => (o.map_or(x, |o| o.transform_point3(x)), d.transform_point3(x)),
+            Some(df) => {
+                let t = locate(object, prim).ok_or_else(|| format!("辅助样本打到物体 {object} 的三角形 {prim}，找不到它是网格里的哪一个"))?;
+                let ix = df.indices.get(t * 3..t * 3 + 3).ok_or_else(|| format!("物体 {object} 的网格没有第 {t} 个三角形"))?;
+                let tri = |v: &[DVec3]| [v[ix[0] as usize], v[ix[1] as usize], v[ix[2] as usize]];
+                let l = barycentric(tri(&df.here.1), df.here.0.transform_point3(x)).ok_or_else(|| format!("物体 {object} 的第 {t} 个三角形退化"))?;
+                let at = |(m, v): &(DMat4, Arc<Vec<DVec3>>)| {
+                    let q = tri(v);
+                    m.transform_point3(q[0] * l[0] + q[1] * l[1] + q[2] * l[2])
+                };
+                (df.at.0.as_ref().map_or(x, at), at(&df.at.1))
+            }
+        };
+        let (Some(a), Some(b)) = (self.here.screen(pa, w, h), self.there.screen(pb, w, h)) else {
             return Ok([0.0, 0.0]);
         };
         let v = if self.forward { b - a } else { a - b };
@@ -95,12 +137,12 @@ impl Step {
     }
 }
 
-/// 整帧的 motion，行主序每个像素 [X, Y]。`step` 是 None（只有一帧的包）时全 0。
-pub fn layer(step: Option<&Step>, hits: &[[f32; 4]], w: u32, h: u32) -> Result<Vec<f32>, String> {
+/// 整帧的 motion，行主序每个像素 [X, Y]。`step` 是 None（只有一帧的包）时全 0。`prims`、`locate` 见 `Step::motion_prim`。
+pub fn layer(step: Option<&Step>, hits: &[[f32; 4]], prims: &[u32], w: u32, h: u32, locate: &dyn Fn(u32, u32) -> Option<usize>) -> Result<Vec<f32>, String> {
     let Some(s) = step else { return Ok(vec![0.0; hits.len() * 2]) };
     let mut out = Vec::with_capacity(hits.len() * 2);
-    for hit in hits {
-        out.extend(s.motion(*hit, w, h)?);
+    for (k, hit) in hits.iter().enumerate() {
+        out.extend(s.motion_prim(*hit, prims.get(k).copied().unwrap_or(0), w, h, locate)?);
     }
     Ok(out)
 }
@@ -137,16 +179,16 @@ mod tests {
         let m0 = Mat4::IDENTITY;
         let m1 = Mat4::from_translation(Vec3::new(0.1, 0.0, 0.0));
         let px = 0.1f32 as f64 / (3.0 * 0.3f64.tan() * 2.0) * w as f64 / 2.0;
-        let fwd = Step { here: cam_at(3.0), there: cam_at(3.0), forward: true, window: None, objects: HashMap::from([(4, rigid(m0, m1.as_dmat4()).map(|d| (None, d)))]) };
+        let fwd = Step { here: cam_at(3.0), there: cam_at(3.0), forward: true, window: None, objects: HashMap::from([(4, rigid(m0, m1.as_dmat4()).map(|d| (None, d)))]), deform: HashMap::new() };
         let m = fwd.motion([0.0, 0.0, 0.0, 5.0], w, h).unwrap();
         assert!((m[0] as f64 - px).abs() < 1e-5 && m[1] == 0.0, "{m:?} vs {px}");
         // 向后差分：第 1 帧是最后一帧，另一帧是第 0 帧，结果仍是后一帧减前一帧
-        let back = Step { here: cam_at(3.0), there: cam_at(3.0), forward: false, window: None, objects: HashMap::from([(4, rigid(m1, m0.as_dmat4()).map(|d| (None, d)))]) };
+        let back = Step { here: cam_at(3.0), there: cam_at(3.0), forward: false, window: None, objects: HashMap::from([(4, rigid(m1, m0.as_dmat4()).map(|d| (None, d)))]), deform: HashMap::new() };
         let b = back.motion([0.1, 0.0, 0.0, 5.0], w, h).unwrap();
         assert!((b[0] - m[0]).abs() < 1e-6 && b[1] == 0.0, "{b:?} vs {m:?}");
         // 没打到：0；只有一帧：全 0；打到实例表之外的物体：报错
         assert_eq!(fwd.motion([1.0, 2.0, 3.0, 0.0], w, h).unwrap(), [0.0, 0.0]);
-        assert_eq!(layer(None, &[[0.0, 0.0, 0.0, 5.0]; 3], w, h).unwrap(), vec![0.0; 6]);
+        assert_eq!(layer(None, &[[0.0, 0.0, 0.0, 5.0]; 3], &[0; 3], w, h, &|_, _| None).unwrap(), vec![0.0; 6]);
         assert!(fwd.motion([0.0, 0.0, 0.0, 9.0], w, h).is_err());
         // 第 F 帧行列式为 0 的实例不画
         assert!(rigid(Mat4::ZERO, m1.as_dmat4()).is_none());
@@ -157,7 +199,7 @@ mod tests {
         // 另一帧被隐藏（整个矩阵全 0、缩放全 0 而平移还在两种）：没有定义，向前、向后差分都写 (0, 0)
         let (w, h) = (64u32, 32u32);
         let m0 = Mat4::IDENTITY;
-        let step = |g: Mat4, forward: bool| Step { here: cam_at(3.0), there: cam_at(3.0), forward, window: None, objects: HashMap::from([(4, rigid(m0, g.as_dmat4()).map(|d| (None, d)))]) };
+        let step = |g: Mat4, forward: bool| Step { here: cam_at(3.0), there: cam_at(3.0), forward, window: None, objects: HashMap::from([(4, rigid(m0, g.as_dmat4()).map(|d| (None, d)))]), deform: HashMap::new() };
         for g in [Mat4::ZERO, Mat4::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::new(0.1, 0.0, 0.0, 1.0))] {
             assert!(rigid(m0, g.as_dmat4()).is_none());
             for forward in [true, false] {
@@ -167,17 +209,5 @@ mod tests {
         // 只压扁一个轴（九个数不全是 0）的不算隐藏，照式子算：点 (0.2, 0.1, 0.5) 压到 z = 0，离相机远了，屏幕上往中心挪
         let flat = step(Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)), true).motion([0.2, 0.1, 0.5, 5.0], w, h).unwrap();
         assert!(flat[0] < 0.0 && flat[1] > 0.0, "{flat:?}");
-    }
-
-    #[test]
-    fn dynamic_point_takes_the_barycentrics_to_the_other_frame() {
-        let tri = [DVec3::new(0.0, 0.0, 0.0), DVec3::new(1.0, 0.0, 0.0), DVec3::new(0.0, 1.0, 0.0)];
-        // 另一帧三角形整体沿 z 挪 0.5、第二个顶点再往 x 拉 1：重心 (u, v) = (0.25, 0.5) 的点落在 (0.5, 0.5, 0.5)，再平移 (0, 0, 1)
-        let next = [tri[0] + DVec3::Z * 0.5, DVec3::new(2.0, 0.0, 0.5), tri[2] + DVec3::Z * 0.5];
-        let p = dynamic_point(next, 0.25, 0.5, DMat4::from_translation(DVec3::Z));
-        assert!((p - DVec3::new(0.5, 0.5, 1.5)).length() < 1e-15, "{p}");
-        // 三角形不动、矩阵不动：还是原来的点
-        let q = dynamic_point(tri, 0.25, 0.5, DMat4::IDENTITY);
-        assert!((q - DVec3::new(0.25, 0.5, 0.0)).length() < 1e-15, "{q}");
     }
 }

@@ -224,14 +224,77 @@ function killEntriesFastPosix(entries, protectedPids = new Set([1, process.pid])
   }
 }
 
+/**
+ * 看门狗工作线程的守候循环。原样嵌进工作线程（Function#toString）运行；测试直接调用并注入依赖，逐步制造线程交错。
+ * 共享状态 ctrl[0]：0 待命，1 守候截止，2 已停，3 主线程收尾中，4 看门狗已接管强杀。
+ * 任何强杀（截止到点或孤儿到点）前都先用 CAS 把所见状态改成 4：主线程同时接手收尾或停看门狗时只有一方成功。
+ */
+export function watchdogLoop({ ctrl, dl, now, supAlive, supervisorPid, graceNs, killTrees, wait }) {
+  const takeOverKill = (from) => Atomics.compareExchange(ctrl, 0, from, 4) === from;
+  let orphanDl = null;
+  for (;;) {
+    const st = Atomics.load(ctrl, 0);
+    if (st === 2 || st === 4) return;
+    if (st === 0) {
+      if (supervisorPid > 1 && !supAlive()) {
+        if (orphanDl === null) orphanDl = now() + graceNs;
+        const left = orphanDl - now();
+        if (left <= 0n) { if (takeOverKill(0)) { killTrees(); return; } continue; }
+        wait(0, Math.max(1, Math.min(100, Math.ceil(Number(left) / 1e6))));
+      } else wait(0, supervisorPid > 1 ? 100 : Infinity);
+      continue;
+    }
+    // st 为 1（守候截止）或 3（主线程收尾中）
+    const left = Atomics.load(dl, 0) - now();
+    if (left <= 0n) { if (takeOverKill(st)) { killTrees(); return; } continue; }
+    wait(st, Math.max(1, Math.min(250, Math.ceil(Number(left) / 1e6))));
+  }
+}
+
+/**
+ * 主线程这一侧对看门狗的操作（共享内存 + 工作线程句柄）。收尾结束只经 release 交还：
+ * 看门狗已接管强杀（状态 4）时不终止它，主线程原地等它杀完，免得半途打断它的进程树清理。
+ */
+export function watchdogControl(sab, worker) {
+  const ctrl = new Int32Array(sab, 0, 2), deadlineView = new BigInt64Array(sab, 8, 1);
+  return {
+    arm(deadlineNs) {
+      if (Atomics.load(ctrl, 0) !== 0) return; // 收尾已在 runShutdown 里同步接手或停掉时不再重新上弦
+      Atomics.store(deadlineView, 0, deadlineNs);
+      if (Atomics.compareExchange(ctrl, 0, 0, 1) === 0) Atomics.notify(ctrl, 0, 1);
+    },
+    // 主线程接手收尾：强杀时限只延后不提前，原子地从待命或守候换成收尾中；看门狗已接管强杀（状态 4）就不再换
+    finalizing(budgetMs) {
+      const want = process.hrtime.bigint() + BigInt(budgetMs) * 1_000_000n;
+      if (want > Atomics.load(deadlineView, 0)) Atomics.store(deadlineView, 0, want);
+      const st = Atomics.load(ctrl, 0);
+      if ((st === 0 || st === 1) && Atomics.compareExchange(ctrl, 0, st, 3) === st) Atomics.notify(ctrl, 0, 1);
+    },
+    // 交还看门狗：没接管强杀就停掉它；已接管就等它杀完（它最后会杀本进程），超过 waitMs 仍没被杀才交回，按原路退出
+    release(waitMs) {
+      for (;;) {
+        const st = Atomics.load(ctrl, 0);
+        if (st === 2) return true;
+        if (st === 4) { Atomics.wait(ctrl, 0, 4, waitMs); return false; }
+        if (Atomics.compareExchange(ctrl, 0, st, 2) === st) {
+          Atomics.notify(ctrl, 0, 1);
+          worker.terminate().catch(() => {});
+          return true;
+        }
+      }
+    },
+  };
+}
+
 function createPrewarmedWatchdog(parentPid = process.pid, { supervisorPid = null, workerDetached = false, supervisorGraceMs = 1500 } = {}) {
   try {
     const sab = new SharedArrayBuffer(16 + WATCHDOG_MAX_PIDS * 8);
-    const ctrl = new Int32Array(sab, 0, 2), deadlineView = new BigInt64Array(sab, 8, 1), pidSlots = new Int32Array(sab, 16, WATCHDOG_MAX_PIDS * 2);
+    const ctrl = new Int32Array(sab, 0, 2), pidSlots = new Int32Array(sab, 16, WATCHDOG_MAX_PIDS * 2);
     const script = `import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { parentPort, workerData } from 'node:worker_threads';
 const { sab, parentPid, supervisorPid, workerDetached, supervisorGraceMs, maxPids } = workerData;
 const ctrl = new Int32Array(sab, 0, 2), dl = new BigInt64Array(sab, 8, 1), slots = new Int32Array(sab, 16, maxPids * 2);
+const watchdogLoop = ${watchdogLoop.toString()};
 const readManaged = () => {
   const n = Math.min(maxPids, Math.max(0, Atomics.load(ctrl, 1))), out = [];
   for (let i = 0; i < n; i++) { const pid = Atomics.load(slots, i * 2), f = Atomics.load(slots, i * 2 + 1); if (pid > 1 && pid !== parentPid) out.push({ pid, detached: (f & 1) === 1 }); }
@@ -268,27 +331,11 @@ const killTrees = () => {
   } catch {}
   try { process.kill(parentPid, 'SIGKILL'); } catch {}
 };
-let orphanDl = null;
 parentPort.postMessage('ready');
-for (;;) {
-  const st = Atomics.load(ctrl, 0);
-  if (st === 2) break;
-  if (st === 0) {
-    if (supervisorPid > 1) {
-      if (!supAlive()) {
-        if (orphanDl === null) orphanDl = process.hrtime.bigint() + BigInt(supervisorGraceMs) * 1_000_000n;
-        const left = Number(orphanDl - process.hrtime.bigint()) / 1e6;
-        if (left <= 0) { killTrees(); break; }
-        Atomics.wait(ctrl, 0, 0, Math.max(1, Math.min(100, Math.ceil(left))));
-      } else Atomics.wait(ctrl, 0, 0, 100);
-    } else Atomics.wait(ctrl, 0, 0);
-    continue;
-  }
-  // st 为 1（守候截止）或 3（主线程收尾中）；动手前用 CAS 把所见状态改成 2，主线程同时接手收尾时只有一方成功
-  const leftMs = Number(Atomics.load(dl, 0) - process.hrtime.bigint()) / 1e6;
-  if (leftMs <= 0) { if (Atomics.compareExchange(ctrl, 0, st, 2) === st) { killTrees(); break; } continue; }
-  Atomics.wait(ctrl, 0, st, Math.max(1, Math.min(250, Math.ceil(leftMs))));
-}`;
+watchdogLoop({
+  ctrl, dl, now: () => process.hrtime.bigint(), supAlive, supervisorPid,
+  graceNs: BigInt(supervisorGraceMs) * 1_000_000n, killTrees, wait: (v, ms) => Atomics.wait(ctrl, 0, v, ms),
+});`;
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(script)}`), {
       workerData: {
         sab, parentPid,
@@ -318,21 +365,9 @@ for (;;) {
         }
         Atomics.store(ctrl, 1, n);
       },
-      arm(deadlineNs) {
-        if (Atomics.load(ctrl, 0) !== 0) return; // 收尾已在 runShutdown 里同步接手或停掉时不再重新上弦
-        Atomics.store(deadlineView, 0, deadlineNs);
-        if (Atomics.compareExchange(ctrl, 0, 0, 1) === 0) Atomics.notify(ctrl, 0, 1);
-      },
-      // 主线程接手收尾：强杀时限只延后不提前，原子地从守候换成收尾中；看门狗已经动手（状态 2）就不再换
-      finalizing(budgetMs) {
-        const want = process.hrtime.bigint() + BigInt(budgetMs) * 1_000_000n;
-        if (want > Atomics.load(deadlineView, 0)) Atomics.store(deadlineView, 0, want);
-        const st = Atomics.load(ctrl, 0);
-        if ((st === 0 || st === 1) && Atomics.compareExchange(ctrl, 0, st, 3) === st) Atomics.notify(ctrl, 0, 1);
-      },
-      stop() { Atomics.store(ctrl, 0, 2); Atomics.notify(ctrl, 0, 1); worker.terminate().catch(() => {}); },
+      ...watchdogControl(sab, worker),
     };
-  } catch { return { ready: Promise.resolve(false), setManaged() {}, arm() {}, finalizing() {}, stop() {} }; }
+  } catch { return { ready: Promise.resolve(false), setManaged() {}, arm() {}, finalizing() {}, release() { return true; } }; }
 }
 
 function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, overrideInflightGap = false } = {}) {
@@ -344,15 +379,26 @@ function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, o
   return { command, final, costGap, ...(partial && { partialCost: partial }), ...(Array.isArray(summary?.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }) };
 }
 
-function isReceiptFinalized(file) {
-  try {
-    if (!file) return false;
-    const safety = checkUsageTargetSafety(file);
-    if (!safety.ok) return false;
-    const parsed = JSON.parse(fs.readFileSync(safety.target, 'utf8'));
-    return parsed?.metered === true && parsed?.final === true;
-  } catch { return false; }
+/** 兜底回执：确认回执还不存在或不是定稿才写；已是定稿、或读不准（例如一次 I/O 错误）就不写，免得把完整用量覆盖成不完整 */
+export function writeFallbackReceipt(file, body) {
+  const safety = checkUsageTargetSafety(file);
+  if (!safety.ok) return false;
+  let text;
+  try { text = fs.readFileSync(safety.target, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') return false; }
+  if (text !== undefined) {
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch {}
+    if (parsed?.metered === true && parsed?.final === true) return false;
+  }
+  return writeUsageReceipt(body, { file });
 }
+
+// 监督进程硬截止时写兜底回执的子进程：从标准输入读完 { file, body } 才动回执。回执所在的卷卡死（包括内核里杀不掉的等待）只卡住它，不卡监督进程
+const FALLBACK_WRITER_SRC = `import { writeFallbackReceipt } from ${JSON.stringify(import.meta.url)};
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { raw += d; });
+process.stdin.on('end', () => { try { const { file, body } = JSON.parse(raw); process.exitCode = writeFallbackReceipt(file, body) ? 0 : 3; } catch { process.exitCode = 1; } });`;
 
 function attachStdioGuard() {
   let outClosed = !process.stdout.writable || process.stdout.destroyed;
@@ -443,7 +489,7 @@ export function superviseServerProcess({
   child.stdout?.on('data', (c) => stdio.writeOut(c));
   child.stderr?.on('data', (c) => stdio.writeErr(c));
 
-  let signalled = false, shuttingCode = null, finished = false, deadlineTimer = null, lastSummary = null, activeProbe = null;
+  let signalled = false, shuttingCode = null, finished = false, forcing = false, deadlineTimer = null, lastSummary = null, activeProbe = null;
   const workerManagedPids = new Map(), preScannedTargets = new Map();
 
   child.on('message', (msg) => {
@@ -472,28 +518,58 @@ export function superviseServerProcess({
     finished = true; clearTimeout(deadlineTimer); cancelProbe(); cleanupListeners();
     stdio.flushAndExit(realExit, code, flushCapMs);
   };
-  const writeHardReceipt = (gap) => {
-    try { if (receiptFile && !isReceiptFinalized(receiptFile)) writeUsageReceipt(receiptBodyFromSummary(command, lastSummary, gap, { final: false, overrideInflightGap: true }), { file: receiptFile }); } catch {}
+  const hasExited = (cp) => cp.exitCode !== null || cp.signalCode !== null;
+  // 工作进程确实退出了才写兜底回执：它被杀之前可能刚好提交了定稿，先读后写会把定稿覆盖成不完整。
+  // 等满 capMs 仍没退出（杀不掉）就不写，回执保持它自己最后写下的内容
+  const afterWorkerExit = (capMs, onExit, onGiveUp) => {
+    if (!child.pid || hasExited(child)) { onExit(); return; }
+    const go = () => { clearTimeout(timer); onExit(); };
+    const timer = setTimeout(() => { child.removeListener('exit', go); onGiveUp(); }, capMs);
+    child.once('exit', go);
   };
+  const startFallbackWriter = () => {
+    try {
+      const w = spawn(execPath, ['--input-type=module', '-e', FALLBACK_WRITER_SRC], { env, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+      w.on('error', () => {});
+      w.stdin.on('error', () => {});
+      return w;
+    } catch { return null; }
+  };
+  // 硬截止只做一次：先发出强杀，确认工作进程退出后再交给子进程写兜底回执；监督进程最多等收尾上限，到点按原码退出
   const forceTerminate = (code, gap) => {
-    if (finished) return;
+    if (finished || forcing) return;
+    forcing = true;
     clearTimeout(deadlineTimer); cancelProbe();
+    let writer = null;
+    // 放弃等待时结束写回执的子进程：它即使卡在内核里，这次调用一返回就会结束，不会迟到地把这一轮的兜底提交到之后复用同一路径的运行上
+    const finish = () => {
+      clearTimeout(budget);
+      if (writer && !hasExited(writer)) { try { writer.kill('SIGKILL'); } catch {} }
+      finishWithExit(code, 25);
+    };
+    const budget = setTimeout(finish, FINALIZE_BUDGET_MS);
+    const writeFallback = () => {
+      if (!writer || hasExited(writer)) { finish(); return; }
+      writer.once('exit', finish);
+      writer.once('error', finish);
+      try { writer.stdin.end(JSON.stringify({ file: receiptFile, body: receiptBodyFromSummary(command, lastSummary, gap, { final: false, overrideInflightGap: true }) })); } catch { finish(); }
+    };
+    const afterKill = () => afterWorkerExit(FINALIZE_BUDGET_MS / 2, writeFallback, finish);
     const combined = new Map([...preScannedTargets, ...workerManagedPids]);
     if (process.platform === 'win32') {
       const roots = new Set([...(child.pid ? [child.pid] : []), ...combined.keys()]);
-      writeHardReceipt(gap);
-      // 先并发 taskkill /T /F 再兜底 child.kill，避免父进程先退出导致 /T 无法沿父子链清理后代
-      killWindowsRootsConcurrent(roots, () => { try { child.kill('SIGKILL'); } catch {} finishWithExit(code, 25); }, 250);
-      return;
+      // 并发 taskkill /T /F 跑完再兜底 child.kill，避免工作进程先退出导致 /T 无法沿父子链清理后代；回调推后一拍，写回执的子进程已在下面拉起
+      killWindowsRootsConcurrent(roots, () => setImmediate(() => { try { child.kill('SIGKILL'); } catch {} afterKill(); }), 250);
+    } else {
+      killEntriesFastPosix(combined.values(), new Set([1, process.pid, child.pid].filter(Boolean)));
+      if (child.pid) {
+        if (workerDetached) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
+        try { process.kill(child.pid, 'SIGKILL'); } catch {}
+      }
+      try { child.kill('SIGKILL'); } catch {}
     }
-    killEntriesFastPosix(combined.values(), new Set([1, process.pid, child.pid].filter(Boolean)));
-    if (child.pid) {
-      if (workerDetached) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
-      try { process.kill(child.pid, 'SIGKILL'); } catch {}
-    }
-    try { child.kill('SIGKILL'); } catch {}
-    writeHardReceipt(gap);
-    finishWithExit(code, 25);
+    if (receiptFile) writer = startFallbackWriter();
+    if (process.platform !== 'win32') afterKill();
   };
 
   const onStop = (sig, explicitCode) => {
@@ -524,7 +600,7 @@ export function superviseServerProcess({
   return new Promise((resolve) => {
     child.once('error', () => { forceTerminate(signalled ? shuttingCode : 1, 'worker-spawn-failed'); resolve(); });
     child.once('exit', (code, signal) => {
-      if (finished) return resolve();
+      if (finished || forcing) return resolve();
       finishWithExit(signalled ? (code === EXIT_SIGINT || code === EXIT_SIGTERM ? code : shuttingCode) : (code ?? (signal ? 1 : 0)));
       resolve();
     });
@@ -553,7 +629,7 @@ export function installServerShutdown({
 
   const readSummary = (opts) => { try { return typeof boundApi?.usageSummary === 'function' ? boundApi.usageSummary(opts) : null; } catch { return null; } };
   const cancelPreScan = () => { activePreScan?.cancel(); activePreScan = null; };
-  const exitFlushed = (code, capMs = 150) => { clearTimeout(mainTimer); cancelPreScan(); watchdog.stop(); stdio.flushAndExit(realExit, code, capMs); };
+  const exitFlushed = (code, capMs = 150) => { clearTimeout(mainTimer); cancelPreScan(); watchdog.release(FINALIZE_BUDGET_MS); stdio.flushAndExit(realExit, code, capMs); };
   // 硬截止/收尾清理绝不调用同步 PowerShell（避免卡死主线程被看门狗以退出码 1 抢杀）；Windows 仅对受管与异步预扫目标并发 taskkill，空集零外部进程
   const killOwnChildrenFast = (onDone, { allowPosixFallback = false } = {}) => {
     cancelPreScan();
@@ -577,8 +653,8 @@ export function installServerShutdown({
     clearTimeout(mainTimer);
     watchdog.finalizing(FINALIZE_BUDGET_MS);
     try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
-    // 主线程已进入有界终结收尾，先停看门狗防止看门狗与 realExit(code) 竞态以退出码 1 抢杀
-    watchdog.stop();
+    // 写完回执交还看门狗：它还没接管强杀就停掉，免得与 realExit(code) 竞态以退出码 1 抢杀；已接管就等它杀完，不半途打断它清理进程树
+    watchdog.release(FINALIZE_BUDGET_MS);
     killOwnChildrenFast(() => realExit(code), { allowPosixFallback: gap === 'interrupted-force-exit' });
   };
   const finalizeClose = (code, closeRes) => {
@@ -598,7 +674,7 @@ export function installServerShutdown({
         writeUsageReceipt(body, { file: receiptFile });
       }
     } catch {}
-    watchdog.stop();
+    watchdog.release(FINALIZE_BUDGET_MS);
     const expired = activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs;
     if (!trulyComplete || expired) {
       killOwnChildrenFast(() => (expired ? realExit(code) : exitFlushed(code)));
@@ -654,6 +730,9 @@ export function installServerShutdown({
     if (isSupervisedWorker) {
       onIpcDisconnect = () => onSignal('SIGTERM', EXIT_SIGTERM, { force: false });
       process.on('disconnect', onIpcDisconnect);
+      // 监督进程在装上监听之前就已断开时 disconnect 事件早已发过，补一次，否则工作进程会一直跑成孤儿
+      // （Windows 上工作进程一般在监督进程的作业对象里，会随它一起被系统结束，这里两个平台都补查）
+      if (process.connected === false) onIpcDisconnect();
     }
     process.channel?.unref?.();
   }
@@ -669,7 +748,7 @@ export function installServerShutdown({
       for (const [sig, fn] of handlers) process.removeListener(sig, fn);
       if (onIpc) process.removeListener('message', onIpc);
       if (onIpcDisconnect) process.removeListener('disconnect', onIpcDisconnect);
-      clearTimeout(mainTimer); watchdog.stop(); stdio.dispose();
+      clearTimeout(mainTimer); watchdog.release(FINALIZE_BUDGET_MS); stdio.dispose();
       if (!finalized) process.exit = realExit;
     },
   };

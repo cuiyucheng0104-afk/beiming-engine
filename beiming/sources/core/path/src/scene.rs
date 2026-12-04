@@ -1537,7 +1537,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                         None => {
                             let (tr, a) = own_mesh_tris(g, mat);
                             (!tr.is_empty()).then(|| {
-                                meshes.push(own_inst_mesh(&tr, pool_tris.len() as u32, class));
+                                meshes.push(InstMesh { deforms: w.deforming_geometry.contains(geometry), ..own_inst_mesh(&tr, pool_tris.len() as u32, class) });
                                 put_colors(&mut pool_vcolors, pool_tris.len(), vc.then(|| tri_colors(g, false, None)));
                                 pool_tris.extend(tr);
                                 pool_attrs.extend(a);

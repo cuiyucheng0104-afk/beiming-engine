@@ -198,8 +198,8 @@ export function planOpen(c, input, env, library = {}, assetLib = {}) {
 
 /**
  * 一次 render 的计划。shot 是镜头条目，size 是画幅 [宽, 高]（像素），locked 是 planOpen 的返回值。
- * 返回 { angleDeg, shutterSamples, size, samples, denoise, layers }：layers 是这次要交的像素输出，空数组就是只要元数据。
- * 取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
+ * 返回 { angleDeg, position, shutterSamples, size, samples, denoise, layers }：layers 是这次要交的像素输出，空数组就是只要元数据。
+ * 取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start。
  */
 export function planRender(c, shot, size, tier, opts = {}, want, locked = {}) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
@@ -218,6 +218,8 @@ export function planRender(c, shot, size, tier, opts = {}, want, locked = {}) {
     ? shutterOpt.samples
     : (own(locked, 'shutterSamples') ?? (shotShutter !== undefined && Object.hasOwn(shotShutter, 'samples') ? shotShutter.samples : undefined) ?? c.motionBlur.samples ?? 1);
   if (!finite(angleDeg) || angleDeg < 0 || angleDeg > 360) throw bad(`快门角必须在 [0, 360] 度，给的是 ${show(angleDeg)}`);
+  const position = (shutterOpt !== undefined && Object.hasOwn(shutterOpt, 'position') ? shutterOpt.position : undefined) ?? (shotShutter !== undefined && Object.hasOwn(shotShutter, 'position') ? shotShutter.position : undefined) ?? 'start';
+  if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   // 原生运动模糊没有子帧：快门窗口里的时刻由 Cycles 逐样本取。子帧采样数只照契约验值域和自相矛盾，默认取 1
   if (!Number.isInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${show(shutterSamples)}`);
@@ -252,6 +254,7 @@ export function planRender(c, shot, size, tier, opts = {}, want, locked = {}) {
   if (out.some((n) => n < 4 || n > 65536)) throw new SourceError('contract.unsupported-option', `Blender 每边支持 4 到 65536 像素，要的是 ${out.join(' × ')}`);
   return {
     angleDeg,
+    position,
     shutterSamples,
     size: out,
     samples,
@@ -585,6 +588,8 @@ export async function startSource({ blenderBin = findBlender(), limitMs, handsha
         if (current !== session) throw bad('会话已经关了');
         planFrame(frames, f);
         const plan = planRender(CAPS, shot, output.size, env.tier, opts ?? {}, want, locked);
+        // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（时间键契约 5.5、T4）：报错，不把窗口挪回镜头之内出帧
+        if (f === 0 && plan.angleDeg > 0 && plan.position !== 'start') throw bad(`快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         const dir = `r${pad(renders++, 3)}-f${pad(f, 4)}`;
         // 第 5 步要的轨道值：出第 f 帧交 f − 1、f、f + 1 三个整帧，原生运动模糊的快门窗口落在这里面
         const res = await worker.call('render', { f, plan, workspace: resolve(env.workspace), dir, ...(prepared ? { tracks: tracksAt(f) } : {}) });

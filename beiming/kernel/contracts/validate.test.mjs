@@ -330,6 +330,40 @@ test('事件核对 EV4 拒绝指向非切点的 cut 算式', () => {
   assert.deepEqual(Object.keys(res.violations), ['EV4']);
 });
 
+test('场景包网格可选 deform：正例与 SP1/SP8 通过，列不对由结构定义拒，形状、字节数、漏文件由 SP8、SP1 拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const packText = await readFile(new URL('./scene-pack/examples/deform.json', import.meta.url), 'utf8');
+  const checkText = await readFile(new URL('./scene-pack/examples/check-deform.json', import.meta.url), 'utf8');
+  const ok = { contract: 'scene-pack', schemaErrors: [], violations: {} };
+  assert.deepEqual(loaded.validate(JSON.parse(packText)), ok);
+  assert.deepEqual(loaded.validate(JSON.parse(checkText)), ok);
+  // 不带 deform 的网格照旧
+  const plain = JSON.parse(packText);
+  delete plain.geometry.meshes[1].deform;
+  assert.deepEqual(loaded.validate(plain), ok);
+  for (const mutate of [
+    (p) => { p.geometry.meshes[1].deform.fields = ['cornerNormal', 'position']; },
+    (p) => { p.geometry.meshes[1].deform.fields = ['position']; },
+    (p) => { p.geometry.meshes[1].deform.file = 'frames/deform-cloth.bin'; },
+    (p) => { p.geometry.meshes[1].deform.extra = 1; },
+  ]) {
+    const p = JSON.parse(packText);
+    mutate(p);
+    assert.notDeepEqual(loaded.validate(p).schemaErrors, [], String(mutate));
+  }
+  for (const shape of [[24, 25, 3], [24, 150], [25, 25, 6]]) {
+    const p = JSON.parse(packText);
+    p.geometry.meshes[1].deform.shape = shape;
+    assert.deepEqual(Object.keys(loaded.validate(p).violations), ['SP8'], JSON.stringify(shape));
+  }
+  const badBytes = JSON.parse(checkText);
+  badBytes.files.find((f) => f.path === 'frames/deform-cloth.f32').bytes -= 24;
+  assert.deepEqual(Object.keys(loaded.validate(badBytes).violations), ['SP8']);
+  const missing = JSON.parse(checkText);
+  missing.files = missing.files.filter((f) => f.path !== 'frames/deform-cloth.f32');
+  assert.deepEqual(Object.keys(loaded.validate(missing).violations), ['SP1']);
+});
+
 test('场景包可选 world.env：正例与 SP1/SP8 文件引用/字节数通过，非法路径/尺寸/强度/长度被拒', async () => {
   const { readFile } = await import('node:fs/promises');
   const packText = await readFile(new URL('./scene-pack/examples/world-env.json', import.meta.url), 'utf8');

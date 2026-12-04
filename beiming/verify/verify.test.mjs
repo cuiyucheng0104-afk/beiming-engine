@@ -114,6 +114,17 @@ test('L1：离得远或有两个候选的未知键不给修法', () => {
   assert.equal(r.rev, 0);
 });
 
+test('L1：镜头快门的位置收 start、center、end（片子描述契约 3.3），别的值拦下', () => {
+  for (const position of ['start', 'center', 'end']) {
+    const film = makeFilm();
+    film.shots[1].shutter = { angleDeg: 180, samples: 2, position };
+    assert.deepEqual(checkL1(film).diagnostics, [], position);
+  }
+  const film = makeFilm();
+  film.shots[1].shutter = { angleDeg: 180, position: 'middle' };
+  assert.ok(checkL1(film).diagnostics.some((d) => d.code === 'contract.bad-value' && d.at === 'shots/s02/shutter/position'));
+});
+
 test('L1：单位与色彩空间：小数帧、非有理数帧率、小写色值、镜头区间断开都拦下', () => {
   const film = makeFilm({ output: { size: [W, H], fps: '29.97', frames: 240 } });
   film.shots[0].out = 119.5;

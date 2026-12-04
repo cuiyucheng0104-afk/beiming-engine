@@ -347,7 +347,7 @@ worker.pick = lambda _ch, *_names: _FakeArr()
 worker.write_layer = lambda _job, name, *_rest: {'file': name + '.f32'}
 
 cycles_ns = types.SimpleNamespace(device='CPU', samples=1, use_denoising=False, denoising_use_gpu=False)
-render_ns = types.SimpleNamespace(use_motion_blur=False, motion_blur_shutter=0.0)
+render_ns = types.SimpleNamespace(use_motion_blur=False, motion_blur_shutter=0.0, motion_blur_position='START')
 scene_ns = types.SimpleNamespace(
     render=render_ns,
     cycles=cycles_ns,

@@ -841,7 +841,7 @@ function readBoardHistoryForGovernance(boardOutDir, date, boardMod, { filterFutu
   try {
     st = fs.lstatSync(historyFile);
   } catch (e) {
-    if (e?.code === 'ENOENT') return [];
+    if (e?.code === 'ENOENT') return { rows: [], status: 'missing-file' };
     throw Object.assign(new Error(`无法检查看板历史文件（${e?.code ?? e?.name ?? 'error'}）`), {
       code: 'usage.invalid-governance-history',
       exitCode: 2,
@@ -893,7 +893,10 @@ function readBoardHistoryForGovernance(boardOutDir, date, boardMod, { filterFutu
       }
       prevAsOf = row.asOf;
     }
-    return filterFuture ? rows.filter((row) => row.asOf <= date) : rows;
+    if (rows.length === 0) return { rows: [], status: 'empty-file' };
+    const filtered = filterFuture ? rows.filter((row) => row.asOf <= date) : rows;
+    if (filtered.length === 0) return { rows: [], status: 'none-as-of-date' };
+    return { rows: filtered, status: 'loaded' };
   } catch (e) {
     throw Object.assign(new Error(`看板历史文件 history.json 无效：${redactGovernanceText(e.message)}`), {
       code: 'usage.invalid-governance-history',
@@ -973,6 +976,11 @@ function resolveNightlyGovernance({
   const merged = Object.create(null);
   for (const key of Object.keys(baseInput)) merged[key] = baseInput[key];
 
+  // 与文件来源保持一致：显式注入的 historyRows 也按采集日 date 截断，不把晚于采集日的未来记录计入观测
+  if (Object.hasOwn(merged, 'historyRows') && Array.isArray(merged.historyRows)) {
+    merged.historyRows = merged.historyRows.filter((row) => typeof row?.asOf === 'string' && row.asOf <= date);
+  }
+
   if (wantCollect && !Object.hasOwn(baseInput, 'historyRows') && boardOutDir) {
     merged.historyRows = boardHistory ?? [];
     try {
@@ -1005,7 +1013,18 @@ function resolveNightlyGovernance({
         noMerges: true,
       });
     } catch (e) {
-      throw Object.assign(new Error(`无法读取治理所需的 git 提交记录：${redactGovernanceText(e?.message ?? 'git 执行失败')}`), {
+      const safeDetail = e?.code === 'nightly.governance-git-failed'
+        && typeof e?.message === 'string'
+        && /^git 提交记录读取失败（(?:退出码 \d+|信号 [A-Z0-9_]+|错误码 [A-Z0-9_]+|执行失败)）$/.test(e.message)
+        ? e.message
+        : (typeof e?.status === 'number'
+          ? `退出码 ${e.status}`
+          : typeof e?.signal === 'string' && /^[A-Z0-9_]+$/.test(e.signal)
+            ? `信号 ${e.signal}`
+            : typeof e?.code === 'string' && /^[A-Z0-9_.-]+$/i.test(e.code)
+              ? `错误码 ${e.code}`
+              : 'git 执行失败');
+      throw Object.assign(new Error(`无法读取治理所需的 git 提交记录：${safeDetail}`), {
         code: 'nightly.governance-git-failed',
         exitCode: 1,
       });
@@ -1319,7 +1338,7 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
       });
     });
     const validatedHistory = existing.includes('history.json')
-      ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false })
+      ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false }).rows
       : undefined;
 
     let existingBoard = null;
@@ -1700,10 +1719,13 @@ export async function runNightlyRebuild(options = {}) {
   };
 
   let governanceSnapshot;
+  let governanceSources;
 
   const failReport = (exitCode, code, message, extra = {}) => {
     const recordedAt = new Date().toISOString();
-    const wallMs = Date.now() - startedAt;
+    const wallMs = typeof extra.wallMs === 'number' && Number.isFinite(extra.wallMs) && extra.wallMs >= 0
+      ? extra.wallMs
+      : Date.now() - startedAt;
     const cleanMessage = redactLocalPaths(String(message ?? '夜间重建失败'));
     const errorObj = { code, message: cleanMessage, ...(extra.hint ? { hint: redactLocalPaths(extra.hint) } : {}) };
     const basePipeline = extra.pipeline ?? buildSerialPipelineReport({ strictCompleteness: strictPipeline });
@@ -1749,6 +1771,7 @@ export async function runNightlyRebuild(options = {}) {
       budget: budgetObj,
       alerts,
       ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
+      ...(governanceSources !== undefined ? { governanceSources } : {}),
       boardControllability,
       ...extra,
       error: errorObj,
@@ -1822,9 +1845,10 @@ export async function runNightlyRebuild(options = {}) {
     const boardMod = options.boardOutDir || governanceRequested
       ? await loadRepoModule('beiming', 'bench', 'board.mjs')
       : null;
-    const boardHistory = options.boardOutDir
+    const boardHistoryInfo = options.boardOutDir
       ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
-      : [];
+      : { rows: [], status: 'unconnected' };
+    const boardHistory = boardHistoryInfo.rows;
     assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: true });
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
@@ -1845,6 +1869,41 @@ export async function runNightlyRebuild(options = {}) {
       hasLocalPath,
       inspectRawJsonLeaks,
     });
+    if (governanceSnapshot !== undefined) {
+      const govIn = isPlainObj(options.governanceInput) ? options.governanceInput : null;
+      const fromDirectSnapshot = options.governance !== undefined;
+      const boardDirHistorySource = boardHistoryInfo.status === 'loaded'
+        ? 'board-dir'
+        : boardHistoryInfo.status === 'missing-file'
+          ? 'board-dir-missing'
+          : boardHistoryInfo.status === 'none-as-of-date'
+            ? 'board-dir-none-as-of-date'
+            : 'board-dir-empty';
+      const inputHistorySource = govIn && Object.hasOwn(govIn, 'historyRows')
+        ? (!Array.isArray(govIn.historyRows) || govIn.historyRows.length === 0
+          ? 'input-empty'
+          : (govIn.historyRows.some((row) => typeof row?.asOf === 'string' && row.asOf <= date)
+            ? 'input'
+            : 'input-none-as-of-date'))
+        : null;
+      governanceSources = {
+        breakingEntries: fromDirectSnapshot
+          ? 'snapshot'
+          : (govIn && Object.hasOwn(govIn, 'entries') ? 'input' : 'unprovided'),
+        boardHistory: fromDirectSnapshot
+          ? 'snapshot'
+          : (inputHistorySource !== null
+            ? inputHistorySource
+            : (options.collectGovernance === true && options.boardOutDir
+              ? boardDirHistorySource
+              : 'unconnected')),
+        gitCommits: fromDirectSnapshot
+          ? 'snapshot'
+          : (govIn && Object.hasOwn(govIn, 'commits')
+            ? 'input'
+            : (options.collectGovernance === true ? 'git' : 'unprovided')),
+      };
+    }
   } catch (e) {
     return failReport(e.exitCode ?? 2, e.code ?? 'usage.bad-argument', e.message);
   }
@@ -2109,6 +2168,7 @@ export async function runNightlyRebuild(options = {}) {
         return failReport(exitCode, errCode, errMsg, {
           filmId: film?.id ?? null,
           tier,
+          wallMs,
           budget: failBudget,
           pipeline: buildSerialPipelineReport({ externalStages, executedStages, strictCompleteness: strictPipeline }),
         });
@@ -2125,6 +2185,7 @@ export async function runNightlyRebuild(options = {}) {
       return failReport(1, 'nightly.budget-deadline-exceeded', '夜间串行阶段触达预算截止时间，已中止后续渲染并落盘红灯报告', {
         filmId: film?.id ?? null,
         tier,
+        wallMs,
         budget: failBudget,
         pipeline: buildSerialPipelineReport({ externalStages, executedStages, strictCompleteness: strictPipeline }),
       });
@@ -2404,6 +2465,7 @@ export async function runNightlyRebuild(options = {}) {
         {
           filmId: film.id ?? null,
           tier,
+          wallMs: totalWallMs,
           probeOk: rebuildReport.pass,
           published: publishedResult,
           pipeline,
@@ -2465,6 +2527,7 @@ export async function runNightlyRebuild(options = {}) {
       labStatus,
       alerts,
       ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
+      ...(governanceSources !== undefined ? { governanceSources } : {}),
       controllabilityRow,
       boardControllability: finalBoardControllability,
       ...(boardPublish ? { boardPublish } : {}),

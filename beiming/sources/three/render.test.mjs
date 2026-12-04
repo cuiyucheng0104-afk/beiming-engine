@@ -93,6 +93,37 @@ async function withMutedPage(t, fn) {
   }
 }
 
+test('快门位置（时间键契约 5.5）：以帧起点为中心的子帧落在上一帧的，写成上一帧和 1 加相位；第 0 帧的窗口伸到镜头之前，报 usage.bad-argument、不碰场景', async (t) => {
+  const r = await withMutedPage(t, (page) => page.evaluate(async () => {
+    const THREE = await import('three');
+    const { createThreeSource } = await import('/beiming/sources/three/source.js');
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 2, 0.1, 100);
+    const applied = [];
+    const host = {
+      now: () => 0,
+      async load() { return { object: { scene, camera, entities: {}, dispose() {} }, size: [64, 32] }; },
+      apply(_loaded, f, sub) { applied.push([f, sub]); },
+      async measure(_loaded, _f, facts) { return { visible: facts.visible }; },
+    };
+    const shot = { id: 's01', in: 0, out: 3, source: 'three', host: 'page', mode: 'native-code', tiers: { final: { samples: 1, scale: 1 } } };
+    const session = await createThreeSource({ THREE, host }).open(shot, 'final', { seed: 1 });
+    await session.render(1, { shutter: { angleDeg: 180, samples: 2, position: 'center' } }, ['color']);
+    const centered = applied.splice(0);
+    const codes = [];
+    for (const shutter of [{ angleDeg: 180, samples: 2, position: 'center' }, { angleDeg: 180, samples: 1, position: 'center' }]) {
+      try { await session.render(0, { shutter }, ['color']); codes.push(null); } catch (e) { codes.push(e.code); }
+    }
+    await session.close();
+    return { centered, codes, after: applied };
+  }));
+  if (!r) return;
+  assert.deepEqual(r.centered.slice(0, 2), [[0, 0.875], [1, 0.125]]);
+  // 只取一个子帧时相位正好是 0，窗口照样伸到镜头之前
+  assert.deepEqual(r.codes, ['usage.bad-argument', 'usage.bad-argument']);
+  assert.deepEqual(r.after, [], '报错之前没碰场景');
+});
+
 test('实例网格（InstancedMesh）的辅助层随实例矩阵变换并与颜色、可见比例和包围盒一致', async (t) => {
   // 一、经完整页面宿主跑 s7-probe.shot.js：核对 objectId、depth、normal、visible 与 meta.bbox2d
   let source;

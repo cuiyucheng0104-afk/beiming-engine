@@ -128,6 +128,7 @@
 | `shutter` | 对象 | 无 | 否 | | 快门 |
 | `shutter.angleDeg` | 双精度 | 度 | 是 | `[0, 360]` | 快门角；0 表示没有运动模糊 |
 | `shutter.samples` | 整数 | 次 | 是 | ≥ 1 | 子帧采样数 |
+| `shutter.position` | 字符串 | 无 | 否 | `start`、`center`、`end` | 快门位置，见时间键契约（T）5.5；不出现时照 5.9 取 |
 
 `OutputName` 的值域：`meta`，加输出通道契约（PS）3.1 登记表里的全部通道名（含 `lightgroup:<名>`）。本契约的条文点名用到的几个：
 
@@ -612,6 +613,7 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 
 - 一次 `render` 生效的快门角和子帧采样数：`RenderOpts.shutter` 出现就用它的 `angleDeg` 和 `samples`；不出现就用镜头条目的 `shutter.angleDeg` 和 `shutter.samples`（见片子描述契约（D）3.3）。
 - 镜头条目的 `shutter.samples` 也不出现时：生效的快门角是 0 就取 1；不是 0 就用能力声明的 `motionBlur.samples`（能力声明里没有这个字段的帧源取什么，见第 6 节）。帧源不得在出帧时另定一个数。有锁文件时，锁文件的 `shots.<id>.shutterSamples` 记的就是照镜头条目、能力声明这个次序算出的值；它只顶替镜头条目和能力声明这两处，`RenderOpts.shutter` 出现时仍用它的 `samples`。
+- 生效的快门位置：`RenderOpts.shutter.position` 出现就用它，不出现就用镜头条目的 `shutter.position`（片子描述契约（D）3.3），都不出现是 `start`。窗口照它放（时间键契约 5.5）：`center`、`end` 的窗口伸到这一帧之前，镜头第一帧（`f` 是 0）的窗口伸到镜头之前，这一次调用出了值域（5.13），帧源不把窗口挪回镜头之内出帧。渲染器自己默认以帧为中心开快门的（Blender 是这样），帧源照生效的快门位置设。
 - 核对记录里的 `shutterAngleDeg`、`shutterSamples` 记的是照上面的次序定下的值。
 - 元数据的 `camera.shutterAngleDeg` 写的就是生效的快门角（F12）。生效的快门角是 0 而子帧采样数大于 1 是自相矛盾的请求（F13）。
 
@@ -652,12 +654,13 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 
 | 调用 | 参数 | 出值域是指 |
 |---|---|---|
-| `render`、`query` | `f` | 不是整数，是负数，或者不小于镜头条目的 `out` 减 `in`。这个界由测试工具从它自己备的镜头输入算，不读帧源报的 `manifest.frames` |
+| `render`、`query` | `f` | 不是整数，是负数，或者不小于镜头条目的 `out` 减 `in`。这个界由测试工具从它自己备的镜头输入算，不读帧源报的 `manifest.frames`。`render` 生效的快门角不是 0、快门位置是 `center` 或 `end` 时，`f` 还不能是 0（窗口伸到镜头之前，见 5.9） |
 | `render` | `want` | 里面有重复的名字 |
 | `render` | `opts.samples` | 出现了，却不是不小于 1 的整数 |
 | `render` | `opts.scale` | 出现了，却不在 `(0, 1]` 里 |
 | `render` | `opts.shutter.angleDeg` | 不在 `[0, 360]` 里 |
 | `render` | `opts.shutter.samples` | 不是不小于 1 的整数 |
+| `render` | `opts.shutter.position` | 出现了，却不是 `start`、`center`、`end` 之一 |
 
 - 出值域的调用不得出帧、不得给结果；帧源不得把值改进值域里再照做。
 - 下面三种不算出值域，各归各的条文：每像素采样数或缩放在值域里、帧源却交不出，归 F18；快门角是 0 而子帧采样数大于 1，两个值各自都在值域里，归 F13；`want` 里有没声明过的输出，归 F3。
@@ -782,6 +785,7 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | 2026-12-03 | 3.4 `granularity` 一行的值域、3.5 `ext.<名字>` 一行、第 6 节「`granularity` 的值域」一行；新立 F30，F10、F28 写明 `ext.<名字>` 且 `granularity` 为 `range` 时归 F30 判；结构定义 `caps.schema.json` 的 `granularity` 放宽为 `["frame", "range"]` | 支持整段范围出帧的外部帧源插件在能力声明里写 `granularity: "range"`；通过 F30 锁定仓内全部非外部插件帧源保持 `frame`，并要求 `ext.<名字>` 声明 `range` 时必须同时满足 `conformance: "limited"`、`randomAccess: false`、`outputs.meta: false`。对已有能力声明与核对记录完全非破坏兼容，不升版 |
 | 2026-12-03 | 版本行 0.2.0-draft 改成 0.3.0-draft；第 1、2 节，3.1、3.4 加可选字段 `executorDigest`，改 `conformance`、`granularity`、`outputs.meta` 三行的值域，3.5 加 `ext.<名字>` 的 `full` 一行和选档的一段；F4、F10、F28、F29、F30 的条文和查法改写，新立 F31；结构定义 `caps.schema.json` 加可选的 `executorDigest`；第 6 节改两行、加一行；`types.d.ts` 加 `ExecutorDigest` | 按帧交得出完整元数据的外部帧源插件原来只能声明 `limited`：交了元数据反而违反 F28，免掉 F4，帧缓存也分不出换了执行器。放开 `ext.<名字>` 声明 `full`：和内建帧源一样 F4、F29 照判、一致性套件七项全查，另立 F31 要求带执行器摘要。条文改写不是加可选字段，照写法约定第 6 节升次版本；已有的能力声明与核对记录零回归。变更说明见下 |
 | 2026-12-04 | F15 的条文和查法加 `ext.<名字>` 一支（只查输出通道在不在 PS 3.1 的登记表里），补反例 `F15-ext-output-not-registered.json`；3.4 登记表之后「登记表里没有的帧源 F15 不查」一句改写；版本行 0.3.0-draft 改成 0.4.0-draft | 3.4 的值域早就要求 `outputs` 的别的键只能是 PS 3.1 登记表里的通道名，可 `ext.<名字>` 没有登记项，F15 整条跳过，结构定义又只管写法：声明了登记表里没有的通道照样过校验，到了真握手才出错，离线和在线两头不一致。改一条不变量的查法不是加可选字段，照写法约定第 6 节升次版本；照 3.4 写的能力声明零回归。变更说明见下 |
+| 2026-12-04 | 3.3 `RenderOpts.shutter` 加可选的 `position`；5.9 加「生效的快门位置」一条；5.13 `f` 一行加快门位置的一句、加 `opts.shutter.position` 一行；结构定义 `badArgs[].arg` 加 `opts.shutter.position`。不变量、判定函数、格式标识没动，版本不升 | 帧源要能照这次调用或镜头出以帧起点为中心、在帧起点关上的快门（时间键契约第 6 节等的那一行）；照契约写法约定第 6 节，加可选字段不算破坏，不写快门位置的调用与镜头读法不变；镜头第一帧的窗口伸到镜头之前，算出值域，报 `usage.bad-argument`（F23） |
 
 ### 0.4.0-draft 的变更说明
 

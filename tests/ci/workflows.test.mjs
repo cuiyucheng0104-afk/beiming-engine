@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { parse as parseYaml } from 'yaml';
 import { REPO } from './helpers.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
@@ -41,6 +42,13 @@ function jobsOf(text) {
   return Object.fromEntries(Object.entries(jobs).map(([k, v]) => [k, v.join('\n')]));
 }
 
+test('全部工作流与 dependabot.yml 均为合法 YAML（真实解析器核验，杜绝普通标量花括号等语法错误）', () => {
+  for (const f of [...WORKFLOWS, '.github/dependabot.yml']) {
+    const doc = parseYaml(read(f), { strict: true, uniqueKeys: true });
+    assert.ok(doc && typeof doc === 'object', `${f} YAML 解析结果必须是对象`);
+  }
+});
+
 test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库的可复用工作流用相对路径', () => {
   for (const f of [...WORKFLOWS, '.github/workflows/pages.yml'].filter(x => fs.existsSync(path.join(REPO, x)))) {
     if (f.endsWith('pages.yml')) continue;   // 作品站的工作流归作品站维护，这里只核对本包的两个
@@ -57,7 +65,7 @@ test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库�
 test('同一个 action 在各处用同一个哈希（dependabot 升级时不会只改一半）', () => {
   const seen = new Map();
   for (const f of WORKFLOWS) {
-    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)@([0-9a-f]{40})/g)) {
+    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)(?:\/[\w./-]+)?@([0-9a-f]{40})/g)) {
       if (seen.has(m[1])) assert.equal(m[2], seen.get(m[1]), `${m[1]} 在 ${f} 里用了不同的哈希`);
       seen.set(m[1], m[2]);
     }
@@ -191,8 +199,12 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.doesNotMatch(jobs[jobName], /WORKFLOW_CANCELLED/, `${jobName} 不得在 env 或脚本中使用非法的 WORKFLOW_CANCELLED`);
     assert.match(jobs[jobName], /NEEDS_RESULTS: \$\{\{ toJson\(needs\.\*\.result\) \}\}/, `${jobName} 必须透传 needs.*.result`);
     assert.match(jobs[jobName], /GH_TOKEN: \$\{\{ github\.token \}\}/, `${jobName} 必须透传 github.token 给 gh api`);
-    assert.match(jobs[jobName], /\/actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
-    assert.doesNotMatch(jobs[jobName], /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
+    assert.match(read('tests/ci/gate-legs.mjs'), /\/actions\/runs\/\$\{env\.GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 共用脚本必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
+    assert.match(jobs[jobName], /node tests\/ci\/gate-legs\.mjs\n/, `${jobName} 要调用共用的 tests/ci/gate-legs.mjs，不再各抄一份逻辑`);
+    assert.doesNotMatch(jobs[jobName], /gh api|check_legs/, `${jobName} 里不得再内联查询与判定逻辑`);
+    assert.match(jobs[jobName], /sparse-checkout: tests\/ci\/gate-legs\.mjs/, `${jobName} 要检出共用脚本`);
+    assert.match(jobs[jobName], /ref: \$\{\{ github\.sha \}\}/, `${jobName} 要从与工作流定义同一提交取脚本（旧标签里没有它）`);
+    assert.doesNotMatch(read('tests/ci/gate-legs.mjs'), /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
     for (const leg of expectedLegs) {
       assert.ok(jobs[jobName].includes(leg), `${jobName} 的 EXPECTED_LEGS 缺少矩阵一路：${leg}`);
     }
@@ -208,7 +220,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.ok(checkStart > 0, `${jobName} 缺少矩阵 API 结论核验段`);
     const checkTail = script.slice(checkStart);
     if (sharedCheckLegsTail === null) sharedCheckLegsTail = checkTail;
-    else assert.equal(checkTail, sharedCheckLegsTail, `${jobName} 的 check_legs 与只读轮询逻辑必须与其他汇总门保持逐字一致`);
+    else assert.equal(checkTail, sharedCheckLegsTail, `${jobName} 的 调用共用脚本的写法必须与其他汇总门保持逐字一致`);
     const okExtra = extraResultVar ? { [extraResultVar]: 'success' } : {};
     const skipExtra = extraResultVar ? { [extraResultVar]: 'skipped' } : {};
     const baseEnv = {
@@ -237,11 +249,11 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
       ] : []),
     ];
     if (process.platform !== 'win32') {
-      const cancelRun = spawnSync('bash', ['-c', cancelScript], { env: baseEnv, encoding: 'utf8' });
+      const cancelRun = spawnSync('bash', ['-c', cancelScript], { cwd: REPO, env: baseEnv, encoding: 'utf8' });
       assert.equal(cancelRun.status, 1, `${jobName} 取消兜底步骤必须以退出码 1 拒绝通过：${cancelRun.stdout} ${cancelRun.stderr}`);
       assert.match(cancelRun.stdout + cancelRun.stderr, /::error::/, `${jobName} 取消兜底步骤应输出 ::error:: 注解`);
       for (const [env, want] of cases) {
-        const r = spawnSync('bash', ['-c', script], { env: { ...baseEnv, ...env }, encoding: 'utf8' });
+        const r = spawnSync('bash', ['-c', script], { cwd: REPO, env: { ...baseEnv, ...env }, encoding: 'utf8' });
         assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
         if (want === 0 && env[runFlagVar] === 'false') {
           assert.match(r.stdout, /跳过/, `${jobName} 按路径过滤跳过放行时应清晰打印跳过原因`);
@@ -313,6 +325,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
         for (const [label, payload, want, extraEnv] of legCases) {
           const f = writeJobs(label.replace(/[^a-z0-9]/gi, '_'), payload);
           const r = spawnSync('bash', ['-c', script], {
+            cwd: REPO,
             env: { ...baseEnv, FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f, ...extraEnv },
             encoding: 'utf8',
           });
@@ -330,6 +343,10 @@ if [ -f "$MOCK_GH_COUNT_FILE" ]; then
 fi
 count=$((count + 1))
 printf '%s' "$count" > "$MOCK_GH_COUNT_FILE"
+if [ -n "\${MOCK_GH_FAIL_UNTIL:-}" ] && [ "$count" -le "$MOCK_GH_FAIL_UNTIL" ]; then
+  echo "\${MOCK_GH_FAIL_MSG:-}" >&2
+  exit 1
+fi
 if [ -n "\${MOCK_GH_FAIL_EXIT:-}" ]; then
   echo "mock gh api error" >&2
   exit "$MOCK_GH_FAIL_EXIT"
@@ -352,6 +369,7 @@ fi
           const lastPayload = responses[responses.length - 1];
           fs.writeFileSync(path.join(seqDir, 'last.json'), typeof lastPayload === 'string' ? lastPayload : JSON.stringify(lastPayload));
           const r = spawnSync('bash', ['-c', script], {
+            cwd: REPO,
             env: {
               ...baseEnv,
               PATH: `${mockBin}:${process.env.PATH || ''}`,
@@ -423,6 +441,30 @@ fi
         assert.equal(rExhaust.status, 1, `${jobName} [持续 in_progress 超限] 必须退出 1：${rExhaust.stdout} ${rExhaust.stderr}`);
         assert.equal(rExhaust.calls, 6, `${jobName} 默认最多重试 5 次（共 6 次 API 查询）`);
         assert.match(rExhaust.stderr, /::error::/, `${jobName} 耗尽重试后应输出 ::error::`);
+
+        // 接口故障（5xx、限流 429、网络错误）有上限地重试；4xx 与认不出的错误不重试
+        const flaky = { GATE_API_BACKOFF_SEC: '0' };
+        for (const [tag, msg] of [['502', 'gh: Bad Gateway (HTTP 502)'], ['429', 'gh: API rate limit exceeded (HTTP 429)'], ['net', 'Get "https://api.github.com/": dial tcp: i/o timeout']]) {
+          const r1 = runLivePoll(`api-${tag}-then-ok`, [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '2', MOCK_GH_FAIL_MSG: msg });
+          assert.equal(r1.status, 0, `${jobName} [接口先 ${tag} 后成功] 必须通过：${r1.stdout} ${r1.stderr}`);
+          assert.equal(r1.calls, 3, `${jobName} [接口先 ${tag} 后成功] 应在第 3 次查询通过`);
+        }
+        const r502 = runLivePoll('api-502-forever', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)' });
+        assert.equal(r502.status, 0, `${jobName} [接口一直 502] 退回 needs 结果通过（调用方已核对 needs 全 success）：${r502.stdout} ${r502.stderr}`);
+        assert.equal(r502.calls, 4, `${jobName} [接口一直 502] 首次加 3 次重试，共 4 次查询`);
+        assert.match(r502.stderr, /::warning::GitHub 接口不可用.*已按 needs 结果判定/, `${jobName} [接口一直 502] 要打 warning 注解写明接口不可用`);
+        assert.doesNotMatch(r502.stderr, /::error::/, `${jobName} [接口一直 502] 不得变红`);
+        // 退回 needs 结果的前提：needs 不是 success 时脚本在调用共用脚本之前就失败，接口不可用救不了它
+        const rNeedsBad = runLivePoll('api-502-needs-failure', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)', [resultVar]: 'failure', NEEDS_RESULTS: '["success","failure"]' });
+        assert.equal(rNeedsBad.status, 1, `${jobName} [接口 502 且 needs 有失败] 必须失败`);
+        assert.equal(rNeedsBad.calls, 0, `${jobName} [接口 502 且 needs 有失败] 不应走到接口查询`);
+        // 接口正常返回却查出失败，照旧拒绝
+        const r408 = runLivePoll('api-408', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: request timed out (HTTP 408)' });
+        assert.equal(r408.calls, 1, `${jobName} [HTTP 408] 有明确的 4xx 状态，不得因含 timed out 字样而重试`);
+        const r403 = runLivePoll('api-403', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Resource not accessible by integration (HTTP 403)' });
+        assert.equal(r403.status, 1, `${jobName} [403] 必须失败`);
+        assert.equal(r403.calls, 1, `${jobName} [403] 不得重试`);
+        assert.doesNotMatch(r403.stderr, /GitHub 接口问题/, `${jobName} [403] 不是接口故障，不能报成接口问题`);
 
         // gh api 自身返回非零退出码 → 立即退出 1，零重试
         const rGhErr = runLivePoll('gh-api-error', [allDone], { MOCK_GH_FAIL_EXIT: '1' });
@@ -659,7 +701,7 @@ test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、�
   const [cancelScript, script] = [blocks[0].text, blocks[1].text];
   const tailOf = t => t.slice(t.indexOf('if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then'));
   const winBlocks = runBlocks(jobs['windows-paths'], '.github/workflows/ci.yml');
-  assert.equal(tailOf(script), tailOf(winBlocks[1].text), 'check_legs 与只读轮询逻辑必须与 windows-paths 汇总门逐字一致');
+  assert.equal(tailOf(script), tailOf(winBlocks[1].text), '调用共用脚本的写法必须与 windows-paths 汇总门逐字一致');
   if (process.platform === 'win32') return;
   const legs = ['tests-beiming', 'tests-audio', 'tests-media', 'tests-rest'].map(p => `unit-shard (${p})`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-unit-gate-'));
@@ -671,11 +713,11 @@ test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、�
         fs.writeFileSync(f, JSON.stringify({ jobs: jobsJson }));
         env2.JOBS_JSON_FILE = f;
       }
-      return spawnSync('bash', ['-c', script], { env: env2, encoding: 'utf8' });
+      return spawnSync('bash', ['-c', script], { cwd: REPO, env: env2, encoding: 'utf8' });
     };
     const ok = legs.map((name, i) => ({ id: i + 1, run_attempt: 1, name, status: 'completed', conclusion: 'success' }));
     const mk = (idx, patch) => ok.map((j, i) => (i === idx ? { ...j, ...patch } : j));
-    assert.equal(spawnSync('bash', ['-c', cancelScript], { encoding: 'utf8' }).status, 1, '取消兜底步骤必须失败');
+    assert.equal(spawnSync('bash', ['-c', cancelScript], { cwd: REPO, encoding: 'utf8' }).status, 1, '取消兜底步骤必须失败');
     assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }).status, 0);
     for (const r of ['failure', 'cancelled', 'skipped', '']) {
       assert.equal(run({ UNIT_RESULT: r, NEEDS_RESULTS: JSON.stringify([r]) }).status, 1, `unit-matrix 为 ${r || '空'} 时汇总门必须失败`);
@@ -868,17 +910,80 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.match(nightly, /uses: actions\/setup-node@/);
   assert.match(nightly, /npm ci/);
   // exam 与 nightly-rebuild 真实入口均存在且无条件执行，禁止 hashFiles(...) == '' 的 ::notice:: 假绿跳过回退
-  for (const entry of ['beiming/bench/exam.mjs', 'tools/nightly/rebuild.mjs']) {
+  for (const entry of ['beiming/bench/exam.mjs', 'tools/nightly/rebuild.mjs', 'tools/nightly/ci-workflow.mjs']) {
     assert.ok(fs.existsSync(path.join(REPO, entry)), `定时任务入口 ${entry} 必须真实存在`);
   }
+  const parsedWorkflow = parseYaml(text, { strict: true, uniqueKeys: true });
+  assert.deepEqual(parsedWorkflow.jobs.exam.permissions, { contents: 'read', actions: 'read' }, 'exam 需只读 actions: read 以按 run.created_at 锁定原始运行日期');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].permissions, { contents: 'read', actions: 'read' }, 'nightly-rebuild 需只读 actions: read 以查询远端共享缓存采集日');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].concurrency, { group: 'nightly-rebuild-${{ github.ref }}', 'cancel-in-progress': false }, 'nightly-rebuild 需按完整 github.ref 设独立串行并发组，避免同名分支与标签互相挤队且不占用 gpu-5090');
+  const examSteps = parsedWorkflow.jobs.exam.steps;
+  const examResolveStep = examSteps.find(s => typeof s.run === 'string' && s.run.includes('node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt'));
+  assert.ok(examResolveStep, 'exam 需用 ci-workflow.mjs resolve-window 按不可变 run.created_at 锁定采集日期');
+  const examUploadStep = examSteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@'));
+  assert.ok(examUploadStep, 'exam 缺 upload-artifact 步骤');
+  assert.equal(examUploadStep.with?.name, 'nightly-exam-report', 'exam 上传产物名必须固定为 nightly-exam-report');
+  const examUploadPaths = String(examUploadStep.with?.path ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  assert.ok(examUploadPaths.includes('out/exam/report.json'), 'exam 上传产物需包含 out/exam/report.json');
+  assert.ok(examUploadPaths.includes('out/exam/nightly-date.txt'), 'exam 上传产物需包含 out/exam/nightly-date.txt');
+  assert.ok(Number(examUploadStep.with?.['retention-days']) >= 30, 'exam 产物保留期须覆盖 GitHub 30 天重跑窗口');
   assert.match(jobs.exam, /run:\s*npm ci && node beiming\/bench\/exam\.mjs\b/);
-  assert.match(jobs.exam, /uses:\s*actions\/upload-artifact@/);
   assert.match(nightly, /timeout-minutes:\s*130\b/, 'nightly-rebuild 作业超时需为 130 分钟（120 分钟预算 + 10 分钟红灯落盘余量）');
-  assert.match(nightly, /uses:\s*actions\/cache@/, 'nightly-rebuild 需跨夜缓存 .nightly-state 供次日轮跑调度');
-  assert.match(nightly, /save-always:\s*true\b/, 'nightly-rebuild 缓存需开启 save-always 保证预算超限红灯也能落盘供次日切半');
-  assert.match(nightly, /uses:\s*actions\/download-artifact@/, 'nightly-rebuild 需下载上游 exam 考试报告');
-  assert.match(nightly, /node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --stage-results out\/nightly-stage-results\.json\b/);
-  assert.match(nightly, /--prev-report \.nightly-state\/prev-report\.json/);
+  assert.doesNotMatch(nightly, /\bsave-always:\s*true\b/, 'actions/cache post-if 受 success() 限制，不得依赖 save-always: true 保存红灯预算缓存');
+  const nightlySteps = parsedWorkflow.jobs['nightly-rebuild'].steps;
+  const nightlyCheckout = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/checkout@'));
+  assert.ok(nightlyCheckout, 'nightly-rebuild 缺 actions/checkout 步骤');
+  assert.strictEqual(nightlyCheckout.with?.['fetch-depth'], 0, 'nightly-rebuild 检出的 with.fetch-depth 必须为数字 0 以便 --governance 采集当日全部非合并提交');
+  const nightlyDownloadStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/download-artifact@'));
+  assert.ok(nightlyDownloadStep, 'nightly-rebuild 需下载上游 exam 考试报告');
+  assert.equal(nightlyDownloadStep.with?.name, 'nightly-exam-report', '下游下载产物名必须为 nightly-exam-report');
+  assert.equal(nightlyDownloadStep.with?.path, 'out/exam', '下游下载目录必须为 out/exam');
+  const prepStep = nightlySteps.find(s => s.id === 'prep');
+  assert.ok(prepStep && typeof prepStep.run === 'string', 'nightly-rebuild 缺 id: prep 日期与远端缓存键选择步骤');
+  assert.equal(prepStep.env?.GITHUB_REF, '${{ github.ref }}', 'prep 步骤需传入完整 GITHUB_REF 隔离同名分支与标签');
+  assert.match(prepStep.run, /NIGHTLY_DATE="\$\(node tools\/nightly\/ci-workflow\.mjs read-date --file out\/exam\/nightly-date\.txt\)"/);
+  assert.match(prepStep.run, /case "\$\{GITHUB_REF:-\}" in[\s\S]*refs\/heads\/\*\|refs\/tags\/\*\)[\s\S]*RESTORE_KEY="\$\(node tools\/nightly\/ci-workflow\.mjs select-prev-cache-key --current-date "\$NIGHTLY_DATE" \|\| true\)"/);
+  const cacheRestoreStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/restore@'));
+  const cacheSaveStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/save@'));
+  assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 按精确键恢复 .nightly-state 预算缓存');
+  assert.ok(cacheSaveStep, 'nightly-rebuild 需用独立 actions/cache/save 保存有效预算状态（含超预算红灯）');
+  assert.equal(cacheRestoreStep.id, 'restore_cache', 'restore 步骤需有 id: restore_cache 供下游核对 cache-matched-key');
+  assert.equal(cacheRestoreStep.if, "steps.prep.outputs.restore_key != ''");
+  assert.equal(cacheRestoreStep.with?.key, '${{ steps.prep.outputs.restore_key }}');
+  assert.equal(cacheRestoreStep.with?.['restore-keys'], undefined, '恢复必须走精确键，禁止无日期前缀回退被旧工作流或未来日期抢占');
+  assert.match(String(cacheSaveStep.with?.key ?? ''), /^nightly-rebuild-state-v2-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*steps\.prep\.outputs\.nightly_date\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/);
+  assert.equal(cacheSaveStep.if, "always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'");
+  const nightlyRunStep = nightlySteps.find(s => s.id === 'nightly');
+  assert.ok(nightlyRunStep && typeof nightlyRunStep.run === 'string', 'nightly-rebuild 缺 id: nightly 执行步骤');
+  assert.equal(nightlyRunStep.env?.GITHUB_REF, '${{ github.ref }}', 'nightly 步骤需传入完整 GITHUB_REF');
+  assert.equal(nightlyRunStep.env?.RESTORE_KEY, '${{ steps.prep.outputs.restore_key }}', 'nightly 步骤需接收期望恢复键');
+  assert.equal(nightlyRunStep.env?.MATCHED_CACHE_KEY, '${{ steps.restore_cache.outputs.cache-matched-key }}', 'nightly 步骤需核对实际命中缓存键');
+  const activeNightlyLines = nightlyRunStep.run
+    .split(/\r?\n/)
+    .map(l => l.trimEnd())
+    .filter(l => l.trim().length > 0 && !/^\s*#/.test(l))
+    .join('\n');
+  assert.match(
+    activeNightlyLines,
+    /^set -euo pipefail\nif \[ -z "\$\{RESTORE_KEY:-\}" \] \|\| \[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \]; then\n\s+rm -rf \.nightly-state\n\s+if \[ -n "\$\{RESTORE_KEY:-\}" \]; then\n\s+echo "::warning::[^"\n$`\\;<>|&]+"\n\s+fi\nfi\nnpm ci\n/,
+    '无期望恢复键或非精确命中时必须先执行 rm -rf .nightly-state 作为 set -euo pipefail 后的首个有效命令，告警行禁止拼接命令，且早于 npm ci 与全部读写路径',
+  );
+  assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
+  assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);
+  assert.match(
+    activeNightlyLines,
+    /^\s*if \[ -n "\$\{RESTORE_KEY:-\}" \] && \[ "\$\{MATCHED_CACHE_KEY:-\}" = "\$RESTORE_KEY" \] && \[ -f \.nightly-state\/prev-report\.json \]; then\s*$/m,
+    '仅在请求键非空且精确命中时才允许读取本地历史预算缓存',
+  );
+  assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs check-prev-cache --file \.nightly-state\/prev-report\.json --current-date "\$NIGHTLY_DATE"/, '恢复历史缓存前需经共享校验并核对采集日期');
+  assert.match(
+    activeNightlyLines,
+    /^\s*node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --date "\$NIGHTLY_DATE" --stage-results out\/nightly-stage-results\.json --governance --out out\/nightly-rebuild "\$\{PREV_ARGS\[@\]\}" \|\| rc=\$\?\s*$/m,
+    'nightly-rebuild 实际执行命令需显式传 --date "$NIGHTLY_DATE" 与 --governance 并保留退出码 rc',
+  );
+  assert.match(activeNightlyLines, /--prev-report \.nightly-state\/prev-report\.json/);
+  assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs update-budget-cache --report out\/nightly-rebuild\/report\.json --state \.nightly-state\/prev-report\.json/, '需通过 update-budget-cache 校验有效预算样本后再置 budget_state_valid=true');
+  assert.match(activeNightlyLines, /^\s*exit "\$rc"\s*$/m, 'nightly-rebuild 需原样返回 rebuild 退出码，不得吞掉红灯');
   assert.doesNotMatch(text, /hashFiles\(|还没有合入|还没合入|::notice::/, 'conformance-5090.yml 不得保留缺入口假绿跳过回退');
   // 只有一致性任务进显卡队：别的 job 用了 gpu-5090 会挤掉排队中的那个
   assert.equal((text.match(/group: gpu-5090/g) || []).length, 1);

@@ -354,14 +354,18 @@ export function createThreeSource({ THREE, host }) {
         if (closed) throw new Error('会话已经关了');
         planFrame(manifest.frames, f);
         const plan = planRender(CAPS, shot, loaded.size, tier, opts, want, locked);
+        // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（时间键契约 5.5、T4）：报错，不把窗口挪回镜头之内出帧
+        if (f === 0 && plan.angleDeg > 0 && plan.position !== 'start') throw new SourceError('usage.bad-argument', `快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         const timing = { stateMs: 0, renderMs: 0, readbackMs: 0 };
         const timed = (key, fn) => { const t0 = host.now(); const v = fn(); timing[key] += host.now() - t0; return v; };
         const layers = {};
         // 场景参考镜头出了像素时另交的：rgba16f 是成片的半浮点位型，objectId2x 是 2 倍超采样的编号层
         let color = null, tris = null, extra = null;
 
+        // 负的子帧相位落在上一帧：写成上一帧和 1 加相位（时间键契约 5.5）
         const applyAt = (sub) => timed('stateMs', () => {
-          host.apply(loaded, f, sub);
+          if (sub < 0) host.apply(loaded, f - 1, 1 + sub);
+          else host.apply(loaded, f, sub);
           if (camera.isPerspectiveCamera) {
             const wantAspect = plan.size[0] / plan.size[1];
             if (camera.aspect !== wantAspect) {

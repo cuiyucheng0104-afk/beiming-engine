@@ -4,7 +4,7 @@ import { loadContracts } from '../contracts/validate.mjs';
 import { eventsTable, renderingOf, shotInput } from './input.mjs';
 import { stream, streamName } from './rng.mjs';
 import { clampShotSample, decodeTracks, encodeTracks, evalClosedForm, expandEventFrames, interpQuat, interpVec3, slerpQuat } from './index.mjs';
-import { globalFrame, hold, shutterSubs } from './time.mjs';
+import { globalFrame, hold, shotShutterAt, shutterSubs } from './time.mjs';
 
 test('全片帧号 = 镜头局部帧号 + 起始帧', () => {
   assert.equal(globalFrame(50, 100), 150);
@@ -32,6 +32,34 @@ test('子帧采样落在 [0, 快门角 ÷ 360) 里，中点在窗口中点', () 
   }
   assert.throws(() => shutterSubs(361, 1), RangeError);
   assert.throws(() => shutterSubs(180, 0), RangeError);
+});
+
+test('快门位置（时间键契约 5.5）：窗口整体往前挪半个、一个窗口长度，采样照 T14 的运算次序排；start 与不写逐位相同', () => {
+  assert.deepEqual(shutterSubs(180, 2, 'center'), [-0.125, 0.125]);
+  assert.deepEqual(shutterSubs(180, 2, 'end'), [-0.375, -0.125]);
+  assert.deepEqual(shutterSubs(0, 1, 'end'), [0]);
+  for (const [angle, n] of [[180, 8], [360, 16], [90, 3], [137.5, 7]]) {
+    const w = angle / 360;
+    assert.deepEqual(shutterSubs(angle, n, 'start'), shutterSubs(angle, n));
+    // T14：第 i 个是窗口起点加 (i + 0.5) ÷ N × w，按这个运算次序没有容差
+    assert.deepEqual(shutterSubs(angle, n, 'center'), Array.from({ length: n }, (_, i) => -w / 2 + ((i + 0.5) / n) * w));
+    assert.deepEqual(shutterSubs(angle, n, 'end'), Array.from({ length: n }, (_, i) => -w + ((i + 0.5) / n) * w));
+  }
+  assert.throws(() => shutterSubs(180, 2, 'middle'), RangeError);
+});
+
+test('出片链的首帧快门（时间键契约 5.5）：center、end 的镜头第 0 帧把窗口截到镜头之内，别的帧、别的位置照镜头', () => {
+  assert.deepEqual(shotShutterAt(180, 'center', 0), { angleDeg: 90, position: 'start' });
+  assert.deepEqual(shotShutterAt(180, 'end', 0), { angleDeg: 0, samples: 1, position: 'start' });
+  for (const [angle, position, f] of [[180, 'start', 0], [0, 'center', 0], [0, 'end', 0], [180, 'center', 1], [360, 'end', 5]]) {
+    assert.equal(shotShutterAt(angle, position, f), null, `${angle} ${position} ${f}`);
+  }
+  // 截过的窗口在原来的窗口里、不伸到镜头之前：center 的子帧是原窗口里不小于 0 的那一半
+  for (const [angle, n] of [[180, 4], [90, 3], [360, 8]]) {
+    const cut = shotShutterAt(angle, 'center', 0), w = angle / 360;
+    const subs = shutterSubs(cut.angleDeg, n, cut.position);
+    assert.ok(subs.every((s) => s >= 0 && s < w / 2), `${angle} ${n}：${subs}`);
+  }
 });
 
 test('快门角为 0 且子帧采样数大于 1 时抛 contract.shutter-conflict', () => {
