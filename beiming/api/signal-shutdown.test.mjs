@@ -1389,29 +1389,26 @@ test('17) 审片补渲失败叠加片级账本写失败时按请求标识原地�
   assert.equal(closeRes.usage.partialCost.renderedFrames, draftRenderedFrames + 1, JSON.stringify(closeRes.usage));
 });
 
-test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerShell）被看门狗以退出码 1 抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
+test('18) installServerShutdown 硬截止退场不同步拉起 ps/PowerShell 等外部程序，不被看门狗以退出码 1 抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'beiming-api-fast-hard-exit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const receiptFile = join(dir, 'fast-hard-exit.receipt.json');
-  const fakeBin = join(dir, 'bin');
-  mkdirSync(fakeBin, { recursive: true });
-  const env = { ...process.env };
-  if (POSIX) {
-    // 注入 450ms 慢速 ps（大于看门狗 200ms 滞后窗），验证 forceExitWithGap 不被同步 ps 拖死而遭看门狗强杀
-    const realPs = existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps';
-    const fakePs = join(fakeBin, 'ps');
-    writeFileSync(fakePs, `#!/bin/sh\nsleep 0.45\nexec ${realPs} "$@"\n`, 'utf8');
-    chmodSync(fakePs, 0o755);
-    env.PATH = `${fakeBin}:${process.env.PATH ?? ''}`;
-  } else {
-    // Windows 注入 450ms 慢速 powershell.cmd 到 PATH 最前，验证空受管集退场零同步 PowerShell、绝不被看门狗以退出码 1 抢杀
-    const fakePwsh = join(fakeBin, 'powershell.cmd');
-    writeFileSync(fakePwsh, '@echo off\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 0\r\n', 'utf8');
-    env.PATH = `${fakeBin};${process.env.PATH ?? ''}`;
-  }
-
+  const receiptFile = join(dir, 'fast-hard-exit.receipt.json'), syncLog = join(dir, 'sync-calls.json');
+  // 硬截止退场不能同步等 ps / PowerShell / taskkill 这类外部程序：它们在忙机器上要几百毫秒，会把退场拖到看门狗以退出码 1 抢杀。
+  // 子进程在加载停机模块之前包住所有同步拉起外部程序的接口，退出时写出调用过的程序名；按调用记录判断，不按总时长判断
+  // （总时长里还有一次同步写回执，在共享的 CI 机器上偶尔要约 400ms）
   const script = `
-    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const syncCalls = [];
+    for (const name of ['execFileSync', 'execSync', 'spawnSync']) {
+      const orig = cp[name];
+      cp[name] = function (cmd, ...rest) { syncCalls.push(String(cmd)); return orig.call(this, cmd, ...rest); };
+    }
+    syncBuiltinESMExports();
+    const write = fs.writeFileSync;
+    process.on('exit', () => write(${JSON.stringify(syncLog)}, JSON.stringify(syncCalls)));
+    const { installServerShutdown } = await import(${JSON.stringify(SHUTDOWN_URL)});
     const fakeApi = {
       close: () => new Promise(() => {}),
       usageSummary: ({ costGap }) => ({
@@ -1424,7 +1421,7 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
     process.stdout.write('READY\\n');
     await new Promise(() => {});
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   t.after(() => { if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch {} } });
   await new Promise((resolve, reject) => {
     let out = '', err = '';
@@ -1442,7 +1439,8 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
 
   assert.equal(res.signal, null);
   assert.equal(res.code, 143, `不得被看门狗以退出码 1 抢杀，实测 code=${res.code} elapsed=${elapsed.toFixed(1)}ms`);
-  assert.ok(elapsed >= 150 && elapsed < 500, `应在 180ms 截止后立即返回（不等待 450ms 慢枚举），实测 ${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed >= 150, `不得早于 180ms 截止退出，实测 ${elapsed.toFixed(1)}ms`);
+  assert.deepEqual(JSON.parse(readFileSync(syncLog, 'utf8')), [], '硬截止退场不得同步拉起外部程序（ps、PowerShell、taskkill 等）');
   const rc = JSON.parse(readFileSync(receiptFile, 'utf8'));
   assert.equal(rc.final, true);
   assert.equal(rc.cost, undefined);
