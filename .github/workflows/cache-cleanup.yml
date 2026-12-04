@@ -102,14 +102,19 @@ jobs:
               exit 1
             fi
 
-            if ! page_meta="$(jq -er '
-              if (type == "object") and ((.actions_caches | type) == "array") then
-                (.actions_caches | length | tostring),
-                (.actions_caches[] | if (type == "object") and ((.id | type) == "number") and .id >= 0 and .id == (.id | floor) then (.id | tostring) else error("invalid cache id") end)
-              else
-                error("invalid actions_caches payload")
-              end
-            ' "$body_file" 2>"$err_file")"; then
+            if ! page_meta="$(node -e '
+              const fs = require("fs");
+              try {
+                const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                if (!d || typeof d !== "object" || Array.isArray(d) || !Array.isArray(d.actions_caches)) throw new Error("invalid actions_caches payload");
+                const out = [String(d.actions_caches.length)];
+                for (const item of d.actions_caches) {
+                  if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.id !== "number" || !Number.isSafeInteger(item.id) || item.id < 0) throw new Error("invalid cache id");
+                  out.push(String(item.id));
+                }
+                process.stdout.write(out.join("\n") + "\n");
+              } catch (e) { console.error(e && e.message || e); process.exit(1); }
+            ' -- "$body_file" 2>"$err_file")"; then
               echo "::error::解析 ${REF} 第 ${page} 页缓存列表失败：$(cat "$err_file")" >&2
               exit 1
             fi

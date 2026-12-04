@@ -1470,6 +1470,7 @@ test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限经 gh api 
   assert.doesNotMatch(step.run, /\$\{\{/, 'run 脚本内禁止出现任何 ${{ ... }} 展开');
   assert.doesNotMatch(step.run, /\bdeclare\s+-[a-zA-Z]*A\b/, 'run 脚本须兼容 macOS 系统 Bash 3.2，禁止使用 Bash 4+ 关联数组 declare -A');
   assert.doesNotMatch(step.run, /--paginate/, '禁止依赖 --paginate，须手动分页校验每页状态与 .actions_caches 数组');
+  assert.doesNotMatch(step.run, /\bjq\b/, 'run 脚本不得依赖外部 jq，须用内置 node 解析 JSON');
   assert.match(step.run, /\bgh api -i\b/, '须使用 gh api -i 解析真实 HTTP 状态码');
 
   if (process.platform === 'win32') return;
@@ -1479,6 +1480,8 @@ test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限经 gh api 
     const mockBin = path.join(tmp, 'mock-bin');
     fs.mkdirSync(emptyDir, { recursive: true });
     fs.mkdirSync(mockBin, { recursive: true });
+    // 阻断外部 jq：确保无 jq 环境也能全量通过
+    fs.writeFileSync(path.join(mockBin, 'jq'), '#!/bin/sh\necho "jq must not be called" >&2\nexit 99\n', { mode: 0o755 });
     // mock gh CLI：校验 -i，按 fixture 文件输出真实 HTTP 状态行 + 空行 + JSON 响应体
     fs.writeFileSync(path.join(mockBin, 'gh'), `#!/bin/sh
 set -eu
@@ -1524,7 +1527,7 @@ esac
       for (const [k, v] of Object.entries(fixtures)) fs.writeFileSync(path.join(caseDir, k), String(v));
       const logFile = path.join(caseDir, 'gh.log');
       const env = {
-        PATH: `${mockBin}:${process.env.PATH || ''}`,
+        PATH: `${mockBin}:${path.dirname(process.execPath)}:${process.env.PATH || ''}`,
         GH_TOKEN: 'mock-token',
         REPO_FULL_NAME: 'owner/repo',
         PR_NUMBER: '42',
@@ -1593,6 +1596,11 @@ esac
       ['non-array', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":"bad"}') }, 1],
       ['paged-p2-404', { 'get-1.resp': httpResp('200 OK', cachesJson(page1Ids)), 'get-2.resp': httpResp('404 Not Found', '{"message":"Not Found"}'), 'get-2.resp.err': 'gh: Not Found (HTTP 404)\n', 'get-2.resp.rc': '1' }, 2],
       ['bad-id', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":"not-a-number"}]}') }, 1],
+      ['bad-id-float', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":1.5}]}') }, 1],
+      ['bad-id-neg', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":-1}]}') }, 1],
+      ['bad-id-bool', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[{"id":true}]}') }, 1],
+      ['bad-item-null', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[null]}') }, 1],
+      ['bad-json', { 'get-1.resp': httpResp('200 OK', '{broken') }, 1],
       ['no-http-header', { 'get-1.resp': 'network error HTTP 404\n', 'get-1.resp.err': 'HTTP 404\n', 'get-1.resp.rc': '1' }, 1],
     ]) {
       const rNeg = runCase(tag, fixtures);
