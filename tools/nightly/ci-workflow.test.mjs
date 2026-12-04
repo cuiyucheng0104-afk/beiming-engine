@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  checkPreviousBudgetCache,
+  fetchWorkflowRunCreatedAt,
+  isValidBudgetSample,
+  preflightGit,
+  prepareExamStageResults,
+  previousUtcCalendarDay,
+  resolveNightlyWindow,
+  updateBudgetCache,
+} from './ci-workflow.mjs';
+import { NIGHTLY_REBUILD_FORMAT, runNightlyRebuild } from './rebuild.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CI_WORKFLOW_CLI = path.join(HERE, 'ci-workflow.mjs');
+
+function makeTempDir(t, prefix = 'beiming-nightly-ci-') {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeBaseReport(overrides = {}) {
+  return {
+    format: NIGHTLY_REBUILD_FORMAT,
+    mode: 'full-pipeline',
+    ok: true,
+    pass: true,
+    exitCode: 0,
+    date: '2026-12-03',
+    wallMs: 600_000,
+    budget: {
+      date: '2026-12-03',
+      maxWallSec: 7200,
+      actualWallSec: 600,
+      actualUtilizationRatio: 600 / 7200,
+      withinBudget: true,
+      deadlineExceeded: false,
+    },
+    published: {
+      ok: true,
+      wallMs: 520_000,
+      works: [
+        { workId: 'du', ok: true, totalFramesRendered: 8, wallMs: 520_000 },
+      ],
+    },
+    error: null,
+    ...overrides,
+  };
+}
+
+test('resolveNightlyWindow 按不可变 run.created_at 锁定最近已结束 UTC 日历日，跨午夜排队与两种重跑均不漂移', async () => {
+  assert.equal(previousUtcCalendarDay('2026-12-03T18:00:00Z'), '2026-12-02');
+  assert.equal(previousUtcCalendarDay('2026-03-01T00:00:00Z'), '2026-02-28');
+  assert.equal(previousUtcCalendarDay('2024-03-01T00:00:00Z'), '2024-02-29');
+
+  // 原始运行在 2026-12-03 18:00 UTC 触发；即使排队跨午夜到 12-04 00:01 UTC，或 3 天后整轮重跑（run_started_at 变新），created_at 不变
+  const seenUrls = [];
+  const fakeFetch = async (url, init) => {
+    seenUrls.push({ url, auth: init.headers.Authorization });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          id: 987654321,
+          created_at: '2026-12-03T18:00:05Z',
+          run_started_at: '2026-12-06T00:01:30Z',
+        };
+      },
+    };
+  };
+  const ghEnv = {
+    GITHUB_ACTIONS: 'true',
+    GITHUB_API_URL: 'https://api.github.com',
+    GITHUB_REPOSITORY: 'example-org/beiming-engine',
+    GITHUB_RUN_ID: '987654321',
+    GH_TOKEN: 'secret-token-value-12345',
+  };
+  const firstRun = await resolveNightlyWindow({ env: ghEnv, fetchImpl: fakeFetch });
+  const fullRerun = await resolveNightlyWindow({ env: ghEnv, fetchImpl: fakeFetch });
+  assert.equal(firstRun.date, '2026-12-02');
+  assert.equal(firstRun.source, 'github-run-created-at');
+  assert.equal(fullRerun.date, '2026-12-02');
+  assert.equal(seenUrls[0].url, 'https://api.github.com/repos/example-org/beiming-engine/actions/runs/987654321');
+  assert.equal(seenUrls[0].auth, 'Bearer secret-token-value-12345');
+
+  // 接口失败在 GitHub Actions 下 fail-closed，且错误信息绝不回显令牌或响应原文
+  await assert.rejects(
+    () => fetchWorkflowRunCreatedAt({
+      apiUrl: 'https://api.github.com',
+      repository: 'example-org/beiming-engine',
+      runId: '987654321',
+      token: 'secret-token-value-12345',
+      maxAttempts: 1,
+      fetchImpl: async () => ({ ok: false, status: 403, async json() { return { message: 'forbidden' }; } }),
+    }),
+    (err) => {
+      assert.equal(err.message, '无法查询工作流原始创建时间（HTTP 403）');
+      assert.equal(err.message.includes('secret-token-value-12345'), false);
+      return true;
+    },
+  );
+
+  // 本地运行支持 --now 确定性求前一日 UTC，也支持 --date 显式指定
+  const localRes = await resolveNightlyWindow({ env: {}, now: '2026-12-04T00:01:00Z' });
+  assert.equal(localRes.date, '2026-12-03');
+  assert.equal(localRes.source, 'local-clock');
+  const explicitRes = await resolveNightlyWindow({ env: {}, explicitDate: '2026-11-30' });
+  assert.equal(explicitRes.date, '2026-11-30');
+});
+
+test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒绝零帧失败、损坏缓存与旧日覆盖新日', async (t) => {
+  const dir = makeTempDir(t);
+
+  // 1. 用真实 runNightlyRebuild 生成全部作品在首帧前失败的零帧红灯报告，验证被严格排除
+  const zeroOut = path.join(dir, 'zero-frame-out');
+  const zeroFrameReport = await runNightlyRebuild({
+    outDir: zeroOut,
+    date: '2026-12-04',
+    includePublished: true,
+    backend: 'linux-vulkan-5090',
+    runtimeEnv: { platform: 'linux', arch: 'x64' },
+    renderLocked: async (film) => {
+      const [width, height] = film.output.size;
+      const frames = [];
+      const deliverables = {};
+      for (const shot of film.shots) {
+        for (let f = shot.in; f < shot.out; f += 1) {
+          const color = new Float32Array(width * height * 3);
+          color.fill((f + 1) / (film.output.frames + 1));
+          frames.push({ frame: f, shot: shot.id, width, height, channels: 3, color });
+          deliverables[`${shot.id}/f${String(f).padStart(4, '0')}.color.f32`] = `sha256:${String(f + 100).padStart(64, '0')}`;
+        }
+      }
+      return { frames, deliverables };
+    },
+    renderPublishedWork: async () => {
+      throw new Error('synthetic pre-frame launch error');
+    },
+  });
+  assert.equal(zeroFrameReport.ok, false);
+  assert.equal(zeroFrameReport.exitCode, 1);
+  assert.ok(zeroFrameReport.published.works.length > 0);
+  assert.ok(zeroFrameReport.published.works.every((w) => w.totalFramesRendered === 0));
+  assert.equal(isValidBudgetSample(zeroFrameReport), false, '全零帧失败报告不得当作有效预算样本');
+
+  // 保存端不会用零帧失败报告覆盖已有有效缓存
+  const stateFile = path.join(dir, 'state', 'prev-report.json');
+  const validDay3 = path.join(dir, 'day3.json');
+  fs.writeFileSync(validDay3, `${JSON.stringify(makeBaseReport({ date: '2026-12-03' }), null, 2)}\n`, 'utf8');
+  assert.equal(updateBudgetCache({ reportFile: validDay3, stateFile }).saved, true);
+  const beforeBytes = fs.readFileSync(stateFile, 'utf8');
+  const zeroSave = updateBudgetCache({ reportFile: path.join(zeroOut, 'report.json'), stateFile });
+  assert.equal(zeroSave.saved, false);
+  assert.equal(zeroSave.reason, 'invalid-sample');
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeBytes, '零帧失败绝不得覆写既有有效缓存');
+
+  // 2. 真实超预算红灯、截止超时红灯、以及跑完帧后的容差红灯均通过校验并可跨夜保存
+  const overBudget = makeBaseReport({
+    date: '2026-12-04',
+    ok: false,
+    pass: false,
+    exitCode: 1,
+    wallMs: 7_500_000,
+    budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7500, withinBudget: false, deadlineExceeded: false },
+    published: null,
+  });
+  const deadlineRed = makeBaseReport({
+    date: '2026-12-04',
+    ok: false,
+    pass: false,
+    exitCode: 1,
+    wallMs: 7_201_000,
+    budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7201, withinBudget: false, deadlineExceeded: true },
+    published: null,
+  });
+  const tolRed = makeBaseReport({
+    date: '2026-12-04',
+    ok: false,
+    pass: false,
+    exitCode: 1,
+    wallMs: 450_000,
+    budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 450, withinBudget: true, deadlineExceeded: false },
+    published: { ok: false, wallMs: 420_000, works: [{ workId: 'du', ok: false, totalFramesRendered: 8 }] },
+  });
+  for (const good of [makeBaseReport(), overBudget, deadlineRed, tolRed]) {
+    assert.equal(isValidBudgetSample(good), true);
+  }
+
+  // 3. 负耗时、矛盾状态、Git 早退、exit 2 / exit 3 在恢复端与保存端均被同一判定拒绝
+  for (const bad of [
+    { wallMs: -1, withinBudget: false },
+    makeBaseReport({ exitCode: 2, ok: false, pass: false }),
+    makeBaseReport({ exitCode: 3, ok: false, pass: false }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, error: { code: 'nightly.governance-git-failed', message: 'fail' }, published: null }),
+    makeBaseReport({ budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: -1, withinBudget: false, deadlineExceeded: false } }),
+    makeBaseReport({ budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false } }),
+  ]) {
+    assert.equal(isValidBudgetSample(bad), false);
+    const badFile = path.join(dir, 'bad-cache.json');
+    fs.writeFileSync(badFile, JSON.stringify(bad), 'utf8');
+    assert.equal(checkPreviousBudgetCache({ file: badFile, currentDate: '2026-12-04' }).usable, false);
+  }
+
+  // 4. 采集日防逆序覆盖：较新日期（12-04）已落盘后，晚完成的旧运行（12-03）不得覆写缓存；旧运行重跑也忽略未来缓存（12-04）
+  const day4File = path.join(dir, 'day4-over.json');
+  fs.writeFileSync(day4File, `${JSON.stringify(overBudget, null, 2)}\n`, 'utf8');
+  assert.equal(updateBudgetCache({ reportFile: day4File, stateFile }).saved, true);
+  assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-05' }).usable, true);
+  assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-03' }).usable, false);
+  assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-03' }).reason, 'newer-than-current-date');
+
+  const lateDay3Save = updateBudgetCache({ reportFile: validDay3, stateFile });
+  assert.equal(lateDay3Save.saved, false);
+  assert.equal(lateDay3Save.reason, 'older-than-existing');
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).date, '2026-12-04');
+});
+
+test('preflight-git 与 CLI 子命令捕获全部 Git stderr，绝不向日志透传邮箱或路径，并识别浅克隆', (t) => {
+  const dir = makeTempDir(t);
+  const git = (cwd, args) => execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  const originRepo = path.join(dir, 'origin-repo');
+  fs.mkdirSync(originRepo, { recursive: true });
+  git(originRepo, ['init', '-b', 'main']);
+  fs.writeFileSync(path.join(originRepo, 'a.txt'), '1\n', 'utf8');
+  git(originRepo, ['add', 'a.txt']);
+  git(originRepo, ['commit', '-m', 'init']);
+  fs.writeFileSync(path.join(originRepo, 'b.txt'), '2\n', 'utf8');
+  git(originRepo, ['add', 'b.txt']);
+  git(originRepo, ['commit', '-m', 'second']);
+
+  // 正常完整仓库通过 preflight-git
+  assert.deepEqual(preflightGit({ cwd: originRepo }), { ok: true });
+
+  // 浅克隆被明确拦截
+  const shallowRepo = path.join(dir, 'shallow-repo');
+  git(dir, ['clone', '--depth', '1', pathToFileURL(originRepo).href, shallowRepo]);
+  assert.throws(() => preflightGit({ cwd: shallowRepo }), (err) => err.code === 'nightly.git-shallow-clone' && err.exitCode === 3);
+
+  // 注入含虚构个人邮箱的坏 Git 配置跑真实 CLI preflight-git：必须退出 3 且 stdout/stderr 零邮箱泄露
+  const fakeEmail = ['preflight-leak', 'corp-mail.org'].join('@');
+  const cliRes = spawnSync(process.execPath, [CI_WORKFLOW_CLI, 'preflight-git', '--cwd', originRepo], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: {
+      ...process.env,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.bare',
+      GIT_CONFIG_VALUE_0: `bad-${fakeEmail}`,
+    },
+  });
+  assert.equal(cliRes.status, 3);
+  assert.equal(cliRes.stdout.includes(fakeEmail), false);
+  assert.equal(cliRes.stderr.includes(fakeEmail), false);
+  assert.equal(cliRes.stderr.includes('core.bare'), false);
+  assert.match(cliRes.stderr, /^::error::自托管运行器 Git 预检失败（校验 HEAD：退出码 \d+）\n$/);
+
+  // read-date 与 prepare-exam-stage 真实 CLI 联测
+  const dateFile = path.join(dir, 'nightly-date.txt');
+  const rwCli = spawnSync(process.execPath, [CI_WORKFLOW_CLI, 'resolve-window', '--now', '2026-12-04T00:01:00Z', '--out', dateFile], {
+    encoding: 'utf8',
+    env: { ...process.env, GITHUB_ACTIONS: '' },
+  });
+  assert.equal(rwCli.status, 0, rwCli.stderr);
+  assert.equal(rwCli.stdout.trim(), '2026-12-03');
+  const rdCli = spawnSync(process.execPath, [CI_WORKFLOW_CLI, 'read-date', '--file', dateFile], { encoding: 'utf8' });
+  assert.equal(rdCli.status, 0, rdCli.stderr);
+  assert.equal(rdCli.stdout.trim(), '2026-12-03');
+
+  const examFile = path.join(dir, 'exam-report.json');
+  const stageFile = path.join(dir, 'stage-results.json');
+  fs.writeFileSync(examFile, JSON.stringify({ ok: true, wallMs: 1234 }), 'utf8');
+  const stages = prepareExamStageResults({ examReportFile: examFile, outFile: stageFile });
+  assert.equal(stages[0].id, 'mini-exam');
+  assert.equal(stages[0].status, 'pass');
+  assert.equal(JSON.parse(fs.readFileSync(stageFile, 'utf8'))[0].wallMs, 1234);
+});

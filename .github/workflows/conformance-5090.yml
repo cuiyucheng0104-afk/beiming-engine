@@ -58,6 +58,9 @@ jobs:
   exam:
     if: >-
       !((github.event_name == 'pull_request' && !inputs.from_call) || (inputs.from_call && inputs.mode == 'pr'))
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -68,8 +71,14 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: 锁定本次夜间流水线采集窗口（最近一个已结束的 UTC 日历日，防止跨午夜排队或重跑偏移）
-        run: node --input-type=module -e "import fs from 'node:fs'; fs.mkdirSync('out/exam', { recursive: true }); const now = new Date(); const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)).toISOString().slice(0, 10); fs.writeFileSync('out/exam/nightly-date.txt', day + '\n', 'utf8');"
+      - name: 锁定本次夜间流水线采集窗口（按原始运行 created_at 确定最近已结束 UTC 日历日，防止跨午夜排队与整轮重跑漂移）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt
       - name: 考试
         run: npm ci && node beiming/bench/exam.mjs --out out/exam
       - name: 上传小卷考试报告与锁定的夜间采集日期供夜间重建流水线消费
@@ -204,31 +213,18 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          git rev-parse --verify HEAD >/dev/null
-          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
-            echo "::error::nightly-rebuild 处于浅克隆状态，无法完整采集当日治理提交"
-            exit 3
-          fi
-          git log --since-as-filter=1970-01-01T00:00:00Z --max-count=0 -- >/dev/null
-          NIGHTLY_DATE="$(node --input-type=module -e "import fs from 'node:fs'; import { isCalendarDate } from './tools/nightly/published.mjs'; const raw = fs.readFileSync('out/exam/nightly-date.txt', 'utf8').trim(); if (!isCalendarDate(raw)) { console.error('::error::无效的夜间采集日期'); process.exit(2); } process.stdout.write(raw);")"
-          node --input-type=module -e "import fs from 'node:fs'; const exam = JSON.parse(fs.readFileSync('out/exam/report.json', 'utf8')); const ok = exam.ok === true; fs.mkdirSync('out', { recursive: true }); fs.writeFileSync('out/nightly-stage-results.json', JSON.stringify([{ id: 'mini-exam', ok, status: ok ? 'pass' : 'fail', wallMs: Number(exam.wallMs ?? 0), summary: ok ? '上游 exam 作业通过' : '上游 exam 作业未通过' }], null, 2));"
+          node tools/nightly/ci-workflow.mjs preflight-git
+          NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
+          node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()
           if [ -f .nightly-state/prev-report.json ]; then
-            if node --input-type=module -e "import { readPreviousNightlyTiming } from './tools/nightly/rebuild.mjs'; const t = readPreviousNightlyTiming({ prevReportFile: '.nightly-state/prev-report.json' }); if (!t || (t.actualWallSec === null && t.withinBudget === null)) process.exit(1);" 2>/dev/null; then
+            if node tools/nightly/ci-workflow.mjs check-prev-cache --file .nightly-state/prev-report.json --current-date "$NIGHTLY_DATE"; then
               PREV_ARGS=(--prev-report .nightly-state/prev-report.json)
-            else
-              echo "::warning::忽略损坏或无有效耗时的历史缓存 .nightly-state/prev-report.json"
             fi
           fi
           rc=0
           node tools/nightly/rebuild.mjs --run-pipeline --published --backend linux-vulkan-5090 --date "$NIGHTLY_DATE" --stage-results out/nightly-stage-results.json --governance --out out/nightly-rebuild "${PREV_ARGS[@]}" || rc=$?
-          valid_budget=0
-          if [ -f out/nightly-rebuild/report.json ] && REPORT_PATH="out/nightly-rebuild/report.json" node --input-type=module -e "import fs from 'node:fs'; const r = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, 'utf8')); const earlyErr = r.exitCode === 2 || r.exitCode === 3 || r.error?.code === 'nightly.governance-git-failed'; const hasMeasuredWork = r.ok === true || r.budget?.withinBudget === false || r.budget?.deadlineExceeded === true || (r.published != null && typeof r.published.wallMs === 'number'); const valid = !earlyErr && hasMeasuredWork && r.format === 'nightly-rebuild-report/0.1' && typeof r.budget?.actualWallSec === 'number' && Number.isFinite(r.budget.actualWallSec); process.exit(valid ? 0 : 1);" 2>/dev/null; then
-            valid_budget=1
-          fi
-          if [ "$valid_budget" -eq 1 ]; then
-            mkdir -p .nightly-state
-            cp out/nightly-rebuild/report.json .nightly-state/prev-report.json
+          if node tools/nightly/ci-workflow.mjs update-budget-cache --report out/nightly-rebuild/report.json --state .nightly-state/prev-report.json; then
             echo "budget_state_valid=true" >> "$GITHUB_OUTPUT"
           else
             echo "budget_state_valid=false" >> "$GITHUB_OUTPUT"

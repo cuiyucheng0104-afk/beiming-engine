@@ -2305,6 +2305,46 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(gitCliFail.stderr.includes(fakeEmail), false);
   assert.equal(JSON.parse(gitCliFail.stdout).error.code, 'nightly.governance-git-failed');
   assert.match(JSON.parse(gitCliFail.stdout).error.message, /^无法读取治理所需的 git 提交记录：git 提交记录读取失败（退出码 \d+）$/);
+  for (const fname of ['report.json', 'report.md', 'board-controllability.json']) {
+    const diskText = fs.readFileSync(path.join(gitCliFailDir, fname), 'utf8');
+    assert.equal(diskText.includes(fakeEmail), false, `${fname} 不得泄露 git stderr 邮箱`);
+    assert.equal(diskText.includes(gitCliFailDir), false, `${fname} 不得泄露本机绝对路径`);
+  }
+
+  // 治理缺测三态区分：未接入 vs 已接入但缺少通过题数 vs 显式实测为零
+  const outUnconnected = path.join(dir, 'gov-unconnected');
+  const resUnconnected = await runNightlyRebuild({
+    outDir: outUnconnected,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resUnconnected.ok, true);
+  assert.equal(resUnconnected.governanceSources.breakingEntries, 'unprovided');
+  assert.equal(resUnconnected.governanceSources.boardHistory, 'unconnected');
+  const mdUnconnected = fs.readFileSync(path.join(outUnconnected, 'report.md'), 'utf8');
+  assert.match(mdUnconnected, /契约破坏性变更 0 次，上限 2 次（未接入变更明细）/);
+  assert.match(mdUnconnected, /连续观测 0\/7 天（未接入看板历史）/);
+
+  const outPartialHist = path.join(dir, 'gov-partial-hist');
+  const resPartialHist = await runNightlyRebuild({
+    outDir: outPartialHist,
+    date: '2026-12-07',
+    governanceInput: {
+      entries: [],
+      historyRows: [{ asOf: '2026-12-06', passRateByLevel: { L1: 1 } }],
+    },
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resPartialHist.ok, true);
+  assert.equal(resPartialHist.governanceSources.breakingEntries, 'input');
+  assert.equal(resPartialHist.governanceSources.boardHistory, 'input');
+  const mdPartialHist = fs.readFileSync(path.join(outPartialHist, 'report.md'), 'utf8');
+  assert.match(mdPartialHist, /契约破坏性变更 0 次，上限 2 次。/);
+  assert.match(mdPartialHist, /连续观测 0\/7 天（历史行缺少通过题数）/);
 
   // 6. 真实 CLI：--help 与坏 --governance-input（重复键/目录）返回 exit 2
   const helpCli = spawnSync(process.execPath, [REBUILD_CLI, '--help'], { encoding: 'utf8', timeout: 15_000 });

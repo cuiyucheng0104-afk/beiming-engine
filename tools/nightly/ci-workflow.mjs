@@ -1,0 +1,400 @@
+#!/usr/bin/env node
+/**
+ * 夜间流水线工作流辅助入口（供 conformance-5090.yml 与本机复现共用）：
+ * 1. resolve-window：在 GitHub Actions 中查询工作流原始创建时间（run.created_at），
+ *    锁定最近一个已结束的 UTC 日历日，避免 18:00 UTC 漏算、跨午夜排队或两种重跑方式漂移。
+ * 2. read-date：严格校验已落盘的采集日期文件并输出 YYYY-MM-DD。
+ * 3. preflight-git：重活前静默核验 HEAD、非浅克隆与 --since-as-filter 能力，绝不透传 Git stderr。
+ * 4. prepare-exam-stage：将上游 exam 报告转为串行流水线阶段结果 JSON。
+ * 5. check-prev-cache / update-budget-cache：共用同一份有效预算样本判定，
+ *    允许真实超预算/超时红灯及实际完成帧渲染的样本跨夜留存，排除零帧失败与早退短耗时样本，并按采集日防逆序覆盖。
+ */
+
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
+import { isCalendarDate } from './published.mjs';
+import { NIGHTLY_REBUILD_FORMAT, readPreviousNightlyTiming } from './rebuild.mjs';
+
+const ISO_TS_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const RUN_ID_RE = /^\d+$/;
+
+const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !types.isProxy(v);
+
+/** 解析严格 ISO-8601 时间戳并返回对应的 Date 对象。 */
+export function parseIsoTimestamp(raw, label = '时间戳') {
+  if (typeof raw !== 'string') throw new TypeError(`${label}必须是 ISO-8601 字符串`);
+  const s = raw.trim();
+  const m = ISO_TS_RE.exec(s);
+  if (!m || !isCalendarDate(m[1])) throw new RangeError(`${label}不是合法的 ISO-8601 日期时间`);
+  const hh = Number(m[2]);
+  const mm = Number(m[3]);
+  const ss = Number(m[4]);
+  if (hh > 23 || mm > 59 || ss > 59) throw new RangeError(`${label}时分秒越界`);
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) throw new RangeError(`${label}无法解析`);
+  return new Date(ms);
+}
+
+/** 给定基准时刻，返回最近一个已完整结束的 UTC 日历日（YYYY-MM-DD）。 */
+export function previousUtcCalendarDay(timestamp) {
+  const dt = timestamp instanceof Date ? timestamp : parseIsoTimestamp(timestamp, '基准时间');
+  if (!Number.isFinite(dt.getTime())) throw new RangeError('基准时间无效');
+  const prev = new Date(Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - 1));
+  return prev.toISOString().slice(0, 10);
+}
+
+/** 从 GitHub REST API 读取本次工作流运行的不可变原始创建时间（created_at，不受重跑或排队影响）。 */
+export async function fetchWorkflowRunCreatedAt({
+  apiUrl = 'https://api.github.com',
+  repository,
+  runId,
+  token = '',
+  fetchImpl = globalThis.fetch,
+  maxAttempts = 3,
+  timeoutMs = 15_000,
+  allowInsecureTestUrl = false,
+} = {}) {
+  if (typeof repository !== 'string' || !REPO_SLUG_RE.test(repository)) {
+    throw new RangeError('GITHUB_REPOSITORY 格式无效');
+  }
+  if (typeof runId !== 'string' || !RUN_ID_RE.test(runId)) {
+    throw new RangeError('GITHUB_RUN_ID 格式无效');
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new TypeError('当前运行环境缺少 fetch 实现');
+  }
+  let baseUrl;
+  try {
+    baseUrl = new URL(apiUrl || 'https://api.github.com');
+  } catch {
+    throw new RangeError('GITHUB_API_URL 不是合法链接');
+  }
+  if (baseUrl.protocol !== 'https:' && !(allowInsecureTestUrl && baseUrl.protocol === 'http:')) {
+    throw new RangeError('GITHUB_API_URL 必须使用 https 协议');
+  }
+  const base = baseUrl.toString().replace(/\/+$/, '');
+  const endpoint = `${base}/repos/${repository}/actions/runs/${runId}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'beiming-nightly-ci',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  let lastReason = '请求失败';
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      const resp = await fetchImpl(endpoint, { method: 'GET', headers, signal: controller.signal });
+      if (resp.ok) {
+        let data;
+        try {
+          data = await resp.json();
+        } catch {
+          throw Object.assign(new Error('工作流运行接口返回非 JSON 内容'), { safePublic: true });
+        }
+        const createdAt = data?.created_at;
+        parseIsoTimestamp(createdAt, 'run.created_at');
+        return createdAt.trim();
+      }
+      lastReason = `HTTP ${resp.status}`;
+      if (resp.status < 500 && resp.status !== 429) break;
+    } catch (err) {
+      if (err instanceof RangeError || err?.safePublic === true) throw err;
+      lastReason = err?.name === 'AbortError' ? '请求超时' : '网络错误';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw Object.assign(new Error(`无法查询工作流原始创建时间（${lastReason}）`), { safePublic: true });
+}
+
+/** 解析本次夜间重建的采集日期窗口（GitHub Actions 必从原始 run.created_at 推导，本机支持 --date / --now）。 */
+export async function resolveNightlyWindow({
+  env = process.env,
+  explicitDate = null,
+  now = null,
+  fetchImpl = globalThis.fetch,
+  allowInsecureTestUrl = false,
+} = {}) {
+  if (explicitDate !== null && explicitDate !== undefined) {
+    if (!isCalendarDate(explicitDate)) throw new RangeError(`--date 必须是合法的 YYYY-MM-DD 日历日期`);
+    return { date: explicitDate, createdAt: null, source: 'explicit-date' };
+  }
+  if (env?.GITHUB_ACTIONS === 'true') {
+    const createdAt = await fetchWorkflowRunCreatedAt({
+      apiUrl: env.GITHUB_API_URL || 'https://api.github.com',
+      repository: env.GITHUB_REPOSITORY,
+      runId: env.GITHUB_RUN_ID,
+      token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
+      fetchImpl,
+      allowInsecureTestUrl,
+    });
+    return { date: previousUtcCalendarDay(createdAt), createdAt, source: 'github-run-created-at' };
+  }
+  const anchor = now ?? new Date().toISOString();
+  const parsed = parseIsoTimestamp(anchor, '--now');
+  return { date: previousUtcCalendarDay(parsed), createdAt: parsed.toISOString(), source: 'local-clock' };
+}
+
+function safeGitFailureDetail(error) {
+  if (typeof error?.status === 'number') return `退出码 ${error.status}`;
+  if (typeof error?.signal === 'string' && /^[A-Z0-9_]+$/.test(error.signal)) return `信号 ${error.signal}`;
+  if (typeof error?.code === 'string' && /^[A-Z0-9_.-]+$/i.test(error.code)) return `错误码 ${error.code}`;
+  return '执行失败';
+}
+
+/** 重活前核验 Git 完整历史与 --since-as-filter 能力，捕获并丢弃全部 Git stderr，仅返回固定说明与退出状态。 */
+export function preflightGit({ cwd = process.cwd(), execFileImpl = execFileSync } = {}) {
+  const runStep = (label, args) => {
+    try {
+      return String(execFileImpl('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+    } catch (error) {
+      throw Object.assign(new Error(`自托管运行器 Git 预检失败（${label}：${safeGitFailureDetail(error)}）`), {
+        code: 'nightly.git-preflight-failed',
+        exitCode: 3,
+      });
+    }
+  };
+  runStep('校验 HEAD', ['rev-parse', '--verify', 'HEAD']);
+  const shallow = runStep('校验浅克隆状态', ['rev-parse', '--is-shallow-repository']).trim();
+  if (shallow !== 'false') {
+    throw Object.assign(new Error('自托管运行器处于浅克隆状态，无法完整采集治理提交'), {
+      code: 'nightly.git-shallow-clone',
+      exitCode: 3,
+    });
+  }
+  runStep('校验 --since-as-filter 支持', ['log', '--since-as-filter=1970-01-01T00:00:00Z', '--max-count=0', '--']);
+  return { ok: true };
+}
+
+/**
+ * 恢复与保存共用的有效预算样本判定：
+ * - 必须是合法 nightly-rebuild-report/0.1，非参数错误（exit 2）/ 浏览器缺失（exit 3）/ Git 早退；
+ * - budget 字段完整自洽且耗时非负；
+ * - 必须具备真实工作量证据：真实超预算（actualWallSec > maxWallSec 且 withinBudget=false）、
+ *   真实触发预算截止（deadlineExceeded=true），或已发布作品实际完成至少 1 帧渲染（totalFramesRendered > 0）。
+ *   全零帧渲染失败、首帧前早退与负耗时/矛盾缓存均被拒绝。
+ */
+export function isValidBudgetSample(report) {
+  if (!isPlainObj(report)) return false;
+  if (report.format !== NIGHTLY_REBUILD_FORMAT) return false;
+  if (!Number.isInteger(report.exitCode) || report.exitCode === 2 || report.exitCode === 3) return false;
+  if (report.error?.code === 'nightly.governance-git-failed') return false;
+  if (!isCalendarDate(report.date)) return false;
+  if (typeof report.wallMs !== 'number' || !Number.isFinite(report.wallMs) || report.wallMs < 0) return false;
+
+  const b = report.budget;
+  if (!isPlainObj(b)) return false;
+  if (typeof b.actualWallSec !== 'number' || !Number.isFinite(b.actualWallSec) || b.actualWallSec < 0) return false;
+  if (typeof b.maxWallSec !== 'number' || !Number.isFinite(b.maxWallSec) || b.maxWallSec <= 0) return false;
+  if (typeof b.withinBudget !== 'boolean' || typeof b.deadlineExceeded !== 'boolean') return false;
+  if (b.withinBudget && (b.deadlineExceeded || b.actualWallSec > b.maxWallSec)) return false;
+  if (!b.withinBudget && !b.deadlineExceeded && !(b.actualWallSec > b.maxWallSec)) return false;
+
+  const realBudgetRed = b.deadlineExceeded === true || (b.withinBudget === false && b.actualWallSec > b.maxWallSec);
+  const works = Array.isArray(report.published?.works) ? report.published.works : [];
+  const renderedAnyPublishedFrame = works.some(
+    (w) => isPlainObj(w) && Number.isInteger(w.totalFramesRendered) && w.totalFramesRendered > 0,
+  );
+  return realBudgetRed || renderedAnyPublishedFrame;
+}
+
+function readJsonStrict(filePath) {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  return { raw, data: JSON.parse(raw) };
+}
+
+/** 核验恢复的历史预算缓存：与保存端共用 isValidBudgetSample，且禁止用晚于当前采集日的缓存污染旧重跑。 */
+export function checkPreviousBudgetCache({ file, currentDate = null } = {}) {
+  if (!file || !fs.existsSync(file)) return { usable: false, reason: 'missing' };
+  let data;
+  try {
+    ({ data } = readJsonStrict(file));
+  } catch {
+    return { usable: false, reason: 'invalid-json' };
+  }
+  if (!isValidBudgetSample(data)) return { usable: false, reason: 'invalid-sample' };
+  if (currentDate !== null && currentDate !== undefined) {
+    if (!isCalendarDate(currentDate)) throw new RangeError('--current-date 必须是合法 YYYY-MM-DD 日历日期');
+    if (data.date > currentDate) {
+      return { usable: false, reason: 'newer-than-current-date', cachedDate: data.date, currentDate };
+    }
+  }
+  const timing = readPreviousNightlyTiming({ prevReport: data });
+  if (!timing || typeof timing.actualWallSec !== 'number' || !Number.isFinite(timing.actualWallSec) || timing.actualWallSec < 0) {
+    return { usable: false, reason: 'timing-unreadable' };
+  }
+  return {
+    usable: true,
+    date: data.date,
+    actualWallSec: timing.actualWallSec,
+    withinBudget: timing.withinBudget,
+  };
+}
+
+function writeFileAtomic(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch { /* 清理尽力而为 */ }
+    throw err;
+  }
+}
+
+/**
+ * 决定是否将本次报告写回跨夜预算缓存：
+ * - 新报告必须通过 isValidBudgetSample；
+ * - 若已有有效缓存且其采集日期晚于本次报告（旧运行晚完成），拒绝倒退覆盖。
+ */
+export function updateBudgetCache({ reportFile, stateFile } = {}) {
+  if (!reportFile || !fs.existsSync(reportFile)) return { saved: false, reason: 'missing-report' };
+  let nextRaw;
+  let nextData;
+  try {
+    ({ raw: nextRaw, data: nextData } = readJsonStrict(reportFile));
+  } catch {
+    return { saved: false, reason: 'invalid-report-json' };
+  }
+  if (!isValidBudgetSample(nextData)) return { saved: false, reason: 'invalid-sample' };
+
+  if (stateFile && fs.existsSync(stateFile)) {
+    try {
+      const { data: prevData } = readJsonStrict(stateFile);
+      if (isValidBudgetSample(prevData) && prevData.date > nextData.date) {
+        return {
+          saved: false,
+          reason: 'older-than-existing',
+          existingDate: prevData.date,
+          candidateDate: nextData.date,
+        };
+      }
+    } catch {
+      // 既有损坏缓存可被新有效样本安全替换
+    }
+  }
+  writeFileAtomic(stateFile, nextRaw);
+  return { saved: true, date: nextData.date };
+}
+
+/** 将上游 exam 报告转换为 rebuild.mjs --stage-results 消费的数组 JSON。 */
+export function prepareExamStageResults({ examReportFile, outFile } = {}) {
+  const { data: exam } = readJsonStrict(examReportFile);
+  if (!isPlainObj(exam) || typeof exam.ok !== 'boolean') {
+    throw new TypeError('上游 exam 报告缺少布尔字段 ok');
+  }
+  const wallMs = typeof exam.wallMs === 'number' && Number.isFinite(exam.wallMs) && exam.wallMs >= 0 ? exam.wallMs : 0;
+  const payload = [{
+    id: 'mini-exam',
+    ok: exam.ok,
+    status: exam.ok ? 'pass' : 'fail',
+    wallMs,
+    summary: exam.ok ? '上游 exam 作业通过' : '上游 exam 作业未通过',
+  }];
+  writeFileAtomic(outFile, `${JSON.stringify(payload, null, 2)}\n`);
+  return payload;
+}
+
+function parseFlags(args, allowed) {
+  const opts = Object.create(null);
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (!a.startsWith('--')) throw new RangeError('不支持的位置参数');
+    const eq = a.indexOf('=');
+    const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
+    if (!allowed.includes(key)) throw new RangeError(`未知参数 --${key}`);
+    const val = eq > 0 ? a.slice(eq + 1) : args[++i];
+    if (val === undefined || !val.trim()) throw new RangeError(`参数 --${key} 缺少取值`);
+    opts[key] = val;
+  }
+  return opts;
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const [cmd, ...rest] = argv;
+  try {
+    if (cmd === 'resolve-window') {
+      const opts = parseFlags(rest, ['out', 'date', 'now']);
+      const res = await resolveNightlyWindow({
+        env: process.env,
+        explicitDate: opts.date ?? null,
+        now: opts.now ?? null,
+      });
+      if (opts.out) writeFileAtomic(opts.out, `${res.date}\n`);
+      process.stdout.write(`${res.date}\n`);
+      return 0;
+    }
+    if (cmd === 'read-date') {
+      const opts = parseFlags(rest, ['file']);
+      if (!opts.file) throw new RangeError('缺少 --file');
+      const raw = fs.readFileSync(opts.file, 'utf8').trim();
+      if (!isCalendarDate(raw)) throw new RangeError('采集日期文件内容不是合法 YYYY-MM-DD');
+      process.stdout.write(`${raw}\n`);
+      return 0;
+    }
+    if (cmd === 'preflight-git') {
+      const opts = parseFlags(rest, ['cwd']);
+      preflightGit({ cwd: opts.cwd ?? process.cwd() });
+      return 0;
+    }
+    if (cmd === 'prepare-exam-stage') {
+      const opts = parseFlags(rest, ['exam-report', 'out']);
+      if (!opts['exam-report'] || !opts.out) throw new RangeError('缺少 --exam-report 或 --out');
+      prepareExamStageResults({ examReportFile: opts['exam-report'], outFile: opts.out });
+      return 0;
+    }
+    if (cmd === 'check-prev-cache') {
+      const opts = parseFlags(rest, ['file', 'current-date']);
+      if (!opts.file) throw new RangeError('缺少 --file');
+      const res = checkPreviousBudgetCache({ file: opts.file, currentDate: opts['current-date'] ?? null });
+      if (!res.usable) {
+        process.stderr.write(`::warning::忽略不可用或越期的历史预算缓存（原因：${res.reason}）\n`);
+        return 1;
+      }
+      return 0;
+    }
+    if (cmd === 'update-budget-cache') {
+      const opts = parseFlags(rest, ['report', 'state']);
+      if (!opts.report || !opts.state) throw new RangeError('缺少 --report 或 --state');
+      const res = updateBudgetCache({ reportFile: opts.report, stateFile: opts.state });
+      return res.saved ? 0 : 1;
+    }
+    process.stderr.write('::error::未知子命令，支持 resolve-window / read-date / preflight-git / prepare-exam-stage / check-prev-cache / update-budget-cache\n');
+    return 2;
+  } catch (err) {
+    const code = Number.isInteger(err?.exitCode) ? err.exitCode : 2;
+    const isControlled = err instanceof RangeError
+      || err instanceof TypeError
+      || (typeof err?.code === 'string' && err.code.startsWith('nightly.'))
+      || err?.safePublic === true;
+    const errCodeTag = typeof err?.code === 'string' && /^[A-Z0-9_.-]+$/i.test(err.code) ? `（${err.code}）` : '';
+    const msg = isControlled && typeof err?.message === 'string'
+      ? err.message
+      : `夜间工作流辅助步骤执行失败${errCodeTag}`;
+    process.stderr.write(`::error::${msg}\n`);
+    return code;
+  }
+}
+
+const isMain = () => {
+  try {
+    return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isMain()) {
+  const exitCode = await main();
+  process.exit(exitCode);
+}

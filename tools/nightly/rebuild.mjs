@@ -1711,6 +1711,7 @@ export async function runNightlyRebuild(options = {}) {
   };
 
   let governanceSnapshot;
+  let governanceSources;
 
   const failReport = (exitCode, code, message, extra = {}) => {
     const recordedAt = new Date().toISOString();
@@ -1760,6 +1761,7 @@ export async function runNightlyRebuild(options = {}) {
       budget: budgetObj,
       alerts,
       ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
+      ...(governanceSources !== undefined ? { governanceSources } : {}),
       boardControllability,
       ...extra,
       error: errorObj,
@@ -1856,6 +1858,27 @@ export async function runNightlyRebuild(options = {}) {
       hasLocalPath,
       inspectRawJsonLeaks,
     });
+    if (governanceSnapshot !== undefined) {
+      const govIn = isPlainObj(options.governanceInput) ? options.governanceInput : null;
+      const fromDirectSnapshot = options.governance !== undefined;
+      governanceSources = {
+        breakingEntries: fromDirectSnapshot
+          ? 'snapshot'
+          : (govIn && Object.hasOwn(govIn, 'entries') ? 'input' : 'unprovided'),
+        boardHistory: fromDirectSnapshot
+          ? 'snapshot'
+          : (govIn && Object.hasOwn(govIn, 'historyRows')
+            ? (Array.isArray(govIn.historyRows) && govIn.historyRows.length > 0 ? 'input' : 'input-empty')
+            : (options.collectGovernance === true && options.boardOutDir
+              ? (boardHistory.length > 0 ? 'board-dir' : 'board-dir-empty')
+              : 'unconnected')),
+        gitCommits: fromDirectSnapshot
+          ? 'snapshot'
+          : (govIn && Object.hasOwn(govIn, 'commits')
+            ? 'input'
+            : (options.collectGovernance === true ? 'git' : 'unprovided')),
+      };
+    }
   } catch (e) {
     return failReport(e.exitCode ?? 2, e.code ?? 'usage.bad-argument', e.message);
   }
@@ -2476,6 +2499,7 @@ export async function runNightlyRebuild(options = {}) {
       labStatus,
       alerts,
       ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
+      ...(governanceSources !== undefined ? { governanceSources } : {}),
       controllabilityRow,
       boardControllability: finalBoardControllability,
       ...(boardPublish ? { boardPublish } : {}),
