@@ -91,6 +91,34 @@ test('readGitCommitsSince 按 UTC 时间窗与 noMerges 精确筛选提交', t =
   commit('f.txt', '1\n', 'out-of-order child', '2026-12-01T12:00:00Z');
   const afterOutOfOrder = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z', noMerges: true });
   assert.deepEqual(afterOutOfOrder.map(c => c.subject), ['day-end feat', 'side-branch feat', 'day-start align docs']);
+
+  // Git 失败时对外仅输出固定说明与退出状态，绝不透传包含邮箱或路径的原始 stderr
+  const fakeEmail = ['private-leak', 'corp-mail.org'].join('@');
+  const prevEnv = {
+    GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+    GIT_CONFIG_KEY_0: process.env.GIT_CONFIG_KEY_0,
+    GIT_CONFIG_VALUE_0: process.env.GIT_CONFIG_VALUE_0,
+  };
+  process.env.GIT_CONFIG_COUNT = '1';
+  process.env.GIT_CONFIG_KEY_0 = 'core.bare';
+  process.env.GIT_CONFIG_VALUE_0 = `bad-${fakeEmail}`;
+  try {
+    assert.throws(
+      () => readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', noMerges: true }),
+      (err) => {
+        assert.equal(err.code, 'nightly.governance-git-failed');
+        assert.match(err.message, /^git 提交记录读取失败（退出码 \d+）$/);
+        assert.equal(err.message.includes(fakeEmail), false);
+        assert.equal(err.message.includes('core.bare'), false);
+        return true;
+      },
+    );
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
 
 test('CLI JSON 整段遮蔽紧贴中文的绝对路径及带空格、中文逗号的后缀', () => {

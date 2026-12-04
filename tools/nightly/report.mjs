@@ -697,11 +697,28 @@ export function renderNightlyMarkdownReport(report) {
 
   if (governance) {
     const { breakingChanges: b, alignmentCommits: a, usageBudget: u, capability: c, boardRejectionCorrelation: r } = governance;
+    const sources = report && typeof report === 'object' && report.governanceSources && typeof report.governanceSources === 'object'
+      ? report.governanceSources
+      : null;
+    const breakingNote = sources?.breakingEntries === 'unprovided' ? '（未接入变更明细）' : '';
+    const historyNote = c.observedDays !== 0
+      ? ''
+      : sources?.boardHistory === 'unconnected'
+        ? '（未接入看板历史）'
+        : sources?.boardHistory === 'board-dir-missing'
+          ? '（看板历史文件缺失）'
+          : sources?.boardHistory === 'board-dir-none-as-of-date' || sources?.boardHistory === 'input-none-as-of-date'
+            ? '（截至采集日无看板历史记录）'
+            : sources?.boardHistory === 'board-dir-empty' || sources?.boardHistory === 'input-empty'
+              ? '（看板历史为空）'
+              : sources?.boardHistory === 'board-dir' || sources?.boardHistory === 'input'
+                ? '（历史行缺少通过题数）'
+                : '';
     lines.push('## 治理与风控摘要', '',
-      `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}。`,
+      `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}${breakingNote}。`,
       `- 对齐提交 ${a.alignmentCount}/${a.totalCount}（${fmtPct(a.ratio)}）${a.fanoutPaused ? '，暂停扇出' : ''}。`,
       `- 日预算（万 token）计划 ${u?.totalPlanned ?? '未测量'}，实耗 ${u?.totalActual ?? '未测量'}${u?.totalActual === null && u.knownSpent > 0 ? `（已知至少 ${u.knownSpent}）` : ''}，余量 ${fmtPct(u?.remainingRatio)}${u?.overBudget ? '，已超预算' : ''}${u?.reserveWarning ? '，停止派发新任务' : ''}。`,
-      `- 连续观测 ${c.observedDays}/${c.windowDays} 天，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，能力停滞，停止非能力事项' : ''}。`,
+      `- 连续观测 ${c.observedDays}/${c.windowDays} 天${historyNote}，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，能力停滞，停止非能力事项' : ''}。`,
       `- 看板与打回率相关系数 ${r.pearsonR ?? '未测量'}（${r.sampleCount} 个样本）。`, '');
   }
   return `${lines.join('\n')}`;

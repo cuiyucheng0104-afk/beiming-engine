@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { parse as parseYaml } from 'yaml';
 import { REPO } from './helpers.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
@@ -41,6 +42,13 @@ function jobsOf(text) {
   return Object.fromEntries(Object.entries(jobs).map(([k, v]) => [k, v.join('\n')]));
 }
 
+test('全部工作流与 dependabot.yml 均为合法 YAML（真实解析器核验，杜绝普通标量花括号等语法错误）', () => {
+  for (const f of [...WORKFLOWS, '.github/dependabot.yml']) {
+    const doc = parseYaml(read(f), { strict: true, uniqueKeys: true });
+    assert.ok(doc && typeof doc === 'object', `${f} YAML 解析结果必须是对象`);
+  }
+});
+
 test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库的可复用工作流用相对路径', () => {
   for (const f of [...WORKFLOWS, '.github/workflows/pages.yml'].filter(x => fs.existsSync(path.join(REPO, x)))) {
     if (f.endsWith('pages.yml')) continue;   // 作品站的工作流归作品站维护，这里只核对本包的两个
@@ -57,7 +65,7 @@ test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库�
 test('同一个 action 在各处用同一个哈希（dependabot 升级时不会只改一半）', () => {
   const seen = new Map();
   for (const f of WORKFLOWS) {
-    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)@([0-9a-f]{40})/g)) {
+    for (const m of read(f).matchAll(/uses:\s*([\w.-]+\/[\w.-]+)(?:\/[\w./-]+)?@([0-9a-f]{40})/g)) {
       if (seen.has(m[1])) assert.equal(m[2], seen.get(m[1]), `${m[1]} 在 ${f} 里用了不同的哈希`);
       seen.set(m[1], m[2]);
     }
@@ -902,17 +910,80 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.match(nightly, /uses: actions\/setup-node@/);
   assert.match(nightly, /npm ci/);
   // exam 与 nightly-rebuild 真实入口均存在且无条件执行，禁止 hashFiles(...) == '' 的 ::notice:: 假绿跳过回退
-  for (const entry of ['beiming/bench/exam.mjs', 'tools/nightly/rebuild.mjs']) {
+  for (const entry of ['beiming/bench/exam.mjs', 'tools/nightly/rebuild.mjs', 'tools/nightly/ci-workflow.mjs']) {
     assert.ok(fs.existsSync(path.join(REPO, entry)), `定时任务入口 ${entry} 必须真实存在`);
   }
+  const parsedWorkflow = parseYaml(text, { strict: true, uniqueKeys: true });
+  assert.deepEqual(parsedWorkflow.jobs.exam.permissions, { contents: 'read', actions: 'read' }, 'exam 需只读 actions: read 以按 run.created_at 锁定原始运行日期');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].permissions, { contents: 'read', actions: 'read' }, 'nightly-rebuild 需只读 actions: read 以查询远端共享缓存采集日');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].concurrency, { group: 'nightly-rebuild-${{ github.ref }}', 'cancel-in-progress': false }, 'nightly-rebuild 需按完整 github.ref 设独立串行并发组，避免同名分支与标签互相挤队且不占用 gpu-5090');
+  const examSteps = parsedWorkflow.jobs.exam.steps;
+  const examResolveStep = examSteps.find(s => typeof s.run === 'string' && s.run.includes('node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt'));
+  assert.ok(examResolveStep, 'exam 需用 ci-workflow.mjs resolve-window 按不可变 run.created_at 锁定采集日期');
+  const examUploadStep = examSteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@'));
+  assert.ok(examUploadStep, 'exam 缺 upload-artifact 步骤');
+  assert.equal(examUploadStep.with?.name, 'nightly-exam-report', 'exam 上传产物名必须固定为 nightly-exam-report');
+  const examUploadPaths = String(examUploadStep.with?.path ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  assert.ok(examUploadPaths.includes('out/exam/report.json'), 'exam 上传产物需包含 out/exam/report.json');
+  assert.ok(examUploadPaths.includes('out/exam/nightly-date.txt'), 'exam 上传产物需包含 out/exam/nightly-date.txt');
+  assert.ok(Number(examUploadStep.with?.['retention-days']) >= 30, 'exam 产物保留期须覆盖 GitHub 30 天重跑窗口');
   assert.match(jobs.exam, /run:\s*npm ci && node beiming\/bench\/exam\.mjs\b/);
-  assert.match(jobs.exam, /uses:\s*actions\/upload-artifact@/);
   assert.match(nightly, /timeout-minutes:\s*130\b/, 'nightly-rebuild 作业超时需为 130 分钟（120 分钟预算 + 10 分钟红灯落盘余量）');
-  assert.match(nightly, /uses:\s*actions\/cache@/, 'nightly-rebuild 需跨夜缓存 .nightly-state 供次日轮跑调度');
-  assert.match(nightly, /save-always:\s*true\b/, 'nightly-rebuild 缓存需开启 save-always 保证预算超限红灯也能落盘供次日切半');
-  assert.match(nightly, /uses:\s*actions\/download-artifact@/, 'nightly-rebuild 需下载上游 exam 考试报告');
-  assert.match(nightly, /node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --stage-results out\/nightly-stage-results\.json\b/);
-  assert.match(nightly, /--prev-report \.nightly-state\/prev-report\.json/);
+  assert.doesNotMatch(nightly, /\bsave-always:\s*true\b/, 'actions/cache post-if 受 success() 限制，不得依赖 save-always: true 保存红灯预算缓存');
+  const nightlySteps = parsedWorkflow.jobs['nightly-rebuild'].steps;
+  const nightlyCheckout = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/checkout@'));
+  assert.ok(nightlyCheckout, 'nightly-rebuild 缺 actions/checkout 步骤');
+  assert.strictEqual(nightlyCheckout.with?.['fetch-depth'], 0, 'nightly-rebuild 检出的 with.fetch-depth 必须为数字 0 以便 --governance 采集当日全部非合并提交');
+  const nightlyDownloadStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/download-artifact@'));
+  assert.ok(nightlyDownloadStep, 'nightly-rebuild 需下载上游 exam 考试报告');
+  assert.equal(nightlyDownloadStep.with?.name, 'nightly-exam-report', '下游下载产物名必须为 nightly-exam-report');
+  assert.equal(nightlyDownloadStep.with?.path, 'out/exam', '下游下载目录必须为 out/exam');
+  const prepStep = nightlySteps.find(s => s.id === 'prep');
+  assert.ok(prepStep && typeof prepStep.run === 'string', 'nightly-rebuild 缺 id: prep 日期与远端缓存键选择步骤');
+  assert.equal(prepStep.env?.GITHUB_REF, '${{ github.ref }}', 'prep 步骤需传入完整 GITHUB_REF 隔离同名分支与标签');
+  assert.match(prepStep.run, /NIGHTLY_DATE="\$\(node tools\/nightly\/ci-workflow\.mjs read-date --file out\/exam\/nightly-date\.txt\)"/);
+  assert.match(prepStep.run, /case "\$\{GITHUB_REF:-\}" in[\s\S]*refs\/heads\/\*\|refs\/tags\/\*\)[\s\S]*RESTORE_KEY="\$\(node tools\/nightly\/ci-workflow\.mjs select-prev-cache-key --current-date "\$NIGHTLY_DATE" \|\| true\)"/);
+  const cacheRestoreStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/restore@'));
+  const cacheSaveStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/cache/save@'));
+  assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 按精确键恢复 .nightly-state 预算缓存');
+  assert.ok(cacheSaveStep, 'nightly-rebuild 需用独立 actions/cache/save 保存有效预算状态（含超预算红灯）');
+  assert.equal(cacheRestoreStep.id, 'restore_cache', 'restore 步骤需有 id: restore_cache 供下游核对 cache-matched-key');
+  assert.equal(cacheRestoreStep.if, "steps.prep.outputs.restore_key != ''");
+  assert.equal(cacheRestoreStep.with?.key, '${{ steps.prep.outputs.restore_key }}');
+  assert.equal(cacheRestoreStep.with?.['restore-keys'], undefined, '恢复必须走精确键，禁止无日期前缀回退被旧工作流或未来日期抢占');
+  assert.match(String(cacheSaveStep.with?.key ?? ''), /^nightly-rebuild-state-v2-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*steps\.prep\.outputs\.nightly_date\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/);
+  assert.equal(cacheSaveStep.if, "always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'");
+  const nightlyRunStep = nightlySteps.find(s => s.id === 'nightly');
+  assert.ok(nightlyRunStep && typeof nightlyRunStep.run === 'string', 'nightly-rebuild 缺 id: nightly 执行步骤');
+  assert.equal(nightlyRunStep.env?.GITHUB_REF, '${{ github.ref }}', 'nightly 步骤需传入完整 GITHUB_REF');
+  assert.equal(nightlyRunStep.env?.RESTORE_KEY, '${{ steps.prep.outputs.restore_key }}', 'nightly 步骤需接收期望恢复键');
+  assert.equal(nightlyRunStep.env?.MATCHED_CACHE_KEY, '${{ steps.restore_cache.outputs.cache-matched-key }}', 'nightly 步骤需核对实际命中缓存键');
+  const activeNightlyLines = nightlyRunStep.run
+    .split(/\r?\n/)
+    .map(l => l.trimEnd())
+    .filter(l => l.trim().length > 0 && !/^\s*#/.test(l))
+    .join('\n');
+  assert.match(
+    activeNightlyLines,
+    /^set -euo pipefail\nif \[ -z "\$\{RESTORE_KEY:-\}" \] \|\| \[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \]; then\n\s+rm -rf \.nightly-state\n\s+if \[ -n "\$\{RESTORE_KEY:-\}" \]; then\n\s+echo "::warning::[^"\n$`\\;<>|&]+"\n\s+fi\nfi\nnpm ci\n/,
+    '无期望恢复键或非精确命中时必须先执行 rm -rf .nightly-state 作为 set -euo pipefail 后的首个有效命令，告警行禁止拼接命令，且早于 npm ci 与全部读写路径',
+  );
+  assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
+  assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);
+  assert.match(
+    activeNightlyLines,
+    /^\s*if \[ -n "\$\{RESTORE_KEY:-\}" \] && \[ "\$\{MATCHED_CACHE_KEY:-\}" = "\$RESTORE_KEY" \] && \[ -f \.nightly-state\/prev-report\.json \]; then\s*$/m,
+    '仅在请求键非空且精确命中时才允许读取本地历史预算缓存',
+  );
+  assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs check-prev-cache --file \.nightly-state\/prev-report\.json --current-date "\$NIGHTLY_DATE"/, '恢复历史缓存前需经共享校验并核对采集日期');
+  assert.match(
+    activeNightlyLines,
+    /^\s*node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --date "\$NIGHTLY_DATE" --stage-results out\/nightly-stage-results\.json --governance --out out\/nightly-rebuild "\$\{PREV_ARGS\[@\]\}" \|\| rc=\$\?\s*$/m,
+    'nightly-rebuild 实际执行命令需显式传 --date "$NIGHTLY_DATE" 与 --governance 并保留退出码 rc',
+  );
+  assert.match(activeNightlyLines, /--prev-report \.nightly-state\/prev-report\.json/);
+  assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs update-budget-cache --report out\/nightly-rebuild\/report\.json --state \.nightly-state\/prev-report\.json/, '需通过 update-budget-cache 校验有效预算样本后再置 budget_state_valid=true');
+  assert.match(activeNightlyLines, /^\s*exit "\$rc"\s*$/m, 'nightly-rebuild 需原样返回 rebuild 退出码，不得吞掉红灯');
   assert.doesNotMatch(text, /hashFiles\(|还没有合入|还没合入|::notice::/, 'conformance-5090.yml 不得保留缺入口假绿跳过回退');
   // 只有一致性任务进显卡队：别的 job 用了 gpu-5090 会挤掉排队中的那个
   assert.equal((text.match(/group: gpu-5090/g) || []).length, 1);
