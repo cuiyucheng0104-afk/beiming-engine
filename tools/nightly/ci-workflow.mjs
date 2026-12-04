@@ -13,8 +13,8 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
+import { isMain } from '../lib/cli.mjs';
 import { isCalendarDate } from './published.mjs';
 import { NIGHTLY_REBUILD_FORMAT, readPreviousNightlyTiming } from './rebuild.mjs';
 
@@ -609,15 +609,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-const isMain = () => {
-  try {
-    return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-};
-
-if (isMain()) {
+if (isMain(import.meta.url)) {
   const exitCode = await main();
   process.exit(exitCode);
 }

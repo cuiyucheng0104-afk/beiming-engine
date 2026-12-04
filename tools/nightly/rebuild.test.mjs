@@ -2325,7 +2325,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const outUnconnected = path.join(dir, 'gov-unconnected');
   const resUnconnected = await runNightlyRebuild({
     outDir: outUnconnected,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     collectGovernance: true,
     readGitCommits: () => [],
     renderLocked: makeSyntheticRenderer(),
@@ -2344,7 +2347,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const resBoardMissing = await runNightlyRebuild({
     outDir: outBoardMissing,
     boardOutDir: missingBoardDir,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     collectGovernance: true,
     readGitCommits: () => [],
     renderLocked: makeSyntheticRenderer(),
@@ -2362,7 +2368,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const resFutureOnly = await runNightlyRebuild({
     outDir: outFutureOnly,
     boardOutDir: futureOnlyBoardDir,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     collectGovernance: true,
     readGitCommits: () => [],
     renderLocked: makeSyntheticRenderer(),
@@ -2375,7 +2384,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const outPartialHist = path.join(dir, 'gov-partial-hist');
   const resPartialHist = await runNightlyRebuild({
     outDir: outPartialHist,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     governanceInput: {
       entries: [],
       historyRows: [{ asOf: '2026-12-06', passRateByLevel: { L1: 1 } }],
@@ -2393,7 +2405,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const outZeroMeasured = path.join(dir, 'gov-zero-measured');
   const resZeroMeasured = await runNightlyRebuild({
     outDir: outZeroMeasured,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     governanceInput: {
       entries: [],
       historyRows: [{ asOf: '2026-12-06', passedCount: 0 }],
@@ -2409,7 +2424,10 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const outFutureInput = path.join(dir, 'gov-future-input');
   const resFutureInput = await runNightlyRebuild({
     outDir: outFutureInput,
+    frames: 3,
+    size: [16, 9],
     date: '2026-12-07',
+    includePublished: false,
     governanceInput: {
       entries: [],
       historyRows: [{ asOf: '2026-12-09', passedCount: 0 }],
