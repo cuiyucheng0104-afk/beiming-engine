@@ -43,6 +43,14 @@
       "meaning": "服务器之外的一方写 predicates.base"
     },
     {
+      "code": "auth.policy-denied",
+      "meaning": "策略钩子（配额、租户或路由策略）拒绝本次入队或调度"
+    },
+    {
+      "code": "busy.lease-expired",
+      "meaning": "工作节点租约已过期或已被收回，拒绝迟到的心跳或提交"
+    },
+    {
       "code": "busy.rev-conflict",
       "meaning": "写入带的修订号和服务器当前的修订号不同"
     },

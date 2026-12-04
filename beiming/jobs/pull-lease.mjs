@@ -1,0 +1,331 @@
+// 无状态拉取租约协议（pull-lease/0.1）：服务端与客户端只用 Node 内置的 node:http、node:crypto 和 fetch，零第三方依赖，不导入 beiming/api。
+//   createPullLeaseHandler({ queue, authToken, maxBodyBytes })   纯 HTTP 请求处理器 (req, res) => Promise<void>
+//   createPullLeaseServer({ queue, authToken, maxBodyBytes, host, port })   启动监听，返回 { server, url, port, close }
+//   createPullLeaseClient({ baseUrl, authToken, workerId, timeoutMs })      封装 enqueue / claim / heartbeat / complete / fail / getJob
+// 路由前缀 /pull-lease/v0.1：
+//   POST /enqueue    POST /claim    POST /leases/:leaseId/heartbeat|complete|fail    GET /jobs/:jobId
+// 配置了 authToken 时每条路由先验 Authorization: Bearer <token>（常数时间比对），不对就回 403 + auth.policy-denied。
+import { createHash, timingSafeEqual } from 'node:crypto';
+import http from 'node:http';
+import { JobInterfaceError, describeError, exitCodeOf, httpStatusOf, isRegisteredCode } from './interfaces.mjs';
+import { isPlainObject } from './ledger.mjs';
+
+export const PULL_LEASE_FORMAT = 'pull-lease/0.1';
+const PREFIX = '/pull-lease/v0.1';
+const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+const BEARER = /^Bearer\s+(\S+)$/;
+const DEFAULT_MAX_BODY = 1 << 20;
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+const bad = (message, details) => new JobInterfaceError('usage.bad-argument', message, details);
+const nonEmpty = (value) => typeof value === 'string' && value.trim() !== '' && !value.includes('\0');
+const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const digest = (text) => createHash('sha256').update(String(text), 'utf8').digest();
+
+/** 客户端收到服务端非 2xx 响应或协议不合时抛出的错误：保留登记码、HTTP 状态与提示 */
+export class PullLeaseError extends Error {
+  constructor(code, message, { status = httpStatusOf(code), hint, exitCode = exitCodeOf(code), cause } = {}) {
+    if (!isRegisteredCode(code)) throw new TypeError(`错误码 ${code} 没有登记。`);
+    super(message, { cause });
+    this.name = 'PullLeaseError';
+    this.code = code;
+    this.status = status;
+    this.exitCode = exitCode;
+    if (hint !== undefined) this.hint = hint;
+  }
+}
+
+function checkAuthToken(authToken) {
+  if (authToken === null || authToken === undefined) return null;
+  if (!nonEmpty(authToken)) throw bad('authToken 必须是非空字符串或 null。');
+  return digest(authToken);
+}
+
+function checkSegment(value, what) {
+  if (typeof value !== 'string' || !SEGMENT.test(value)) throw bad(`${what} 只能含字母、数字、下划线或连字符，长度 1 到 128。`);
+  return value;
+}
+
+function decodeSegment(raw, what) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw bad(`${what} 的 URL 编码非法。`);
+  }
+  return checkSegment(decoded, what);
+}
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  if (res.writableEnded) return;
+  const payload = `${JSON.stringify(body)}\n`;
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(payload),
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+const okBody = (data) => ({ format: PULL_LEASE_FORMAT, ok: true, data });
+const errorBody = (code, message, hint) => ({
+  format: PULL_LEASE_FORMAT,
+  ok: false,
+  exitCode: exitCodeOf(code),
+  error: hint ? { code, message, hint } : { code, message },
+});
+
+// 流式读 JSON 请求体：先看 content-length，再按块累加；超过 maxBodyBytes 立即停读并抛 413。
+async function readJsonObject(req, maxBodyBytes) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBodyBytes) {
+    throw bad(`请求体超过上限 ${maxBodyBytes} 字节。`, { status: 413, closeConnection: true });
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    total += chunk.length;
+    if (total > maxBodyBytes) {
+      throw bad(`请求体超过上限 ${maxBodyBytes} 字节。`, { status: 413, closeConnection: true });
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks, total).toString('utf8');
+  if (raw.trim() === '') return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw bad('请求体不是合法 JSON。', { status: 400 });
+  }
+  if (!isPlainObject(parsed)) throw bad('请求体必须是 JSON 对象。', { status: 400 });
+  return parsed;
+}
+
+// 匹配路径：返回 { allow, run(req, res) } 或 null（未知路径）。
+function matchRoute(pathname, queue, maxBodyBytes) {
+  if (!pathname.startsWith(`${PREFIX}/`)) return null;
+  const parts = pathname.slice(PREFIX.length + 1).split('/');
+  if (parts.length === 1 && parts[0] === 'enqueue') {
+    return { allow: 'POST', run: async (req) => queue.enqueue(await readJsonObject(req, maxBodyBytes)) };
+  }
+  if (parts.length === 1 && parts[0] === 'claim') {
+    return {
+      allow: 'POST',
+      run: async (req) => {
+        const body = await readJsonObject(req, maxBodyBytes);
+        const { workerId, pools, lanes, caps, localityGroup, leaseMs } = body;
+        return queue.claim({ workerId, pools, lanes, caps, localityGroup, leaseMs });
+      },
+    };
+  }
+  if (parts.length === 2 && parts[0] === 'jobs') {
+    return {
+      allow: 'GET',
+      run: async () => {
+        const jobId = decodeSegment(parts[1], 'jobId');
+        const job = await queue.getJob(jobId);
+        if (!job) throw bad(`作业 ${jobId} 不存在。`, { status: 404 });
+        return job;
+      },
+    };
+  }
+  if (parts.length === 3 && parts[0] === 'leases') {
+    const action = parts[2];
+    if (action === 'heartbeat') {
+      return {
+        allow: 'POST',
+        run: async (req) => {
+          const leaseId = decodeSegment(parts[1], 'leaseId');
+          const { progress, partialArtifacts, extendMs } = await readJsonObject(req, maxBodyBytes);
+          return queue.heartbeat(leaseId, { progress, partialArtifacts, extendMs });
+        },
+      };
+    }
+    if (action === 'complete') {
+      return {
+        allow: 'POST',
+        run: async (req) => {
+          const leaseId = decodeSegment(parts[1], 'leaseId');
+          const { outcome } = await readJsonObject(req, maxBodyBytes);
+          return queue.complete(leaseId, outcome);
+        },
+      };
+    }
+    if (action === 'fail') {
+      return {
+        allow: 'POST',
+        run: async (req) => {
+          const leaseId = decodeSegment(parts[1], 'leaseId');
+          const { error, retryable } = await readJsonObject(req, maxBodyBytes);
+          return queue.fail(leaseId, error, { retryable });
+        },
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * pull-lease/0.1 纯 HTTP 处理器：不绑定端口，可挂到已有 http.Server 或直接单测。
+ * 未登记的异常一律隐去内部细节，回 500 + usage.bad-argument。
+ */
+export function createPullLeaseHandler({ queue, authToken = null, maxBodyBytes = DEFAULT_MAX_BODY } = {}) {
+  const requiredMethods = ['enqueue', 'claim', 'heartbeat', 'complete', 'fail', 'getJob'];
+  if (!queue || requiredMethods.some((name) => typeof queue[name] !== 'function')) {
+    throw bad(`queue 必须实现 ${requiredMethods.join('、')}。`);
+  }
+  if (!positive(maxBodyBytes)) throw bad('maxBodyBytes 必须是正安全整数。');
+  const expectedToken = checkAuthToken(authToken);
+
+  return async function handlePullLease(req, res) {
+    try {
+      if (expectedToken) {
+        const header = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+        const match = BEARER.exec(header);
+        if (!match || !timingSafeEqual(digest(match[1]), expectedToken)) {
+          throw new JobInterfaceError('auth.policy-denied', '缺少或错误的 Bearer 令牌。', { status: 403 });
+        }
+      }
+      let pathname;
+      try {
+        pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+      } catch {
+        throw bad('请求路径非法。', { status: 400 });
+      }
+      const route = matchRoute(pathname, queue, maxBodyBytes);
+      if (!route) throw bad(`未知接口路径：${pathname}`, { status: 404 });
+      if (req.method !== route.allow) {
+        sendJson(res, 405, errorBody('usage.bad-argument', `接口 ${pathname} 只接受 ${route.allow}，不接受 ${req.method}。`), { allow: route.allow });
+        return;
+      }
+      const data = await route.run(req, res);
+      sendJson(res, 200, okBody(data));
+    } catch (error) {
+      const known = error instanceof JobInterfaceError && isRegisteredCode(error.code);
+      const code = known ? error.code : 'usage.bad-argument';
+      const status = known ? (Number.isInteger(error.status) ? error.status : httpStatusOf(code)) : 500;
+      const message = known ? error.message : '服务端处理失败。';
+      const extra = known && error.closeConnection ? { connection: 'close' } : {};
+      if (known && error.closeConnection) res.once('finish', () => req.destroy());
+      sendJson(res, status, errorBody(code, message, known ? error.hint : undefined), extra);
+    }
+  };
+}
+
+/**
+ * 启动 pull-lease/0.1 HTTP 服务：默认监听 127.0.0.1 随机空闲端口（port = 0）。
+ * close() 幂等，立刻关闭空闲与活跃连接，不拖挂事件循环。
+ */
+export async function createPullLeaseServer({ queue, authToken = null, maxBodyBytes = DEFAULT_MAX_BODY, host = '127.0.0.1', port = 0 } = {}) {
+  if (!nonEmpty(host)) throw bad('host 必须是非空字符串。');
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65_535) throw bad('port 必须是 0 到 65535 的整数。');
+  const handler = createPullLeaseHandler({ queue, authToken, maxBodyBytes });
+  const server = http.createServer((req, res) => {
+    handler(req, res).catch(() => {
+      if (!res.writableEnded) sendJson(res, 500, errorBody('usage.bad-argument', '服务端处理失败。'));
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  const hostLabel = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  const url = `http://${hostLabel}:${address.port}`;
+  let closing = null;
+  const close = () => {
+    if (closing) return closing;
+    closing = new Promise((resolve, reject) => {
+      server.closeIdleConnections?.();
+      server.close((error) => (error ? reject(error) : resolve()));
+      server.closeAllConnections?.();
+    });
+    return closing;
+  };
+  return Object.freeze({ server, url, port: address.port, close });
+}
+
+/**
+ * pull-lease/0.1 HTTP 客户端：用 Node 内置 fetch 与 AbortSignal.timeout，零外部依赖。
+ * 服务端返回的非 2xx 业务错误还原为带 .code 与 .status 的 PullLeaseError；网络或超时错误原样抛出。
+ */
+export function createPullLeaseClient({ baseUrl, authToken = null, workerId = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  let origin;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('protocol');
+    origin = parsed.href.replace(/\/+$/, '');
+  } catch {
+    throw bad('baseUrl 必须是 http:// 或 https:// 开头的合法地址。');
+  }
+  if (authToken !== null && authToken !== undefined && !nonEmpty(authToken)) throw bad('authToken 必须是非空字符串或 null。');
+  if (workerId !== null && workerId !== undefined && !nonEmpty(workerId)) throw bad('workerId 必须是非空字符串或 null。');
+  if (!positive(timeoutMs)) throw bad('timeoutMs 必须是正安全整数。');
+
+  async function request(method, pathname, body) {
+    const headers = { accept: 'application/json' };
+    if (authToken) headers.authorization = `Bearer ${authToken}`;
+    const init = { method, headers, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) };
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json; charset=utf-8';
+      init.body = JSON.stringify(body);
+    }
+    const response = await fetch(`${origin}${PREFIX}${pathname}`, init);
+    const text = await response.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new PullLeaseError('usage.bad-argument', `服务端返回了非 JSON 响应（HTTP ${response.status}）。`, { status: response.status });
+    }
+    if (!isPlainObject(parsed) || parsed.format !== PULL_LEASE_FORMAT || typeof parsed.ok !== 'boolean') {
+      throw new PullLeaseError('usage.bad-argument', `服务端响应不合 ${PULL_LEASE_FORMAT} 协议。`, { status: response.status });
+    }
+    if (!response.ok || !parsed.ok) {
+      const err = isPlainObject(parsed.error) ? parsed.error : {};
+      const code = isRegisteredCode(err.code) ? err.code : 'usage.bad-argument';
+      const message = typeof err.message === 'string' ? err.message : `请求失败（HTTP ${response.status}）。`;
+      throw new PullLeaseError(code, message, {
+        status: response.status,
+        hint: typeof err.hint === 'string' ? err.hint : undefined,
+        exitCode: Number.isInteger(parsed.exitCode) ? parsed.exitCode : exitCodeOf(code),
+      });
+    }
+    return parsed.data;
+  }
+
+  return Object.freeze({
+    baseUrl: origin,
+    async enqueue(envelope) {
+      if (!isPlainObject(envelope)) throw bad('作业信封必须是普通对象。');
+      return request('POST', '/enqueue', envelope);
+    },
+    async claim({ workerId: overrideWorkerId, pools, lanes, caps = [], localityGroup, leaseMs } = {}) {
+      const id = overrideWorkerId ?? workerId;
+      if (!nonEmpty(id)) throw bad('claim 需要非空 workerId（可在创建客户端时或调用时传入）。');
+      const payload = { workerId: id, pools, lanes, caps, localityGroup };
+      if (leaseMs !== undefined) payload.leaseMs = leaseMs;
+      return request('POST', '/claim', payload);
+    },
+    async heartbeat(leaseId, { progress, partialArtifacts = [], extendMs } = {}) {
+      const payload = { partialArtifacts };
+      if (progress !== undefined) payload.progress = progress;
+      if (extendMs !== undefined) payload.extendMs = extendMs;
+      return request('POST', `/leases/${checkSegment(leaseId, 'leaseId')}/heartbeat`, payload);
+    },
+    async complete(leaseId, outcome = {}) {
+      return request('POST', `/leases/${checkSegment(leaseId, 'leaseId')}/complete`, { outcome });
+    },
+    async fail(leaseId, error, { retryable = false } = {}) {
+      return request('POST', `/leases/${checkSegment(leaseId, 'leaseId')}/fail`, { error: describeError(error), retryable: Boolean(retryable) });
+    },
+    async getJob(jobId) {
+      return request('GET', `/jobs/${checkSegment(jobId, 'jobId')}`);
+    },
+  });
+}

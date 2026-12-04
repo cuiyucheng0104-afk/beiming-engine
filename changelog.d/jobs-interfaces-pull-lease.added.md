@@ -1,0 +1,1 @@
+- 为作业组件（`beiming/jobs/`）新增控制面三接口与本地零运维默认实现（`createFsJobStore`、`createLocalFsCas`、`createLocalPullQueue`）以及无外部依赖的 `pull-lease/0.1` HTTP 拉取租约服务端与客户端（`createPullLeaseHandler`、`createPullLeaseServer`、`createPullLeaseClient`），并在错误码表 `beiming/kernel/contracts/errors/errors.json` 登记 `auth.policy-denied` 与 `busy.lease-expired`；对既有渲染与出片链路无影响。
