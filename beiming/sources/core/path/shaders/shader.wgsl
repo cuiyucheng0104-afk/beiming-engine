@@ -932,7 +932,7 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
 // 颜色照 engine/shade/toon.js 的三档分档与背光侧边缘光逐样本算，主光的方向与阴影（真投一条阴影射线，写实与卡通的物体都挡）由
 // 卡通参数表里登记的那盏灯给，只取方向与可见性、不取灯的亮度（toon.js 的颜色按参数绝对给定），算出来的颜色加进这一点的自发光，
 // 不做直接光。toon.js 里按 fwidth 加宽羽化的那一项这里没有：逐样本分档再在像素里平均就是抗锯齿。indirect_gain 大于 0 时
-// 第 0 格换成 CLOSURE_BSDF_TOON（权重是代理反照率乘它），接经别的表面反射过来的光（积分主循环的 toon_gather）；否则没有闭包，
+// 第 0 格换成 CLOSURE_BSDF_TOON（权重是代理反照率乘它），接在别处散射过来的光（积分主循环的 toon_gather）；否则没有闭包，
 // 路径到这里结束。返回这一点是不是外观脸。`N`：闭包用的法线（材质输入值的 N）。
 @if(toon_closure) fn toon_camera_face(sd: ptr<function, ShadingPoint>, flags: u32, N: vec3<f32>) -> bool {
     if (((flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) != MATERIAL_CLASS_TOON) { return false; }
