@@ -1723,7 +1723,9 @@ export async function runNightlyRebuild(options = {}) {
 
   const failReport = (exitCode, code, message, extra = {}) => {
     const recordedAt = new Date().toISOString();
-    const wallMs = Date.now() - startedAt;
+    const wallMs = typeof extra.wallMs === 'number' && Number.isFinite(extra.wallMs) && extra.wallMs >= 0
+      ? extra.wallMs
+      : Date.now() - startedAt;
     const cleanMessage = redactLocalPaths(String(message ?? '夜间重建失败'));
     const errorObj = { code, message: cleanMessage, ...(extra.hint ? { hint: redactLocalPaths(extra.hint) } : {}) };
     const basePipeline = extra.pipeline ?? buildSerialPipelineReport({ strictCompleteness: strictPipeline });
@@ -2166,6 +2168,7 @@ export async function runNightlyRebuild(options = {}) {
         return failReport(exitCode, errCode, errMsg, {
           filmId: film?.id ?? null,
           tier,
+          wallMs,
           budget: failBudget,
           pipeline: buildSerialPipelineReport({ externalStages, executedStages, strictCompleteness: strictPipeline }),
         });
@@ -2182,6 +2185,7 @@ export async function runNightlyRebuild(options = {}) {
       return failReport(1, 'nightly.budget-deadline-exceeded', '夜间串行阶段触达预算截止时间，已中止后续渲染并落盘红灯报告', {
         filmId: film?.id ?? null,
         tier,
+        wallMs,
         budget: failBudget,
         pipeline: buildSerialPipelineReport({ externalStages, executedStages, strictCompleteness: strictPipeline }),
       });
@@ -2461,6 +2465,7 @@ export async function runNightlyRebuild(options = {}) {
         {
           filmId: film.id ?? null,
           tier,
+          wallMs: totalWallMs,
           probeOk: rebuildReport.pass,
           published: publishedResult,
           pipeline,

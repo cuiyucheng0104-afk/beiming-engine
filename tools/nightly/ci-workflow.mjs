@@ -200,7 +200,7 @@ export function isValidBudgetSample(report) {
   if (b.date !== report.date) return false;
   if (typeof b.actualWallSec !== 'number' || !Number.isFinite(b.actualWallSec) || b.actualWallSec < 0) return false;
   const expectedActualWallSec = Math.round((report.wallMs / 1000) * 1000) / 1000;
-  if (Math.abs(b.actualWallSec - expectedActualWallSec) > 1e-9) return false;
+  if (b.actualWallSec !== expectedActualWallSec) return false;
   if (typeof b.maxWallSec !== 'number' || !Number.isFinite(b.maxWallSec) || b.maxWallSec <= 0) return false;
   if (typeof b.withinBudget !== 'boolean' || typeof b.deadlineExceeded !== 'boolean') return false;
   const budgetLimitMs = b.maxWallSec * 1000;

@@ -931,8 +931,8 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
     .join('\n');
   assert.match(
     activeNightlyLines,
-    /^set -euo pipefail\nif \[ -z "\$\{RESTORE_KEY:-\}" \] \|\| \[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \]; then\n\s+if \[ -n "\$\{RESTORE_KEY:-\}" \]; then\n\s+echo[^\n]*\n\s+fi\n\s+rm -rf \.nightly-state\nfi\nnpm ci\n/,
-    '无期望恢复键或非精确命中时必须将 .nightly-state 清理锁定为 set -euo pipefail 后的首个有效语句，且早于 npm ci 与全部读写路径',
+    /^set -euo pipefail\nif \[ -z "\$\{RESTORE_KEY:-\}" \] \|\| \[ "\$\{MATCHED_CACHE_KEY:-\}" != "\$RESTORE_KEY" \]; then\n\s+rm -rf \.nightly-state\n\s+if \[ -n "\$\{RESTORE_KEY:-\}" \]; then\n\s+echo "::warning::[^"\n$`\\;<>|&]+"\n\s+fi\nfi\nnpm ci\n/,
+    '无期望恢复键或非精确命中时必须先执行 rm -rf .nightly-state 作为 set -euo pipefail 后的首个有效命令，告警行禁止拼接命令，且早于 npm ci 与全部读写路径',
   );
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);

@@ -166,6 +166,37 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
   assert.equal(zeroSave.reason, 'invalid-sample');
   assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeBytes, '零帧失败绝不得覆写既有有效缓存');
 
+  // 1b. 真实 runNightlyRebuild 在截止路径逐毫秒推进时钟时，report.wallMs 与 budget.actualWallSec 共用同一次取时并顺利通过校验
+  const origNow = Date.now;
+  let fakeClock = 1_700_000_000_000;
+  let tickAfterDeadline = false;
+  Date.now = () => (tickAfterDeadline ? ++fakeClock : fakeClock);
+  let realDeadlineReport;
+  try {
+    realDeadlineReport = await runNightlyRebuild({
+      outDir: null,
+      date: '2026-12-03',
+      runPipeline: true,
+      includePublished: true,
+      backend: 'linux-vulkan-5090',
+      browserOk: true,
+      maxWallSec: 7200,
+      stageRunners: {
+        'integration-tests': ({ deadlineMs }) => {
+          fakeClock = deadlineMs;
+          tickAfterDeadline = true;
+          throw Object.assign(new Error('deterministic budget deadline'), { isDeadlineError: true });
+        },
+      },
+    });
+  } finally {
+    Date.now = origNow;
+  }
+  assert.equal(realDeadlineReport.error?.code, 'nightly.budget-deadline-exceeded');
+  assert.equal(realDeadlineReport.budget.deadlineExceeded, true);
+  assert.equal(realDeadlineReport.budget.actualWallSec, Math.round((realDeadlineReport.wallMs / 1000) * 1000) / 1000);
+  assert.equal(isValidBudgetSample(realDeadlineReport), true, '真实截止报告 wallMs 与 budget.actualWallSec 共用同一次取时，必须通过校验');
+
   // 2. 真实超预算红灯、按生产落盘余量触发的截止超时红灯、以及跑完帧后的容差红灯均通过校验并可跨夜保存
   const overBudget = makeBaseReport({
     date: '2026-12-04',
@@ -211,6 +242,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 100_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false }, published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200.001, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'boundary' }], published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'boundary' }], published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_001, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200.001 + 5e-10, withinBudget: false, deadlineExceeded: false }, alerts: [{ source: 'budget', code: 'nightly.budget-exceeded', message: 'sub-ns-drift' }], published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 7_200_001, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 7200.001, withinBudget: false, deadlineExceeded: false }, alerts: [], error: null, published: null }),
     makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1, budget: { date: '2026-12-01', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, published: null }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [], published: { ok: false, deadlineExceeded: false, works: [{ workId: 'du', ok: false, totalFramesRendered: 1 }] } }),
