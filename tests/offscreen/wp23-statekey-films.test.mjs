@@ -18,12 +18,17 @@ import { parseBatchJobs, runBatch } from '../../engine/offscreen/batch.mjs';
 import { createCanvasFilm } from '../../engine/offscreen/c2d.mjs';
 import { createDaemonServer, sendDaemonRequest } from '../../engine/offscreen/daemon.mjs';
 import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
-import { TOTAL_FRAMES, HITSTOP_FRAME, visualStateAt, buildStateKey } from '../../films/ink-beat/offscreen.mjs';
+import { runVisual } from '../../tools/qa/checks/visual.mjs';
+import { loadFilm as loadQaFilm } from '../../tools/qa/lib/film.mjs';
+import { loadProfiles, resolveProfile } from '../../tools/qa/lib/profiles.mjs';
+import { deriveTiming, visualStateAt, buildStateKey } from '../../films/ink-beat/offscreen.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CLI = path.join(ROOT, 'engine/offscreen/cli.mjs');
 const STATE_KEY_FIXTURE = 'tests/offscreen/fixtures/state-key-work.mjs';
 const INK_BEAT_WORK = 'films/ink-beat/offscreen.mjs';
+const INK_BEAT_FILM_PATH = path.join(ROOT, 'films/ink-beat/film.json');
+const INK_BEAT_FILM = JSON.parse(fs.readFileSync(INK_BEAT_FILM_PATH, 'utf8'));
 
 const runCli = (args, opts = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 180000, ...opts });
 const runCliAsync = args => new Promise((resolve, reject) => {
@@ -163,13 +168,14 @@ test('createCanvasFilm：透传 stateKey、校验非法类型，实卡 YUV 复�
   }
 });
 
-test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随机参数微变 0 误命中、Fail-Closed 护栏全覆盖', () => {
-  const baseOpts = { fps: 24, width: 1920, height: 1080, animatic: false, msaa: 4, notext: false, lookdevSig: '' };
+test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随机参数微变 0 误命中、Fail-Closed 护栏与 retiming 单一时间源', () => {
+  const timing = deriveTiming(INK_BEAT_FILM);
+  const baseOpts = { timing, fps: timing.fps, width: 1920, height: 1080, animatic: false, msaa: 4, notext: false, lookdevSig: '' };
 
-  // 1) 全片 144 帧确定性复键与边界检查
+  // 1) 全片确定性复键与边界检查（全部由 film.json 派生）
   let rendered = 0, reused = 0, prev = null;
   const keys = [];
-  for (let f = 0; f < TOTAL_FRAMES; f++) {
+  for (let f = 0; f < timing.frameCount; f++) {
     const st = visualStateAt(f, baseOpts);
     const k = buildStateKey(st);
     keys.push(k);
@@ -180,25 +186,21 @@ test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随�
   assert.equal(rendered, 73, 'ink-beat 应实渲 73 帧（S1 36 + S2-on2s 12 + S2-hitstop 1 + S3-on1s 24）');
   assert.equal(reused, 71, 'ink-beat 应精准复用 71 帧（S1 36 + S2-on2s 12 + S2-hitstop 23）');
 
-  // S1 一拍二对偶复键 & 相邻对必破键
-  for (let f = 0; f < 72; f += 2) {
+  for (let f = timing.s1.in; f < timing.s1.out; f += 2) {
     assert.equal(typeof keys[f], 'string');
     assert.equal(keys[f], keys[f + 1], `S1 一拍二 ${f}/${f + 1} 应同键`);
-    if (f > 0) assert.notEqual(keys[f], keys[f - 1], `S1 节拍切换 ${f - 1}->${f} 必破键`);
+    if (f > timing.s1.in) assert.notEqual(keys[f], keys[f - 1], `S1 节拍切换 ${f - 1}->${f} 必破键`);
   }
-  // S2 一拍二蓄力 & 切点破键
-  assert.notEqual(keys[71], keys[72], 'S1->S2 镜头切点 71->72 必破键');
-  for (let f = 72; f < HITSTOP_FRAME; f += 2) {
+  assert.notEqual(keys[timing.s1.out - 1], keys[timing.s2.in], 'S1->S2 镜头切点必破键');
+  for (let f = timing.s2.in; f < timing.hitstopIn; f += 2) {
     assert.equal(keys[f], keys[f + 1], `S2 一拍二 ${f}/${f + 1} 应同键`);
-    if (f > 72) assert.notEqual(keys[f], keys[f - 1], `S2 节拍切换 ${f - 1}->${f} 必破键`);
+    if (f > timing.s2.in) assert.notEqual(keys[f], keys[f - 1], `S2 节拍切换 ${f - 1}->${f} 必破键`);
   }
-  // S2 定格段（Hitstop）24 帧全同键，且与入定格前 1 帧破键
-  assert.notEqual(keys[HITSTOP_FRAME - 1], keys[HITSTOP_FRAME], '进入定格 95->96 必破键');
-  for (let f = HITSTOP_FRAME + 1; f < 120; f++) {
-    assert.equal(keys[f], keys[HITSTOP_FRAME], `定格段第 ${f} 帧应与冲击帧 96 同键`);
+  assert.notEqual(keys[timing.hitstopIn - 1], keys[timing.hitstopIn], '进入定格必破键');
+  for (let f = timing.hitstopIn + 1; f < timing.hitstopOut; f++) {
+    assert.equal(keys[f], keys[timing.hitstopIn], `定格段第 ${f} 帧应与冲击帧同键`);
   }
-  // S3 一拍一段严格 Fail-Closed 返回 null
-  for (let f = 120; f < TOTAL_FRAMES; f++) {
+  for (let f = timing.s3.in; f < timing.s3.out; f++) {
     assert.equal(keys[f], null, `S3 一拍一动态段第 ${f} 帧必须 Fail-Closed 返回 null`);
   }
 
@@ -207,8 +209,9 @@ test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随�
   const pickInt = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
   let checks = 0;
   for (let i = 0; i < 250; i++) {
-    const f = pickInt(0, 119); // 所有可缓存帧区间
+    const f = pickInt(0, timing.hitstopOut - 1);
     const opts = {
+      timing,
       fps: [24, 30, 48][pickInt(0, 2)],
       width: [640, 1280, 1920, 3840][pickInt(0, 3)],
       height: [360, 720, 1080, 2160][pickInt(0, 3)],
@@ -223,6 +226,9 @@ test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随�
 
     const mutations = [
       { ...st, shotId: st.shotId === 'S1' ? 'S2' : 'S1' },
+      { ...st, shotOut: st.shotOut + 2 },
+      { ...st, hitstopIn: st.hitstopIn + 2 },
+      { ...st, frameCount: st.frameCount + 24 },
       { ...st, cadence: st.cadence === 'on2s' ? 'hitstop' : 'on2s' },
       { ...st, qFrame: st.qFrame + 1 },
       { ...st, boilSeed: st.boilSeed + 1 },
@@ -237,23 +243,55 @@ test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随�
       { ...st, lookdevSig: `${st.lookdevSig}|x` },
     ];
     for (const m of mutations) {
-      const km = buildStateKey(m);
-      assert.notEqual(km, k0, `微扰必须破键（case ${i}）：${JSON.stringify(m)}`);
+      assert.notEqual(buildStateKey(m), k0, `微扰必须破键（case ${i}）：${JSON.stringify(m)}`);
       checks++;
     }
   }
-  assert.equal(checks, 250 * 13);
+  assert.equal(checks, 250 * 16);
 
-  // 3) Fail-Closed 护栏：动态覆写、越界/非法帧、非有限数一律返回 null
+  // 3) Fail-Closed 护栏：动态覆写、缺 timing、越界/非法帧、非有限数一律返回 null
   const validSt = visualStateAt(10, baseOpts);
   assert.equal(buildStateKey(validSt, { hasDynamicLookdev: true }), null);
   assert.equal(buildStateKey(validSt, { hasQaHide: true }), null);
-  for (const badF of [-1, TOTAL_FRAMES, 1.5, NaN, Infinity, -Infinity]) {
+  assert.equal(buildStateKey(visualStateAt(10, {})), null);
+  for (const badF of [-1, timing.frameCount, 1.5, NaN, Infinity, -Infinity]) {
     assert.equal(buildStateKey(visualStateAt(badF, baseOpts)), null, `非法帧 ${badF} 必须 Fail-Closed`);
   }
   assert.equal(buildStateKey({ ...validSt, qFrame: NaN }), null);
   assert.equal(buildStateKey({ ...validSt, fps: 0 }), null);
   assert.equal(buildStateKey(null), null);
+
+  // 4) Retiming 回归：拉长 S1、平移 S2/hitstop/S3 并增至 192 帧，visualStateAt 与 stateKey 严格跟随新 film.json
+  const retimed = {
+    output: { fps: 24, frameCount: 192 },
+    shots: [
+      { id: 'S1', in: 0, out: 96 },
+      { id: 'S2', in: 96, out: 156 },
+      { id: 'S3', in: 156, out: 192 },
+    ],
+    events: [{ id: 'hitstop-lock', frame: 124, shot: 'S2' }],
+  };
+  const rt = deriveTiming(retimed);
+  assert.deepEqual([rt.frameCount, rt.s1.out, rt.s2.in, rt.hitstopIn, rt.hitstopOut, rt.s3.in, rt.s3.out], [192, 96, 96, 124, 156, 156, 192]);
+  const rtOpts = { ...baseOpts, timing: rt };
+  assert.equal(visualStateAt(72, rtOpts).shotId, 'S1', '原 S2 切点 72 现仍在拉长后的 S1 内');
+  assert.equal(visualStateAt(96, rtOpts).cadence, 'on2s', '原 hitstop 帧 96 现为新 S2 起拍一拍二');
+  assert.equal(visualStateAt(120, rtOpts).shotId, 'S2', '原 S3 切点 120 现仍在 S2 一拍二内');
+  assert.equal(visualStateAt(144, rtOpts).cadence, 'hitstop', '原片尾 144 现落在平移后的定格窗内');
+  assert.notEqual(buildStateKey(visualStateAt(95, rtOpts)), buildStateKey(visualStateAt(96, rtOpts)));
+  assert.notEqual(buildStateKey(visualStateAt(123, rtOpts)), buildStateKey(visualStateAt(124, rtOpts)));
+  assert.equal(buildStateKey(visualStateAt(124, rtOpts)), buildStateKey(visualStateAt(155, rtOpts)));
+  assert.equal(buildStateKey(visualStateAt(156, rtOpts)), null, '新 S3 首帧 156 必须 Fail-Closed');
+  assert.equal(buildStateKey(visualStateAt(192, rtOpts)), null, '新越界帧 192 必须 Fail-Closed');
+  let rtRendered = 0, rtReused = 0, rtPrev = null;
+  for (let f = 0; f < rt.frameCount; f++) {
+    const k = buildStateKey(visualStateAt(f, rtOpts));
+    if (typeof k === 'string' && k === rtPrev) rtReused++;
+    else rtRendered++;
+    rtPrev = k;
+  }
+  assert.deepEqual([rtRendered, rtReused], [99, 93], 'retiming 后 192 帧应实渲 99 帧、复用 93 帧');
+  assert.throws(() => deriveTiming({ ...retimed, shots: [{ id: 'S1', in: 0, out: 80 }, { id: 'S2', in: 96, out: 156 }, { id: 'S3', in: 156, out: 192 }] }), /首尾相接/);
 });
 
 test('实卡端到端（ink-beat）：默认缓存 vs --no-cache、batch 与 daemon 全路径 MP4 SHA-256 逐字节一致', { skip: noEncode, timeout: 180000 }, async () => {
@@ -288,6 +326,17 @@ test('实卡端到端（ink-beat）：默认缓存 vs --no-cache、batch 与 dae
 
     assert.deepEqual(eC.data.frameHashes, eN.data.frameHashes, '144 帧 YUV 哈希必须 100% 一致');
     assert.equal(shaFile(cMp4), shaFile(nMp4), '全片 MP4 码流必须逐字节 SHA-256 100% 一致');
+
+    // 1b) 真实 visual.freeze QA 正反断言：有 qa.intentional（kind="freeze"）时 PASS，移除后同一 MP4 必 FAIL
+    const qaFilm = loadQaFilm(INK_BEAT_FILM_PATH);
+    const profile = resolveProfile(loadProfiles(), INK_BEAT_FILM.output.profile, qaFilm);
+    const visPass = await runVisual({ input: cMp4, profile, film: qaFilm });
+    const freezePass = visPass.checks.find(c => c.id === 'visual.freeze');
+    assert.equal(freezePass.status, 'pass', `带 qa.intentional 时 visual.freeze 应 PASS：${JSON.stringify(freezePass)}`);
+    assert.ok(freezePass.evidence.segments.length >= 1, '解码器应实际检出 96–119 帧定格段（防假通过）');
+    const visFail = await runVisual({ input: cMp4, profile, film: { ...qaFilm, qa: { ...qaFilm.qa, intentional: [] } } });
+    const freezeFail = visFail.checks.find(c => c.id === 'visual.freeze');
+    assert.equal(freezeFail.status, 'fail', `移除 qa.intentional 后 visual.freeze 必须判 FAIL：${JSON.stringify(freezeFail)}`);
 
     // 2) batch 模式：同一批内对比 cached vs noCache=true
     const bC = path.join(dir, 'batch-c.mp4'), bN = path.join(dir, 'batch-n.mp4');

@@ -103,5 +103,16 @@
     "look": "required",
     "animatic": "required",
     "final": "required"
+  },
+  "qa": {
+    "intentional": [
+      {
+        "kind": "freeze",
+        "from": 96,
+        "to": 120,
+        "shot": "S2",
+        "reason": "S2 印石落定冲击帧（96–119 帧）1 秒刻意顿拍定格（Hitstop）"
+      }
+    ]
   }
 }
