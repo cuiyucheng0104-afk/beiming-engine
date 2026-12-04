@@ -9,8 +9,9 @@
 //      消除 REST 接口最终一致的两三秒到十几秒延迟。
 //   2) 接口故障：gh api 返回 5xx、限流 429 或网络错误才重试（GATE_API_MAX_RETRIES 次，默认 3，间隔 GATE_API_BACKOFF_SEC 起逐次翻倍，默认 5、10、20 秒），
 //      依据 GitHub REST 文档对 5xx 与限流的建议（稍后重试、逐次加长间隔）与 2026-12 里 502 让汇总门整项变红的真实事故；
-//      4xx（权限、找不到）与认不出的错误不重试，直接失败。整个脚本有总时限 GATE_DEADLINE_SEC（默认 240 秒），低于汇总门 5 分钟的 timeout-minutes。
-// 退出码：0 通过；1 不通过（报错以 ::error:: 开头，接口问题会写明「GitHub 接口问题」，与测试失败区分）。
+//      重试用完仍是接口故障：打 ::warning:: 并按调用方已核对过的 needs.<矩阵任务>.result（全是 success 才会走到这里）通过，不因接口故障变红；
+//      4xx（权限、找不到）与认不出的错误不重试，直接失败。接口正常返回时查出的缺失、失败、未完成一律照旧拒绝。整个脚本有总时限 GATE_DEADLINE_SEC（默认 240 秒），低于汇总门 5 分钟的 timeout-minutes。
+// 退出码：0 通过（含接口不可用而退回 needs 结果）；1 不通过（报错以 ::error:: 开头）。
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -98,7 +99,9 @@ export function main(env = process.env) {
       if (!isTransient(r.stderr || '', r.error)) fail(`查询 GitHub Actions 运行作业状态失败（不是接口故障，不重试）：${detail}`);
       const wait = backoff * 2 ** k;
       if (k >= apiMax || deadline - (Date.now() - started) < wait * 1000 + 5000) {
-        fail(`GitHub 接口问题：查询运行作业状态连续 ${k + 1} 次遇到 5xx、限流或网络错误，这不是测试失败，重跑这个汇总门即可（最后一次：${detail}）`);
+        // 走到这里时，调用方已确认 needs.<矩阵任务>.result 全是 success（运行时直接给的结果，不经 REST 接口）：接口持续不可用就退回它，不让汇总门因此变红
+        console.error(`::warning::GitHub 接口不可用：查询运行作业状态连续 ${k + 1} 次遇到 5xx、限流或网络错误（最后一次：${detail}），无法列出各路明细，已按 needs 结果判定（矩阵各路均为 success）`);
+        process.exit(0);
       }
       console.error(`GitHub 接口暂时出错（${detail}），${wait} 秒后进行第 ${k + 1}/${apiMax} 次重试...`);
       sleep(wait);

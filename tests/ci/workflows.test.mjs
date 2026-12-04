@@ -442,9 +442,15 @@ fi
           assert.equal(r1.calls, 3, `${jobName} [接口先 ${tag} 后成功] 应在第 3 次查询通过`);
         }
         const r502 = runLivePoll('api-502-forever', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)' });
-        assert.equal(r502.status, 1, `${jobName} [接口一直 502] 必须失败`);
+        assert.equal(r502.status, 0, `${jobName} [接口一直 502] 退回 needs 结果通过（调用方已核对 needs 全 success）：${r502.stdout} ${r502.stderr}`);
         assert.equal(r502.calls, 4, `${jobName} [接口一直 502] 首次加 3 次重试，共 4 次查询`);
-        assert.match(r502.stderr, /::error::GitHub 接口问题/, `${jobName} [接口一直 502] 报错要写明是接口问题`);
+        assert.match(r502.stderr, /::warning::GitHub 接口不可用.*已按 needs 结果判定/, `${jobName} [接口一直 502] 要打 warning 注解写明接口不可用`);
+        assert.doesNotMatch(r502.stderr, /::error::/, `${jobName} [接口一直 502] 不得变红`);
+        // 退回 needs 结果的前提：needs 不是 success 时脚本在调用共用脚本之前就失败，接口不可用救不了它
+        const rNeedsBad = runLivePoll('api-502-needs-failure', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)', [resultVar]: 'failure', NEEDS_RESULTS: '["success","failure"]' });
+        assert.equal(rNeedsBad.status, 1, `${jobName} [接口 502 且 needs 有失败] 必须失败`);
+        assert.equal(rNeedsBad.calls, 0, `${jobName} [接口 502 且 needs 有失败] 不应走到接口查询`);
+        // 接口正常返回却查出失败，照旧拒绝
         const r408 = runLivePoll('api-408', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: request timed out (HTTP 408)' });
         assert.equal(r408.calls, 1, `${jobName} [HTTP 408] 有明确的 4xx 状态，不得因含 timed out 字样而重试`);
         const r403 = runLivePoll('api-403', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Resource not accessible by integration (HTTP 403)' });
