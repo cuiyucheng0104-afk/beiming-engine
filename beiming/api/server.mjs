@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
@@ -23,7 +23,7 @@ import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { layerL1 } from './pipeline.mjs';
 import { ensureLut, ensureViewChain, loadCardLibrary, monotonicMs } from './runtime.mjs';
 import { createStore } from './store.mjs';
-import { createWork, hasSceneShots, planOf } from './work.mjs';
+import { createWork, hasSceneShots, planOf, sanitizeErrorText } from './work.mjs';
 
 const bad = message => new ApiError('usage.bad-argument', message);
 const missing = message => new ApiError('usage.bad-argument', message, { status: 404 });
@@ -33,6 +33,149 @@ const counted = (items, expectedCount = items.length) => ({ items, expectedCount
 const ajv = new Ajv2020({ strict: false, ownProperties: true });
 const validators = new Map(ROUTES.filter(r => r.request).map(r => [r.id, ajv.compile(r.request)]));
 const scriptPath = /^shots\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.(?:py|mjs|js)$/;
+
+/* ---------------- 可选依赖注入与策略钩子 ---------------- */
+
+const HOOK_NAMES = ['beforeEnqueue', 'resolvePoolTarget', 'afterSettle'];
+const DEP_NAMES = ['store', 'artifacts', 'queue', 'registry', 'sourceRegistry', 'infer', 'hooks'];
+const POOL_TARGET_KEYS = new Set(['pool', 'lane', 'localityGroup', 'tags']);
+// 没声明墙钟预算的作业镜像进拉取租约队列时用这个数：和核心预算里 maxWallMs 的上限一样大，等于不限时
+const NO_WALL_LIMIT_MS = 2 ** 31 - 1;
+const isPlainObject = (v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+
+/** 启动期核对注入的依赖：不是对象、缺方法一律 usage.bad-argument，不带病启动。class 实例、Proxy 都算对象 */
+function requireMethods(name, dep, methods) {
+  if (!isObject(dep)) throw bad(`${name} 必须是对象`);
+  const missing = methods.filter((m) => typeof dep[m] !== 'function');
+  if (missing.length) throw bad(`${name} 缺少方法：${missing.join('、')}`);
+  return dep;
+}
+
+/** hooks 只认三个键、值必须是函数；未知键或非函数在启动期就拒 */
+function checkHooks(hooks) {
+  if (hooks === undefined || hooks === null) return null;
+  if (!isPlainObject(hooks)) throw bad('hooks 必须是普通对象');
+  const unknown = Object.keys(hooks).filter((k) => !HOOK_NAMES.includes(k));
+  if (unknown.length) throw bad(`hooks 只接受 ${HOOK_NAMES.join('、')}，不认识：${unknown.join('、')}`);
+  const notFunction = Object.keys(hooks).filter((k) => typeof hooks[k] !== 'function');
+  if (notFunction.length) throw bad(`hooks 的值必须是函数：${notFunction.join('、')}`);
+  return Object.freeze({ ...hooks });
+}
+
+/** 核对全部可选依赖；registry 与 sourceRegistry 是同一个东西的两个名字，都给且不一样时拒；不认识的选项名也拒，免得拼错了被悄悄忽略 */
+function checkDeps(deps) {
+  const { store, artifacts, queue, registry, sourceRegistry, infer, hooks } = deps;
+  const unknown = Object.keys(deps).filter((k) => !DEP_NAMES.includes(k));
+  if (unknown.length) throw bad(`startServer 不认识这些选项：${unknown.join('、')}`);
+  if (store !== undefined && store !== null) {
+    if (!isObject(store) || typeof store.dataDir !== 'string' || !store.dataDir) throw bad('store 必须是带 dataDir 的对象');
+    requireMethods('store', store, ['filmDir', 'exists', 'workspace', 'nextFilmId', 'nextJobId', 'filmOfJob', 'readMeta', 'writeMeta', 'updateMeta', 'readFilm', 'rev', 'ledger', 'readLedger', 'serial', 'commit']);
+  }
+  if (artifacts !== undefined && artifacts !== null) requireMethods('artifacts', artifacts, ['put', 'has', 'getStream', 'materializeLocal', 'stat']);
+  if (queue !== undefined && queue !== null) requireMethods('queue', queue, ['enqueue', 'claim', 'heartbeat', 'complete', 'fail', 'getJob']);
+  const exec = registry ?? sourceRegistry;
+  if (exec !== undefined && exec !== null) requireMethods('registry', exec, ['register', 'unregister', 'has', 'get', 'list', 'resolveForShot']);
+  if (registry !== undefined && sourceRegistry !== undefined && registry !== sourceRegistry) throw bad('registry 与 sourceRegistry 是同一个依赖，不能给两个不同的对象');
+  if (infer !== undefined && infer !== null) requireMethods('infer', infer, ['run']);
+  return { store, artifacts: artifacts ?? null, queue: queue ?? null, registry: exec ?? null, infer: infer ?? null, hooks: checkHooks(hooks) };
+}
+
+/** resolvePoolTarget 的返回值规范化：只认 pool、lane、localityGroup（非空字符串）与 tags（字符串数组或普通对象），别的 fail-closed */
+function normalizePoolTarget(target) {
+  if (target === undefined || target === null) return null;
+  if (!isPlainObject(target)) throw new ApiError('contract.bad-value', 'resolvePoolTarget 只能返回目标对象或不返回');
+  const out = {};
+  for (const [key, value] of Object.entries(target)) {
+    if (!POOL_TARGET_KEYS.has(key)) throw new ApiError('contract.bad-value', `poolTarget 不认识字段 ${key}`);
+    if (key === 'tags') {
+      if (Array.isArray(value)) {
+        if (!value.every((tag) => typeof tag === 'string')) throw new ApiError('contract.bad-value', 'poolTarget.tags 的每一项必须是字符串');
+        out.tags = [...value];
+      } else if (isPlainObject(value)) out.tags = { ...value };
+      else throw new ApiError('contract.bad-value', 'poolTarget.tags 必须是字符串数组或普通对象');
+    } else {
+      if (typeof value !== 'string' || !value) throw new ApiError('contract.bad-value', `poolTarget.${key} 必须是非空字符串`);
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length ? Object.freeze(out) : null;
+}
+
+/**
+ * 跑一个策略钩子。钩子抛的 ApiError（如 auth.policy-denied）原样交回，按 envelope/0.1 出对应状态码；
+ * 抛别的异常包成 failure.internal（HTTP 500）：原文只进服务端日志，不进响应。
+ */
+async function runHook(hook, name, reqCtx, envelope) {
+  try {
+    return await hook(reqCtx, envelope);
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    console.error(`[policy-hook] ${name} 抛出未预期的异常：${sanitizeErrorText(e?.message) || e}`);
+    throw new ApiError('failure.internal', '服务端处理失败', { status: 500, hint: '策略钩子执行出错，请看服务端日志' });
+  }
+}
+
+/**
+ * 作业准入：先跑 beforeEnqueue（返回的普通对象浅合并进作业信封，下游只用合并后的 payload），再跑 resolvePoolTarget
+ * （规范化后随作业记录落盘；wantPoolTarget 为 false 时不跑，给不建作业的路由用）。
+ * 身份与路由字段由路由与存储决定，补丁不能碰：顶层的 route、filmId、kind、tier、rev 不能换；payload 里不能带 film、poolTarget，
+ * payload 的 tier、rev 得与信封顶层一致（render 的 plan 就是按 tier、rev 算的）。
+ * 两步都在创建作业之前，任何一步拒绝都不建作业、不入队。交回 { envelope, poolTarget }。
+ */
+async function admitJob(hooks, reqCtx, envelope, { wantPoolTarget = true } = {}) {
+  // 给钩子的是深拷贝：原地改动不生效，要改只能返回补丁
+  let next = envelope;
+  if (hooks?.beforeEnqueue) {
+    const patch = await runHook(hooks.beforeEnqueue, 'beforeEnqueue', reqCtx, structuredClone(envelope));
+    if (patch !== undefined && patch !== null) {
+      if (!isPlainObject(patch)) throw new ApiError('contract.bad-value', 'beforeEnqueue 只能返回普通对象补丁或不返回');
+      for (const key of ['route', 'filmId', 'kind', 'tier', 'rev']) {
+        if (Object.hasOwn(patch, key) && patch[key] !== envelope[key]) throw new ApiError('contract.bad-value', `beforeEnqueue 不能改作业的 ${key}`);
+      }
+      next = { ...envelope, ...patch };
+    }
+  }
+  if (!isPlainObject(next.payload)) throw new ApiError('contract.bad-value', '作业信封的 payload 必须是普通对象');
+  if (['film', 'poolTarget'].some((key) => Object.hasOwn(next.payload, key)) || next.payload.tier !== envelope.payload.tier || next.payload.rev !== envelope.payload.rev) {
+    throw new ApiError('contract.bad-value', 'beforeEnqueue 不能改作业的 film、poolTarget、tier、rev（payload 里也不行）');
+  }
+  const poolTarget = wantPoolTarget && hooks?.resolvePoolTarget ? normalizePoolTarget(await runHook(hooks.resolvePoolTarget, 'resolvePoolTarget', reqCtx, structuredClone(next))) : null;
+  return { envelope: next, poolTarget };
+}
+
+/** 注入了 QueueDriver 时把这次准入镜像进拉取租约队列：一次请求一条（幂等键带 requestId），本地照旧执行。镜像不进去就不入队；
+ *  ApiError 与 jobs 层带已登记码的 Error（JobInterfaceError / PullLeaseError，比如幂等键撞了的 busy.rev-conflict）原样交回，别的异常包成 500 且不回传原文 */
+async function mirrorToQueue(queue, reqCtx, envelope, poolTarget) {
+  if (!queue) return null;
+  // tier、rev 取信封顶层的：作业路由里它们与 payload 里的受保护一致，委托作业的修订号只在顶层
+  const { filmId, kind, tier, rev, payload } = envelope;
+  // 墙钟上限：核心预算给的是 maxWallMs，委托预算给的是 wallSeconds；没有或不像正整数就按不限时（预算合不合法仍由本地提交作业时说了算）
+  const budget = payload.budget ?? {};
+  const asked = budget.maxWallMs ?? (typeof budget.wallSeconds === 'number' ? budget.wallSeconds * 1000 : undefined);
+  const maxWallMs = Number.isSafeInteger(asked) && asked > 0 ? asked : NO_WALL_LIMIT_MS;
+  const entry = {
+    idempotencyKey: `${filmId}:${kind}:${reqCtx.requestId}`,
+    pool: poolTarget?.pool ?? 'local',
+    lane: poolTarget?.lane ?? kind,
+    capsRequired: [],
+    localityGroup: poolTarget?.localityGroup ?? 'default',
+    maxWallMs,
+    payload: { film: filmId, kind, tier: tier ?? null, rev: rev ?? null, ...(poolTarget?.tags !== undefined ? { tags: poolTarget.tags } : {}) },
+  };
+  try {
+    return await queue.enqueue(entry);
+  } catch (e) {
+    if (e instanceof ApiError || isRegistered(e?.code)) throw e;
+    console.error(`[queue] 作业镜像进队列失败：${sanitizeErrorText(e?.message) || e}`);
+    throw new ApiError('failure.internal', '服务端处理失败', { status: 500, hint: '作业队列不可用，请看服务端日志' });
+  }
+}
 
 async function readBody(req, route) {
   if (!route.request) return {};
@@ -82,8 +225,14 @@ function jobResult(work, id, job) {
   return { ...outcome, data: { ...outcome?.data, ...base } };
 }
 
-/** 启动一个使用独立数据目录的 HTTP 服务。port 为 0 时由系统分配。 */
-export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {}, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint } = {}) {
+/**
+ * 启动一个使用独立数据目录的 HTTP 服务。port 为 0 时由系统分配。
+ * 可选依赖全部省略时与从前完全一样：store（兼容 createStore(dataDir) 的对象）、artifacts（ArtifactStore）、queue（QueueDriver，如 createLocalPullQueue）、
+ * registry / sourceRegistry（ExecutorRegistry，帧源池按它取执行器）、infer（推理客户端）、hooks（PolicyHook：beforeEnqueue / resolvePoolTarget / afterSettle）。
+ */
+export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {}, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint, ...deps } = {}) {
+  const injected = checkDeps(deps);
+  const { hooks } = injected;
   const env = process.env;
   const model = {
     endpoint: delegate.endpoint ?? env.BEIMING_AGENT_ENDPOINT, apiKey: delegate.apiKey ?? env.BEIMING_AGENT_API_KEY,
@@ -91,10 +240,13 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     ...(delegate.reserveTokens !== undefined && { reserveTokens: delegate.reserveTokens }),
   };
   dataDir = resolve(dataDir);
-  const store = createStore(dataDir);
+  // 注入了 store 时，令牌、LUT 这些跟着 store 的目录走
+  if (typeof injected.store?.dataDir === 'string') dataDir = resolve(injected.store.dataDir);
+  const store = injected.store ?? createStore(dataDir);
+  const injectedDeps = { ...injected, store };
   const library = loadCardLibrary();
   const cards = Object.fromEntries(Object.entries(library).map(([id, item]) => [id, item.card]));
-  const registry = createCardRegistry(Object.values(cards), { allowReproduced: true });
+  const cardRegistry = createCardRegistry(Object.values(cards), { allowReproduced: true });
   const frozen = await loadContracts();
   let url;
   let shuttingDown = false;
@@ -106,7 +258,36 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     }
   };
   const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
-  const work = createWork({ store, library: loadCardLibrary, scheduler, stopTimeoutMs: stopLimit, onUsageCheckpoint, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
+  const work = createWork({
+    store, library: loadCardLibrary, scheduler, stopTimeoutMs: stopLimit, onUsageCheckpoint, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer,
+    ...(injected.registry ? { registry: injected.registry } : {}),
+    ...(injected.infer ? { infer: injected.infer } : {}),
+    ...(injected.artifacts ? { artifacts: injected.artifacts } : {}),
+  });
+
+  /** 只读的请求上下文：只放协议元数据，每次准入一个 requestId */
+  const requestContext = (routeId, filmId, who) => Object.freeze({ route: routeId, filmId: filmId ?? null, account: who?.name ?? null, requestId: randomUUID() });
+
+  /** 作业记录落成终态后通知 afterSettle(reqCtx, jobOutcome, ledgerRow)。钩子抛错由 work 发收尾通知的地方隔离开（只进日志），不动已落盘的结论与账本，也不留未处理的 rejection */
+  const onSettle = (reqCtx, jobOutcome, ledgerRow) => hooks?.afterSettle?.(reqCtx, jobOutcome, ledgerRow);
+
+  /**
+   * 作业路由共用的准入。先过策略钩子，交回合并后的信封与第二步 mirror(片子号)：把这次准入镜像进注入的队列，交回给 work 的 { poolTarget, onSettle }。
+   * 片子号由调用方给、不取自信封：委托作业两步之间才建片。镜像不进去、钩子拒绝都发生在建作业之前。
+   */
+  const admit = async (routeId, filmId, who, envelope, options) => {
+    const reqCtx = requestContext(routeId, filmId, who);
+    const { envelope: next, poolTarget } = await admitJob(hooks, reqCtx, envelope, options);
+    return {
+      envelope: next,
+      mirror: async (filmIdOfJob) => {
+        const queueJob = await mirrorToQueue(injected.queue, reqCtx, { ...next, filmId: filmIdOfJob }, poolTarget);
+        // 委托作业准入时还没有片子号：收尾通知改带真实的片子号，两个准入钩子看到的仍是 null
+        const ctx = filmIdOfJob === reqCtx.filmId ? reqCtx : Object.freeze({ ...reqCtx, filmId: filmIdOfJob });
+        return { poolTarget, onSettle: (jobOutcome, ledgerRow) => onSettle(ctx, { ...jobOutcome, queueJobId: queueJob?.jobId ?? null }, ledgerRow) };
+      },
+    };
+  };
 
   async function commit(id, film, rev, files = {}) {
     return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: hasSceneShots(film.shots) ? await ensureViewChain(dataDir) : null });
@@ -118,6 +299,11 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     if (delegated && !(model.endpoint && model.apiKey && model.directorModel && model.workerModel)) {
       throw new ApiError('env.missing-tool', '服务端没配委托模型', { hint: '设 BEIMING_AGENT_ENDPOINT、BEIMING_AGENT_API_KEY、BEIMING_AGENT_MODEL 后重启服务' });
     }
+    // 委托作业的策略准入放在建片之前：钩子拒绝时不留下没人要的片子。合并后的 payload 就是交给编排器的 brief 与预算
+    const admitted = delegated
+      ? await admit('films-create', null, who, { route: 'films-create', filmId: null, kind: 'delegate', tier: null, rev: 1, payload: { brief: body.brief, ...(body.budget ? { budget: body.budget } : {}) } })
+      : null;
+    const { brief: delegateBrief = body.brief, budget: delegateBudget = body.budget } = admitted?.envelope.payload ?? {};
     let question = body.question;
     if (body.exam && !question) {
       const dir = join(frozen.contracts.get('question-file').dir, 'examples');
@@ -140,6 +326,8 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     });
     const check = frozen.validate(film);
     if (check.schemaErrors.length || Object.keys(check.violations).length) throw new ApiError('contract.bad-value', '脚手架未通过片子契约', { data: check });
+    // 委托作业的队列镜像放在落盘之前：镜像不进去（队列拒收）就不留下没有作业的片子
+    const admission = await admitted?.mirror(id);
     store.workspace(id);
     const { diagnostics } = await commit(id, film, 1, files);
     store.writeMeta(id, {
@@ -156,12 +344,12 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     if (!delegated) return { data: { film: id, token, rev: 1, scaffold: 'film.json', base: film.predicates.base }, diagnostics };
     const job = work.submitDelegate(id, ({ signal, onTokens }) => runDelegateOrchestrator({
       ...model, baseUrl: url, accountToken: bearer, workspaceToken: token, filmId: id,
-      brief: body.brief, assets: body.assets, budget: body.budget, signal,
+      brief: delegateBrief, assets: body.assets, budget: delegateBudget, signal,
       onUsage: entry => {
         onTokens?.((entry.inputTokens ?? 0) + (entry.outputTokens ?? 0));
         appendExternalLedger(join(dataDir, 'external-ledger.jsonl'), { film: id, ...entry });
       },
-    }));
+    }), admission);
     return { data: { film: id, token, rev: 1, scaffold: 'film.json', base: film.predicates.base, job }, diagnostics, next: [{ verb: `GET /v1/jobs/${job}?wait=30`, why: '委托编排在后台跑，长轮询看它停在哪' }] };
   }
 
@@ -308,11 +496,11 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     switch (route.id) {
       case 'guide': return { data: guideData() };
       case 'cards-search': {
-        const items = registry.searchCards({ ...body, q: body.q ?? body.need });
+        const items = cardRegistry.searchCards({ ...body, q: body.q ?? body.need });
         return { data: counted(items.slice(0, body.limit ?? 5), items.length) };
       }
       case 'card-get': {
-        const card = registry.getCard(params.id);
+        const card = cardRegistry.getCard(params.id);
         if (!card) throw missing('卡不存在');
         return { data: { card } };
       }
@@ -365,7 +553,12 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
         const plan = route.id === 'render' ? planOf(film, { ...body, tier }) : undefined;
         const waitSec = body.wait ?? (query.has('wait') ? Number(query.get('wait')) : 0);
         if (!Number.isInteger(waitSec) || waitSec < 0 || waitSec > 30) throw bad('wait 应为 0 到 30 秒');
-        const jobId = work.submit(id, route.id, { ...body, tier, rev: store.rev(id), ...(plan && { plan }) });
+        const rev = store.rev(id);
+        const { envelope, mirror } = await admit(route.id, id, who, { route: route.id, filmId: id, kind: route.id, tier, rev, payload: { ...body, tier, rev, ...(plan && { plan }) } });
+        // 钩子是异步的：准入期间片子被改了，钩子批的是旧修订的信封，不让作业带着旧修订号跑，按修订冲突拒
+        const latest = store.rev(id);
+        if (latest !== rev) throw new ApiError('busy.rev-conflict', '修订号已过期：作业准入期间片子被修改了', { data: { latestRev: latest } });
+        const jobId = work.submit(id, route.id, envelope.payload, await mirror(id));
         await work.wait(id, jobId, waitSec);
         return jobResult(work, id, jobId);
       }
@@ -379,7 +572,11 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
       case 'observe-query': return work.observeQuery(id, body);
       case 'observe-sheet': return work.observeSheet(id, body);
       case 'observe-metrics': return work.observeMetrics(id, body);
-      case 'review': return work.review(id, body, { deferRelease: true });
+      case 'review': {
+        // 审片是同步请求、不建作业：只过 beforeEnqueue（补丁合并进请求体），没有池目标也没有 afterSettle
+        const { envelope } = await admitJob(hooks, requestContext('review', id, who), { route: 'review', filmId: id, kind: 'review', tier: null, rev: store.rev(id), payload: body }, { wantPoolTarget: false });
+        return work.review(id, envelope.payload, { deferRelease: true });
+      }
       case 'harvest': return { data: counted([]) };
       case 'ledger': return { data: counted(store.readLedger(id).reverse()) };
       default: throw missing('找不到这个动词');
@@ -559,5 +756,5 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
     })();
     return closing;
   }
-  return { server, url, port: address.port, close, usageSummary: (opts) => work.usageSummary(opts) };
+  return { server, url, port: address.port, close, usageSummary: (opts) => work.usageSummary(opts), deps: Object.freeze({ ...injectedDeps, dataDir }) };
 }
