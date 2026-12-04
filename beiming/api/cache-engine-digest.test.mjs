@@ -132,10 +132,10 @@ function lockOf(engineRoot) {
   };
 }
 
-/** 假帧源池：engineBias 模拟同一片子与同一份锁下引擎实现变动导致的像素偏移；failBbox 模拟坏编号层。 */
+/** 假帧源池：engineBias 模拟同一片子与同一份锁下引擎实现变动导致的像素偏移；failBbox 模拟坏编号层。opts 按镜头记每次 render 的 [帧, opts] */
 function fakePool(engineBias = 0, { failBbox = false } = {}) {
   const calls = {};
-  const p = { renders: 0, calls };
+  const p = { renders: 0, calls, opts: {} };
   p.get = async (source) => ({
     async open(input, env) {
       const id = input.shot.id;
@@ -144,9 +144,10 @@ function fakePool(engineBias = 0, { failBbox = false } = {}) {
       const [w, h] = input.output.size;
       let n = 0;
       return {
-        async render(f) {
+        async render(f, opts) {
           p.renders++;
           calls[id].render++;
+          (p.opts[id] ??= []).push([f, opts]);
           const color = new Float32Array(w * h * 4).map((_, i) => (i % 4 === 3 ? 1 : 0.2 + 0.002 * f + engineBias));
           const colorBytes = Buffer.from(color.buffer);
           const ids = failBbox
@@ -403,6 +404,29 @@ test('缺陷 #1 场景 1：同一片子 + 同一份旧锁，仅改帧源/宿主/
       assert.equal(firstRed(r2), 0.5, `${label} 变更后必须产出新像素 0.500，不能复出旧帧 0.200`);
     });
   }
+});
+
+test('镜头快门以帧起点为中心、在帧起点关上：出片链渲镜头第一帧时把窗口截到镜头之内（时间键契约 5.5），别的帧照镜头；第一帧的缓存键记截过的子帧相位', { skip: noFfmpeg }, async () => {
+  const engineRoot = makeEngineRoot('shutter-first-frame');
+  const workRoot = join(tmpRoot, 'shutter-first-frame-work');
+  mkdirSync(workRoot, { recursive: true });
+  const lock = lockOf(engineRoot);
+  for (const [position, first, firstSubs, subs] of [
+    ['center', { shutter: { angleDeg: 90, position: 'start' } }, [0.125], [0]],
+    ['end', { shutter: { angleDeg: 0, samples: 1, position: 'start' } }, [0], [-0.25]],
+  ]) {
+    const film = singleThreeFilm();
+    film.shots[0].shutter = { angleDeg: 180, samples: 1, position };
+    const pool = fakePool(0);
+    await pipeline.renderPlan({ film, lock, filmDir: workRoot, tier: 'final', plan: [{ shot: film.shots[0], frames: [0, 1] }], outDir: join(workRoot, `run-${position}`), pool, lutPath, engineRoot });
+    assert.deepEqual(pool.opts.s02, [[0, first], [1, {}]], position);
+    const inputs = pipeline.buildShotCacheInputs({ film, lock, shot: film.shots[0], filmDir: workRoot, tier: 'final', engineRoot });
+    assert.deepEqual([inputs.subs, inputs.firstSubs], [subs, firstSubs], position);
+  }
+  // 从帧起点打开的镜头不另记第一帧，缓存键的输入和加这个功能之前一样
+  const film = singleThreeFilm();
+  film.shots[0].shutter = { angleDeg: 180, samples: 1 };
+  assert.equal('firstSubs' in pipeline.buildShotCacheInputs({ film, lock, shot: film.shots[0], filmDir: workRoot, tier: 'final', engineRoot }), false);
 });
 
 test('缺陷 #1 场景 2：半途中断（先渲 0..5）后改引擎代码再续渲（0..11），全部 12 帧以新版重渲绝不混帧；同作业内共享快照', { skip: noFfmpeg }, async () => {

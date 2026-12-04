@@ -31,3 +31,13 @@ export function shutterSubs(angleDeg, samples, position = 'start') {
   const w = angleDeg / 360, open = OPEN[position] * w;
   return Array.from({ length: samples }, (_, i) => open + ((i + 0.5) / samples) * w);
 }
+
+/**
+ * 出片链渲镜头第 f 帧（局部帧号）时交给帧源的快门覆盖（RenderOpts.shutter，时间键契约 5.5）。镜头的快门位置是 center、end 时，第 0 帧的
+ * 窗口伸到镜头之前，帧源照契约拒收；出片链把窗口截到镜头之内再请求：center 的 [−w ÷ 2, w ÷ 2) 截成 [0, w ÷ 2)，即从帧起点打开、
+ * 快门角减半，子帧采样数照旧；end 的 [−w, 0) 整个在镜头之前，截完是空的，这一帧不开快门。别的情形返回 null，帧源照镜头的快门。
+ */
+export function shotShutterAt(angleDeg, position, f) {
+  if (f !== 0 || !(angleDeg > 0) || position === 'start') return null;
+  return position === 'center' ? { angleDeg: angleDeg / 2, position: 'start' } : { angleDeg: 0, samples: 1, position: 'start' };
+}

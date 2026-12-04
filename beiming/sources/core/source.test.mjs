@@ -17,7 +17,7 @@ import { boxOfIds, iou } from '../../kernel/conformance/compare.mjs';
 import { loadContracts } from '../../kernel/contracts/validate.mjs';
 import { caps } from './caps.mjs';
 import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
-import { IDENTITY, movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
+import { IDENTITY, MOVING, glb, movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
 import { runProbe } from './probe.mjs';
 import { admitBudget, planRender, startSource } from './source.mjs';
 
@@ -183,12 +183,16 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
   await s.close();
 });
 
-test('变形的板经帧源出帧：元数据的包围盒与场景查询照这一帧的变形顶点（场景包契约 5.13），和编号层对得上', async (t) => {
+test('变形的板经帧源出帧：元数据的包围盒与场景查询照这一帧的变形顶点（场景包契约 5.13），和编号层对得上；GLB 里网格的次序与清单不同也按名字对', async (t) => {
   const bin = renderer(t);
   if (!bin) return;
   const dir = fresh('deform');
   // 实例矩阵不动，第 1 帧板的四个顶点沿 x 挪 0.9 m：大半落在几何文件里那块板的包围盒之外
-  writePack(dir, movingPack({ count: 2, board: () => IDENTITY, camera: () => translate(0, 0, 3), deform: (k) => translate(0.9 * k, 0, 0) }));
+  const spec = movingPack({ count: 2, board: () => IDENTITY, camera: () => translate(0, 0, 3), deform: (k) => translate(0.9 * k, 0, 0) });
+  // GLB 里网格的次序和清单反着，墙多一个没用到的顶点（两个网格顶点数不同）：内核按名字找网格，帧源也得按名字
+  spec.meshes[1] = { ...spec.meshes[1], positions: [...spec.meshes[1].positions, 0, 0, MOVING.wallAt], normals: [...spec.meshes[1].normals, 0, 0, 1] };
+  writePack(dir, spec);
+  fs.writeFileSync(path.join(dir, spec.manifest.geometry.file), glb([...spec.meshes].reverse()));
   const src = await startSource({ bin });
   t.after(src.stop);
   const [w, h] = [64, 36], env = envOf(), input = inputOf(dir, [w, h], { out: 2, tiers: { draft: { samples: 4, scale: 1 } } });

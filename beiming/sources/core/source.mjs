@@ -154,12 +154,15 @@ const table = (dir, file) => {
   return file.endsWith('.u32') ? new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4) : new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
 };
 
-/** GLB 里每个网格的顶点位置（全部图元的 POSITION 摊平成 [x, y, z, …]）。内核读过、校验过这个文件，这里不再查 */
-function meshPositions(file) {
+/**
+ * 清单里每个网格（names 照清单的次序）在 GLB 里的顶点位置（全部图元的 POSITION 摊平成 [x, y, z, …]）。和内核一样按名字找网格，
+ * 不按 GLB 里的次序。内核读过、校验过这个文件（名字正好对上一个网格），这里不再查
+ */
+function meshPositions(file, names) {
   const b = readFileSync(file);
   const jsonLen = b.readUInt32LE(12), json = JSON.parse(b.toString('utf8', 20, 20 + jsonLen));
   const bin = 20 + jsonLen + 8;
-  return json.meshes.map((m) => m.primitives.flatMap((p) => {
+  return names.map((name) => json.meshes.find((m) => m.name === name).primitives.flatMap((p) => {
     const acc = json.accessors[p.attributes.POSITION], view = json.bufferViews[acc.bufferView];
     const start = bin + (view.byteOffset ?? 0) + (acc.byteOffset ?? 0), stride = view.byteStride ?? 12;
     return Array.from({ length: acc.count * 3 }, (_, i) => b.readFloatLE(start + Math.floor(i / 3) * stride + (i % 3) * 4));
@@ -185,7 +188,7 @@ function loadPack(dir) {
     rows: Array.from({ length: m.instances.shape[0] }, (_, i) => ({ mesh: rows[i * 4], entity: rows[i * 4 + 2], name: m.instances.names[i], class: m.instances.class[i] })),
     instances: table(dir, m.frames.instances.file),
     camera: table(dir, cam.file), camCols: col, camWidth: w,
-    meshes: meshPositions(join(dir, m.geometry.file)),
+    meshes: meshPositions(join(dir, m.geometry.file), m.geometry.meshes.map((g) => g.name)),
     deform: m.geometry.meshes.map((g) => g.deform && table(dir, g.deform.file)),
   };
 }
