@@ -37,6 +37,7 @@ spans(voice_json) → [(开口秒, 说完秒), …]
 import json
 import math
 import os
+from pathlib import Path
 
 import numpy as np
 
@@ -146,6 +147,27 @@ def _find_film(dialogue_path, film):
     return None
 
 
+def _resolve_audio_path(dpath, raw_audio, line_id):
+    if not isinstance(raw_audio, str) or not raw_audio or '\x00' in raw_audio:
+        raise _err('contract.voice-audio-path', f'{line_id} 的录音路径非法：{raw_audio!r}')
+    if (
+        os.path.isabs(raw_audio)
+        or raw_audio.startswith(('/', '\\'))
+        or (len(raw_audio) >= 2 and raw_audio[1] == ':' and raw_audio[0].isalpha())
+    ):
+        raise _err('contract.voice-audio-path', f'{line_id} 的录音路径不允许使用绝对路径：{raw_audio}',
+                   '录音路径必须是相对 dialogue.json 所在目录的合法子路径')
+    base_real = Path(os.path.dirname(os.path.abspath(dpath))).resolve()
+    parts = [p for p in raw_audio.replace('\\', '/').split('/') if p != '']
+    if not parts:
+        raise _err('contract.voice-audio-path', f'{line_id} 的录音路径非法：{raw_audio!r}')
+    resolved = base_real.joinpath(*parts).resolve()
+    if not resolved.is_relative_to(base_real) or resolved == base_real:
+        raise _err('contract.voice-audio-path', f'{line_id} 的录音路径超出对白目录范围：{raw_audio}',
+                   '录音路径必须是相对 dialogue.json 所在目录的子路径，不允许绝对路径、.. 或符号链接逃逸')
+    return str(resolved)
+
+
 def resolve_dialogue(target):
     """作品目录（读其中的 dialogue.json）或 dialogue.json 的路径 → (dialogue 路径, 作品目录或 None)"""
     p = os.path.abspath(target)
@@ -227,7 +249,7 @@ def build(dialogue, film=None, out=None, cache=None, offline=False, provider=Non
         for ln in d['lines']:
             spk = d['speakers'][ln['speaker']]
             if ln.get('audio'):
-                ap = os.path.join(os.path.dirname(dpath), *ln['audio'].split('/'))
+                ap = _resolve_audio_path(dpath, ln['audio'], ln['id'])
                 if not os.path.exists(ap):
                     raise _err('env.voice-audio', f'{ln["id"]} 的录音 {ln["audio"]} 不存在')
                 audio, words, info = PV.read_audio(ap), None, {'cache': 'recorded', 'key': None, 'provider': {'provider': 'recorded', 'file': ln['audio']}}

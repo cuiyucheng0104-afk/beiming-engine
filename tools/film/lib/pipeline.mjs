@@ -9,7 +9,6 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { EXIT, FilmError } from './exit.mjs';
 import * as cache from './cache.mjs';
-import { activeCount, killAll } from './proc.mjs';
 
 export function stepIds(steps) { return steps.map(s => s.id); }
 
@@ -55,7 +54,7 @@ function makeBranchCtx(ctx, signal) {
   });
 }
 
-function findParallelRun(steps, start, iFrom, iTo, allowParallel) {
+function findParallelRun(steps, start, iFrom, iTo, allowParallel, ctx) {
   if (!allowParallel || start < iFrom) return null;
   const group = steps[start]?.parallelGroup;
   if (!group || !steps[start]?.parallelBranch) return null;
@@ -63,6 +62,7 @@ function findParallelRun(steps, start, iFrom, iTo, allowParallel) {
   while (end + 1 <= iTo && steps[end + 1]?.parallelGroup === group && steps[end + 1]?.parallelBranch) end++;
   const branches = new Map();
   for (let idx = start; idx <= end; idx++) {
+    if (typeof steps[idx].parallelWhen === 'function' && !steps[idx].parallelWhen(ctx)) return null;
     const b = steps[idx].parallelBranch;
     if (!branches.has(b)) branches.set(b, []);
     branches.get(b).push({ idx, step: steps[idx] });
@@ -99,6 +99,7 @@ async function runSingleStep(stepCtx, s, { forced, needCache, from, signal = nul
   }
   stepCtx.log(`▶ ${s.title}`);
   rec.status = 'running';
+  rec._started = true;
   try {
     const meta = await s.run(stepCtx);
     checkAborted();
@@ -130,7 +131,6 @@ async function runParallelGroup(ctx, run, { iFrom, from, noCache }) {
   const recsByIdx = new Map();
   const ac = new AbortController();
   let firstFailure = null;
-  let killPromise = null;
 
   await Promise.allSettled(run.branches.map(async ([branchName, items]) => {
     const branchCtx = makeBranchCtx(ctx, ac.signal);
@@ -145,7 +145,6 @@ async function runParallelGroup(ctx, run, { iFrom, from, noCache }) {
           if (!firstFailure) {
             firstFailure = { err, stepId: step.id, branchName };
             ac.abort(err);
-            if (activeCount() > 0) killPromise = killAll().catch(() => {});
           } else {
             const rec = recsByIdx.get(idx);
             if (rec) rec._abortedBySibling = true;
@@ -157,12 +156,20 @@ async function runParallelGroup(ctx, run, { iFrom, from, noCache }) {
       branchDurationsMs.push(performance.now() - bStart);
     }
   }));
-  if (killPromise) await killPromise;
 
   for (let idx = run.start; idx <= run.end; idx++) {
     const rec = recsByIdx.get(idx);
-    if (!rec || rec._abortedBySibling) continue;
+    if (!rec) continue;
+    if (rec._abortedBySibling) {
+      if (rec._started) {
+        ctx.timing[rec.id] = rec.seconds;
+        const logHint = typeof ctx.relLog === 'function' ? `，日志见 ${ctx.relLog(rec.id)}` : '';
+        ctx.note?.('parallel-sibling-aborted', `并行兄弟步骤「${rec.title}」（${rec.id}）因 ${firstFailure?.stepId || '对侧分支'} 失败被中止（已运行 ${rec.seconds}s${logHint}）`);
+      }
+      continue;
+    }
     delete rec._abortedBySibling;
+    delete rec._started;
     ctx.steps.push(rec);
   }
   if (firstFailure) { ctx.currentStep = firstFailure.stepId; throw firstFailure.err; }
@@ -180,7 +187,7 @@ export async function runSteps(ctx, steps, { from = null, to = null, noCache = f
   if (iTo < iFrom) throw new FilmError(EXIT.USAGE, 'step-order', `--to ${to} 在 --from ${from} 之前`, `步骤顺序：${ids.join(' → ')}`);
   const allowParallel = parallel !== false && !isSerialEnv(process.env) && !isSerialEnv(ctx?.env);
   for (let i = 0; i <= iTo; i++) {
-    const run = findParallelRun(steps, i, iFrom, iTo, allowParallel);
+    const run = findParallelRun(steps, i, iFrom, iTo, allowParallel, ctx);
     if (run) { await runParallelGroup(ctx, run, { iFrom, from, noCache }); i = run.end; continue; }
     const forced = noCache || (i >= iFrom && !!from);
     await runSingleStep(ctx, steps[i], { forced, needCache: i < iFrom, from, onRecord: rec => ctx.steps.push(rec) });
