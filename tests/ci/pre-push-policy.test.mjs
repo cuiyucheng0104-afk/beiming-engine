@@ -154,6 +154,39 @@ test('对待推送提交的合规扫描：临时 git 目录让 --staged 正好�
   } finally { cleanup(); }
 });
 
+test('origin/main 与当前分支分叉：pushRangeGitdir 对齐 3-dot merge-base，只含当前分支改动、不含 origin/main 独有或被对端修改/删除的文件', () => {
+  const { root, cleanup } = makeRepo({ 'a.mjs': 'a\n', 'shared.mjs': 'v1\n', 'main-del.mjs': 'old\n' }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    const mergeBase = git('rev-parse', 'HEAD');
+    // 模拟 origin/main 前进一步：新增 main-only.mjs、修改 shared.mjs、删除 main-del.mjs
+    git('checkout', '-q', '-b', 'main-tip');
+    fs.writeFileSync(path.join(root, 'main-only.mjs'), 'm\n');
+    fs.writeFileSync(path.join(root, 'shared.mjs'), 'v2\n');
+    git('rm', '-q', 'main-del.mjs');
+    git('add', '--', 'main-only.mjs', 'shared.mjs');
+    git('commit', '-q', '-m', 'c-main');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // 回到公共祖先拉出当前分支：只改 a.mjs、新增 feat.mjs
+    git('checkout', '-q', '-b', 'feat', mergeBase);
+    fs.writeFileSync(path.join(root, 'a.mjs'), 'a2\n');
+    fs.writeFileSync(path.join(root, 'feat.mjs'), 'f\n');
+    git('add', '--', 'a.mjs', 'feat.mjs');
+    git('commit', '-q', '-m', 'c-feat');
+    const f = collectFiles(root);
+    assert.equal(f.error, null);
+    assert.equal(f.base.ref, 'refs/remotes/origin/main');
+    assert.deepEqual(f.pushed, ['a.mjs', 'feat.mjs']);
+    const g = pushRangeGitdir(f.base, root);
+    try {
+      assert.equal(fs.readFileSync(path.join(g.dir, 'HEAD'), 'utf8').trim(), mergeBase, '临时 HEAD 应指向 merge-base 而非前进后的 origin/main');
+      const names = execFileSync('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR'], { cwd: root, env: g.env }).toString('utf8').split('\0').filter(Boolean);
+      assert.deepEqual(names, ['a.mjs', 'feat.mjs'], '不得把 origin/main 独有改动或反 diff 误算进待推送变更');
+    } finally { fs.rmSync(g.dir, { recursive: true, force: true }); }
+  } finally { cleanup(); }
+});
+
 test('提交之后推送之前：真合规扫描对着待推送提交跑，提交里带本机路径就退出 4（工作区里改干净了也拦）', () => {
   // 样例按 tests/comp/patterns.test.mjs 的写法拼出来，测试文件自己不含本机路径
   const { root, cleanup } = makeRepo({ 'a.mjs': 'a\n' }, { git: true });
@@ -181,7 +214,7 @@ test('提交之后推送之前：真合规扫描对着待推送提交跑，提�
 test('检查分派：提交之后推送之前扫的是待推送提交；缺 eslint 时有待检 .mjs 就 Fail-Closed；都没有待检文件时照实说', () => {
   const base = { ref: '@{u}', sha: '0'.repeat(40) };
   const afterCommit = planChecks({ staged: [], pushed: ['tools/x.mjs'], base, mjs: ['tools/x.mjs'], eslintOk: true });
-  assert.ok(afterCommit.some(j => j.label === '合规扫描（待推送提交 1 个文件）' && j.args?.[0] === 'tools/compliance/scan.mjs' && j.args[1] === '--staged' && typeof j.prepare === 'function'));
+  assert.ok(afterCommit.some(j => j.label === '合规扫描（待推送提交 1 个文件）' && j.args?.[0] === 'tools/compliance/scan.mjs' && j.args[1] === '--staged' && j.args[2] === '--root' && j.args[3] === REPO && typeof j.prepare === 'function'));
   assert.ok(afterCommit.some(j => j.label === 'ESLint（待检 .mjs 1 个）' && j.args?.[0].endsWith('eslint.js') && j.args[1] === 'tools/x.mjs'));
   const both = planChecks({ staged: ['a.mjs'], pushed: ['b.mjs'], base, mjs: ['a.mjs', 'b.mjs'], eslintOk: true });
   assert.deepEqual(both.filter(j => j.label.startsWith('合规扫描')).map(j => j.label), ['合规扫描（暂存区 1 个文件）', '合规扫描（待推送提交 1 个文件）']);
@@ -232,6 +265,36 @@ test('有待检 .mjs 却没有 eslint：这一项 Fail-Closed，整包退出 4�
   assert.equal(lint.code, 4);
   assert.match(lint.summary, /1 个待检 \.mjs 但找不到 node_modules\/eslint\/bin\/eslint\.js/);
   assert.match(lines.join('\n'), /FAIL {2}ESLint（待检 \.mjs 1 个）.*找不到/);
+});
+
+test('runChecks 端到端负向回归：透传 j.prepare().env，待推送提交含本机路径且工作区/暂存区已空时直接返回退出码 4', { timeout: 120000 }, async () => {
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'a.mjs': 'export const a = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    fs.writeFileSync(path.join(root, 'b.mjs'), `export const x = "${['/ho', 'me/alice/repo/x.js'].join('')}";\n`);
+    git('add', '--', 'b.mjs');
+    git('commit', '-q', '-m', 'c2');
+    // 工作区改干净且真实暂存区为空：若 runChecks 丢掉 j.prepare().env，合规扫描就会扫空暂存区而误判通过
+    fs.writeFileSync(path.join(root, 'b.mjs'), 'export const x = 1;\n');
+    const f = collectFiles(root);
+    assert.deepEqual(f.staged, []);
+    assert.deepEqual(f.pushed, ['b.mjs']);
+    const lines = [];
+    const t0 = Date.now();
+    const r = await runChecks({ out: t => lines.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0, deadline: t0 + 60000, root });
+    assert.equal(r.exitCode, 4, `应拦截待推送提交中的本机路径，实际输出：\n${lines.join('\n')}`);
+    const scan = r.data.results.find(x => x.label === '合规扫描（待推送提交 1 个文件）');
+    assert.ok(scan, `缺少待推送合规扫描项：${JSON.stringify(r.data.results)}`);
+    assert.equal(scan.ok, false);
+    assert.equal(scan.code, 4);
+    assert.equal(r.data.passed, r.data.total - 1, `应只有待推送合规扫描失败：${JSON.stringify(r.data.results)}`);
+    assert.match(lines.join('\n'), /comp\.local-paths/);
+  } finally { cleanup(); }
 });
 
 test('主命令端到端：node tools/pre-push-check.mjs --json 退出 0，信封合法，各步都 pass 且带耗时', { timeout: 240000 }, async () => {
