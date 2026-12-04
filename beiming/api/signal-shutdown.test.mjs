@@ -16,7 +16,7 @@ import { issueAccountToken } from './auth.mjs';
 import { sourcePool } from './pipeline.mjs';
 import { loadCardLibrary } from './runtime.mjs';
 import { startServer } from './server.mjs';
-import { checkUsageTargetSafety, FINALIZE_BUDGET_MS, killManagedProcessTrees, WATCHDOG_LAG_MS, writeUsageReceipt } from './shutdown.mjs';
+import { checkUsageTargetSafety, FINALIZE_BUDGET_MS, killManagedProcessTrees, WATCHDOG_LAG_MS, watchdogControl, watchdogLoop, writeUsageReceipt } from './shutdown.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
@@ -1389,29 +1389,26 @@ test('17) 审片补渲失败叠加片级账本写失败时按请求标识原地�
   assert.equal(closeRes.usage.partialCost.renderedFrames, draftRenderedFrames + 1, JSON.stringify(closeRes.usage));
 });
 
-test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerShell）被看门狗以退出码 1 抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
+test('18) installServerShutdown 硬截止退场不同步拉起 ps/PowerShell 等外部程序，不被看门狗以退出码 1 抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'beiming-api-fast-hard-exit-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const receiptFile = join(dir, 'fast-hard-exit.receipt.json');
-  const fakeBin = join(dir, 'bin');
-  mkdirSync(fakeBin, { recursive: true });
-  const env = { ...process.env };
-  if (POSIX) {
-    // 注入 450ms 慢速 ps（大于看门狗 200ms 滞后窗），验证 forceExitWithGap 不被同步 ps 拖死而遭看门狗强杀
-    const realPs = existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps';
-    const fakePs = join(fakeBin, 'ps');
-    writeFileSync(fakePs, `#!/bin/sh\nsleep 0.45\nexec ${realPs} "$@"\n`, 'utf8');
-    chmodSync(fakePs, 0o755);
-    env.PATH = `${fakeBin}:${process.env.PATH ?? ''}`;
-  } else {
-    // Windows 注入 450ms 慢速 powershell.cmd 到 PATH 最前，验证空受管集退场零同步 PowerShell、绝不被看门狗以退出码 1 抢杀
-    const fakePwsh = join(fakeBin, 'powershell.cmd');
-    writeFileSync(fakePwsh, '@echo off\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 0\r\n', 'utf8');
-    env.PATH = `${fakeBin};${process.env.PATH ?? ''}`;
-  }
-
+  const receiptFile = join(dir, 'fast-hard-exit.receipt.json'), syncLog = join(dir, 'sync-calls.json');
+  // 硬截止退场不能同步等 ps / PowerShell / taskkill 这类外部程序：它们在忙机器上要几百毫秒，会把退场拖到看门狗以退出码 1 抢杀。
+  // 子进程在加载停机模块之前包住所有同步拉起外部程序的接口，退出时写出调用过的程序名；按调用记录判断，不按总时长判断
+  // （总时长里还有一次同步写回执，在共享的 CI 机器上偶尔要约 400ms）
   const script = `
-    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const syncCalls = [];
+    for (const name of ['execFileSync', 'execSync', 'spawnSync']) {
+      const orig = cp[name];
+      cp[name] = function (cmd, ...rest) { syncCalls.push(String(cmd)); return orig.call(this, cmd, ...rest); };
+    }
+    syncBuiltinESMExports();
+    const write = fs.writeFileSync;
+    process.on('exit', () => write(${JSON.stringify(syncLog)}, JSON.stringify(syncCalls)));
+    const { installServerShutdown } = await import(${JSON.stringify(SHUTDOWN_URL)});
     const fakeApi = {
       close: () => new Promise(() => {}),
       usageSummary: ({ costGap }) => ({
@@ -1424,7 +1421,7 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
     process.stdout.write('READY\\n');
     await new Promise(() => {});
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   t.after(() => { if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch {} } });
   await new Promise((resolve, reject) => {
     let out = '', err = '';
@@ -1442,7 +1439,8 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
 
   assert.equal(res.signal, null);
   assert.equal(res.code, 143, `不得被看门狗以退出码 1 抢杀，实测 code=${res.code} elapsed=${elapsed.toFixed(1)}ms`);
-  assert.ok(elapsed >= 150 && elapsed < 500, `应在 180ms 截止后立即返回（不等待 450ms 慢枚举），实测 ${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed >= 150, `不得早于 180ms 截止退出，实测 ${elapsed.toFixed(1)}ms`);
+  assert.deepEqual(JSON.parse(readFileSync(syncLog, 'utf8')), [], '硬截止退场不得同步拉起外部程序（ps、PowerShell、taskkill 等）');
   const rc = JSON.parse(readFileSync(receiptFile, 'utf8'));
   assert.equal(rc.final, true);
   assert.equal(rc.cost, undefined);
@@ -1564,4 +1562,258 @@ test('20) 收尾卡死被看门狗强杀时清理进程树：已登记的独立�
   assert.equal(r.signal, 'SIGKILL', JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
   assert.equal(await waitPidsExit([r.pids.managed], 3000), true, `已登记子进程必须被清理 (${r.pids.managed})`);
   assert.equal(await waitPidsExit([r.pids.loose], 3000), true, `未登记子进程必须被清理 (${r.pids.loose})`);
+});
+
+// 第 21、22 条共用：经 NODE_OPTIONS 把预加载模块注入被测命令派生的每个 node 进程
+const withPreload = (file) => ({ ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(file).href}`].filter(Boolean).join(' ') });
+
+test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它已退出才交给子进程写兜底；回执所在的卷卡死或工作进程杀不掉时都按原退出码按时退出', { timeout: 120000 }, async (t) => {
+  // 子场景共用：不理停止请求、只能被强杀的工作进程，挂着预加载模块、80ms 截止的监督进程
+  const runSupervisor = async (st, name, preloadSrc, workerPrelude = '') => {
+    const dir = mkdtempSync(join(tmpdir(), `beiming-api-sup-${name}-`));
+    const files = { receipt: join(dir, 'usage.json'), workerPid: join(dir, 'worker.pid'), mark: join(dir, 'fallback-saw.txt'), stuckPid: join(dir, 'stuck.pid') };
+    const leftovers = [];
+    let sup = null;
+    st.after(() => { // 先清进程再删目录
+      if (sup && sup.exitCode === null && sup.signalCode === null) { try { sup.kill('SIGKILL'); } catch {} }
+      for (const p of leftovers) { try { process.kill(p, 'SIGKILL'); } catch {} }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const workerFile = join(dir, 'worker.mjs'), preloadFile = join(dir, 'preload.mjs');
+    writeFileSync(workerFile, `
+      import { writeFileSync } from 'node:fs';
+      import { writeUsageReceipt } from ${JSON.stringify(SHUTDOWN_URL)};
+      writeFileSync(${JSON.stringify(files.workerPid)}, String(process.pid));
+      ${workerPrelude.replaceAll('RECEIPT', JSON.stringify(files.receipt))}
+      process.on('message', () => {});
+      process.on('SIGTERM', () => {});
+      setInterval(() => {}, 60_000);
+      process.stdout.write('WORKER_READY\\n');
+    `);
+    writeFileSync(preloadFile, preloadSrc(files));
+    const supervisorScript = `
+      import { superviseServerProcess } from ${JSON.stringify(SHUTDOWN_URL)};
+      await superviseServerProcess({ args: [${JSON.stringify(workerFile)}], stopDeadlineMs: 80, receiptFile: ${JSON.stringify(files.receipt)} });
+    `;
+    sup = spawn(process.execPath, ['--input-type=module', '-e', supervisorScript], { env: withPreload(preloadFile), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    let err = '';
+    sup.stderr.on('data', (d) => { err += d; });
+    await new Promise((resolve, reject) => {
+      let out = '';
+      sup.on('error', reject);
+      sup.once('exit', (c, sg) => reject(new Error(`${name}: 监督进程提前退出 code=${c} sig=${sg} err=${err}`)));
+      sup.stdout.on('data', (d) => { out += d; if (out.includes('WORKER_READY')) resolve(); });
+    });
+    const workerPid = Number(readFileSync(files.workerPid, 'utf8'));
+    leftovers.push(workerPid);
+    const t0 = performance.now();
+    const exited = new Promise((resolve) => sup.once('exit', (code, signal) => resolve({ code, signal })));
+    sup.send({ type: 'stop' });
+    // 只在出错时用到的上限：监督进程挂死时测试不跟着挂
+    const res = await Promise.race([exited, new Promise((r) => { setTimeout(() => r(null), 20000).unref(); })]);
+    const elapsed = performance.now() - t0;
+    const stuckPid = existsSync(files.stuckPid) ? Number(readFileSync(files.stuckPid, 'utf8')) : null;
+    if (stuckPid) leftovers.push(stuckPid);
+    assert.ok(res, `${name}: 监督进程必须按收尾上限退出，20 秒仍未退出 err=${err}`);
+    assert.deepEqual(res, { code: 143, signal: null }, `${name}: 监督进程应按原停机退出码自行退出，不是被强杀 err=${err}`);
+    assert.ok(elapsed < FINALIZE_BUDGET_MS + 8000, `${name}: 监督进程应在收尾上限后不久退出，实测 ${elapsed.toFixed(0)}ms`);
+    return {
+      files, workerPid, supPid: sup.pid, stuckPid,
+      mark: existsSync(files.mark) ? readFileSync(files.mark, 'utf8') : null,
+      receipt: JSON.parse(readFileSync(files.receipt, 'utf8')),
+    };
+  };
+  // 预加载共用：兜底回执（带缺口）那一次写入开始时，记下工作进程还在不在、写入发生在哪个进程
+  const markFallback = (files) => `
+    const realKill = process.kill.bind(process), write = fs.writeFileSync;
+    const workerPid = () => { try { return Number(fs.readFileSync(${JSON.stringify(files.workerPid)}, 'utf8')); } catch { return 0; } };
+    const isFallback = (data) => typeof data === 'string' && data.includes('"costGap"');
+    const mark = () => {
+      let alive = false;
+      try { realKill(workerPid(), 0); alive = true; } catch {}
+      write(${JSON.stringify(files.mark)}, alive ? 'worker-alive' : 'worker-gone');
+      write(${JSON.stringify(files.stuckPid)}, String(process.pid));
+    };`;
+
+  await t.test('回执所在的卷卡死：兜底回执在工作进程退出后、在别的进程里写，卡死也不拖住监督进程', async (st) => {
+    // 预加载进监督进程、工作进程和写回执的子进程：只卡住兜底回执那一次写入。不管它在哪个进程里写，卡住的都是那个进程
+    const r = await runSupervisor(st, 'receipt-hang', (files) => `
+      import fs from 'node:fs';
+      ${markFallback(files)}
+      fs.writeFileSync = function (target, data, ...rest) {
+        if (isFallback(data)) { mark(); const block = new Int32Array(new SharedArrayBuffer(4)); for (;;) Atomics.wait(block, 0, 0, 1000); }
+        return write.call(this, target, data, ...rest);
+      };
+    `);
+    assert.equal(r.mark, 'worker-gone', '兜底回执只能在工作进程确实退出之后才开始写');
+    assert.ok(r.stuckPid && r.stuckPid !== r.supPid, `卡在写回执里的不得是监督进程自己 (${r.stuckPid})`);
+    assert.equal(await waitPidsExit([r.stuckPid], 5000), true, `监督进程放弃等待时须结束卡住的写回执子进程，免得它之后迟到提交 (${r.stuckPid})`);
+    assert.equal(await waitPidsExit([r.workerPid], 5000), true, `工作进程必须退出 (${r.workerPid})`);
+    assert.equal(r.receipt.final, false, '兜底没写成时回执停在未定稿的占位');
+  });
+
+  await t.test('工作进程杀不掉：确认不了它已退出就不写兜底回执，免得覆盖它之后写下的定稿', async (st) => {
+    // 预加载拦下对工作进程的所有强杀（POSIX 信号、child.kill、Windows taskkill），模拟杀不掉的工作进程
+    const r = await runSupervisor(st, 'unkillable', (files) => `
+      import cp from 'node:child_process';
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      ${markFallback(files)}
+      process.kill = (pid, sig) => (Math.abs(Number(pid)) === workerPid() ? true : realKill(pid, sig));
+      const childKill = cp.ChildProcess.prototype.kill;
+      cp.ChildProcess.prototype.kill = function (sig) { return this.pid === workerPid() ? true : childKill.call(this, sig); };
+      const spawn = cp.spawn;
+      cp.spawn = function (cmd, args, ...rest) {
+        if (cmd === 'taskkill' && Array.isArray(args) && args.includes(String(workerPid()))) return spawn.call(this, process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
+        return spawn.call(this, cmd, args, ...rest);
+      };
+      syncBuiltinESMExports();
+      fs.writeFileSync = function (target, data, ...rest) {
+        if (isFallback(data)) mark();
+        return write.call(this, target, data, ...rest);
+      };
+    `);
+    assert.equal(r.mark, null, `工作进程没确认退出前不得写兜底回执，实际写入时工作进程 ${r.mark}`);
+    assert.equal(r.receipt.final, false, '没写兜底时回执停在未定稿的占位');
+  });
+
+  await t.test('工作进程已写好定稿、写兜底的子进程读回执时碰到一次 I/O 错误：读不准就不写，定稿保持不变', async (st) => {
+    // 只在写兜底的子进程里注入（命令行没有脚本路径的是监督进程或它，监督进程不读回执）：它第一次读回执时抛一次 EIO
+    const r = await runSupervisor(st, 'final-eio', (files) => `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const read = fs.readFileSync, write = fs.writeFileSync;
+      let failed = process.argv.length > 1;
+      fs.readFileSync = function (p, ...rest) {
+        if (!failed && typeof p === 'string' && path.basename(p) === 'usage.json') {
+          failed = true;
+          write(${JSON.stringify(`${files.mark}.eio`)}, String(process.pid));
+          throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+        }
+        return read.call(this, p, ...rest);
+      };
+    `, "writeUsageReceipt({ command: 'beiming/api/cli.mjs serve', final: true, cost: { gpuSeconds: 1.5, renderedFrames: 6 } }, { file: RECEIPT });");
+    assert.ok(existsSync(`${r.files.mark}.eio`), '写兜底的子进程应当读过回执并碰到注入的 I/O 错误');
+    assert.equal(r.receipt.final, true, `已写好的定稿不得被兜底覆盖：${JSON.stringify(r.receipt)}`);
+    assert.deepEqual(r.receipt.cost, { gpuSeconds: 1.5, renderedFrames: 6 });
+    assert.equal(r.receipt.costGap, undefined);
+  });
+});
+
+test('22) 工作进程装关停守卫之前 IPC 就已断开：补上错过的断开，走完停机写定稿回执并退出，不留孤儿', { timeout: 120000 }, async (t) => {
+  // 预加载模块只扣住工作进程：停在启动入口之前，IPC 断开后才放行，断开事件就发生在关停守卫装上之前
+  const holdWorker = (dir, workerPidFile) => {
+    const holdFile = join(dir, 'hold.mjs');
+    writeFileSync(holdFile, `
+      import { renameSync, writeFileSync } from 'node:fs';
+      if (process.argv.includes('--internal-worker')) {
+        writeFileSync(${JSON.stringify(`${workerPidFile}.tmp`)}, String(process.pid));
+        renameSync(${JSON.stringify(`${workerPidFile}.tmp`)}, ${JSON.stringify(workerPidFile)});
+        await new Promise((resolve) => process.once('disconnect', resolve));
+      }
+    `);
+    return holdFile;
+  };
+  const waitFile = async (file, proc, err) => {
+    const until = performance.now() + 30000;
+    while (!existsSync(file) && proc.exitCode === null && performance.now() < until) await new Promise((r) => setTimeout(r, 40));
+    assert.ok(existsSync(file), `工作进程没有启动 err=${err()}`);
+    return Number(readFileSync(file, 'utf8'));
+  };
+  const completeReceipt = (rc) => {
+    assert.equal(rc.final, true, `工作进程须走完停机流程写定稿回执：${JSON.stringify(rc)}`);
+    assert.ok(rc.cost && !rc.costGap, `应是关闭完成后的完整回执：${JSON.stringify(rc)}`);
+  };
+
+  const cleanup = (st, dir, procs) => st.after(() => {
+    for (const p of procs()) { try { process.kill(p, 'SIGKILL'); } catch {} }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  await t.test('启动期间父进程主动断开 IPC（两平台）：工作进程按停机退出码 143 退出', async (st) => {
+    const dir = mkdtempSync(join(tmpdir(), 'beiming-api-early-disconnect-'));
+    let worker = null;
+    cleanup(st, dir, () => (worker && worker.exitCode === null && worker.signalCode === null ? [worker.pid] : []));
+    const receiptFile = join(dir, 'usage.json'), workerPidFile = join(dir, 'worker.pid');
+    const env = { ...withPreload(holdWorker(dir, workerPidFile)), BEIMING_USAGE_RECEIPT: receiptFile };
+    worker = spawn(process.execPath, [CLI, 'serve', '--data-dir', join(dir, 'data'), '--port', '0', '--stop-timeout', '20000', '--internal-worker'], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    let err = '';
+    worker.stderr.on('data', (d) => { err += d; });
+    await waitFile(workerPidFile, worker, () => err);
+    const exited = new Promise((resolve) => worker.once('exit', (code, signal) => resolve({ code, signal })));
+    worker.disconnect();
+    // 只在出错时用到的上限：工作进程没补上断开时会一直跑
+    const res = await Promise.race([exited, new Promise((r) => { setTimeout(() => r(null), 45000).unref(); })]);
+    assert.ok(res, `IPC 在装守卫前断开后工作进程必须自行停机退出，不得一直运行 err=${err}`);
+    assert.deepEqual(res, { code: 143, signal: null }, `err=${err}`);
+    completeReceipt(JSON.parse(readFileSync(receiptFile, 'utf8')));
+  });
+
+  // Windows 上监督进程派生的工作进程在它的作业对象里，监督进程一结束工作进程就被系统一并结束
+  await t.test('启动期间监督进程被 SIGKILL（POSIX）：工作进程不变成孤儿', { skip: !POSIX ? 'Windows 上工作进程随监督进程一起被系统结束' : false }, async (st) => {
+    const dir = mkdtempSync(join(tmpdir(), 'beiming-api-startup-orphan-'));
+    let sup = null, workerPid = null;
+    cleanup(st, dir, () => [sup?.pid, workerPid].filter(Boolean));
+    const receiptFile = join(dir, 'usage.json'), workerPidFile = join(dir, 'worker.pid');
+    const env = { ...withPreload(holdWorker(dir, workerPidFile)), BEIMING_USAGE_RECEIPT: receiptFile };
+    sup = spawn(process.execPath, [CLI, 'serve', '--data-dir', join(dir, 'data'), '--port', '0', '--stop-timeout', '20000'], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    sup.stderr.on('data', (d) => { err += d; });
+    workerPid = await waitFile(workerPidFile, sup, () => err);
+    const supExited = new Promise((resolve) => sup.once('exit', resolve));
+    process.kill(sup.pid, 'SIGKILL');
+    await supExited;
+    assert.equal(await waitPidsExit([workerPid], 45000), true, `监督进程在启动期间被杀后工作进程必须自行停机退出，不得变成孤儿 (${workerPid})`);
+    completeReceipt(JSON.parse(readFileSync(receiptFile, 'utf8')));
+  });
+});
+
+test('23) 看门狗孤儿分支到点强杀也走原子交接：主线程恰在这一刻接手收尾时不杀；无人接手时照常强杀', () => {
+  const run = (onSupervisorCheck) => {
+    const sab = new SharedArrayBuffer(16);
+    const ctrl = new Int32Array(sab, 0, 2), dl = new BigInt64Array(sab, 8, 1);
+    let kills = 0;
+    watchdogLoop({
+      ctrl, dl, now: () => 0n, supervisorPid: 4242, graceNs: 0n,
+      supAlive: () => { onSupervisorCheck?.(ctrl, dl); return false; },
+      killTrees: () => { kills += 1; },
+      wait: (seen) => { if (seen === 3) Atomics.store(ctrl, 0, 2); }, // 主线程写完回执交还看门狗
+    });
+    return { kills, state: Atomics.load(ctrl, 0) };
+  };
+  // 监督进程已死、孤儿宽限到点的同一刻，主线程进入收尾：时限延后，状态从待命换成收尾中
+  const raced = run((ctrl, dl) => { Atomics.store(dl, 0, 1_000_000_000n); Atomics.store(ctrl, 0, 3); });
+  assert.deepEqual(raced, { kills: 0, state: 2 }, '主线程已接手收尾时孤儿分支不得强杀');
+  assert.deepEqual(run(null), { kills: 1, state: 4 }, '无人接手时孤儿到点由看门狗接管强杀');
+});
+
+test('24) 看门狗接管强杀后主线程交还它：不终止看门狗线程、不改状态、原地等它杀完；没接管时照常停掉', () => {
+  const WAIT_MS = 300;
+  const sab = new SharedArrayBuffer(16);
+  const ctrl = new Int32Array(sab, 0, 2), dl = new BigInt64Array(sab, 8, 1);
+  let terminated = 0, during = null;
+  const control = watchdogControl(sab, { terminate() { terminated += 1; return Promise.resolve(); } });
+  control.arm(1n); // 截止早已过去
+  watchdogLoop({
+    ctrl, dl, now: () => 2n, supervisorPid: 0, graceNs: 0n, supAlive: () => true,
+    wait: () => assert.fail('截止已过，看门狗不应再等'),
+    killTrees: () => {
+      // 看门狗清理进程树的中途，主线程写完回执来交还看门狗
+      const t0 = performance.now();
+      const stopped = control.release(WAIT_MS);
+      during = { stopped, terminated, state: Atomics.load(ctrl, 0), waited: performance.now() - t0 };
+    },
+  });
+  assert.equal(during?.terminated, 0, '不得终止正在清理进程树的看门狗线程');
+  assert.equal(during.state, 4, '不得改掉看门狗已接管强杀的状态');
+  assert.equal(during.stopped, false);
+  assert.ok(during.waited >= WAIT_MS / 2, `主线程应原地等看门狗杀完，实测只等了 ${during.waited.toFixed(1)}ms`);
+
+  const sab2 = new SharedArrayBuffer(16);
+  let terminated2 = 0;
+  const idle = watchdogControl(sab2, { terminate() { terminated2 += 1; return Promise.resolve(); } });
+  idle.finalizing(FINALIZE_BUDGET_MS);
+  assert.equal(idle.release(WAIT_MS), true);
+  assert.equal(terminated2, 1, '没接管强杀时交还即停掉看门狗线程');
+  assert.equal(Atomics.load(new Int32Array(sab2, 0, 2), 0), 2);
 });
