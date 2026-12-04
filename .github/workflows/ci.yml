@@ -3,9 +3,13 @@
 #                  仅触及非跨平台文档/许可/作品站静态资源/样式元数据/案例说明的 PR 跳过 windows-paths-matrix（run_windows=false），
 #                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows）。
 #                  另给出 render 的运行器路由 use_isolated_render（默认 false，render 留在 GitHub 托管 ubuntu-24.04）：仓库变量
-#                  ENABLE_ISOLATED_CI_RUNNERS 设为字符串 "true" 时，仅同仓维护者 PR（head 与本仓完全同名且作者是 OWNER / MEMBER / COLLABORATOR）、
-#                  push main 与 workflow_dispatch 把 render 六路路由到隔离的自托管容器 [self-hosted, linux, x64, ci-isolated-cpu]；
-#                  workflow_call（release.yml）、fork PR 与其余事件一律留在托管运行器（纯内联 bash 判定，不依赖检出）。
+#                  ENABLE_ISOLATED_CI_RUNNERS 设为字符串 "true" 时，仅直接触发（inputs.from_call 为空）且来源可信时把 render 六路路由到隔离的
+#                  自托管容器 [self-hosted, linux, x64, ci-isolated-cpu]：同仓维护者 PR（head 与本仓完全同名、作者是 User 且关联为
+#                  OWNER / MEMBER / COLLABORATOR）、push main 与 workflow_dispatch；任何 workflow_call 复用（release.yml，含 from_call=false）、
+#                  fork PR、Bot 与其余事件一律留在托管运行器。判定是 filter 的第一步（排在 checkout 与 classify 之前，纯内联 bash），但只是纵深防御
+#                  而非独立安全边界：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定。打开开关前必须三项并存：
+#                  仓库 Actions 设置启用 Require approval for all outside collaborators；维护者审批外部 PR 前核验 .github/workflows/ 未改；
+#                  自托管容器一次性即焚（--ephemeral）、非特权只读、零凭据，并在宿主机级做网络隔离。
 #   unit-matrix    Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
 #                  tests-beiming（--only beiming）、tests-audio（--only audio）、tests-media（--only env,beiming-bench,film）、
 #                  其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；各片上传自己的报告 unit-node22-<part>。
@@ -92,6 +96,48 @@ jobs:
       run_windows: ${{ steps.classify.outputs.run_windows }}
       use_isolated_render: ${{ steps.runner.outputs.use_isolated_render }}
     steps:
+      # render 的运行器路由（默认关闭，fail-closed）：必须是 filter 的第一步，排在 checkout 与 classify 之前，判定时工作区零检出、
+      # 没有任何 PR 代码先执行过（不可能先污染 $GITHUB_ENV / $BASH_ENV）；纯内联 bash，不依赖检出，外部上下文一律先进 env
+      # （变量名避开平台保留的 GITHUB_*），不在 run 里展开。只有以下三条同时成立才输出 true，其余一律 false：
+      #   1) 仓库变量 ENABLE_ISOLATED_CI_RUNNERS 恰为字符串 "true"（没设、false、TRUE、1 都算关）；
+      #   2) 直接触发：inputs.from_call 为空（任何非空值都按 workflow_call 复用处理，release.yml 发版始终留在托管 ubuntu-24.04 权威基线）；
+      #   3) 触发来源可信：push main、workflow_dispatch，或 head 与本仓完全同名、作者是 User 且关联为 OWNER / MEMBER / COLLABORATOR 的 PR
+      #      （fork PR 与 Bot 一律不接）。
+      # 注意：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定，所以这一步只是纵深防御而非独立安全边界；
+      # 打开开关前必须三项并存（仓库 Actions 启用 Require approval for all outside collaborators、维护者审批外部 PR 前核验 .github/workflows/
+      # 未改、自托管容器 --ephemeral 一次性即焚且非特权只读零凭据并在宿主机级做网络隔离），见文件头的 use_isolated_render 说明。
+      - name: 判定 render 是否路由到隔离的自托管运行器（默认关闭，只接同仓维护者 PR、push main 与手动触发）
+        id: runner
+        env:
+          ENABLE_ISOLATED_CI_RUNNERS: ${{ vars.ENABLE_ISOLATED_CI_RUNNERS }}
+          EVENT_NAME: ${{ github.event_name }}
+          FROM_CALL: ${{ inputs.from_call }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          GIT_REF: ${{ github.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_USER_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          set -euo pipefail
+          use=false
+          if [ "$ENABLE_ISOLATED_CI_RUNNERS" = "true" ] && [ -z "$FROM_CALL" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              use=true
+            elif [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+              use=true
+            elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$REPO_FULL_NAME" ] && [ "$PR_HEAD_REPO" = "$REPO_FULL_NAME" ] && [ "$PR_USER_TYPE" = "User" ]; then
+              # PR_HEAD_REPO 为空、与本仓不完全相等（fork）、作者不是 User 或作者关联不在白名单，都落到 false
+              case "$PR_AUTHOR_ASSOC" in
+                OWNER|MEMBER|COLLABORATOR) use=true ;;
+              esac
+            fi
+          fi
+          echo "use_isolated_render=$use" >> "$GITHUB_OUTPUT"
+          if [ "$use" = true ]; then
+            echo "render → 隔离自托管运行器（self-hosted,linux,x64,ci-isolated-cpu）"
+          else
+            echo "render → GitHub 托管 ubuntu-24.04（开关未开、workflow_call 复用或触发来源不在白名单）"
+          fi
       - name: 检出（仅直接 PR 触发时计算三点差异）
         if: github.event_name == 'pull_request' && !inputs.from_call
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,42 +160,6 @@ jobs:
             exit 0
           fi
           git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD >> "$GITHUB_OUTPUT"
-      # render 的运行器路由（默认关闭，fail-closed）：这一步不依赖检出（非 PR 触发时上面没有 checkout），只用内联 bash；
-      # 外部上下文一律先进 env，不在 run 里展开。只有以下三条同时成立才输出 true，其余一律 false：
-      #   1) 仓库变量 ENABLE_ISOLATED_CI_RUNNERS 恰为字符串 "true"（没设、false、TRUE、1 都算关）；
-      #   2) 不是 workflow_call 复用（release.yml 发版始终留在托管 ubuntu-24.04 权威基线）；
-      #   3) 触发来源可信：push main、workflow_dispatch，或 head 与本仓完全同名且作者是 OWNER / MEMBER / COLLABORATOR 的 PR（fork PR 一律不接）。
-      - name: 判定 render 是否路由到隔离的自托管运行器（默认关闭，只接同仓维护者 PR、push main 与手动触发）
-        id: runner
-        env:
-          ENABLE_ISOLATED_CI_RUNNERS: ${{ vars.ENABLE_ISOLATED_CI_RUNNERS }}
-          EVENT_NAME: ${{ github.event_name }}
-          FROM_CALL: ${{ inputs.from_call }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF: ${{ github.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
-        run: |
-          set -euo pipefail
-          use=false
-          if [ "$ENABLE_ISOLATED_CI_RUNNERS" = "true" ] && [ "$FROM_CALL" != "true" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              use=true
-            elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-              use=true
-            elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$GITHUB_REPOSITORY" ] && [ "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
-              # PR_HEAD_REPO 为空、与本仓不完全相等（fork）或作者关联不在白名单，都落到 false
-              case "$PR_AUTHOR_ASSOC" in
-                OWNER|MEMBER|COLLABORATOR) use=true ;;
-              esac
-            fi
-          fi
-          echo "use_isolated_render=$use" >> "$GITHUB_OUTPUT"
-          if [ "$use" = true ]; then
-            echo "render → 隔离自托管运行器（self-hosted,linux,x64,ci-isolated-cpu）"
-          else
-            echo "render → GitHub 托管 ubuntu-24.04（开关未开、workflow_call 复用或触发来源不在白名单）"
-          fi
 
   unit-matrix:
     name: unit-shard (${{ matrix.part }})
@@ -445,12 +455,13 @@ jobs:
       - name: 生成 WonderX 字体子集
         if: matrix.part == 'tests-rest' || matrix.part == 'tests-engine'
         run: node tools/fonts/subset.mjs films/wonderx-m0
+      # 缓存键带 runner.environment：GitHub 托管与自托管容器的基础镜像不同，不共用同一份浏览器缓存
       - name: 缓存 Playwright 浏览器
         if: matrix.setup_browser
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('package-lock.json') }}
       # --with-deps 要 apt 装字体与 Mesa（约 32 MB）：Ubuntu 镜像实测忽快忽慢（p50 26 秒，p95 136 到 284 秒，最长 528 秒），
       # 把 apt 的下载缓存指到可缓存目录，命中时 apt 直接用本地 .deb；包的版本与 Playwright 要求的完全一致，只是不走镜像。
       # 以下四步只面向 GitHub 托管 runner：自托管隔离容器无 sudo、/etc/apt 只读，系统共享库由镜像预装，改走下面单独的安装步骤
