@@ -1,0 +1,1 @@
+- 新增统一声源路由层 `engine/audio/resolve_sfx.py`（默认 `real_first`、预留 `gpu_bne_first` `.bne` 钩子与确定性资产锁 `audio.lock.json`）、洁净室冷启动音频 QA 端到端测试 `tests/audio/test_cold_start_sfx.py`，并收紧 `sfx_library.py` 配置字段类型与布尔权重校验。

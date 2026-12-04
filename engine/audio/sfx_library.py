@@ -252,13 +252,17 @@ class SfxConfigError(ValueError):
 
 # ———— 路径规范化与 BYO 配置 ————
 def is_unc_path(raw_path: str) -> bool:
-    s = str(raw_path or '').strip()
+    if not isinstance(raw_path, str):
+        return False
+    s = raw_path.strip()
     return s.startswith('\\\\') or s.startswith('//')
 
 
 def normalize_root_path(raw_path: str) -> str:
     """规范化音效库根目录路径，兼容 Windows UNC / 盘符 / macOS /Volumes / Linux /mnt，严禁路径穿越。"""
-    s = str(raw_path or '').strip()
+    if not isinstance(raw_path, str):
+        raise SfxConfigError(f'非法库根目录路径（须为字符串）：{raw_path!r}')
+    s = raw_path.strip()
     if not s or '\x00' in s:
         raise SfxConfigError(f'非法库根目录路径：{raw_path!r}')
 
@@ -301,7 +305,9 @@ def normalize_root_path(raw_path: str) -> str:
 
 
 def validate_license(lic: str) -> str:
-    val = str(lic or '').strip().lower()
+    if not isinstance(lic, str):
+        raise SfxConfigError(f'不允许或缺失的 license（须为字符串）：{lic!r}')
+    val = lic.strip().lower()
     if not val or val not in ALLOWED_LICENSES:
         raise SfxConfigError(
             f'不允许或缺失的 license：{lic!r}（白名单：{", ".join(sorted(ALLOWED_LICENSES))}）'
@@ -312,12 +318,17 @@ def validate_license(lic: str) -> str:
 def validate_root_entry(entry: dict, idx: int = 0) -> dict:
     if not isinstance(entry, dict):
         raise SfxConfigError(f'roots[{idx}] 必须是对象')
-    name = str(entry.get('name') or '').strip()
+    raw_name = entry.get('name')
+    if not isinstance(raw_name, str):
+        raise SfxConfigError(f'roots[{idx}].name 必须是字符串：{raw_name!r}')
+    name = raw_name.strip()
     if not name or '/' in name or '\\' in name or '..' in name or '\x00' in name:
         raise SfxConfigError(f'roots[{idx}].name 非法：{name!r}')
-    path_str = normalize_root_path(entry.get('path') or '')
-    lic = validate_license(entry.get('license') or '')
+    path_str = normalize_root_path(entry.get('path'))
+    lic = validate_license(entry.get('license'))
     weight_raw = entry.get('weight', 1.0)
+    if isinstance(weight_raw, bool):
+        raise SfxConfigError(f'roots[{idx}].weight 不能是布尔值：{weight_raw!r}')
     try:
         weight = float(weight_raw)
     except (TypeError, ValueError):

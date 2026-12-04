@@ -48,3 +48,13 @@
       长片（分钟级）用 stream.Bus 摆放、stream.master_chain（或 stream.loudness_to）分块收口，避免每个元素一条全长 float64 缓冲。
 测试：npm run test:audio（即 node tools/run-tests.mjs --only audio）：engine/audio/test_audio.py、audio/test_*.py、tests/audio/
 """
+from .resolve_sfx import (  # noqa: F401
+    AudioLock,
+    AudioLockError,
+    POLICY_GPU_BNE_FIRST,
+    POLICY_REAL_FIRST,
+    ResolvedSfx,
+    prepare_audio_lock,
+    resolve_from_lock_only,
+    resolve_sfx,
+)
