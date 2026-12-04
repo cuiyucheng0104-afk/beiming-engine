@@ -1101,6 +1101,18 @@ test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁�
   const frameReport = check.validate(delegatedFrame.meta);
   assert.deepEqual(frameReport.schemaErrors, []);
   assert.deepEqual(Object.entries(frameReport.violations).filter(([, v]) => v.length), [], '这一帧的元数据不变量');
+  // 只要元数据：没出像素，stats 和每个实体的 visible 照 M6 是 null（外接矩形、屏占、深度范围不依赖像素，照常有），renderMs 是 0；结构合法、不变量都满足
+  assert.ok(typeof delegatedFrame.meta.stats?.luma.p50 === 'number' && delegatedFrame.meta.entities.some((e) => typeof e.visible === 'number'), '出了像素：stats 和至少一个实体的 visible 照常有');
+  const metaOnly = await source.open(inputOf(base), { tier: 'final', workspace: root, lock: null });
+  const only = await metaOnly.render(0, {}, ['meta']);
+  assert.deepEqual(only.layers, {});
+  assert.equal(only.meta.hash.color, null);
+  assert.equal(only.meta.stats, null);
+  assert.ok(only.meta.entities.length > 0 && only.meta.entities.every((e) => e.visible === null && Array.isArray(e.bbox2d) && typeof e.pxArea === 'number' && Array.isArray(e.depth)), 'visible 是 null，屏幕包围盒、屏占、深度范围照常有');
+  assert.equal(only.meta.timing.renderMs, 0);
+  const metaOnlyReport = check.validate(only.meta);
+  assert.deepEqual([metaOnlyReport.schemaErrors, Object.entries(metaOnlyReport.violations).filter(([, v]) => v.length)], [[], []], '只要元数据的回包也合元数据契约（M6）');
+  await metaOnly.close();
   const m17 = JSON.parse(readFileSync(new URL('../kernel/contracts/meta/counterexamples/M17-source-id-is-renderer.json', import.meta.url), 'utf8'));
   assert.ok(check.validate(m17).violations.M17?.length, '反例本身：source.id 写成出帧者的名字，M17 报');
   // 核对记录的 source 是测试工具自己从片子描述读的镜头条目顶层的 source，metaSourceId 是抄出来的交回值：两者相同，M17 才不报

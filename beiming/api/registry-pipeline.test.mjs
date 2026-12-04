@@ -472,6 +472,59 @@ test('L2 纯函数门没过要作废这一版：登记在 pool.registry 的外�
   assert.deepEqual(await pool.stop(), OK_STOP);
 });
 
+// 推理锁、负摘要进缓存键，却只有 renderPlan 的调用方知道：单独核验（只给 cache、不给 versions）重建缓存键时手里没有它们，重建出来的是不带的那一版
+for (const [slug, what, context] of [['locks', '推理锁', { inferLocks: [CAS] }], ['payload', '负摘要', { payloadDigest: PAYLOAD }]]) {
+  test(`单独核验的纯函数门没过：带${what}出的那一版照记录自带的 cacheEntry 作废，下一次带同一份${what}不再命中`, { timeout: 120000 }, async (t) => {
+    const dir = join(root, `l2-locked-${slug}`);
+    const filmDir = join(dir, 'film');
+    mkdirSync(join(filmDir, 'shots'), { recursive: true });
+    // 参考插件的包围盒在 96×54 上和独立核出的对不上 L2 的门槛，这一条照成片尺寸出图
+    const film = filmOf([extShot], { output: { size: [640, 360], fps: '24/1', frames: extShot.out } }), lock = lockOf(['s01']);
+    const { cache, invalidated } = recordingCache(join(dir, 'deliver', '.shot-cache'));
+    // 参考插件带着这份上下文出两帧：进帧缓存的键带着它，记录自带的版本键也是它
+    const render = (withContext = true) => {
+      const pool = pipeline.sourcePool({ registry: demoRegistry() });
+      t.after(() => pool.stop());
+      return pipeline.renderPlan({ film, lock, filmDir, tier: 'final', plan: [{ shot: extShot, frames: [0, 1] }], outDir: join(dir, 'out'), pool, cache, ...recordingConvert(), ...(withContext ? context : {}) });
+    };
+    const first = await render();
+    assert.equal(first.renderedFrames, 2);
+    const keyedKey = first.records[0].cacheEntry.shotKey;
+    assert.equal(keyedKey, first.versions.s01.entry.shotKey, `记录带的版本键就是带${what}的那一版`);
+    // 不带再出一遍：这一版的键单独核验重建得出来
+    const plain = await render(false);
+    assert.equal(plain.renderedFrames, 2);
+    const plainKey = plain.versions.s01.entry.shotKey;
+    assert.notEqual(plainKey, keyedKey);
+    // 每开一次会话颜色层都不一样的假帧源：纯函数门必不过。只给 cache、不给 versions（核验作业的接法）
+    let opens = 0;
+    const flaky = mockRegistry(NAME, {
+      start: () => ({
+        open: async (input, env) => ({
+          render: async (frame) => {
+            mkdirSync(env.workspace, { recursive: true });
+            writeFileSync(join(env.workspace, 'c.f32'), new Float32Array([++opens, frame, 0, 0]));
+            return { layers: { color: { file: 'c.f32' } } };
+          },
+          close: async () => {},
+        }),
+        stop: async () => OK_STOP,
+      }),
+    });
+    const pool = pipeline.sourcePool({ registry: flaky });
+    t.after(() => pool.stop());
+    const l2 = await pipeline.layerL2({ film, lock, filmDir, shots: film.shots, records: first.records, pool, scratch: join(dir, 'l2'), cache, registry: demoRegistry() });
+    assert.deepEqual([l2.ok, l2.bbox.ok, l2.gates.map((g) => [g.shot, g.ok])], [false, true, [['s01', false]]], '纯函数门没过、包围盒过了');
+    assert.ok(invalidated.some((e) => e.shotId === 's01' && e.tier === 'final' && e.shotKey === keyedKey), `带${what}那一版照记录自带的 cacheEntry 作废：${JSON.stringify(invalidated)}`);
+    assert.ok(invalidated.some((e) => e.shotId === 's01' && e.tier === 'final' && e.shotKey === plainKey), '重建得出来的那一版照旧作废');
+    // 带同一份上下文再出帧：没过门的那一版没留在缓存里
+    const second = await render();
+    assert.deepEqual([second.renderedFrames, second.cachedFrames], [2, 0], '整版重渲');
+    const plainAgain = await render(false);
+    assert.deepEqual([plainAgain.renderedFrames, plainAgain.cachedFrames], [2, 0], '不带的那一版也照旧整版重渲');
+  });
+}
+
 test('镜头条目和 renderer 里带的推理锁次序不影响缓存键：同一组锁的两种写法是同一版', () => {
   const registry = demoRegistry();
   const lock = lockOf(['s01']);

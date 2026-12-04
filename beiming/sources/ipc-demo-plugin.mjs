@@ -16,7 +16,7 @@ import { createInterface } from 'node:readline';
 import { isRequestableOutput } from '../kernel/contracts/source/check.mjs';
 
 export const NAME = 'ext.full-demo';
-export const VERSION = '1.1.2';
+export const VERSION = '1.1.3';
 // 执行器摘要：帧源名加版本的 SHA-256。插件的出帧行为变了就升版本，摘要跟着变，帧缓存不会再命中旧执行器出的帧
 export const EXECUTOR_DIGEST = `sha256:${createHash('sha256').update(`${NAME} executor ${VERSION}`).digest('hex')}`;
 export const CAPS = Object.freeze({
@@ -201,18 +201,20 @@ export function renderFrame(session, frame, opts, want) {
   }
   const tWrite = performance.now();
   const global = shot.in + frame;
+  const pixels = p.layers.includes('color');
+  // 只要元数据时没出像素：靠像素算的 stats、每个实体的 visible 照每帧元数据契约 M6 写 null（外接矩形、屏占、深度范围不依赖像素，照常有），renderMs 写 0
   const meta = {
     format: 'meta/0.1', film: input.film, shot: shot.id, frame: global, shotFrame: frame, seed, fps: input.output.fps, size: [w, h], colorRef: 'scene',
     units: { meter: 1, up: 'Y', hand: 'right' },
     camera: camera(w, h),
-    entities: entities.map((e) => ({ id: e.id, name: e.name, class: e.class, role: e.role, bbox2d: e.bbox2d, visible: e.visible, pxArea: e.pxArea, depth: e.depthRange })),
+    entities: entities.map((e) => ({ id: e.id, name: e.name, class: e.class, role: e.role, bbox2d: e.bbox2d, visible: pixels ? e.visible : null, pxArea: e.pxArea, depth: e.depthRange })),
     lights: [],
     events: (input.events?.events ?? []).filter((e) => e.frame === global).map((e) => ({ id: e.id, frame: e.frame })),
     texts: [],
-    stats: { luma: lumaStats(color), noise: null, tris: 2 * entities.length },
+    stats: pixels ? { luma: lumaStats(color), noise: null, tris: 2 * entities.length } : null,
     // 元数据契约 3.5、5.6 与不变量 M17：source.id 是镜头条目顶层的 source（宿主照镜头输入填，带了 renderer 也不改写），renderer 才是真正出帧的执行器
     source: { id: shot.source, renderer: NAME, host: 'process', version: VERSION, tier: env.tier, samples: p.samples },
-    timing: { stateMs: Math.round((tRender - t0) * 10) / 10, renderMs: Math.round((tWrite - tRender) * 10) / 10, readbackMs: 0 },
+    timing: { stateMs: Math.round((tRender - t0) * 10) / 10, renderMs: pixels ? Math.round((tWrite - tRender) * 10) / 10 : 0, readbackMs: 0 },
     origin: { host: ['camera', 'entities', 'lights', 'stats', 'source', 'timing'], shot: [], kernel: ['events'] },
     hash: { color: layers.color?.hash ?? null },
   };

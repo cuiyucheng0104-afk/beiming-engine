@@ -985,6 +985,7 @@ export function layerL1(film, filmDir, rev, question) {
  * 要真跑的镜头开跑前先把旧记录盖成未过（门跑到一半断了也不留能复用的旧记录），过了 L2 才记下结论和帧的摘要。
  * 没过 L2 的镜头：这一版的帧和记录当场一起作废（cache.invalidateShot），下一次交付整镜重渲、重新过门；门照记录用的镜头有帧包围盒没过也一样。
  * 单独的核验作业只给 cache、不给 versions：每个镜头都真跑，不读记录、过了也不记；没过同样作废终渲档这一版，再加 records 所在的那一档（tier，核验作业给）。
+ * 纯函数门没过时记录自带的 cacheEntry 也照它作废：带推理锁、负摘要的键只有 renderPlan 的调用方知道，这里重建不出来，不照记录作废就会漏掉那一版。
  * records 里有、shots 没点名的镜头不跑纯函数门，但它的帧包围盒没过时同样作废。两个都不给就只跑门。
  * registry 是这一层重建缓存键（作废失败版本）用的注册表：省略时用 pool.registry，再省略是内建的；外部帧源插件只有登记在里才查得到。
  */
@@ -1043,9 +1044,12 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
     if (!gateOk) {
       for (const e of fallbackEntries(shot, version)) addEntry(e);
       const curKeys = new Set([...entries.values()].map((e) => e.shotKey));
+      // 单独核验没有版本信息：记录自带的 cacheEntry 就是那一版交出帧用的键。带推理锁、负摘要的键是 renderPlan 的调用方给的，这里重建得出来的是不带的那一个，
+      // 只认对得上当前键的会漏掉它，没过门的那一版留在缓存里、下一次带同一组锁照常命中；所以这时终渲档和这一档的记录一律照它作废
+      const scope = version ? null : new Set(['final', tier ?? 'final']);
       for (const r of shotRecords) {
         const inv = toInvalidationEntry(r.cacheEntry);
-        if (inv && curKeys.has(inv.shotKey)) addEntry(inv);
+        if (inv && (curKeys.has(inv.shotKey) || scope?.has(inv.tier))) addEntry(inv);
       }
     }
     if (!boxed(shot)) {

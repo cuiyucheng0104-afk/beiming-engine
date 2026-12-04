@@ -21,6 +21,8 @@ import { IDENTITY, MOVING, glb, movingPack, platesPack, translate, writePack } f
 import { runProbe } from './probe.mjs';
 import { STOP_CLOSE_GRACE_MS, admitBudget, planRender, startSource } from './source.mjs';
 
+export const BEIMING_TEST_SERIAL = 'stop() 等进程退出的上界按墙钟计时，和别的测试同时跑会互相挤占处理器';
+
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const EXE = process.platform === 'win32' ? '.exe' : '';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-core-source-'));
