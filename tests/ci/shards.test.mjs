@@ -40,9 +40,11 @@ test('planCi：全量 = 三张分片表；分流是全量的子集、未认领�
   for (const [m, legs] of [['unit', UNIT_LEGS], ['render', RENDER_LEGS], ['windows', WINDOWS_LEGS]]) assert.deepEqual(parts(full, m), legs.map(l => l.part), `${m} 全量就是分片表`);
   assert.equal(full.full, true);
   const shape = p => [parts(p, 'unit'), parts(p, 'render'), parts(p, 'windows')];
-  assert.deepEqual([planCi({ domains: ['beiming'], halves: ['b'], testOnly: true }), planCi({ domains: ['audio'] })].map(shape), [
+  assert.deepEqual([planCi({ domains: ['beiming'], halves: ['b'], testOnly: true }), planCi({ domains: ['audio'] }), planCi({ domains: ['offscreen'], testOnly: true }), planCi({ domains: ['engine', 'film'], testOnly: true })].map(shape), [
     [['tests-beiming'], ['tests-beiming-b'], ['core', 'tests-beiming']],
     [['tests-audio'], ['tests-audio', 'smoke'], ['core', 'tests-audio']],
+    [['tests-rest'], ['tests-rest'], ['core', 'tests-offscreen']],
+    [['tests-media', 'tests-rest'], ['tests-engine', 'tests-rest'], ['core', 'tests-core-media']],
   ]);
   // 不属于任何分片的域：unit 与 windows 由兜底片接住，render 没有可跑的路就退回全量
   assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['tests-rest', 'smoke'], ['core', 'tests-rest']], '改了代码就照跑冒烟');

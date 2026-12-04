@@ -39,14 +39,18 @@ export const RENDER_LEGS = [
   leg('smoke', { always: true, setup_browser: true }),   // tests/ci/smoke-render.mjs：冒烟出片与金标准，不是测试域（只改测试文件时不跑）
 ];
 
-// windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余四路测试合起来 = npm test。
-// 按 windows-2025 实测耗时配平：audio 的 Python 组约 414 秒；beiming 253 + offscreen 136；beiming-bench 183 + agent-layer 145；其余各域合计约 230 秒
+// windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余六路测试合起来 = npm test。
+// 按 windows-2025 实测耗时配平：audio 的 Python 组约 414 秒；原 tests-beiming（beiming + offscreen 约 464 秒）拆为 tests-beiming 与 tests-offscreen；
+// tests-bench（beiming-bench + agent-layer）；原 tests-rest（约 443 秒）拆出无完整历史依赖的 engine/film/render/env 为 tests-core-media，
+// 其余各域（含需完整历史的 tools 与 golden）留在 tests-rest 兜底并保持 fetch-depth: 0
 export const WINDOWS_LEGS = [
   leg('core', { always: true }),
   leg('tests-audio', { only: ['audio'] }),
-  leg('tests-beiming', { only: ['beiming', 'offscreen'] }),
+  leg('tests-beiming', { only: ['beiming'] }),
+  leg('tests-offscreen', { only: ['offscreen'] }),
   leg('tests-bench', { only: ['beiming-bench', 'agent-layer'] }),
-  leg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer'] }),
+  leg('tests-core-media', { only: ['engine', 'film', 'render', 'env'] }),
+  leg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer', 'engine', 'film', 'render', 'env'] }),
 ];
 
 // beiming 域分片：按一级子目录分两片。BEIMING_WEIGHT 是 main 一次实跑里各目录的串行耗时之和（秒，Node 组并发约 3 路）：
