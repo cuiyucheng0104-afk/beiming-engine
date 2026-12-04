@@ -755,6 +755,185 @@ class ByoScanAndFts5Tests(unittest.TestCase):
             res_legacy = sfx_library.resolve(legacy_id, cache_dir=cache_dir)
             self.assertEqual(Path(res_legacy).resolve(), (root_a / 'Doors' / 'gate_latch_01.wav').resolve())
 
+    def test_root_relocation_preserves_fts5_integrity_and_incremental_delete(self):
+        """P1 回归（#4804208591）：同名 root 迁移路径时位移旧条目须同步从 existing 摘除，防止无内容 FTS5 双删腐库。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_v1 = Path(tmp) / 'studio_v1'
+            root_v2 = Path(tmp) / 'studio_v2'
+            cache_dir = Path(tmp) / 'cache'
+
+            _write_file(root_v1 / 'Hits' / 'anvil_hit_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            _write_file(root_v1 / 'Hits' / 'wood_knock_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+            _write_file(root_v1 / 'Wind' / 'desert_wind_01.wav', _make_wav_bytes(48000, 2, 16, 12.0))
+
+            s1 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v1), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual((s1['added'], s1['removed'], s1['total']), (3, 0, 3))
+
+            # 同名 root 迁至新路径后增量重扫：不应触发 FTS5 二次删除
+            root_v1.rename(root_v2)
+            s2 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v2), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual(s2['total'], 3)
+            self.assertEqual(s2['removed'], 0)
+
+            db_path = cache_dir / 'index.sqlite'
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+            # 删除 1 个文件再增量重扫：仍无异常且 FTS5 integrity-check 持续通过
+            (root_v2 / 'Hits' / 'wood_knock_01.wav').unlink()
+            s3 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v2), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual((s3['unchanged'], s3['removed'], s3['total']), (2, 1, 2))
+
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+            self.assertEqual(sfx_library.search('wood knock', cache_dir=cache_dir), [])
+            anvil_hits = sfx_library.search('anvil', cache_dir=cache_dir)
+            self.assertEqual(len(anvil_hits), 1)
+            self.assertEqual(Path(anvil_hits[0]['root_path']).resolve(), root_v2.resolve())
+            self.assertEqual(len(sfx_library.search('desert wind', cache_dir=cache_dir)), 1)
+
+    def test_walk_permission_error_preserves_existing_entries(self):
+        """P2 回归（#4804208578）：子目录遍历抛 PermissionError 时须保护该子树既有条目不被误删，且如实记录 walk_errors。"""
+        import errno
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'share'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Restricted' / 'secret_hit_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            _write_file(root / 'Restricted2' / 'sibling_knock_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+            _write_file(root / 'Open' / 'open_whoosh_01.wav', _make_wav_bytes(48000, 2, 16, 0.8))
+
+            roots = [{'name': 'nas', 'path': str(root), 'license': 'byo-commercial'}]
+            s1 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+            self.assertEqual((s1['total'], s1['walk_errors']), (3, 0))
+
+            # 删除 Restricted2 下真实消失的文件，同时 mock os.scandir 对 Restricted 抛 PermissionError
+            (root / 'Restricted2' / 'sibling_knock_01.wav').unlink()
+            restricted_resolved = (root / 'Restricted').resolve()
+            real_scandir = os.scandir
+
+            def flaky_scandir(path='.'):
+                if Path(path).resolve() == restricted_resolved:
+                    raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+                return real_scandir(path)
+
+            with mock.patch('os.scandir', side_effect=flaky_scandir):
+                s2 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+
+            self.assertEqual(s2['walk_errors'], 1)
+            self.assertEqual(s2['roots'][0]['walk_errors'], 1)
+            self.assertEqual(s2['removed'], 1)
+            self.assertEqual(s2['total'], 2)
+            # Restricted 下既有条目必须保留；同前缀兄弟目录 Restricted2 已删文件仍正常清理
+            self.assertEqual([h['file'] for h in sfx_library.search('secret hit', cache_dir=cache_dir)], ['secret_hit_01.wav'])
+            self.assertEqual(sfx_library.search('sibling knock', cache_dir=cache_dir), [])
+            self.assertEqual([h['file'] for h in sfx_library.search('open whoosh', cache_dir=cache_dir)], ['open_whoosh_01.wav'])
+
+            # 若 OSError 未携带 filename，须保守保护整个 root 不做误剪
+            (root / 'Open' / 'open_whoosh_01.wav').unlink()
+
+            def bare_perm_scandir(path='.'):
+                if Path(path).resolve() == restricted_resolved:
+                    raise PermissionError('denied without filename')
+                return real_scandir(path)
+
+            with mock.patch('os.scandir', side_effect=bare_perm_scandir):
+                s3 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+
+            self.assertEqual(s3['walk_errors'], 1)
+            self.assertEqual(s3['removed'], 0)
+            self.assertEqual(s3['total'], 2)
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+    def test_incremental_scan_reprobes_placeholder_metadata_when_ffprobe_enabled(self):
+        """P2 回归（#4804208601）：MP3/OGG/M4A 首次无 ffprobe 入库占位值后，开启 use_ffprobe=True 增量扫须重探并更新 role。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Ambience' / 'city_rain_field.mp3', b'ID3\x03\x00\x00\x00\x00\x00\x00' + b'\x00' * 32)
+            _write_file(root / 'Hits' / 'quick_tap.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            roots = [{'name': 'field', 'path': str(root), 'license': 'cc0'}]
+
+            # 1. 首次关闭 ffprobe 扫盘：MP3 存占位 dur=0/sr=0/ch=0 且 role='oneshot'
+            s1 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=False)
+            self.assertEqual((s1['added'], s1['total']), (2, 2))
+            by_file1 = {r['file']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            self.assertEqual(by_file1['city_rain_field.mp3']['dur'], 0.0)
+            self.assertEqual(by_file1['city_rain_field.mp3']['sr'], 0)
+            self.assertEqual(by_file1['city_rain_field.mp3']['role'], 'oneshot')
+            self.assertEqual(sfx_library.search('city rain', cache_dir=cache_dir, dur_min=10), [])
+
+            # 2. 仍关闭 ffprobe 的增量扫盘保持 O(1) 跳过
+            with mock.patch.object(sfx_library, 'probe_audio_header', side_effect=AssertionError('未开 ffprobe 时不应重探')):
+                s2 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=False)
+            self.assertEqual((s2['unchanged'], s2['updated']), (2, 0))
+
+            # 3. 开启 use_ffprobe=True 增量重扫：mock probe 返回 60s 录音，更新元数据与 role='bed' 且 dur_min=10 可检索命中
+            probed_paths = []
+
+            def fake_ffprobe(path: str):
+                probed_paths.append(Path(path).name)
+                return {'dur': 60.0, 'sr': 48000, 'bits': 0, 'ch': 2}
+
+            with mock.patch.object(sfx_library, '_probe_via_ffprobe', side_effect=fake_ffprobe):
+                s3 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=True)
+
+            self.assertEqual(probed_paths, ['city_rain_field.mp3'])
+            self.assertEqual((s3['updated'], s3['unchanged'], s3['total']), (1, 1, 2))
+
+            by_file3 = {r['file']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            mp3_row = by_file3['city_rain_field.mp3']
+            self.assertAlmostEqual(mp3_row['dur'], 60.0, places=2)
+            self.assertEqual(mp3_row['sr'], 48000)
+            self.assertEqual(mp3_row['ch'], 2)
+            self.assertEqual(mp3_row['role'], 'bed')
+
+            hits_dur = sfx_library.search('city rain', cache_dir=cache_dir, dur_min=10)
+            self.assertEqual([h['file'] for h in hits_dur], ['city_rain_field.mp3'])
+            self.assertEqual(hits_dur[0]['role'], 'bed')
+            hits_bed = sfx_library.search('city rain', cache_dir=cache_dir, role='bed')
+            self.assertEqual([h['file'] for h in hits_bed], ['city_rain_field.mp3'])
+
+            # 4. 元数据已补齐后再次 use_ffprobe=True 增量扫盘恢复 O(1) 跳过
+            with mock.patch.object(sfx_library, '_probe_via_ffprobe', side_effect=AssertionError('已探测条目不应重复调用 ffprobe')):
+                s4 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=True)
+            self.assertEqual((s4['unchanged'], s4['updated']), (2, 0))
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
 
 class CliTests(unittest.TestCase):
     """tools/sfx_library.py 端到端 CLI 测试。"""

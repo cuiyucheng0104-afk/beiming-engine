@@ -41,6 +41,8 @@ ENV_CACHE = 'BEIMING_SFX_CACHE'
 _FTS_SCHEMA_VERSION = '3'
 
 AUDIO_EXTS = frozenset({'.wav', '.aif', '.aiff', '.flac', '.mp3', '.ogg', '.m4a'})
+# 纯 Python 不解析时长的有损/容器格式（需 ffprobe 获取准确时长与采样率）
+_FFPROBE_EXTS = frozenset({'.mp3', '.ogg', '.m4a'})
 
 # BYO 允许许可白名单（未知或空 license 一律拒绝）
 ALLOWED_LICENSES = frozenset({
@@ -1256,6 +1258,7 @@ def scan_roots(
         'removed': 0,
         'skipped_zero': 0,
         'skipped_corrupt': 0,
+        'walk_errors': 0,
     }
 
     try:
@@ -1268,7 +1271,8 @@ def scan_roots(
         if not rebuild:
             cur = con.execute(
                 'SELECT idx, root_id, rel_path, mtime_ns, size, fts_stem, fts_desc, fts_ctx,'
-                ' id, source_root, root_path, license, cat, subcat, sub, brand, norm_cat, role, vgroup'
+                ' id, source_root, root_path, license, cat, subcat, sub, brand, norm_cat, role, vgroup,'
+                ' dur, sr, ch'
                 ' FROM items'
             )
             for row in cur:
@@ -1290,7 +1294,28 @@ def scan_roots(
                     'norm_cat': row[16],
                     'role': row[17],
                     'vgroup': row[18],
+                    'dur': float(row[19] or 0.0),
+                    'sr': int(row[20] or 0),
+                    'ch': int(row[21] or 0),
                 }
+
+        def _delete_displaced_dup(target_id: str, exclude_idx: int | None = None) -> None:
+            """删除同 id 的位移旧条目并同步从 existing 摘除，防止无内容 FTS5 表被二次删除腐库。"""
+            if exclude_idx is None:
+                dup = con.execute(
+                    'SELECT idx, root_id, rel_path, fts_stem, fts_desc, fts_ctx FROM items WHERE id=?',
+                    (target_id,),
+                ).fetchone()
+            else:
+                dup = con.execute(
+                    'SELECT idx, root_id, rel_path, fts_stem, fts_desc, fts_ctx FROM items WHERE id=? AND idx!=?',
+                    (target_id, exclude_idx),
+                ).fetchone()
+            if dup is not None:
+                dup_idx, dup_rid, dup_rel, dup_stem, dup_desc, dup_ctx = dup
+                _fts_delete_rowid(con, dup_idx, dup_stem, dup_desc, dup_ctx)
+                con.execute('DELETE FROM items WHERE idx=?', (dup_idx,))
+                existing.pop((dup_rid, dup_rel), None)
 
         active_root_ids: set[str] = set()
 
@@ -1306,14 +1331,45 @@ def scan_roots(
             root_dir = Path(rdef['path'])
             if not root_dir.is_dir():
                 stats['unreachable_roots'].append({'name': rdef['name'], 'path': rdef['path']})
-                stats['roots'].append({**rdef, 'root_id': rid, 'reachable': False, 'files': 0})
+                stats['roots'].append({**rdef, 'root_id': rid, 'reachable': False, 'files': 0, 'walk_errors': 0})
                 continue
 
             root_resolved = root_dir.resolve()
             seen_rels: set[str] = set()
             root_files = 0
+            walk_errors = 0
+            failed_rel_prefixes: set[str] = set()
 
-            for dirpath, dirnames, filenames in os.walk(root_resolved):
+            def _on_walk_error(err: OSError) -> None:
+                nonlocal walk_errors
+                walk_errors += 1
+                fname = getattr(err, 'filename', None)
+                if not fname:
+                    failed_rel_prefixes.add('')
+                    return
+                try:
+                    err_path = Path(os.fsdecode(fname))
+                    try:
+                        rel_err = err_path.resolve().relative_to(root_resolved)
+                    except (OSError, ValueError):
+                        rel_err = err_path.relative_to(root_resolved)
+                    rel_prefix = rel_err.as_posix().strip('/')
+                    failed_rel_prefixes.add('' if rel_prefix in ('', '.') else rel_prefix)
+                except (OSError, ValueError, TypeError):
+                    # 无法定位具体失败子树时，保守跳过整个 root 的 pruning 防误删
+                    failed_rel_prefixes.add('')
+
+            def _is_under_failed_prefix(rel_path: str) -> bool:
+                if not failed_rel_prefixes:
+                    return False
+                if '' in failed_rel_prefixes:
+                    return True
+                for pref in failed_rel_prefixes:
+                    if rel_path == pref or rel_path.startswith(pref + '/'):
+                        return True
+                return False
+
+            for dirpath, dirnames, filenames in os.walk(root_resolved, onerror=_on_walk_error):
                 # 忽略隐藏目录并排序保证确定性遍历
                 dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
                 filenames.sort()
@@ -1331,9 +1387,15 @@ def scan_roots(
                         # 跳过逃逸出 root 目录的符号链接
                         continue
                     rel_str = rel_obj.as_posix()
+                    if rel_str in seen_rels:
+                        continue
                     try:
                         st = full_p.stat()
+                    except FileNotFoundError:
+                        continue
                     except OSError:
+                        walk_errors += 1
+                        failed_rel_prefixes.add(rel_str)
                         continue
 
                     if st.st_size <= 0:
@@ -1348,7 +1410,21 @@ def scan_roots(
                     item_id = stable_id(qualified_rel)
                     vg = variant_group(qualified_rel)
 
-                    if incremental and prev is not None and prev['mtime_ns'] == st.st_mtime_ns and prev['size'] == st.st_size:
+                    # 开启 ffprobe 时，对需 ffprobe 且此前仅存占位元数据（dur<=0 或 sr<=0）的条目强制重探
+                    needs_ffprobe_reprobe = (
+                        use_ffprobe
+                        and ext in _FFPROBE_EXTS
+                        and prev is not None
+                        and (prev['dur'] <= 0.0 or prev['sr'] <= 0)
+                    )
+
+                    if (
+                        incremental
+                        and prev is not None
+                        and not needs_ffprobe_reprobe
+                        and prev['mtime_ns'] == st.st_mtime_ns
+                        and prev['size'] == st.st_size
+                    ):
                         new_fts_ctx = ' '.join((
                             prev['cat'], prev['subcat'], prev['sub'],
                             prev['brand'], rdef['name'], prev['norm_cat'], prev['role'], rdef['license'],
@@ -1367,13 +1443,7 @@ def scan_roots(
                             continue
                         old_idx = prev['idx']
                         if prev['id'] != item_id:
-                            dup = con.execute(
-                                'SELECT idx, fts_stem, fts_desc, fts_ctx FROM items WHERE id=? AND idx!=?',
-                                (item_id, old_idx),
-                            ).fetchone()
-                            if dup is not None:
-                                _fts_delete_rowid(con, dup[0], dup[1], dup[2], dup[3])
-                                con.execute('DELETE FROM items WHERE idx=?', (dup[0],))
+                            _delete_displaced_dup(item_id, exclude_idx=old_idx)
                         _fts_delete_rowid(con, old_idx, prev['fts_stem'], prev['fts_desc'], prev['fts_ctx'])
                         con.execute(
                             'UPDATE items SET id=?, source_root=?, root_path=?, license=?, vgroup=?, fts_ctx=? WHERE idx=?',
@@ -1437,13 +1507,7 @@ def scan_roots(
                     if prev is not None:
                         old_idx = prev['idx']
                         if prev['id'] != item_id:
-                            dup = con.execute(
-                                'SELECT idx, fts_stem, fts_desc, fts_ctx FROM items WHERE id=? AND idx!=?',
-                                (item_id, old_idx),
-                            ).fetchone()
-                            if dup is not None:
-                                _fts_delete_rowid(con, dup[0], dup[1], dup[2], dup[3])
-                                con.execute('DELETE FROM items WHERE idx=?', (dup[0],))
+                            _delete_displaced_dup(item_id, exclude_idx=old_idx)
                         _fts_delete_rowid(con, old_idx, prev['fts_stem'], prev['fts_desc'], prev['fts_ctx'])
                         con.execute(
                             'UPDATE items SET id=?, source_root=?, root_path=?, license=?, path=?,'
@@ -1465,13 +1529,8 @@ def scan_roots(
                         )
                         stats['updated'] += 1
                     else:
-                        # 若同 ID 已存在（例如单/多 root 切换），先删旧条防 UNIQUE 冲突
-                        dup = con.execute(
-                            'SELECT idx, fts_stem, fts_desc, fts_ctx FROM items WHERE id=?', (item_id,)
-                        ).fetchone()
-                        if dup is not None:
-                            _fts_delete_rowid(con, dup[0], dup[1], dup[2], dup[3])
-                            con.execute('DELETE FROM items WHERE idx=?', (dup[0],))
+                        # 若同 ID 已存在（例如单/多 root 切换或同名 root 迁移路径），先删旧条并从 existing 摘除防双删与 UNIQUE 冲突
+                        _delete_displaced_dup(item_id)
                         cur = con.execute(
                             'INSERT INTO items ('
                             ' id, root_id, source_root, root_path, license, rel_path, path,'
@@ -1496,17 +1555,22 @@ def scan_roots(
                         stats['added'] += 1
                     root_files += 1
 
-            # 清理该可达 root 中已从磁盘删除的文件
+            # 清理该可达 root 中已从磁盘删除的文件（跳过因遍历错误未能扫描的子树防误删）
             if prune_missing and not rebuild:
                 for (ex_rid, ex_rel), ex_val in list(existing.items()):
                     if ex_rid == rid and ex_rel not in seen_rels:
+                        if _is_under_failed_prefix(ex_rel):
+                            continue
                         ex_idx = ex_val['idx']
                         _fts_delete_rowid(con, ex_idx, ex_val['fts_stem'], ex_val['fts_desc'], ex_val['fts_ctx'])
                         con.execute('DELETE FROM items WHERE idx=?', (ex_idx,))
                         del existing[(ex_rid, ex_rel)]
                         stats['removed'] += 1
 
-            stats['roots'].append({**rdef, 'root_id': rid, 'reachable': True, 'files': root_files})
+            stats['walk_errors'] += walk_errors
+            stats['roots'].append({
+                **rdef, 'root_id': rid, 'reachable': True, 'files': root_files, 'walk_errors': walk_errors,
+            })
 
         # 清理已从配置移除的旧 root 数据
         if prune_missing and not rebuild:
