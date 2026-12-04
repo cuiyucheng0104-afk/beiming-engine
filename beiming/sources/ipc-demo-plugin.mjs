@@ -13,10 +13,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { isDeclaredOutput } from '../kernel/contracts/source/check.mjs';
+import { isRequestableOutput } from '../kernel/contracts/source/check.mjs';
 
 export const NAME = 'ext.full-demo';
-export const VERSION = '1.1.1';
+export const VERSION = '1.1.2';
 // 执行器摘要：帧源名加版本的 SHA-256。插件的出帧行为变了就升版本，摘要跟着变，帧缓存不会再命中旧执行器出的帧
 export const EXECUTOR_DIGEST = `sha256:${createHash('sha256').update(`${NAME} executor ${VERSION}`).digest('hex')}`;
 export const CAPS = Object.freeze({
@@ -69,7 +69,7 @@ const isUint32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 /** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 锁文件 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本、不做子帧累积 */
 export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
-  const missing = want.filter((n) => !isDeclaredOutput(caps, n));
+  const missing = want.filter((n) => !isRequestableOutput(caps, n));
   if (missing.length) throw coded('contract.unsupported-output', `这个帧源交不出：${missing.join('、')}`);
   if (!isPlain(opts) || Object.keys(opts).some((k) => !['samples', 'scale', 'shutter'].includes(k))) throw bad(`opts 只能带 samples、scale、shutter，给的是 ${show(opts)}`);
   const optShutter = opts.shutter === undefined ? {} : opts.shutter;
@@ -188,7 +188,8 @@ export function renderFrame(session, frame, opts, want) {
     normal: Buffer.from(normal.buffer, normal.byteOffset, normal.byteLength),
   };
   const shape = { color: [h, w, 4], objectId: [h, w, 1], depth: [h, w, 1], normal: [h, w, 3] };
-  const components = { color: ['R', 'G', 'B', 'A'], objectId: ['id'], depth: ['z'], normal: ['x', 'y', 'z'] };
+  /** 分量的名字和次序照输出通道契约 3.1 的登记表（深度是 Z，法线是 X、Y、Z） */
+  const components = { color: ['R', 'G', 'B', 'A'], objectId: ['id'], depth: ['Z'], normal: ['X', 'Y', 'Z'] };
   const ext = { color: 'f32', objectId: 'u32', depth: 'f32', normal: 'f32' };
   const layers = {};
   for (const name of p.layers) {

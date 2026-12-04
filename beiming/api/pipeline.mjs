@@ -62,7 +62,8 @@ const stopReport = (value) => {
   return { ok, complete: ok, timedOut, errors: ok ? errors : (errors.length ? errors : ['source-stop-incomplete']) };
 };
 
-// 没给注册表时用内建的（three、blender、core），一个进程只建一次
+// 只读的调用方（规划、查能力声明）没给注册表时用内建的（three、blender、core），一个进程只建一次；
+// 池不走它：池会往注册表里登记进程外帧源、停了再注销，一个池登记的不该让别的池看见
 let builtin = null;
 const defaultRegistry = () => (builtin ??= createBuiltinRegistry());
 
@@ -98,7 +99,7 @@ async function raceMonotonic(promise, deadlineMs) {
  * stop 受单调时钟上限约束，返回 { ok, complete, timedOut, errors }，便于上层如实标注不完整清理。
  * 池停了之后才起完的帧源照样停掉；没清尽的（不管是一开始就在池里的，还是迟到才起完的）留在池里，下一次 stop() 再停一遍，清尽之前每次 stop() 的结果都只是那一轮的。
  */
-export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, registry = defaultRegistry() } = {}) {
+export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, registry = createBuiltinRegistry() } = {}) {
   const slots = new Map(); // 槽（blender:<device> 或帧源名）→ 起好的帧源；没清尽的也留在这里，等下一次 stop()
   const starting = new Map(); // 槽 → 起进程中的 promise（并发的 get 共用一次启动）
   const renders = {};
@@ -536,13 +537,15 @@ const entryAbsOf = (rendering, base, registry) => {
 };
 
 /**
- * 缓存键里的镜头视图：推理锁的次序不算数。显式传的 inferLocks 参数在缓存键里是排过序的，镜头条目和 renderer 里写的那一份反序时
- * 也应该是同一个键，所以进键之前同样排一遍（只动推理锁，别的不改）。
+ * 缓存键里的镜头视图：推理锁和负载摘要不按条目里的原始写法进键。生效的那一份（显式参数，没给就取镜头条目、再没有取 renderer 的）
+ * 已经排过次序另外进键，条目里原样写的 inferLocks、payloadDigest 就不进键：写 [] 和不写、写在条目里又被显式参数盖掉，都该是同一个键。
  */
-const keyShotOf = (shot) => {
-  const view = { ...shot };
-  if (Array.isArray(view.inferLocks)) view.inferLocks = [...view.inferLocks].sort(byCodePoint);
-  if (isRecord(view.renderer) && Array.isArray(view.renderer.inferLocks)) view.renderer = { ...view.renderer, inferLocks: [...view.renderer.inferLocks].sort(byCodePoint) };
+const keyShotOf = ({ inferLocks: shotLocks, payloadDigest: shotPayload, ...rest }) => {
+  const view = rest;
+  if (isRecord(view.renderer)) {
+    const { inferLocks: rendererLocks, payloadDigest: rendererPayload, ...renderer } = view.renderer;
+    view.renderer = renderer;
+  }
   return view;
 };
 

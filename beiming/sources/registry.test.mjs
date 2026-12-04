@@ -13,7 +13,7 @@ import { checkL1, runPureFunctionGate, verifySampledBboxes } from '../verify/ind
 import { caps as coreCaps, computeCoreExecutorDigest } from './core/caps.mjs';
 import { CAPS, EXECUTOR_DIGEST, NAME, planRender, SCENE, VERSION } from './ipc-demo-plugin.mjs';
 import * as sources from './index.mjs';
-import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender, WINDOWS_INHERITED_ENV } from './registry.mjs';
+import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, descendantsOf, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender, WINDOWS_INHERITED_ENV } from './registry.mjs';
 
 // 超时在时限附近就报、宽限期满才升级到强杀，都是对墙钟耗时的上界断言：和别的测试并发时互相挤占处理器，判法就不准，所以这个文件单独跑
 export const BEIMING_TEST_SERIAL = '进程外驱动的超时与强杀按墙钟计时，和别的测试同时跑会互相挤占处理器';
@@ -77,7 +77,9 @@ const MODE = process.argv[2];
 // 进程一起来就记下自己的 pid：握手被拒之后，测试据此确认进程真的结束了
 writeFileSync(PIDFILE, String(process.pid));
 const { executorDigest: _digest, ...noDigest } = CAPS;
+const { language: _language, ...noLanguage } = CAPS;
 const variants = {
+  'no-language': noLanguage,
   'no-digest': noDigest,
   'no-meta': { ...CAPS, outputs: { ...CAPS.outputs, meta: false } },
   'no-random': { ...CAPS, randomAccess: false },
@@ -189,7 +191,7 @@ import { join } from 'node:path';
 const MODE = process.argv[2];
 const OUTSIDE = process.argv[3];
 const DECLARED = process.argv[4] ? JSON.parse(readFileSync(process.argv[4], 'utf8')) : CAPS;
-const PARTS = { color: 4, depth: 1, objectId: 1, normal: 3, 'lightgroup:*': 3 };
+const PARTS = { color: ['R', 'G', 'B', 'A'], depth: ['Z'], objectId: ['id'], normal: ['X', 'Y', 'Z'], 'lightgroup:*': ['R', 'G', 'B'] };
 const keyOf = (n) => (n.startsWith('lightgroup:') ? 'lightgroup:*' : n);
 let w = 0;
 let h = 0;
@@ -206,12 +208,13 @@ for await (const line of lines) {
     for (const name of params.want) {
       if (name === 'meta') continue;
       // light-four：3 个分量的灯组层交 4 个分量；id-two：编号层交 2 个分量（id 加覆盖率）
-      const parts = keyOf(name) === 'lightgroup:*' && MODE === 'light-four' ? 4 : keyOf(name) === 'objectId' && MODE === 'id-two' ? 2 : PARTS[keyOf(name)];
+      const listed = PARTS[keyOf(name)];
+      const parts = keyOf(name) === 'lightgroup:*' && MODE === 'light-four' ? 4 : keyOf(name) === 'objectId' && MODE === 'id-two' ? 2 : listed.length;
       // 层文件名把输出名里不能进文件名的字符（冒号）换成下划线：层引用的 file 是工作区里的相对路径
       const file = 'f0000/' + name.replace(/[^A-Za-z0-9_-]/g, '_') + '.f32';
       const bytes = Buffer.alloc(w * h * parts * 4);
       writeFileSync(join(workspace, file), bytes);
-      layers[name] = { file, shape: [h, w, parts], components: Array.from({ length: parts }, (_, i) => 'c' + i), hash: sha(bytes) };
+      layers[name] = { file, shape: [h, w, parts], components: parts === listed.length ? listed : Array.from({ length: parts }, (_, i) => 'c' + i), hash: sha(bytes) };
     }
     const result = { meta: { format: 'meta/0.1' }, layers };
     const color = layers.color;
@@ -232,7 +235,12 @@ for await (const line of lines) {
       case 'control': color.file = 'f0000/\\u0001color.f32'; break;
       case 'shape-size': color.shape = [h, w + 1, 4]; break;
       case 'shape-components': color.shape = [h, w, 3]; break;
-      case 'components': color.components = ['a', 'b', 'c']; break;
+      // components：次序颠倒；components-case：分量名的大小写不对；no-hash-color、no-hash-depth：层引用不带 hash；hash-shape：hash 不是字符串
+      case 'components': color.components = ['B', 'G', 'R', 'A']; break;
+      case 'components-case': color.components = ['r', 'g', 'b', 'a']; break;
+      case 'no-hash-color': delete color.hash; break;
+      case 'no-hash-depth': delete layers.depth.hash; break;
+      case 'hash-shape': color.hash = ['sha256:' + '0'.repeat(64)]; break;
       case 'bytes': writeFileSync(join(workspace, color.file), Buffer.alloc(w * h * 16 - 4)); break;
       case 'hash': color.hash = 'sha256:' + '0'.repeat(64); break;
       case 'missing-file': rmSync(join(workspace, color.file)); break;
@@ -252,7 +260,7 @@ for await (const line of lines) {
   const { id, op } = JSON.parse(line);
   if (op === 'caps') send({ id, ok: true, result: CAPS });
   else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } });
-  else if (op === 'render') send({ id, ok: true, result: { meta: { format: 'meta/0.1' }, layers: { color: { file: 'f0000/color.f32', shape: [${SIZE[1]}, ${SIZE[0]}, 4], components: ['R', 'G', 'B', 'A'] } } } });
+  else if (op === 'render') send({ id, ok: true, result: { meta: { format: 'meta/0.1' }, layers: { color: { file: 'f0000/color.f32', shape: [${SIZE[1]}, ${SIZE[0]}, 4], components: ['R', 'G', 'B', 'A'], hash: 'sha256:' + '0'.repeat(64) } } } });
   else if (op === 'close') send({ id, ok: true, result: null });
 }
 `);
@@ -380,7 +388,10 @@ test('核心帧源的执行器摘要：按规范化 JSON 算，键的次序不�
   assert.equal(coreCaps('core-v1', { binarySha256: 'b' }).executorDigest, computeCoreExecutorDigest({ version: 'core-v1', binarySha256: 'b' }));
   assert.equal(codeOf(() => coreCaps('v', { nope: 1 })), 'usage.bad-argument');
   // 显式给的执行器摘要只认一种写法；null 当没给
-  for (const v of ['nope', 'sha256:abc', `SHA256:${'a'.repeat(64)}`, 7, {}]) assert.equal(codeOf(() => coreCaps('v', { executorDigest: v })), 'usage.bad-argument', String(v));
+  for (const v of ['nope', 'sha256:abc', `SHA256:${'a'.repeat(64)}`, 7, {}, [EXECUTOR_DIGEST], [EXECUTOR_DIGEST, EXECUTOR_DIGEST]]) {
+    assert.equal(codeOf(() => coreCaps('v', { executorDigest: v })), 'usage.bad-argument', `不认字符串以外的写法：${JSON.stringify(v)}`);
+  }
+  assert.throws(() => coreCaps('v', { executorDigest: [EXECUTOR_DIGEST] }), (e) => e.code === 'usage.bad-argument' && /executorDigest 必须是 sha256/.test(e.message), '装着合法摘要的数组也是坏参数：正则不接受被转成字符串的数组');
   assert.equal(coreCaps('v', { executorDigest: null }).executorDigest, computeCoreExecutorDigest('v'));
 });
 
@@ -414,7 +425,8 @@ test('进程外出帧计划 planExtRender：要的输出必须声明过，快门
   const lit = { ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': { type: 'f32' } } };
   assert.deepEqual(planExtRender(lit, {}, [10, 10], 'final', {}, ['color', 'lightgroup:key', 'lightgroup:rim']).layers, ['color', 'lightgroup:key', 'lightgroup:rim']);
   assert.deepEqual(planExtRender(lit, {}, [10, 10], 'final', {}, ['meta', 'lightgroup:key']).layers, [], '只要元数据就不出像素，灯组也一样');
-  for (const name of ['lightgroup:', 'lightgroup:Rim', 'lightgroup:-a', 'lightgroup:a_b', 'lightgroup:a/b', 'lightgroup:a.b', 'lightgroup:*key']) {
+  // lightgroup:* 只是能力声明 outputs 里的键：声明了也不能要，只能要具体的 lightgroup:<名>
+  for (const name of ['lightgroup:*', 'lightgroup:', 'lightgroup:Rim', 'lightgroup:-a', 'lightgroup:a_b', 'lightgroup:a/b', 'lightgroup:a.b', 'lightgroup:*key']) {
     assert.equal(codeOf(() => planExtRender(lit, {}, [10, 10], 'final', {}, ['color', name])), 'contract.unsupported-output', `名字 ${name}`);
   }
   for (const [caps, why] of [[CAPS, '没声明 lightgroup:*'], [{ ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': false } }, '声明成 false']]) {
@@ -444,14 +456,17 @@ test('进程外驱动的选项校验：不起进程就报 usage.bad-argument', (
   assert.equal(driver.caps().outputs.meta, true, 'caps() 每次给拷贝');
   assert.equal(thrownOf(() => createIpcSourceDriver({ ...base, caps: { ...CAPS, executorDigest: 'nope' } }))?.code, 'contract.bad-value', '登记的能力声明不合契约（执行器摘要不成形）：不起进程就报');
   assert.equal(codeOf(() => createIpcSourceDriver(base).caps()), 'usage.bad-argument', '没登记能力声明：起进程之前拿不到 caps');
+  // 结构照 caps.schema.json 原样判（登记、握手同一套）：少一个必填键，条文里没有哪一条管得到，登记时就拒
+  const { language: _dropped, ...noLanguage } = CAPS;
   // 登记时和握手时是同一套核验：limited 档声明交每帧元数据（F28）、声明输出通道契约 3.1 登记表里没有的通道（F15）、缺必填的输出，登记时就拒
   for (const [caps, pattern] of [
     [{ ...CAPS, conformance: 'limited' }, /limited 档的 ext\.<名字> 必须是 false/],
     [{ ...CAPS, outputs: { ...CAPS.outputs, unregisteredChannel: { type: 'f32' } } }, /声明了输出 unregisteredChannel，输出通道契约 3\.1 的登记表里没有它/],
-    [{ ...CAPS, outputs: { ...CAPS.outputs, color: { type: 'u8' } } }, /输出 color 的 type 是 u8，登记表是 f32/],
+    [{ ...CAPS, outputs: { ...CAPS.outputs, color: { type: 'u8' } } }, /能力声明\.outputs\.color\.type 必须是 f32、u32 之一/],
     [{ id: NAME, outputs: {} }, /outputs 缺必填的 color/],
     [{ ...CAPS, granularity: 'range' }, /只接按帧交的帧源/],
-    [{ ...CAPS, hosts: [] }, /hosts 必须是非空的字符串数组/],
+    [{ ...CAPS, hosts: [] }, /能力声明\.hosts 至少要有 1 项/],
+    [noLanguage, /能力声明 缺必填的 language/],
   ]) {
     const error = thrownOf(() => createIpcSourceDriver({ ...base, caps }));
     assert.equal(error?.code, 'contract.bad-value', error?.message);
@@ -707,6 +722,7 @@ test('握手义务：full 档缺 executorDigest、outputs.meta 不是 true、ran
   const cases = [
     ['no-digest', /executorDigest.*必须是 sha256/], ['no-meta', /outputs\.meta.*必须是 true/], ['no-random', /randomAccess 是 false/], ['wrong-id', /id 是 "ext\.other"/],
     ['range', /granularity/], ['limited-meta', /limited 档的 ext\.<名字> 必须是 false/],
+    ['no-language', /能力声明 缺必填的 language/],
   ];
   for (const [mode, pattern] of cases) {
     const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, mode], caps: CAPS });
@@ -903,7 +919,7 @@ test('插件报的帧数必须就是镜头要的帧数：对不上报故障，�
   assert.deepEqual(await source.stop(), OK_STOP, '拒收之后进程照常能停');
 });
 
-test('render 回包逐项核过才交出去：meta 必须是对象，层引用不许越出工作区（相对路径、不是符号链接、真实位置在工作区里），形状、分量数（编号层只收 id 一个分量）、字节数、哈希都要对得上，顶层不得带契约没定义的字段', { timeout: 180000 }, async (t) => {
+test('render 回包逐项核过才交出去：meta 必须是对象，层引用不许越出工作区（相对路径、不是符号链接、真实位置在工作区里），形状、分量数和分量的名字次序（照输出通道契约 3.1；编号层只收 id 一个分量）、字节数、必带的哈希都要对得上，顶层不得带契约没定义的字段', { timeout: 180000 }, async (t) => {
   const outside = mkdtempSync(join(real(root), 'outside-'));
   const colorBytes = SIZE[0] * SIZE[1] * 16;
   // 工作区外的那份层文件和工作区里的字节完全一样：符号链接两种情形只因为「真实位置在工作区外」被拒
@@ -916,8 +932,10 @@ test('render 回包逐项核过才交出去：meta 必须是对象，层引用�
     ['ref-string', /color 层的 file 必须是工作区里的相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 undefined/], ['file-empty', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 ""/],
     ['parent', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 "\.\.\/outside\.f32"/], ['absolute', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/], ['backslash', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/],
     ['control', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/],
-    ['shape-size', /color 层的 shape 是 \[360, 641, 4\]，这次出帧是宽 640、高 360/], ['shape-components', /color 层有 3 个分量，这个通道是 4 个/],
-    ['components', /components 要和 shape 的第三个数一样多的不重复非空字符串/], ['bytes', new RegExp(`color 层的文件是 \\d+ 字节，shape \\[${SIZE[1]}, ${SIZE[0]}, 4\\] 算出来应该是 ${colorBytes} 字节`)],
+    ['shape-size', /color 层的 shape 是 \[360, 641, 4\]，这次出帧是宽 640、高 360/], ['shape-components', /color 层有 3 个分量，输出通道契约 3\.1 登记的是 4 个/],
+    ['components', /color 层的 components 是 \["B","G","R","A"\]，输出通道契约 3\.1 登记的是 \[R, G, B, A\]/], ['components-case', /color 层的 components 是 \["r","g","b","a"\]/],
+    ['no-hash-color', /color 层引用要带 hash（sha256: 加层文件内容的 64 位小写十六进制哈希），是 undefined/], ['no-hash-depth', /depth 层引用要带 hash/],
+    ['hash-shape', /color 层引用要带 hash（[^）]+），是 \["sha256:0{64}"\]/], ['bytes', new RegExp(`color 层的文件是 \\d+ 字节，shape \\[${SIZE[1]}, ${SIZE[0]}, 4\\] 算出来应该是 ${colorBytes} 字节`)],
     ['hash', /hash 不是层文件内容的哈希/], ['missing-file', /color 层的文件 f0000\/color\.f32 不存在/],
     ['symlink-file', /不是普通文件（不能是符号链接）/], ['symlink-dir', /真实位置不在工作区里/],
     ['id-two', /objectId 层有 2 个分量：带覆盖率的装法待定，只收 id 一个分量/],
@@ -936,7 +954,7 @@ test('render 回包逐项核过才交出去：meta 必须是对象，层引用�
       assert.deepEqual(frame.layers.normal.shape, [SIZE[1], SIZE[0], 3]);
       assert.deepEqual(Object.keys(frame).sort(), ['layers', 'meta'], '回包顶层只有核过的两个字段');
     } else {
-      const error = await session.render(0, {}, mode === 'id-two' ? ['color', 'objectId'] : ['color']).then(() => null, (e) => e);
+      const error = await session.render(0, {}, ['id-two', 'no-hash-depth'].includes(mode) ? ['color', mode === 'id-two' ? 'objectId' : 'depth'] : ['color']).then(() => null, (e) => e);
       assert.equal(error?.code, 'failure.source-worker', `${mode}: ${error?.message}`);
       assert.match(error.message, /render 回包不成形/);
       assert.match(error.message, pattern);
@@ -988,7 +1006,7 @@ test('灯组经真握手出帧：交付的层按具体的灯组名，分量数�
   const fourSession = await four.open(probeInput(1, 'four'), { tier: 'final', workspace: mkdtempSync(join(root, 'ws-four-')) });
   const error = await fourSession.render(0, {}, ['color', 'lightgroup:key']).then(() => null, (e) => e);
   assert.equal(error?.code, 'failure.source-worker', error?.message);
-  assert.match(error.message, /lightgroup:key 层有 4 个分量，这个通道是 3 个/);
+  assert.match(error.message, /lightgroup:key 层有 4 个分量，输出通道契约 3\.1 登记的是 3 个/);
   await fourSession.close();
   assert.deepEqual(await four.stop(), OK_STOP);
 });
@@ -1085,4 +1103,34 @@ test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁�
   await assert.rejects(four.render(0, {}, want), coded('contract.shutter-conflict'));
   assert.equal((await four.render(0, { shutter: { angleDeg: 0, samples: 1 } }, want)).meta.seed, 7);
   await four.close();
+});
+
+test('Windows 上按 pid 找后代：插件退出之后它的 pid 上再有的进程一律不是它，也不照着 pid 误杀；没退出时创建时刻落在起它的窗口里才认', () => {
+  const root = 4242;
+  // 起插件前后的时刻、它退出的时刻（boot() 记在 ctl 上的那三项）
+  const window = { bornMs: 1_000_000, spawnedMs: 1_000_040, diedMs: 1_000_900 };
+  const row = (id, parent, born) => ({ id, parent, born });
+  const ids = (table, win = window) => {
+    const mine = descendantsOf(table, root, win);
+    return mine === null ? null : mine.map((p) => p.id);
+  };
+  // 插件已经退出：pid 在它死后 300 毫秒被别的进程拿去用（落在从前那截放宽到 diedMs + 500 的窗口里），还带着自己的子进程——都不是插件的
+  assert.deepEqual(ids([row(root, 1, 1_001_200), row(500, root, 1_001_300), row(7, 4, 500)]), [], 'pid 被别的进程拿去用之后，它和它的子进程都不认');
+  assert.deepEqual(ids([row(root, 1, 1_000_050)]), [], '就算创建时刻和插件的一模一样，退出之后 pid 上的进程也不认');
+  // 真正的后代：父 pid 是插件、生在它退出之前；更深的晚于自己的父进程；和它无关的进程不动
+  assert.deepEqual(ids([row(root, 1, 1_001_200), row(510, root, 1_000_500), row(511, 510, 1_000_700), row(512, 511, 1_000_850), row(520, 4, 600)]), [510, 511, 512]);
+  // 父 pid 是插件、但生在它退出之后的：是 pid 被拿去用之后才有的，不认
+  assert.deepEqual(ids([row(530, root, 1_001_000)]), []);
+  // 插件还没退出（diedMs 是 null）：pid 上进程的创建时刻落在 [起之前 100 毫秒, 起之后 100 毫秒] 的才是它，认出的根连同后代一起交回
+  const live = { ...window, diedMs: null };
+  assert.deepEqual(ids([row(root, 1, 1_000_020), row(510, root, 1_000_500)], live), [root, 510]);
+  assert.deepEqual(ids([row(root, 1, 1_000_120), row(510, root, 1_000_500)], live), [root, 510], '窗口上界是起之后 100 毫秒');
+  // 认不出根（pid 上没进程、创建时刻不在窗口里、pid 上有两个进程）：父子关系无从核实，null
+  assert.equal(ids([], live), null, 'pid 上没有进程');
+  assert.equal(ids([row(root, 1, 1_000_500)], live), null, '创建时刻晚于起它的窗口：pid 上是别的进程');
+  assert.equal(ids([row(root, 1, 1_000_010), row(root, 1, 1_000_030)], live), null, 'pid 上不止一个进程');
+  // 脚本里不再有放宽的上界，也没有按 pid 认根的写法
+  const src = readFileSync(new URL('./registry.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /diedMs \?\? Date\.now\(\)\) \+ 500/);
+  assert.doesNotMatch(src, /mineRoot/);
 });

@@ -66,7 +66,7 @@ export const caps = (version, opts = {}) => {
     if (!CAPS_OPT_KEYS.includes(k)) throw new SourceError('usage.bad-argument', `caps 的 opts 不认识键 ${k}`);
   }
   const { executorDigest, ...inputs } = opts;
-  if (executorDigest !== undefined && executorDigest !== null && !EXECUTOR_DIGEST_RE.test(executorDigest)) {
+  if (executorDigest != null && !(typeof executorDigest === 'string' && EXECUTOR_DIGEST_RE.test(executorDigest))) {
     throw new SourceError('usage.bad-argument', `caps 的 opts.executorDigest 必须是 sha256: 加 64 位小写十六进制，给的是 ${typeof executorDigest === 'string' ? executorDigest : String(executorDigest)}`);
   }
   return {

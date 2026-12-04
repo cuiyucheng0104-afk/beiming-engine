@@ -22,10 +22,21 @@ const QUERY_LIMIT = 50;
 
 /** 输出通道契约 3.1 登记表里的像素输出通道和类型：ext.<名字> 的能力声明只能从这里挑（F15 的 ext 一支） */
 const PS31_OUTPUTS = { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32', ...LIGHT_PATHS };
+/**
+ * PS 3.1 登记表里每个像素输出通道的分量，次序照登记表：层引用的 components 必须逐项等于它（3.3「名字和次序照输出通道契约（PS）3.1」）。
+ * 编号层只列 id：带覆盖率的装法契约待定，层引用只收 id 一个分量
+ */
+const PS31_COMPONENTS = {
+  color: ['R', 'G', 'B', 'A'], depth: ['Z'], objectId: ['id'], normal: ['X', 'Y', 'Z'], motion: ['X', 'Y'], denoiseAlbedo: ['R', 'G', 'B'], denoiseNormal: ['X', 'Y', 'Z'],
+  'lightgroup:*': ['R', 'G', 'B'], ...Object.fromEntries(Object.keys(LIGHT_PATHS).map((n) => [n, ['R', 'G', 'B']])),
+};
 const LIGHTGROUP_NAME_RE = /^lightgroup:[a-z0-9][a-z0-9-]*$/;
+const OUTPUT_NAME_RE = /^(?:meta|[a-z][A-Za-z0-9]*|lightgroup:[a-z0-9][a-z0-9-]*)$/;
 /** 输出名对应能力声明 outputs 里的键：具体的 lightgroup:<名>（名字合 3.1 的写法）看 lightgroup:*，别的输出名就是它自己 */
 export const outputKeyOf = (name) => (typeof name === 'string' && LIGHTGROUP_NAME_RE.test(name) ? 'lightgroup:*' : name);
-/** 声明过的输出：outputs 里出现并且取值不是 false；meta 要恰好是 true。登记时、规划出帧时和 F1、F3 这些条文查的是同一个判法 */
+/** 3.1 的输出名 OutputName 的写法：meta，或 PS 3.1 的通道名（具体的 lightgroup:<名>）。lightgroup:* 只是能力声明 outputs 里的键，不是输出名 */
+export const isOutputName = (name) => typeof name === 'string' && OUTPUT_NAME_RE.test(name);
+/** 声明过的输出：outputs 里出现并且取值不是 false；meta 要恰好是 true。登记能力声明时按它查 outputs 的键 */
 export const isDeclaredOutput = (caps, name) => {
   const outputs = caps?.outputs;
   if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) return false;
@@ -33,7 +44,14 @@ export const isDeclaredOutput = (caps, name) => {
   const key = outputKeyOf(name);
   return Object.hasOwn(outputs, key) && outputs[key] !== false;
 };
-const declared = isDeclaredOutput;
+/** 一次 render 能不能要这个输出：写法是输出名，并且声明过。规划出帧（宿主和插件两边）和 F1、F3 这些条文判 want 都用它 */
+export const isRequestableOutput = (caps, name) => isOutputName(name) && isDeclaredOutput(caps, name);
+/** PS 3.1 登记表里这个输出通道的分量（次序照登记表）；分灯组按 lightgroup:* 那一行。不在登记表里的名字是 undefined */
+export const layerComponentsOf = (name) => {
+  const key = outputKeyOf(name);
+  return Object.hasOwn(PS31_COMPONENTS, key) ? PS31_COMPONENTS[key] : undefined;
+};
+const declared = isRequestableOutput;
 const allDeclared = (caps, want) => want.every((n) => declared(caps, n));
 const EXT_ID_RE = /^ext\.[a-z0-9][a-z0-9-]*$/;
 const EXECUTOR_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;

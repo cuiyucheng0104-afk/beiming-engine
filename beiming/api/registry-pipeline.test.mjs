@@ -155,11 +155,17 @@ test('推理锁与负摘要经 renderPlan 进缓存键：作业级与镜头级�
   assert.equal(otherLock.renderedFrames, 2, '多一把锁不命中');
   const otherPayload = await run({ inferLocks: [CAS], payloadDigest: `sha256:${'d'.repeat(64)}` });
   assert.equal(otherPayload.renderedFrames, 2, '换负摘要不命中');
-  // 镜头条目自己带的锁（程序化传入，片子描述契约不收这个键）：条目本身进了第 1 项，和没带的不是一版；同一版再来命中
+  // 镜头条目自己带的锁（程序化传入，片子描述契约不收这个键）：生效的就是这一组，和作业级带同一组的是同一版——命中；条目里原样的写法不进键
   const shotLock = await run({ plan: [{ shot: { ...extShot, inferLocks: [CAS], payloadDigest: PAYLOAD }, frames: [0, 1] }] });
-  assert.equal(shotLock.renderedFrames, 2, '镜头条目带了锁：不命中没带锁的那一版');
-  const shotLockAgain = await run({ plan: [{ shot: { ...extShot, inferLocks: [CAS], payloadDigest: PAYLOAD }, frames: [0, 1] }] });
-  assert.deepEqual([shotLockAgain.renderedFrames, shotLockAgain.cachedFrames], [0, 2], '同一个镜头条目再来命中');
+  assert.deepEqual([shotLock.renderedFrames, shotLock.cachedFrames], [0, 2], '镜头条目带的锁和作业级同一组：同一版，命中');
+  const other = `cas://sha256/${'c'.repeat(64)}`;
+  const overridden = await run({ inferLocks: [CAS], payloadDigest: PAYLOAD, plan: [{ shot: { ...extShot, inferLocks: [other] }, frames: [0, 1] }] });
+  assert.deepEqual([overridden.renderedFrames, overridden.cachedFrames], [0, 2], '条目里的锁被作业级的盖掉：生效的是作业级那一组，还是那一版');
+  // 条目带的是另一把锁、作业级不带：生效的就是条目里那一把，和别的都不是一版；同一版再来命中
+  const shotOther = await run({ plan: [{ shot: { ...extShot, inferLocks: [other], payloadDigest: PAYLOAD }, frames: [0, 1] }] });
+  assert.equal(shotOther.renderedFrames, 2, '镜头条目带了另一把锁：不命中');
+  const shotOtherAgain = await run({ plan: [{ shot: { ...extShot, inferLocks: [other], payloadDigest: PAYLOAD }, frames: [0, 1] }] });
+  assert.deepEqual([shotOtherAgain.renderedFrames, shotOtherAgain.cachedFrames], [0, 2], '同一个生效的锁再来命中');
   assert.equal(pool.renders.s01, 10);
   assert.deepEqual(await pool.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
@@ -328,6 +334,27 @@ test('sourcePool.stop() 等不到迟到的启动就超时：那一轮如实报�
   assert.equal(pool.activeCount(), 0);
 });
 
+test('没给注册表的 sourcePool 各用各的内建注册表：一个池里登记、注销进程外帧源，别的池看不见', { timeout: 60000 }, async (t) => {
+  const poolA = pipeline.sourcePool();
+  const poolB = pipeline.sourcePool();
+  t.after(() => poolA.stop());
+  t.after(() => poolB.stop());
+  const names = (pool) => pool.registry.list().map((d) => d.name).sort();
+  assert.deepEqual([names(poolA), names(poolB)], [['blender', 'core', 'three'], ['blender', 'core', 'three']], '两个池都是内建的三个帧源');
+  const driver = () => createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS, planRender });
+  poolA.registry.register(driver());
+  assert.equal(poolA.registry.resolveForShot({ source: NAME }, { lane: 'batch-spot' }).driver.name, NAME);
+  assert.throws(() => poolB.registry.resolveForShot({ source: NAME }, { lane: 'batch-spot' }), coded('contract.unknown-source'), '池 A 登记的帧源，池 B 查不到（没起任何进程）');
+  assert.equal(poolB.activeCount() + poolA.activeCount(), 0);
+  // 池 B 自己登记同一个帧源；池 A 注销自己那一份，池 B 的不受影响
+  poolB.registry.register(driver());
+  poolA.registry.unregister(NAME);
+  assert.throws(() => poolA.registry.resolveForShot({ source: NAME }, { lane: 'batch-spot' }), coded('contract.unknown-source'));
+  assert.equal(poolB.registry.resolveForShot({ source: NAME }, { lane: 'batch-spot' }).driver.name, NAME, '池 A 注销之后池 B 照样查得到');
+  assert.deepEqual([names(poolA), names(poolB)], [['blender', 'core', 'three'], ['blender', 'core', NAME, 'three']], '登记表各是各的');
+  assert.deepEqual([await poolA.stop(), await poolB.stop()], [OK_STOP, OK_STOP]);
+});
+
 test('两个 sourcePool 并发用同一个驱动：停掉一个池不影响另一个池正在用的插件进程', { timeout: 60000 }, async (t) => {
   const registry = demoRegistry();
   const poolA = pipeline.sourcePool({ registry });
@@ -457,6 +484,30 @@ test('镜头条目和 renderer 里带的推理锁次序不影响缓存键：同�
   assert.equal(keyOf(inputsOf(rendererOf([CAS, other]))), keyOf(inputsOf(rendererOf([other, CAS]))), 'renderer 里的锁反序：同一个键');
   // 显式传的那一组本来就在键里排过序
   assert.equal(keyOf(inputsOf({}, { inferLocks: [CAS, other] })), keyOf(inputsOf({}, { inferLocks: [other, CAS] })));
+});
+
+test('缓存键只收生效的推理锁与负载摘要：条目里写 [] 和不写、写在条目或 renderer 里又被显式参数盖掉，都是同一个键', () => {
+  const registry = demoRegistry();
+  const lock = lockOf(['s01']);
+  const filmDir = join(root, 'effective-locks');
+  const inputsOf = (patch, extra = {}) => pipeline.buildShotCacheInputs({ film: filmOf([{ ...extShot, ...patch }]), lock, shot: { ...extShot, ...patch }, filmDir, tier: 'final', registry, ...extra });
+  const otherLock = `cas://sha256/${'c'.repeat(64)}`;
+  const otherPayload = `sha256:${'d'.repeat(64)}`;
+  const rendererOf = (patch) => ({ renderer: { source: NAME, host: 'process', mode: 'native-code', ...patch } });
+  // 写 [] 和不写是同一个键：生效的推理锁都是「没有」
+  assert.equal(keyOf(inputsOf({ inferLocks: [] })), keyOf(inputsOf({})), '镜头条目里 inferLocks: [] 等于不写');
+  assert.equal(keyOf(inputsOf(rendererOf({ inferLocks: [] }))), keyOf(inputsOf(rendererOf({}))), 'renderer 里 inferLocks: [] 等于不写');
+  // 条目里写的那一份被显式参数盖掉：生效的是显式那一份，条目里原来写什么不影响键
+  assert.equal(keyOf(inputsOf({ inferLocks: [otherLock] }, { inferLocks: [CAS] })), keyOf(inputsOf({}, { inferLocks: [CAS] })), '条目里的锁被作业级的盖掉');
+  assert.equal(keyOf(inputsOf(rendererOf({ inferLocks: [otherLock] }), { inferLocks: [CAS] })), keyOf(inputsOf(rendererOf({}), { inferLocks: [CAS] })), 'renderer 里的锁被作业级的盖掉');
+  // 负摘要同理
+  assert.equal(keyOf(inputsOf({ payloadDigest: PAYLOAD })), keyOf(inputsOf({}, { payloadDigest: PAYLOAD })), '写在条目里的负摘要和作业级的同一份：同一个键');
+  assert.equal(keyOf(inputsOf({ payloadDigest: otherPayload }, { payloadDigest: PAYLOAD })), keyOf(inputsOf({}, { payloadDigest: PAYLOAD })), '条目里的负摘要被作业级的盖掉');
+  assert.equal(keyOf(inputsOf(rendererOf({ payloadDigest: otherPayload }), { payloadDigest: PAYLOAD })), keyOf(inputsOf(rendererOf({}), { payloadDigest: PAYLOAD })), 'renderer 里的负摘要被作业级的盖掉');
+  // 生效值不同的照旧是不同的键
+  assert.notEqual(keyOf(inputsOf({ inferLocks: [CAS] })), keyOf(inputsOf({})), '条目里带了锁、没有显式参数：生效的就是它，和不带锁不是一版');
+  assert.notEqual(keyOf(inputsOf({ inferLocks: [CAS] })), keyOf(inputsOf({ inferLocks: [otherLock] })), '换一把锁不是一版');
+  assert.notEqual(keyOf(inputsOf({ payloadDigest: PAYLOAD })), keyOf(inputsOf({})), '换了负摘要不是一版');
 });
 
 /** 外部插件可以交任意工作区相对路径的层文件（source/CONTRACT.md §3.3）：这里全用子目录里的自定义名字 */
