@@ -4,7 +4,8 @@
 // 和算式对不对得上，由仓库根的 tests/engine/toon-core-parity.test.mjs 照 toon.js 现编的着色器核对。
 //
 //   TOON_DEFAULTS                       场景包卡通参数（场景包契约 3.5）没写时的值，与 toon.js 的 TOON_BASE 相同
-//   toonParams(p)                       场景包的 params 补上默认值（羽化不小于 featherMin，二档暗面色没写时是底色乘 shade2Tint）
+//   toonParams(p)                       场景包的 params 补上默认值（羽化不小于 featherMin，二档暗面色没写时是底色乘 shade2Tint），
+//                                       直接给的暗面色照 toon.js 的 tintFrom 换算（每个分量乘 底色 ÷ max(底色, 1e-4)，底色是 0 时是 0）
 //   toonFace(p, N, V, L, att)           外观脸的颜色：N 法线、V 指向来路、L 指向主光（单位向量），att 主光的可见性（0 到 1）。
 //                                       返回 { color, hl, m1, m2, ap, m1Ramp }：m1 亮面到暗面、m2 一档到二档、ap 边缘光的份额，
 //                                       m1Ramp 是 m1 里按羽化算的那一项（m1 是它与 castShade × (1 − att) 取大）
@@ -26,7 +27,10 @@ export function toonParams(p) {
   const q = { ...d, ...p };
   q.feather1 = Math.max(q.feather1, d.featherMin);
   q.feather2 = Math.max(q.feather2, d.featherMin);
-  q.shade2Color = p.shade2Color ?? p.baseColor.map((x, i) => x * d.shade2Tint[i]);
+  // toon.js 把直接给的暗面色换成色调（tintFrom：暗面色 ÷ max(底色, 1e-4)）再乘底色；写成暗面色乘 底色 ÷ max(底色, 1e-4)，平常因子正好是 1
+  const given = c => c.map((x, i) => x * (p.baseColor[i] / Math.max(p.baseColor[i], 1e-4)));
+  q.shade1Color = given(p.shade1Color);
+  q.shade2Color = p.shade2Color ? given(p.shade2Color) : p.baseColor.map((x, i) => x * d.shade2Tint[i]);
   return q;
 }
 

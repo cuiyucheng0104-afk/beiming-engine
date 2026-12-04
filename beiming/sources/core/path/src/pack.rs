@@ -557,12 +557,16 @@ pub fn material_has_emission(m: &Material) -> bool {
 }
 
 /// 卡通闭包外观脸的参数表项（内核 shader.wgsl 的 `toon_camera_face` 读）。没写的参数取 engine/shade/toon.js 的默认值（TOON_BASE）；
-/// 两道羽化照 toon.js 的 make 不小于 0.015；二档暗面色没写时是底色乘 toon.js 的默认色调 [0.36, 0.38, 0.58]。`key`：主光在
-/// 内核灯表里的下标（`scene::TOON_NO_KEY`：没有）。
+/// 两道羽化照 toon.js 的 make 不小于 0.015；二档暗面色没写时是底色乘 toon.js 的默认色调 [0.36, 0.38, 0.58]。直接给的暗面色照
+/// toon.js 换成色调再乘底色（tintFrom：色调 = 暗面色 ÷ max(底色, 1e-4)），底色某个分量小于 1e-4 时暗面色的这个分量跟着按比例
+/// 变小（底色是 0 时是 0），别的时候就是给的值。`key`：主光在内核灯表里的下标（`scene::TOON_NO_KEY`：没有；渲染准备重排灯表时
+/// 跟着换，lib.rs 的 `prepare_inner`）。
 pub fn toon_record(p: &Params, key: u32) -> scene::GpuToonMaterial {
     let base = p.base_color.unwrap_or([0.8; 3]);
-    let shade1 = p.shade1_color.unwrap_or([base[0] * 0.62, base[1] * 0.64, base[2] * 0.8]);
-    let shade2 = p.shade2_color.unwrap_or([base[0] * 0.36, base[1] * 0.38, base[2] * 0.58]);
+    // 底色 × (给的暗面色 ÷ max(底色, 1e-4))，写成 给的暗面色 × (底色 ÷ max(底色, 1e-4))：底色不小于 1e-4 时因子正好是 1
+    let given = |c: [f64; 3]| [0, 1, 2].map(|i| c[i] * (base[i] / base[i].max(1e-4)));
+    let shade1 = p.shade1_color.map_or([base[0] * 0.62, base[1] * 0.64, base[2] * 0.8], given);
+    let shade2 = p.shade2_color.map_or([base[0] * 0.36, base[1] * 0.38, base[2] * 0.58], given);
     let rim = p.rim_color.unwrap_or([1.0; 3]);
     let f = |x: f64| x as f32;
     let feather = |x: Option<f64>, d: f64| f(x.unwrap_or(d).max(0.015));
@@ -3394,6 +3398,10 @@ mod tests {
         assert_eq!(r.rim, [1.0, 1.0, 1.0, f(0.03)]);
         assert_eq!(r.shape, [0.5, 1.0, 1.0, f(0.2)]);
         assert_eq!(r.more, [f(0.42).to_bits(), f(0.3).to_bits(), 0f32.to_bits(), 7]);
+        // 直接给的暗面色照 toon.js 的 tintFrom 换算（色调 = 暗面色 ÷ max(底色, 1e-4)，再乘底色）：底色是 0 的分量暗面色也是 0
+        let p0 = parse_manifest(&toon(json!({ "baseColor": [0.0, 0.6, 0.2], "shade1Color": [0.4, 0.2, 0.1], "shade2Color": [0.3, 0.1, 0.05] }))).unwrap();
+        let r0 = toon_record(&p0.materials[0].params, 7);
+        assert_eq!((&r0.shade1[..3], &r0.shade2[..3]), (&[0.0, f(0.2), f(0.1)][..], &[0.0, f(0.1), f(0.05)][..]));
         let all = json!({ "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1], "shade2Color": [0.2, 0.1, 0.3], "step1": 0.6, "feather1": 0.001,
             "step2": 0.25, "feather2": 0.1, "shadowDepth": 0.75, "castShade": 0.5, "rimColor": [1, 0.9, 0.8], "rimAmt": 0.4, "rimPower": 0.5, "rimInside": 0.3,
             "rimDirK": 0.1, "indirectGain": 0.2, "proxyAlbedo": [0.3, 0.3, 0.3], "emissionColor": [1, 1, 1], "emissionStrength": 0.5 });
@@ -3483,6 +3491,12 @@ mod tests {
             let key = t[slot].more[3] as usize;
             // 灯记录 pos.w 是种类：0 平行光、1 点光
             assert_eq!(b.scene.lights[key].pos[3], if key_on_bulb { 1.0 } else { 0.0 }, "主光：{}", if key_on_bulb { "标了 key 的点光" } else { "没标时取平行光" });
+            // 渲染准备把灯表重排（平行光排到最前，`crate::light_order`）：登记的下标跟着换，指的还是同一盏灯
+            let want = b.scene.lights[key];
+            let mut sc = b.scene;
+            crate::prepare_as(false, &mut sc, &mut vec![]);
+            let now = sc.toon_materials[slot].more[3] as usize;
+            assert_eq!(bytemuck::bytes_of(&sc.lights[now]), bytemuck::bytes_of(&want), "重排之后的主光（下标 {key} 换成 {now}）");
         }
     }
 

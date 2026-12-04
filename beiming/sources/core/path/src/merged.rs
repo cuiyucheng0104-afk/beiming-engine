@@ -555,8 +555,9 @@ mod tests {
         assert!(kernel_template().contains(&format!("const TOON_MATERIAL_VEC4: u32 = {}u;", std::mem::size_of::<crate::scene::GpuToonMaterial>() / 16)));
         assert!(kernel_template().contains(&format!("const TOON_NO_KEY: u32 = {:#x}u;", crate::scene::TOON_NO_KEY)));
         assert_eq!(std::mem::size_of::<crate::scene::GpuToonMaterial>(), 6 * 16);
+        // 卡通参数表的一项两侧逐字段同名、同偏移（内核按 vec4 的次序位置式地拼成 ToonMaterial：一侧换了两格的次序这里就对不上）
         let (mt, _) = parse(&variant(crate::gpu::F_TOON, false));
-        assert_eq!(layout(&mt, "ToonMaterial").1 as usize, std::mem::size_of::<crate::scene::GpuToonMaterial>());
+        assert_eq!(members(&mt, "ToonMaterial"), (fields!(crate::scene::GpuToonMaterial; lit, shade1, shade2, rim, shape, more), std::mem::size_of::<crate::scene::GpuToonMaterial>()));
         assert!(kernel_template().contains("let b = P.table_first_ext[1].y + i * CYCLES_VOLUME_VEC4;"));
         assert!(kernel_template().contains(&format!("const CYCLES_VOLUME_VEC4: u32 = {}u;", std::mem::size_of::<crate::scene::GpuCyclesVolume>() / 16)));
         assert_eq!(std::mem::size_of::<crate::scene::GpuCyclesVolume>(), 3 * 16);

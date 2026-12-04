@@ -125,6 +125,11 @@ struct PathState {
 
 var<private> state: PathState;
 
+// 北冥：路径正走在卡通外观脸接间接光的那一段上（shader.wgsl 的 toon_camera_face 采出方向之后、还没在别处真的散射）：只收经别处
+// 散射过来的光，路上直接看到的灯、天空、太阳盘与自发光（表面的、介质的）都不收，外观脸的直接光已经由分档给了。穿过透明面、
+// 跨过纯体积的边界不算散射；在别的表面上采样弹射或在介质里散射之后清掉。积分主循环每条路径开头置 false
+@if(toon_closure) var<private> toon_gather: bool;
+
 // 光线。照 Cycles 的 Ray，加上游的射线锥（它跟着光线走，不随闭包的移植删除）。
 // 上游的求交函数签名没动：`trace(起点, 方向, 最远距离, 模式)`，调用处从这里取字段。
 // 两个三维向量排在最后，是有意的：它们排在前面、后面紧跟标量时，苹果显卡上两个带水的场景像素会变（实测）。推测是
@@ -780,9 +785,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     @if(n2_subsurface) var sss_exit = false;
     @if(n2_subsurface) var sss_exit_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST);
     @if(n2_subsurface) var sss_exit_width = 0.0;
-    // 北冥：这一段射线是卡通外观脸接间接光采出来的（shader.wgsl 的 toon_camera_face）：它只收经别的表面反射过来的光，路上直接
-    // 打到的灯、天空与下一个命中的自发光都不收（外观脸的直接光已经由分档给了）
-    @if(toon_closure) var toon_gather = false;
+    @if(toon_closure) toon_gather = false;
     for (var depth = 0u; depth <= P.counts.z; depth++) {
         state.bounce = depth;
         var hit: Hit;
@@ -1064,10 +1067,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // 北冥：卡通的外观脸（shader.wgsl 的 toon_camera_face）。降噪特征与光路通道的三类表面颜色在上面已经照代理脸取了
         @if(toon_closure) let toon_face = toon_camera_face(&sd, inputs.flags, inputs.N);
-        @if(toon_closure) if (toon_gather) {
-            sd.emission = vec3<f32>(0.0);
-            toon_gather = false;
-        }
+        @if(toon_closure) if (toon_gather) { sd.emission = vec3<f32>(0.0); }
         // Emission (one-sided for rect light cards)
         @if(!n2_closures) let le = surface_shader_emission(sd);
         @if(n2_closures) let le = surface_shader_emission_p(&sd);
@@ -1342,11 +1342,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         path_state_next(bs.label);
         @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
-        // （卡通外观脸接间接光：材质采样的射线打到矩形纯光也不收，见 toon_gather）
-        @if(toon_closure) if (toon_face) {
-            toon_gather = true;
-            state.legacy.bm_surf = false;
-        }
+        // （这里是一次真的散射：之前在接间接光的，从这里起找到的光都是间接的；外观脸采出方向时开始接，材质采样的射线打到矩形纯光
+        // 也不收，见 toon_gather）
+        @if(toon_closure) toon_gather = toon_face;
+        @if(toon_closure) if (toon_face) { state.legacy.bm_surf = false; }
         ray.cone_w = width;
         if (!has(F_TEX) && !has(F_FUNC) && sd.closure[0].kind != CLOSURE_LEGACY) {
             ray.cone_a = ray_bounce_widen_dD(ray.cone_a, bs_avg_r2, P.integrator.filter_glossy);

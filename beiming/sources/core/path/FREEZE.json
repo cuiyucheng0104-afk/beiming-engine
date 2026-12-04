@@ -56,7 +56,8 @@
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
         "KernelN2Ext": "5b16389d3cbe99e2bf10319993f65bfb00ef0e035342449376db2735cbaf7890",
         "Params": "8a8ba766a658ef3aff88a564ebc487ef63633d724d6bd276767c4e1c975616fd",
-        "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026"
+        "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026",
+        "ToonMaterial": "e187d6f205114f6678bb54354fdb36783029670d7fbb4e3b73a9bc409f8e9803"
       },
       "constants": {
         "MATERIAL_VEC4": "u32 = 26u",

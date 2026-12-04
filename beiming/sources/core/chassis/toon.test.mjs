@@ -4,6 +4,8 @@
 //     落在羽化里的照式子取像素中心的值，差在二阶小量里。法线取内核自己的法线层，主光被挡没挡照几何自己求
 //   · 写实的镜子里看到的卡通球是外观脸（不是代理脸被照亮的样子）：镜面反射出来的颜色等于球上那一点的期望
 //   · 卡通球（代理脸）给写实的地面投影；indirectGain 大于 0 时卡通的暗面收到地面反射过来的光
+//   · 半透明的挡板挡住主光时，可见性是阴影射线透过的份额（0.5），颜色仍逐像素等于 toon.mjs 的期望
+//   · 接间接光的射线在真的散射之前，穿过透明的顶棚看到的天空、穿过发光体积收到的自发光都不算
 //   · 描边的输入（编号、深度、法线三层）与把球换成写实材质时逐位相同：卡通只改颜色
 //   · 同机同种子渲两遍，颜色层逐位相同（indirectGain 为 0 与大于 0 各一种）
 // 要渲染程序与显卡：BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败；否则只用编好的那份，没有或渲不出来就跳过。
@@ -72,10 +74,10 @@ function hitsPlate(o, d) {
   const p = add(o, d, s);
   return Math.abs(p[0] - c[0]) < half && Math.abs(p[2] - c[2]) < half;
 }
-/** 球面上一点的期望：主光被球自己或挡板挡住时 att = 0 */
-function ballExpect(params, P, N, V) {
+/** 球面上一点的期望：主光被球自己挡住时 att = 0，被挡板挡住时 att 是挡板透过的份额 plateTr */
+function ballExpect(params, P, N, V, plateTr = 0) {
   const Ng = norm(sub(P, TOON.sphere.c));
-  const att = dot(Ng, L) > 0 && !hitsPlate(P, L) ? 1 : 0;
+  const att = dot(Ng, L) <= 0 ? 0 : hitsPlate(P, L) ? plateTr : 1;
   return { ...toonFace(params, N, V, L, att), att };
 }
 /** 落在哪一档：m1、m2、ap 都不在羽化里（m1 是 0、1 或被投影压出来的 castShade）时返回「m1/m2/ap/att」，否则 null */
@@ -87,20 +89,14 @@ const regime = (params, e) => {
 };
 const AROUND = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
 const near = (a, b, tol) => a.every((x, i) => Math.abs(x - b[i]) <= tol);
+const px = (r, x, y) => [0, 1, 2].map(c => r.color[(y * W + x) * 4 + c]);
+const inner = (r, x, y, id) => x > 0 && y > 0 && x < W - 1 && y < H - 1 && [[0, 0], ...AROUND].every(([i, j]) => r.ids[(y + j) * W + x + i] === id);
 
-test('卡通的外观脸照 toon.js 分档：亮面、两档暗面、边缘光、挡板投下的影子逐像素等于期望；写实的镜子里看到的是外观脸；代理脸给地面投影；描边的三层与写实材质相同；同种子两遍逐位相同', (t) => {
-  const bin = renderer(t);
-  if (!bin) return;
-  const spec = toonPack();
-  const params = spec.manifest.materials[0].params;
-  const a = render(t, bin, spec);
-  if (!a) return;
-  const b = render(t, bin, spec);
-  assert.ok(a.colorBytes.equals(b.colorBytes), '同机同种子两遍颜色层逐位相同');
-  const px = (r, x, y) => [0, 1, 2].map(c => r.color[(y * W + x) * 4 + c]);
-  const inner = (r, x, y, id) => x > 0 && y > 0 && x < W - 1 && y < H - 1 && [[0, 0], ...AROUND].every(([i, j]) => r.ids[(y + j) * W + x + i] === id);
-
-  // 1. 直接看到的卡通球
+/**
+ * 直接看到的卡通球逐像素对拍（挡板透过 plateTr）：像素中心与周围八个像素落在同一档的，颜色等于 toon.mjs 的期望；落在羽化里、
+ * 一个像素里各样本走同一段直线的，照式子取像素中心的值。返回各档（键：m1/m2/ap/att）的像素数、羽化里的像素数与对不上的像素
+ */
+function directBands(a, params, plateTr) {
   const seen = {};
   let ramps = 0;
   const bad = [];
@@ -108,7 +104,7 @@ test('卡通的外观脸照 toon.js 分档：亮面、两档暗面、边缘光�
     const d = ray(x, y), p = y * W + x;
     const P = add(TOON.camera, d, a.depths[p] / -d[2]);
     const N = [0, 1, 2].map(c => a.normal[p * 3 + c]);
-    return ballExpect(params, P, N, d.map(v => -v));
+    return ballExpect(params, P, N, d.map(v => -v), plateTr);
   };
   for (let y = 1; y < H - 1; y++) {
     for (let x = 1; x < W - 1; x++) {
@@ -126,6 +122,21 @@ test('卡通的外观脸照 toon.js 分档：亮面、两档暗面、边缘光�
       }
     }
   }
+  return { seen, ramps, bad };
+}
+
+test('卡通的外观脸照 toon.js 分档：亮面、两档暗面、边缘光、挡板投下的影子逐像素等于期望；写实的镜子里看到的是外观脸；代理脸给地面投影；描边的三层与写实材质相同；同种子两遍逐位相同', (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const spec = toonPack();
+  const params = spec.manifest.materials[0].params;
+  const a = render(t, bin, spec);
+  if (!a) return;
+  const b = render(t, bin, spec);
+  assert.ok(a.colorBytes.equals(b.colorBytes), '同机同种子两遍颜色层逐位相同');
+
+  // 1. 直接看到的卡通球
+  const { seen, ramps, bad } = directBands(a, params, 0);
   t.diagnostic(`直接看到的卡通球：${JSON.stringify(seen)}，羽化里 ${ramps} 个`);
   assert.deepEqual(bad.slice(0, 12), [], `${bad.length} 个像素与 toon.js 的期望不同`);
   // 每一档都出现过（键：m1/m2/ap/att）：亮面、一档、二档、边缘光、挡板的影子落在亮面上由 castShade 压出来的半档
@@ -210,4 +221,38 @@ test('卡通的间接光延续（indirectGain > 0）：同种子两遍逐位相�
   }
   t.diagnostic(`球的下半 ${n} 个像素，indirectGain 0.3 比 0 平均亮 ${(below / n).toFixed(4)}`);
   assert.ok(n >= 50 && below / n > 0.02, '卡通的暗面收到写实地面反射过来的光');
+});
+
+test('半透明的挡板挡住主光：卡通球被挡的那一处，可见性是阴影射线透过的份额（0.5），颜色逐像素等于 toon.mjs 的期望', (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const spec = toonPack({ plate: 'transparent' });
+  const params = spec.manifest.materials[0].params;
+  const a = render(t, bin, spec);
+  if (!a) return;
+  const { seen, bad } = directBands(a, params, TOON.plate.color[0]);
+  const half = Object.entries(seen).filter(([k]) => k.endsWith('/0.5')).reduce((n, [, v]) => n + v, 0);
+  t.diagnostic(`半透明挡板的影子：${half} 个像素（各档 ${JSON.stringify(seen)}）`);
+  assert.deepEqual(bad.slice(0, 12), [], `${bad.length} 个像素与 toon.js 的期望不同`);
+  assert.ok(half >= 20, `半透明挡板的影子只有 ${half} 个像素`);
+});
+
+test('卡通接间接光的射线在真的散射之前：穿过透明的顶棚看到的天空、穿过发光体积收到的自发光都不算', (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  // 天空很亮；above 时球的上方有只发光的体积盒，再上面是全透明的顶棚。两者都不挡光、不散射，接间接光收到的应与没有它们时一样
+  const open = { toon: { indirectGain: 0.3 }, plate: null, world: [1, 1, 1] };
+  const c = render(t, bin, toonPack({ ...open, above: true }), { spp: 16, seed: 5 });
+  if (!c) return;
+  const d = render(t, bin, toonPack(open), { spp: 16, seed: 5 });
+  // 球的上半（法线朝上）：接间接光的射线大多朝上，先进发光体积、再穿过顶棚、最后到天空。算了的话平均要亮 0.1 以上
+  let [diff, n] = [0, 0];
+  for (let p = 0; p < W * H; p++) {
+    if (c.ids[p] !== BALL || d.ids[p] !== BALL || c.normal[p * 3 + 1] < 0.5) continue;
+    diff += [0, 1, 2].reduce((s, k) => s + c.color[p * 4 + k] - d.color[p * 4 + k], 0) / 3;
+    n++;
+  }
+  t.diagnostic(`球的上半 ${n} 个像素，有发光体积与透明顶棚时平均差 ${(diff / n).toFixed(4)}`);
+  assert.ok(n >= 300, `球的上半只有 ${n} 个像素`);
+  assert.ok(Math.abs(diff / n) < 0.03, `接间接光的射线收了直接看到的天空或体积的自发光：平均差 ${(diff / n).toFixed(4)}`);
 });

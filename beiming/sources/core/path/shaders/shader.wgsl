@@ -959,7 +959,10 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             } else {
                 vis = shadow_ray_vis(tri, sr, li.ext.w >= 0.5, 0u);
             }
-            att = select(0.0, dot(tr3(vis), vec3<f32>(1.0 / 3.0)), any(vis > vec3<f32>(0.0)));
+            // （透过率照写实的直接光取：移植闭包的变体经 tr3_cycles，透明面、薄壁挡着时的部分透过不丢）
+            @if(!n2_closures) let tr = tr3(vis);
+            @if(n2_closures) let tr = tr3_cycles(vis);
+            att = select(0.0, dot(tr, vec3<f32>(1.0 / 3.0)), any(vis > vec3<f32>(0.0)));
         }
     }
     // 三档：半兰伯特 hl 定亮面与一档暗面（投影把 hl 压低 shadowDepth，并按 castShade 压进暗面），原始 hl 定一档与二档暗面

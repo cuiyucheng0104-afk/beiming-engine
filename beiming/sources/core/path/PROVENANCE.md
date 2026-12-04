@@ -434,7 +434,7 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 
 Cycles 没有卡通闭包；这一块是北冥自己的，外观脸的式子照北冥 WebGL 三渲二那一路的 `engine/shade/toon.js`（三档分档与背光侧边缘光，MIT）改写，没有照搬上游或 Cycles 的代码：
 
-- `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/integrator.wgsl`、`src/{heap,scene,gpu,pack,merged}.rs`：卡通参数表 `Table::ToonMaterials`（`table_first_ext[1].z`，`ToonMaterial` / `scene::GpuToonMaterial`，常数 `TOON_MATERIAL_VEC4`、`TOON_NO_KEY`）、闭包种类 `CLOSURE_BSDF_TOON`（12）、场景特性位 `F_TOON`（第 5 位，进 `F_SOURCE`）与编译开关 `toon_closure`；外观脸 `toon_camera_face`，积分主循环里接间接光的 `toon_gather`。全部在编译开关之下，没有卡通材质的场景内核源码逐字不变。场景包读入器（`src/pack.rs`）登记 `toon` 闭包的参数与灯的 `toonRole`，材质记录建成代理脸，参数进卡通参数表。
+- `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/integrator.wgsl`、`shaders/light.wgsl`、`src/{heap,scene,gpu,pack,merged,lib}.rs`：卡通参数表 `Table::ToonMaterials`（`table_first_ext[1].z`，`ToonMaterial` / `scene::GpuToonMaterial`，常数 `TOON_MATERIAL_VEC4`、`TOON_NO_KEY`）、闭包种类 `CLOSURE_BSDF_TOON`（12）、场景特性位 `F_TOON`（第 5 位，进 `F_SOURCE`）与编译开关 `toon_closure`；外观脸 `toon_camera_face`，接间接光的 `toon_gather`（积分主循环与 `film_add_forward`）；渲染准备重排灯表时卡通参数表登记的主光下标跟着换（`src/lib.rs`）。全部在编译开关之下，没有卡通材质的场景内核源码逐字不变。场景包读入器（`src/pack.rs`）登记 `toon` 闭包的参数与灯的 `toonRole`，材质记录建成代理脸，参数进卡通参数表。
 
 ## 沿用上游名字的地方
 

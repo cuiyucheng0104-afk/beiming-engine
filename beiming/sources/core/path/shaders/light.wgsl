@@ -1325,6 +1325,8 @@ fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) -> f32 {
 // 材质采样的射线在路上打到的一盏灯（已乘 MIS 权重，没乘通量）写进颜色与它的灯组：乘通量，照积分器路上找到的发光一处的规矩
 // 夹取（弹射数用这一段射线的顶点号减 1，照 Cycles 的 film_write_surface_emission），再 film_add_light。返回加进颜色的那个值。
 fn film_add_forward(c: vec3<f32>, lightgroup: u32) -> vec3<f32> {
+    // （卡通外观脸接间接光的射线还没散射：路上直接看到的太阳盘、矩形纯光与介质的自发光都不收，见积分主循环的 toon_gather）
+    @if(toon_closure) if (toon_gather) { return vec3<f32>(0.0); }
     var e = state.throughput * c;
     if (state.bounce > 1u && !state.legacy.straight) {
         let lum = luminance(e);
