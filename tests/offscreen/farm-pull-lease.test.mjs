@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -365,4 +366,56 @@ test('P1-2 回归：协调器断联停机超过 leaseMs 后，worker 本地截�
   await wp.catch(() => {});
   assert.equal(aborted, true, '执行器必须在本地截止守卫到期时被 signal.aborted 自动中止');
   assert.equal(sentinelExpired, false, '截止守卫应在远长于 leaseMs 的哨兵定时器前触发');
+});
+
+test('P2 回归：延迟心跳在切片完成后返回不再重装 deadlineTimer，零残留活跃 timer', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const farmSrv = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 60_000, maxAttempts: 2 });
+  t.after(() => farmSrv.close());
+  farmSrv.setTotalShards(1);
+  await farmSrv.queue.enqueue({
+    idempotencyKey: 'late-hb-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 60_000, maxAttempts: 2,
+    payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  let markHbStarted, releaseHb, hbResponded;
+  const hbStartedP = new Promise((r) => { markHbStarted = r; });
+  const releaseHbP = new Promise((r) => { releaseHb = r; });
+  const hbDoneP = new Promise((r) => { hbResponded = r; });
+  const proxy = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? Buffer.concat(chunks) : undefined;
+    if (req.url?.includes('/heartbeat')) {
+      markHbStarted();
+      await releaseHbP;
+      const payload = JSON.stringify({ format: 'pull-lease/0.1', ok: true, data: { leaseId: 'late', expiresAt: Date.now() + 60_000 } }) + '\n';
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+      res.end(payload, hbResponded);
+      return;
+    }
+    const headers = { ...req.headers }; delete headers.host;
+    const up = await fetch(`${farmSrv.url}${req.url}`, { method: req.method, headers, body });
+    const text = await up.text();
+    res.writeHead(up.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+    res.end(text);
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { proxy.closeIdleConnections?.(); proxy.close(r); proxy.closeAllConnections?.(); }));
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  let lateHbEvent = false, completedFlag = false;
+  const sum = await runPullLeaseWorker({
+    baseUrl: proxyUrl, authToken: farmSrv.authToken, workerId: 'node-late-hb', leaseMs: 60_000, heartbeatMs: 20, pollMs: 20, idleExitMs: 500,
+    executor: async (payload, ctx) => { await hbStartedP; return fakeExecutor()(payload, ctx); },
+    onEvent: (ev) => { if (ev.type === 'completed') completedFlag = true; if (ev.type === 'heartbeat' && completedFlag) lateHbEvent = true; },
+  });
+  assert.equal(sum.completed, 1);
+  const timeoutsBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  releaseHb();
+  await hbDoneP;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setTimeout(r, 30));
+  const timeoutsAfter = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  assert.equal(lateHbEvent, false, '切片完成后迟到的心跳回调不得再触发事件或重装定时器');
+  assert.ok(timeoutsAfter <= timeoutsBefore, `迟到心跳残留了活跃 Timeout：before=${timeoutsBefore}, after=${timeoutsAfter}`);
 });

@@ -292,11 +292,20 @@ export const command = defineCommand({
       }
       const { createOffscreenSubprocessExecutor, runPullLeaseWorker } = await loadPullLeaseFarm();
       const abort = new AbortController();
-      ctx.onCleanup(() => abort.abort());
+      let workerPromise = null;
+      const unregisterWorkerCleanup = ctx.onCleanup(async () => {
+        abort.abort();
+        if (!workerPromise) return;
+        let timer;
+        await Promise.race([
+          workerPromise.catch(() => {}),
+          new Promise(r => { timer = setTimeout(r, 1500); timer.unref?.(); }),
+        ]).finally(() => clearTimeout(timer));
+      });
       const authToken = o['auth-token'] ?? readAuthTokenFile(o['auth-token-file']) ?? null;
       let summary;
       try {
-        summary = await runPullLeaseWorker({
+        workerPromise = runPullLeaseWorker({
           baseUrl: o.coordinator, authToken,
           ...(o['worker-id'] ? { workerId: o['worker-id'] } : {}),
           pools: [o.pool], lanes: [o.lane], caps: parseCaps(o.caps), localityGroup: o['locality-group'],
@@ -312,7 +321,8 @@ export const command = defineCommand({
             else if (ev.type === 'quarantined') ctx.log.warn('auth.policy-denied', `节点 ${ev.workerId} 已被协调器隔离：${ev.message}`, null);
           },
         });
-      } catch (e) { throw toCliError(e); }
+        summary = await workerPromise;
+      } catch (e) { throw toCliError(e); } finally { unregisterWorkerCleanup(); }
       if (summary.completed === 0 && summary.lastError && (String(summary.lastError.code).startsWith('env.') || summary.quarantined)) {
         throw new CliError(summary.lastError.code, summary.lastError.message, null);
       }

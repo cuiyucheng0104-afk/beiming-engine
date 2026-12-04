@@ -639,27 +639,28 @@ export async function runPullLeaseWorker({
       const outFile = path.join(scratchDir, `${shardId}-${lease.attempt}.mp4`);
       const leaseAbort = new AbortController(), onOuterAbort = () => leaseAbort.abort();
       signal?.addEventListener('abort', onOuterAbort, { once: true });
-      let leaseLost = false, hbInFlight = false, confirmedDeadline = performance.now() + leaseMs, deadlineTimer = null;
+      let leaseLost = false, leaseFinished = false, hbInFlight = false, confirmedDeadline = performance.now() + leaseMs, deadlineTimer = null;
       const armDeadline = (ms) => {
-        if (deadlineTimer) clearTimeout(deadlineTimer);
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+        if (leaseFinished || leaseLost || leaseAbort.signal.aborted) return;
         confirmedDeadline = performance.now() + ms;
         // 活动租约的本地截止守卫保持引用（不 unref），确保协调器断联后事件循环不早退；finally 中严格 clearTimeout 零泄漏
-        deadlineTimer = setTimeout(() => { if (!leaseAbort.signal.aborted) { leaseLost = true; leaseAbort.abort(); } }, Math.max(1, ms));
+        deadlineTimer = setTimeout(() => { if (!leaseFinished && !leaseAbort.signal.aborted) { leaseLost = true; leaseAbort.abort(); } }, Math.max(1, ms));
       };
       armDeadline(leaseMs);
       const startedAt = Date.now();
       const hbTimer = setInterval(async () => {
-        if (hbInFlight || leaseAbort.signal.aborted) return;
+        if (hbInFlight || leaseFinished || leaseLost || leaseAbort.signal.aborted) return;
         if (performance.now() >= confirmedDeadline) { leaseLost = true; leaseAbort.abort(); return; }
         hbInFlight = true;
         const hbStart = performance.now();
         try {
           await client.heartbeat(lease.leaseId, { progress: { shardId, elapsedMs: Date.now() - startedAt, state: 'rendering' }, extendMs: leaseMs });
-          if (!leaseAbort.signal.aborted) {
-            armDeadline(Math.max(1, leaseMs - (performance.now() - hbStart)));
-            onEvent?.({ type: 'heartbeat', workerId, shardId, leaseId: lease.leaseId });
-          }
+          if (leaseFinished || leaseLost || leaseAbort.signal.aborted) return;
+          armDeadline(Math.max(1, leaseMs - (performance.now() - hbStart)));
+          onEvent?.({ type: 'heartbeat', workerId, shardId, leaseId: lease.leaseId });
         } catch (err) {
+          if (leaseFinished || leaseAbort.signal.aborted) return;
           if (err instanceof PullLeaseError && (err.code === 'busy.lease-expired' || err.code === 'auth.policy-denied')) {
             leaseLost = true; if (err.code === 'auth.policy-denied') quarantined = true; leaseAbort.abort();
           } else if (performance.now() >= confirmedDeadline) {
@@ -687,7 +688,8 @@ export async function runPullLeaseWorker({
         onEvent?.({ type: 'failed', workerId, shardId, code: lastError.code, message: lastError.message });
         if (String(err?.code || '').startsWith('env.') || quarantined || consecutive >= maxConsecutiveFailures) break;
       } finally {
-        clearInterval(hbTimer); if (deadlineTimer) clearTimeout(deadlineTimer); signal?.removeEventListener('abort', onOuterAbort);
+        leaseFinished = true;
+        clearInterval(hbTimer); if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; } signal?.removeEventListener('abort', onOuterAbort);
         try { fs.rmSync(outFile, { force: true }); } catch { /* ignore */ }
       }
     }
