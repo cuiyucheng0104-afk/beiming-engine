@@ -182,10 +182,11 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit }}
     steps:
+      # tests-rest 需完整历史（work-plan 与 golden CLI 核对历史提交），其余分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 1
+          fetch-depth: ${{ matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -381,11 +382,11 @@ jobs:
       # 渲染器 v2 默认拒绝软件渲染，这里显式放行（旧渲染器不认这个变量）
       BEIMING_GPU: software-ok
     steps:
-      # smoke 需完整历史（golden 核对历史基线提交），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != 'smoke' && 1 || 0）
+      # smoke 与 tests-rest 需完整历史（golden / work-plan 核对历史提交），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: ${{ matrix.part != 'smoke' && 1 || 0 }}
+          fetch-depth: ${{ matrix.part != 'smoke' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -414,15 +415,18 @@ jobs:
         run: |
           set -euo pipefail
           dir="$HOME/.cache/beiming-ffmpeg"
-          if [ ! -x "$dir/bin/ffmpeg" ]; then
+          if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
             echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+            rm -rf "$dir"
             mkdir -p "$dir"
             tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
             rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
           fi
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
           echo "$dir/bin" >> "$GITHUB_PATH"
-          "$dir/bin/ffmpeg" -hide_banner -version | head -n 1
+          ver="$("$dir/bin/ffmpeg" -hide_banner -version)"
+          printf '%s\n' "${ver%%$'\n'*}"
       # A 路线的字体子集要锁定的 OFL 原始字体（约 24 MB，进 .cache/fonts，不进 git）；fetch.mjs 逐字节核对 sha256
       - name: 缓存字体
         if: matrix.setup_browser && runner.environment != 'self-hosted'
@@ -784,11 +788,11 @@ jobs:
         shell: pwsh
     steps:
       # 按 Windows 开发机的默认设置检出（runner 的 core.autocrlf=true），用来核对 .gitattributes 是否让文本保持 LF；
-      # core 需完整历史（check-all），测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != 'core' && 1 || 0）
+      # core 与 tests-rest 需完整历史（check-all / work-plan / golden CLI），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: ${{ matrix.part != 'core' && 1 || 0 }}
+          fetch-depth: ${{ matrix.part != 'core' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

@@ -1489,6 +1489,8 @@ test('cache-cleanup.yml：同仓 PR 关闭时零检出、最小权限经 gh api 
   assert.doesNotMatch(step.run, /\bdeclare\s+-[a-zA-Z]*A\b/, 'run 脚本须兼容 macOS 系统 Bash 3.2，禁止使用 Bash 4+ 关联数组 declare -A');
   assert.doesNotMatch(step.run, /--paginate/, '禁止依赖 --paginate，须手动分页校验每页状态与 .actions_caches 数组');
   assert.doesNotMatch(step.run, /\bjq\b/, 'run 脚本不得依赖外部 jq，须用内置 node 解析 JSON');
+  assert.doesNotMatch(text, /\bBEIMING_[A-Z0-9_]+/, 'cache-cleanup.yml 不得引入未登记 BEIMING_* 环境变量');
+  assert.match(step.run, /CACHE_CLEANUP_MAX_PAGES:-50\}/, '分页循环须设默认最大页数上限 50');
   assert.match(step.run, /\bgh api -i\b/, '须使用 gh api -i 解析真实 HTTP 状态码');
 
   if (process.platform === 'win32') return;
@@ -1648,6 +1650,10 @@ esac
       ['bad-item-null', { 'get-1.resp': httpResp('200 OK', '{"actions_caches":[null]}') }, 1],
       ['bad-json', { 'get-1.resp': httpResp('200 OK', '{broken') }, 1],
       ['no-http-header', { 'get-1.resp': 'network error HTTP 404\n', 'get-1.resp.err': 'HTTP 404\n', 'get-1.resp.rc': '1' }, 1],
+      ['paged-same-page', { 'get-1.resp': httpResp('200 OK', cachesJson([401]), '', nextLinkHdr(1)) }, 1],
+      ['paged-backward-page', { 'get-1.resp': httpResp('200 OK', cachesJson([401]), '', nextLinkHdr(2)), 'get-2.resp': httpResp('200 OK', cachesJson([402]), '', nextLinkHdr(1)) }, 2],
+      ['paged-dup-url', { 'get-1.resp': httpResp('200 OK', cachesJson([401]), '', 'Link: <https://api.github.com/x?cursor=a>; rel="next"\r\n'), 'get-2.resp': httpResp('200 OK', cachesJson([402]), '', 'Link: <https://api.github.com/x?cursor=a>; rel="next"\r\n') }, 2],
+      ['paged-empty-next', { 'get-1.resp': httpResp('200 OK', cachesJson([401]), '', 'Link: <>; rel="next"\r\n') }, 1],
     ]) {
       const rNeg = runCase(tag, fixtures);
       assert.equal(rNeg.status, 1, `${tag} 必须 fail-closed 退出 1：${rNeg.stdout} ${rNeg.stderr}`);
@@ -1655,7 +1661,22 @@ esac
       assert.match(rNeg.stderr, /::error::/, `${tag} 必须输出 ::error::`);
     }
 
-    // 5) 负向 fail-closed：非法 PR 编号、非法仓库名（含 . / .. 路径段）必拒且零 gh 调用
+    // 4b) 分页最大页数硬上限边界：恰达上限无 next 放行，超限仍带 next 则 fail-closed 退出 1 且零 DELETE
+    const rMaxOk = runCase('paged-max-exact', {
+      'get-1.resp': httpResp('200 OK', cachesJson([601]), '', nextLinkHdr(2)),
+      'get-2.resp': httpResp('200 OK', cachesJson([602])),
+    }, { CACHE_CLEANUP_MAX_PAGES: '2' });
+    assert.equal(rMaxOk.status, 0, `恰达 max_pages 无后续页应放行：${rMaxOk.stdout} ${rMaxOk.stderr}`);
+    assert.match(rMaxOk.stdout, /deleted=2, skipped_404=0/);
+    const rMaxOver = runCase('paged-max-exceeded', {
+      'get-1.resp': httpResp('200 OK', cachesJson([601]), '', nextLinkHdr(2)),
+      'get-2.resp': httpResp('200 OK', cachesJson([602]), '', nextLinkHdr(3)),
+    }, { CACHE_CLEANUP_MAX_PAGES: '2' });
+    assert.equal(rMaxOver.status, 1, `超过 max_pages 仍带 next 必须 fail-closed 退出 1：${rMaxOver.stdout} ${rMaxOver.stderr}`);
+    assert.equal(rMaxOver.calls.length, 2, '超限 fail-closed 不得发起第 3 页 GET 或任何 DELETE');
+    assert.match(rMaxOver.stderr, /::error::/);
+
+    // 5) 负向 fail-closed：非法 PR 编号、非法仓库名（含 . / .. 路径段）、非法 max_pages 必拒且零 gh 调用
     for (const [tag, extra] of [
       ['empty-pr', { PR_NUMBER: '' }],
       ['zero-pr', { PR_NUMBER: '0' }],
@@ -1665,6 +1686,7 @@ esac
       ['dotdot-repo', { REPO_FULL_NAME: 'owner/..' }],
       ['dot-owner', { REPO_FULL_NAME: './repo' }],
       ['dot-repo', { REPO_FULL_NAME: 'owner/.' }],
+      ['bad-max-pages', { CACHE_CLEANUP_MAX_PAGES: '0' }],
     ]) {
       const rBad = runCase(tag, {}, extra);
       assert.equal(rBad.status, 1, `${tag} 必须 fail-closed 退出 1`);
@@ -1676,7 +1698,7 @@ esac
   }
 });
 
-test('ci.yml：fetch-depth 精确白名单——filter / check / render (smoke) / windows-paths (core) 严格为 0，其余非历史依赖分片为 1', () => {
+test('ci.yml：fetch-depth 精确白名单——filter / check / render (smoke) / windows-paths (core) 与各矩阵 tests-rest 严格为 0，其余非历史依赖分片为 1', () => {
   const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
   const checkoutOf = jobName => {
     const step = parsed.jobs[jobName].steps.find(s => String(s.uses).startsWith('actions/checkout@'));
@@ -1693,45 +1715,53 @@ test('ci.yml：fetch-depth 精确白名单——filter / check / render (smoke) 
       .replace(/([^\s]+)\s*==\s*('[^']*')/g, 'eq($1, $2)');
     return new Function('matrix', 'eq', `return (${js});`)({ part }, eq);
   };
-  // 负向自检：在 GHA / JS 短路语义里 0 为 falsy，误写 `== 'core' && 0 || 1` / `== 'smoke' && 0 || 1` 会落回 1
-  assert.equal(evalMatrixPartExpr("${{ matrix.part == 'core' && 0 || 1 }}", 'core'), 1);
-  assert.equal(evalMatrixPartExpr("${{ matrix.part == 'smoke' && 0 || 1 }}", 'smoke'), 1);
+  // 负向自检：在 GHA / JS 短路语义里 0 为 falsy，误写 `== '...' && 0 || 1` 会落回 1
+  for (const p of ['core', 'smoke', 'tests-rest']) {
+    assert.equal(evalMatrixPartExpr(`\${{ matrix.part == '${p}' && 0 || 1 }}`, p), 1);
+  }
 
   for (const jobName of ['filter', 'check']) {
     assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 0, `${jobName} 依赖完整历史，fetch-depth 必须严格为 0`);
   }
-  for (const jobName of ['unit-matrix', 'unit-node24', 'env-smoke-matrix']) {
+  for (const jobName of ['unit-node24', 'env-smoke-matrix']) {
     assert.strictEqual(checkoutOf(jobName).with?.['fetch-depth'], 1, `${jobName} 零 git 历史依赖，fetch-depth 应为 1`);
   }
-  const renderDepth = checkoutOf('render').with?.['fetch-depth'];
-  assert.strictEqual(evalMatrixPartExpr(renderDepth, 'smoke'), 0, 'render (smoke) 需完整历史（golden 核对历史基线提交），fetch-depth 必须求值为 0');
-  const nonSmokeRender = FULL.render.filter(l => l.part !== 'smoke');
-  assert.equal(nonSmokeRender.length, 8, 'render 应恰有 8 个非 smoke 测试分片');
-  for (const leg of nonSmokeRender) {
-    assert.strictEqual(evalMatrixPartExpr(renderDepth, leg.part), 1, `render (${leg.part}) 仅跑测试，fetch-depth 应求值为 1`);
-  }
-  const winDepth = checkoutOf('windows-paths-matrix').with?.['fetch-depth'];
-  assert.strictEqual(evalMatrixPartExpr(winDepth, 'core'), 0, 'windows-paths (core) 需完整历史，fetch-depth 必须求值为 0');
-  for (const leg of FULL.windows.filter(l => l.part !== 'core')) {
-    assert.strictEqual(evalMatrixPartExpr(winDepth, leg.part), 1, `windows-paths (${leg.part}) 仅跑测试，fetch-depth 应求值为 1`);
+  const matrixSpecs = [
+    ['unit-matrix', FULL.unit, new Set(['tests-rest']), 3],
+    ['render', FULL.render, new Set(['smoke', 'tests-rest']), 7],
+    ['windows-paths-matrix', FULL.windows, new Set(['core', 'tests-rest']), 3],
+  ];
+  for (const [jobName, legs, fullParts, shallowCount] of matrixSpecs) {
+    const depthExpr = checkoutOf(jobName).with?.['fetch-depth'];
+    for (const p of fullParts) {
+      assert.strictEqual(evalMatrixPartExpr(depthExpr, p), 0, `${jobName} (${p}) 需完整历史，fetch-depth 必须求值为 0`);
+    }
+    const shallowLegs = legs.filter(l => !fullParts.has(l.part));
+    assert.equal(shallowLegs.length, shallowCount, `${jobName} 浅克隆分片数量不符`);
+    for (const leg of shallowLegs) {
+      assert.strictEqual(evalMatrixPartExpr(depthExpr, leg.part), 1, `${jobName} (${leg.part}) 零历史依赖，fetch-depth 应求值为 1`);
+    }
   }
 });
 
-test('ci.yml：env-smoke-matrix 的 Linux 与 Windows 复用按 sha256 键控的 FFmpeg 缓存，命中跳过下载仍核对可执行文件', () => {
+test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 键控的 FFmpeg+ffprobe 缓存，命中跳过下载、缺 ffprobe 清目录重下', () => {
   const parsed = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
   const renderSteps = parsed.jobs.render.steps;
   const renderFfmpegCache = renderSteps.find(s => s.name === '缓存 FFmpeg');
+  const renderInstall = renderSteps.find(s => s.name === '安装 FFmpeg（静态构建，校验 sha256）');
   const envSteps = parsed.jobs['env-smoke-matrix'].steps;
 
   const linuxCache = envSteps.find(s => s.name === '缓存 FFmpeg（Linux）');
   const linuxInstall = envSteps.find(s => s.name === '安装 FFmpeg（Linux）');
-  assert.ok(linuxCache && linuxInstall, 'env-smoke-matrix 缺少 Linux FFmpeg 缓存或安装步骤');
+  assert.ok(renderInstall && linuxCache && linuxInstall, 'render 或 env-smoke-matrix 缺少 Linux FFmpeg 缓存或安装步骤');
+  assert.equal(renderInstall.run, linuxInstall.run, 'render 与 env-smoke-matrix 的 Linux FFmpeg 缓存校验与安装逻辑须完全对齐');
   assert.equal(linuxCache.if, "runner.os == 'Linux'");
   assert.equal(linuxCache.with?.path, renderFfmpegCache.with?.path, 'Linux FFmpeg 缓存路径须与 render 一致');
   assert.equal(linuxCache.with?.key, renderFfmpegCache.with?.key, 'Linux FFmpeg 缓存键须与 render 一致');
   assert.equal(linuxCache.with?.key, 'ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}');
   assert.match(linuxInstall.run, /sha256sum -c -/, 'Linux FFmpeg 缓存未命中时须校验 sha256');
-  assert.match(linuxInstall.run, /ffprobe/, 'Linux FFmpeg 须同时核对 ffmpeg 与 ffprobe 可执行');
+  assert.match(linuxInstall.run, /if \[ ! -x "\$dir\/bin\/ffmpeg" \] \|\| \[ ! -x "\$dir\/bin\/ffprobe" \]; then/, '须同时校验 ffmpeg 与 ffprobe');
+  assert.match(linuxInstall.run, /rm -rf "\$dir"\n\s*mkdir -p "\$dir"/, '重下解压前须先 rm -rf 清除半损目录');
 
   const winCache = envSteps.find(s => s.name === '缓存 FFmpeg（Windows）');
   const winInstall = envSteps.find(s => s.name === '安装 FFmpeg（Windows）');
@@ -1771,6 +1801,22 @@ test('ci.yml：env-smoke-matrix 的 Linux 与 Windows 复用按 sha256 键控的
       assert.equal(rHit.status, 0, `Linux FFmpeg 缓存命中应零下载并通过校验：${rHit.stdout} ${rHit.stderr}`);
       assert.match(rHit.stdout, /ffmpeg version 8\.1-cached/);
       assert.equal(fs.readFileSync(ghPath, 'utf8').trim(), binDir);
+
+      // 半损缓存（缺 ffprobe + 残留脏文件）必须触发重下并在解压前 rm -rf 清理目录
+      fs.rmSync(path.join(binDir, 'ffprobe'));
+      const staleFile = path.join(fakeHome, '.cache', 'beiming-ffmpeg', 'stale.tmp');
+      fs.writeFileSync(staleFile, 'stale');
+      fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\nout=""; while [ "$#" -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; printf "mock-tar" > "$out"\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(mockTools, 'sha256sum'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(mockTools, 'tar'), '#!/bin/sh\ndst=""; while [ "$#" -gt 0 ]; do [ "$1" = "-C" ] && dst="$2" && shift; shift; done; mkdir -p "$dst/bin"; printf "#!/bin/sh\\necho ffmpeg version 8.1-fresh\\n" > "$dst/bin/ffmpeg"; printf "#!/bin/sh\\necho ffprobe\\n" > "$dst/bin/ffprobe"; chmod +x "$dst/bin/ffmpeg" "$dst/bin/ffprobe"\n', { mode: 0o755 });
+      const rPartial = spawnSync('bash', ['-c', renderInstall.run], {
+        cwd: tmp,
+        env: { PATH: `${mockTools}:${process.env.PATH || ''}`, HOME: fakeHome, RUNNER_TEMP: tmp, GITHUB_PATH: ghPath, FFMPEG_URL: 'https://invalid.example/ffmpeg.tar.xz', FFMPEG_SHA256: '0'.repeat(64) },
+        encoding: 'utf8',
+      });
+      assert.equal(rPartial.status, 0, `缺 ffprobe 半损缓存应自动清理重下：${rPartial.stdout} ${rPartial.stderr}`);
+      assert.match(rPartial.stdout, /ffmpeg version 8\.1-fresh/);
+      assert.equal(fs.existsSync(staleFile), false, '重下解压前必须 rm -rf 清除半损目录里的残留文件');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

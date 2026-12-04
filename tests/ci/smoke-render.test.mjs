@@ -256,6 +256,19 @@ test('--parallel / -j：支持默认并发 2、显式数值与串行退路 1，�
   assert.deepEqual(normalizeParallelArgv(['--parallel', '1']), ['--parallel', '1']);
   assert.deepEqual(normalizeParallelArgv(['--parallel', '-1']), ['--parallel', '-1']);
   assert.deepEqual(normalizeParallelArgv(['--', '--parallel']), ['--', '--parallel']);
+  // 带值选项后的 -j / --parallel / -- 属于前驱选项的值，不得误判为独立 flag 或截断后续展开
+  assert.deepEqual(normalizeParallelArgv(['--out', '-j', '--plan']), ['--out', '-j', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out', '--parallel', '--plan']), ['--out', '--parallel', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--only', '-j', '--parallel', '--plan']), ['--only', '-j', '--parallel', '2', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out=-j', '--parallel', '--plan']), ['--out=-j', '--parallel', '2', '--plan']);
+  assert.deepEqual(normalizeParallelArgv(['--out', '--', '--parallel']), ['--out', '--', '--parallel', '2']);
+
+  const outDashJ = await runNode(TOOL, ['--out', '-j', '--plan', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+  assert.equal(outDashJ.code, 0, `--out -j 不应被误展开为多余位置参数：${outDashJ.stderr}`);
+  assert.equal(outDashJ.json.parallel, 2);
+  const onlyDashJ = await runNode(TOOL, ['--only', '-j', '--plan', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+  assert.equal(onlyDashJ.code, 2);
+  assert.match(onlyDashJ.json.error.message, /不认识的阶段「-j」/);
 
   const help = await runNode(TOOL, ['--help']);
   assert.equal(help.code, 0);

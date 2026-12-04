@@ -126,19 +126,35 @@ function loudness(file) {
   return { lufs: i ? +i[1] : null, truePeak: p && p[1] !== '-inf' ? +p[1] : null };
 }
 
-// 无值 --parallel / -j 自动补默认并发数（-- 之后不展开；负整数等非法值留给 parseArgs 报 usage 错误）
+const VALUE_FLAGS = new Set(
+  Object.entries(SPEC)
+    .filter(([, s]) => s.type !== 'bool')
+    .flatMap(([k, s]) => (s.short ? [`--${k}`, `-${s.short}`] : [`--${k}`])),
+);
+
+// 无值 --parallel / -j 自动补默认并发数（追踪带值选项避免把其值误判为独立 flag；-- 之后不展开；负整数等非法值留给 parseArgs 报 usage 错误）
 export function normalizeParallelArgv(argv) {
   const out = [];
+  let expectsValue = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (expectsValue) {
+      out.push(arg);
+      expectsValue = false;
+      continue;
+    }
     if (arg === '--') { out.push(...argv.slice(i)); break; }
     out.push(arg);
     if (arg === '--parallel' || arg === '-j') {
       const next = argv[i + 1];
       if (next === undefined || next === '--' || next.startsWith('--') || /^-[a-zA-Z]$/.test(next)) {
         out.push(String(DEFAULT_PARALLEL));
+      } else {
+        expectsValue = true;
       }
+      continue;
     }
+    if (VALUE_FLAGS.has(arg)) expectsValue = true;
   }
   return out;
 }
