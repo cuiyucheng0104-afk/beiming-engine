@@ -47,6 +47,11 @@ const plain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => JSON.stringify(v) ?? String(v);
 const bad = (message) => new SourceError('usage.bad-argument', message);
 const broken = (message) => new SourceError('failure.source-worker', message);
+/** 显式写了 null 不能被 ?? 当成没写、悄悄退回默认值（和 three/plan.mjs 的 given 同一个判法）；what 是报错里点名的参数 */
+const given = (obj, key, what) => {
+  if (obj != null && Object.hasOwn(obj, key) && obj[key] === null) throw bad(`${what} 不能是 null`);
+  return obj?.[key];
+};
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 const digestOf = (value) => `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 /** 层文件的位置：工作区里的相对路径，正斜杠分隔，不带盘符、不带 ..、不含控制字符（反斜杠、冒号连同控制字符一起拒：层文件名里用不上它们） */
@@ -102,8 +107,9 @@ const capsProblems = (caps, name) => {
  * Windows 上从进程表里认出插件的那一棵（纯函数，sweep 用）：table 是 { id, parent, born } 的数组，born 是进程创建时刻的 epoch 毫秒；
  * root 是插件的 pid，window 是 { bornMs, spawnedMs, diedMs }（起它之前、之后和它退出的时刻，没退出时 diedMs 是 null）。
  * pid 退出后可能被别的进程拿去用，所以一律按创建时刻认：根 pid 上恰好一个进程、创建时刻落在 [bornMs − 100, spawnedMs + 100] 的才是插件，
- * diedMs 有了之后根 pid 上的进程一律不认。直接子进程：父 pid 是插件、创建时刻在 [bornMs − 100, diedMs]（没退出就是现在）；
- * 更深的后代：父进程已经认下、并且不早于父进程之前 100 毫秒。插件还没退出又认不出根（pid 上没进程、或创建时刻不在窗口里）时父子关系无从核实，返回 null。
+ * diedMs 有了之后根 pid 上的进程一律不认。直接子进程：父 pid 是插件、创建时刻不早于插件的创建时刻（插件已经退出、它的创建时刻认不得时：不早于 bornMs − 100），
+ * 并且不晚于它的退出时刻（没退出就是现在）；更深的后代：父进程已经认下、并且不早于父进程的创建时刻（后代都晚于自己的父进程，不留容差）。
+ * 插件还没退出又认不出根（pid 上没进程、或创建时刻不在窗口里）时父子关系无从核实，返回 null。
  * 返回的是认下的那几个进程（含认出的根），认出的后代不剩才是核实通过。
  */
 export const descendantsOf = (table, root, { bornMs, spawnedMs, diedMs }) => {
@@ -114,14 +120,16 @@ export const descendantsOf = (table, root, { bornMs, spawnedMs, diedMs }) => {
     born.set(root, top[0].born);
   }
   const hi = diedMs ?? Date.now();
+  // 直接子进程创建时刻的下界：插件还在就是它自己的创建时刻；它已经退出（pid 可能被别的进程拿去用过）、创建时刻认不得时，是起它之前 100 毫秒
+  const rootFloor = born.has(root) ? born.get(root) : bornMs - 100;
   let before;
   do {
     before = born.size;
     for (const p of table) {
       if (born.has(p.id)) continue;
       if (p.parent === root) {
-        if (p.born >= bornMs - 100 && p.born <= hi) born.set(p.id, p.born);
-      } else if (born.has(p.parent) && p.born >= born.get(p.parent) - 100) born.set(p.id, p.born);
+        if (p.born >= rootFloor && p.born <= hi) born.set(p.id, p.born);
+      } else if (born.has(p.parent) && p.born >= born.get(p.parent)) born.set(p.id, p.born);
     }
   } while (born.size !== before);
   return table.filter((p) => born.has(p.id));
@@ -227,6 +235,8 @@ export function createBuiltinRegistry() {
 /**
  * 进程外的外部帧源插件用的出帧计划（纯函数，不起进程）：和内建帧源同一个口径——要的输出必须声明过，快门参数、档位、缩放、采样数出值域报错，
  * 取值次序是这次调用 → 镜头条目 → 能力声明。快门位置（时间键契约 5.5）也是：这次调用 → 镜头条目，都没写是 start。
+ * 显式写了 null 的参数不出帧：这次调用的 opts.shutter 和它里面的 angleDeg、samples、position，opts 的 samples、scale，镜头条目 shutter 的这三项，
+ * 写了 null 一律报 usage.bad-argument（帧源接口契约 5.13：出现了却不在值域里），不被当成没写、退回后面的值。
  * 插件那边真出帧时按同样的规则算，两边算出的画幅必须一样。
  * 要的输出名按契约的同一个判法查：名字得是输出名（lightgroup:* 只是能力声明里的键，不能要），并且声明过；
  * 具体的 lightgroup:<名>（名字合 3.1 的写法）看能力声明里的 lightgroup:*，交付时仍按具体的名字交。
@@ -246,20 +256,20 @@ export function planExtRender(caps, shot, size, tier, opts = {}, want, locked = 
   }
   if (!plain(opts) || Object.keys(opts).some((k) => !['samples', 'scale', 'shutter'].includes(k))) fail(`opts 只能带 samples、scale、shutter，给的是 ${show(opts)}`);
   const box = (value, what) => (plain(value) ? value : fail(`${what} 必须是对象`));
-  const optShutter = opts.shutter === undefined ? {} : box(opts.shutter, 'opts.shutter');
+  const optShutter = given(opts, 'shutter', 'opts.shutter') === undefined ? {} : box(opts.shutter, 'opts.shutter');
   const shotShutter = plain(shot?.shutter) ? shot.shutter : {};
-  const angleDeg = optShutter.angleDeg ?? shotShutter.angleDeg ?? 0;
-  const shutterSamples = optShutter.samples ?? locked?.shutterSamples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps?.motionBlur?.samples ?? 1);
+  const angleDeg = given(optShutter, 'angleDeg', 'opts.shutter.angleDeg') ?? given(shotShutter, 'angleDeg', '镜头条目的 shutter.angleDeg') ?? 0;
+  const shutterSamples = given(optShutter, 'samples', 'opts.shutter.samples') ?? locked?.shutterSamples ?? given(shotShutter, 'samples', '镜头条目的 shutter.samples') ?? (angleDeg === 0 ? 1 : caps?.motionBlur?.samples ?? 1);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) fail(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
   if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) fail(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
   // 快门位置出值域在计划这一步拒；窗口伸到镜头第一帧之前的 render 在出帧入口拒（帧源接口契约 5.13）
-  const position = optShutter.position ?? shotShutter.position ?? 'start';
+  const position = given(optShutter, 'position', 'opts.shutter.position') ?? given(shotShutter, 'position', '镜头条目的 shutter.position') ?? 'start';
   if (!['start', 'center', 'end'].includes(position)) fail(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   if (!TIERS.includes(tier) || !plain(caps?.[tier])) fail(`未知档位 ${show(tier)}`);
   const preset = plain(shot?.tiers?.[tier]) ? shot.tiers[tier] : {};
-  const scale = opts.scale ?? preset.scale ?? caps[tier].scale;
-  const samples = opts.samples ?? preset.samples ?? caps[tier].samples;
+  const scale = given(opts, 'scale', 'opts.scale') ?? preset.scale ?? caps[tier].scale;
+  const samples = given(opts, 'samples', 'opts.samples') ?? preset.samples ?? caps[tier].samples;
   if (typeof scale !== 'number' || !(scale > 0 && scale <= 1)) fail(`scale 必须在 (0, 1]，给的是 ${show(scale)}`);
   if (!Number.isInteger(samples) || samples < 1) fail(`每像素采样数必须是不小于 1 的整数，给的是 ${show(samples)}`);
   return {

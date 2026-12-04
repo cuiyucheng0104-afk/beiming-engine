@@ -4,7 +4,8 @@
 // 透视相机固定（右手系、Y 向上、看 −Z）。每一帧只是（帧号、种子、画幅）的纯函数，没有跨帧状态，所以乱序、单独、重复渲都逐字节相同。
 // 交得出的：颜色层 color.f32（RGBA f32 交错、预乘、场景线性 rec709，着色就是反射率本身、不带光照）、编号层 objectId.u32、
 // 深度层 depth.f32（平面深度，米；没打到写 1e10）、法线层 normal.f32（相机空间；没打到写 (0, 0, 0)）、每帧元数据 meta/0.1。
-// 出帧计划（画幅、采样数、快门）的取值规则和 registry.mjs 的 planExtRender 相同：两边算出的画幅必须一致。
+// 出帧计划（画幅、采样数、快门）的取值规则和 registry.mjs 的 planExtRender 相同：两边算出的画幅必须一致；显式写了 null 的参数同样拒收。
+// 只要元数据（want 里没有颜色层）的 render 不出像素：不光栅化，也不在工作区里建帧目录。
 // 种子与子帧采样数按帧源接口契约 5.11、5.9：有锁文件时种子取锁里记的值、子帧采样数在这次调用没给时取锁里记的值；没有锁时种子必须写在镜头条目里。
 // 这个参考实现不做子帧累积：生效快门角大于 0 的 render 一律按 contract.unsupported-option 拒收，不静默按整数帧出一张「没开快门」的帧。
 // 契约示例 examples/caps-ext-full.json 只演示能力声明的写法；这里声明的是这个参考实现真能交的几层。
@@ -63,31 +64,37 @@ const bad = (message) => Object.assign(new Error(message), { code: 'usage.bad-ar
 const coded = (code, message) => Object.assign(new Error(message), { code });
 const isPlain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => JSON.stringify(v) ?? String(v);
+/** 显式写了 null 不能被 ?? 当成没写、悄悄退回默认值（和 registry.mjs 的 planExtRender 同一个判法）；what 是报错里点名的参数 */
+const given = (obj, key, what) => {
+  if (obj != null && Object.hasOwn(obj, key) && obj[key] === null) throw bad(`${what} 不能是 null`);
+  return obj?.[key];
+};
 /** 种子：32 位无符号整数（帧源接口契约 5.11）；子帧采样数：不小于 1 的整数 */
 const isUint32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 
-/** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 锁文件 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本、不做子帧累积 */
+/** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 锁文件 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本、不做子帧累积。
+ * 显式写了 null 的参数不出帧（opts.shutter 和它里面的 angleDeg、samples、position，opts 的 samples、scale，镜头条目 shutter 的这三项），和 planExtRender 一样报 usage.bad-argument */
 export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
   const missing = want.filter((n) => !isRequestableOutput(caps, n));
   if (missing.length) throw coded('contract.unsupported-output', `这个帧源交不出：${missing.join('、')}`);
   if (!isPlain(opts) || Object.keys(opts).some((k) => !['samples', 'scale', 'shutter'].includes(k))) throw bad(`opts 只能带 samples、scale、shutter，给的是 ${show(opts)}`);
-  const optShutter = opts.shutter === undefined ? {} : opts.shutter;
+  const optShutter = given(opts, 'shutter', 'opts.shutter') === undefined ? {} : opts.shutter;
   const shotShutter = isPlain(shot.shutter) ? shot.shutter : {};
-  const angleDeg = optShutter.angleDeg ?? shotShutter.angleDeg ?? 0;
-  const shutterSamples = optShutter.samples ?? locked?.shutterSamples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
+  const angleDeg = given(optShutter, 'angleDeg', 'opts.shutter.angleDeg') ?? given(shotShutter, 'angleDeg', '镜头条目的 shutter.angleDeg') ?? 0;
+  const shutterSamples = given(optShutter, 'samples', 'opts.shutter.samples') ?? locked?.shutterSamples ?? given(shotShutter, 'samples', '镜头条目的 shutter.samples') ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
   if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw coded('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
   // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start；出值域在计划这一步拒（窗口伸到镜头第一帧之前的请求由驱动在出帧入口拒）
-  const position = optShutter.position ?? shotShutter.position ?? 'start';
+  const position = given(optShutter, 'position', 'opts.shutter.position') ?? given(shotShutter, 'position', '镜头条目的 shutter.position') ?? 'start';
   if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   // 没做子帧累积就不能收下带快门的请求：按整数帧出一张、还把元数据的快门角写成 0，是静默交一张错的帧（F12、F18）
   if (angleDeg > 0) throw coded('contract.unsupported-option', `这个帧源不做子帧累积，接不了生效快门角 ${angleDeg} 度的请求（只接 0 度）`);
   if (!['draft', 'final'].includes(tier) || !isPlain(caps[tier])) throw bad(`未知档位 ${show(tier)}`);
   const preset = isPlain(shot.tiers?.[tier]) ? shot.tiers[tier] : {};
-  const scale = opts.scale ?? preset.scale ?? caps[tier].scale;
-  const samples = opts.samples ?? preset.samples ?? caps[tier].samples;
+  const scale = given(opts, 'scale', 'opts.scale') ?? preset.scale ?? caps[tier].scale;
+  const samples = given(opts, 'samples', 'opts.samples') ?? preset.samples ?? caps[tier].samples;
   if (typeof scale !== 'number' || !(scale > 0 && scale <= 1)) throw bad(`scale 必须在 (0, 1]，给的是 ${show(scale)}`);
   if (!Number.isInteger(samples) || samples < 1) throw bad(`每像素采样数必须是不小于 1 的整数，给的是 ${show(samples)}`);
   if (samples !== 1) throw coded('contract.unsupported-option', `这个帧源每像素只取 1 个样本，要的是 ${samples}`);
@@ -180,24 +187,27 @@ export function renderFrame(session, frame, opts, want) {
   const t0 = performance.now();
   const seed = session.seed;
   const entities = layout(frame, seed, w, h);
-  const { color, ids, depth, normal } = rasterize(entities, w, h);
+  // 只要元数据（一层不交）：不光栅化、不分配整帧缓冲区，也不在工作区里建帧目录
+  const { color, ids, depth, normal } = p.layers.length ? rasterize(entities, w, h) : {};
   const tRender = performance.now();
   const dir = join(env.workspace, `f${String(frame).padStart(4, '0')}`);
-  mkdirSync(dir, { recursive: true });
-  const bytes = {
-    color: Buffer.from(color.buffer, color.byteOffset, color.byteLength),
-    objectId: Buffer.from(ids.buffer, ids.byteOffset, ids.byteLength),
-    depth: Buffer.from(depth.buffer, depth.byteOffset, depth.byteLength),
-    normal: Buffer.from(normal.buffer, normal.byteOffset, normal.byteLength),
-  };
-  const shape = { color: [h, w, 4], objectId: [h, w, 1], depth: [h, w, 1], normal: [h, w, 3] };
-  /** 分量的名字和次序照输出通道契约 3.1 的登记表（深度是 Z，法线是 X、Y、Z） */
-  const components = { color: ['R', 'G', 'B', 'A'], objectId: ['id'], depth: ['Z'], normal: ['X', 'Y', 'Z'] };
-  const ext = { color: 'f32', objectId: 'u32', depth: 'f32', normal: 'f32' };
   const layers = {};
-  for (const name of p.layers) {
-    writeFileSync(join(dir, `${name}.${ext[name]}`), bytes[name]);
-    layers[name] = { file: `f${String(frame).padStart(4, '0')}/${name}.${ext[name]}`, shape: shape[name], components: components[name], hash: sha256(bytes[name]) };
+  if (p.layers.length) {
+    mkdirSync(dir, { recursive: true });
+    const bytes = {
+      color: Buffer.from(color.buffer, color.byteOffset, color.byteLength),
+      objectId: Buffer.from(ids.buffer, ids.byteOffset, ids.byteLength),
+      depth: Buffer.from(depth.buffer, depth.byteOffset, depth.byteLength),
+      normal: Buffer.from(normal.buffer, normal.byteOffset, normal.byteLength),
+    };
+    const shape = { color: [h, w, 4], objectId: [h, w, 1], depth: [h, w, 1], normal: [h, w, 3] };
+    /** 分量的名字和次序照输出通道契约 3.1 的登记表（深度是 Z，法线是 X、Y、Z） */
+    const components = { color: ['R', 'G', 'B', 'A'], objectId: ['id'], depth: ['Z'], normal: ['X', 'Y', 'Z'] };
+    const ext = { color: 'f32', objectId: 'u32', depth: 'f32', normal: 'f32' };
+    for (const name of p.layers) {
+      writeFileSync(join(dir, `${name}.${ext[name]}`), bytes[name]);
+      layers[name] = { file: `f${String(frame).padStart(4, '0')}/${name}.${ext[name]}`, shape: shape[name], components: components[name], hash: sha256(bytes[name]) };
+    }
   }
   const tWrite = performance.now();
   const global = shot.in + frame;

@@ -74,6 +74,11 @@ test('PS 3.1 的分量表：层引用的 components 照它逐项比；输出名�
   const expected = { color: ['R', 'G', 'B', 'A'], depth: ['Z'], objectId: ['id'], normal: ['X', 'Y', 'Z'], motion: ['X', 'Y'], denoiseAlbedo: RGB, denoiseNormal: ['X', 'Y', 'Z'], 'lightgroup:*': RGB, ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, RGB])) };
   for (const [name, components] of Object.entries(expected)) assert.deepEqual(layerComponentsOf(name), components, name);
   assert.deepEqual(layerComponentsOf('lightgroup:key'), RGB, '具体的灯组名按 lightgroup:* 那一行');
+  // 交出去的数组改不动：登记表和每个通道的分量数组都是冻结的，调用方原地改、往后加都抛 TypeError（驱动核层引用时拿它当标准，不能被改坏）
+  for (const name of [...Object.keys(expected), 'lightgroup:key']) assert.equal(Object.isFrozen(layerComponentsOf(name)), true, name);
+  assert.throws(() => { layerComponentsOf('color')[0] = 'X'; }, TypeError);
+  assert.throws(() => { layerComponentsOf('lightgroup:key').push('A'); }, TypeError);
+  assert.deepEqual(layerComponentsOf('color'), ['R', 'G', 'B', 'A']);
   for (const name of ['meta', 'constructor', 'toString', '__proto__', 'Color', 'lightgroup:', 'lightgroup:*key', 7, undefined, null]) assert.equal(layerComponentsOf(name), undefined, `不在登记表里：${String(name)}`);
   // 输出名的写法：meta，或 PS 3.1 的通道名（具体的 lightgroup:<名>）；lightgroup:* 只是能力声明 outputs 里的键
   for (const name of ['meta', ...Object.keys(expected).filter((n) => n !== 'lightgroup:*'), 'lightgroup:key', 'lightgroup:rim-2', 'lightgroup:7']) assert.equal(isOutputName(name), true, name);

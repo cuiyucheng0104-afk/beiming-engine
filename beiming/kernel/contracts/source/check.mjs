@@ -22,14 +22,16 @@ const QUERY_LIMIT = 50;
 
 /** 输出通道契约 3.1 登记表里的像素输出通道和类型：ext.<名字> 的能力声明只能从这里挑（F15 的 ext 一支） */
 const PS31_OUTPUTS = { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32', ...LIGHT_PATHS };
+/** 冻结的分量数组：layerComponentsOf 把登记表里的数组原样交给调用方（驱动拿它当核层引用的标准），交出去的不能被原地改 */
+const frozen = (...names) => Object.freeze(names);
 /**
  * PS 3.1 登记表里每个像素输出通道的分量，次序照登记表：层引用的 components 必须逐项等于它（3.3「名字和次序照输出通道契约（PS）3.1」）。
- * 编号层只列 id：带覆盖率的装法契约待定，层引用只收 id 一个分量
+ * 编号层只列 id：带覆盖率的装法契约待定，层引用只收 id 一个分量。登记表和每个通道的分量数组都是冻结的
  */
-const PS31_COMPONENTS = {
-  color: ['R', 'G', 'B', 'A'], depth: ['Z'], objectId: ['id'], normal: ['X', 'Y', 'Z'], motion: ['X', 'Y'], denoiseAlbedo: ['R', 'G', 'B'], denoiseNormal: ['X', 'Y', 'Z'],
-  'lightgroup:*': ['R', 'G', 'B'], ...Object.fromEntries(Object.keys(LIGHT_PATHS).map((n) => [n, ['R', 'G', 'B']])),
-};
+const PS31_COMPONENTS = Object.freeze({
+  color: frozen('R', 'G', 'B', 'A'), depth: frozen('Z'), objectId: frozen('id'), normal: frozen('X', 'Y', 'Z'), motion: frozen('X', 'Y'), denoiseAlbedo: frozen('R', 'G', 'B'), denoiseNormal: frozen('X', 'Y', 'Z'),
+  'lightgroup:*': frozen('R', 'G', 'B'), ...Object.fromEntries(Object.keys(LIGHT_PATHS).map((n) => [n, frozen('R', 'G', 'B')])),
+});
 const LIGHTGROUP_NAME_RE = /^lightgroup:[a-z0-9][a-z0-9-]*$/;
 const OUTPUT_NAME_RE = /^(?:meta|[a-z][A-Za-z0-9]*|lightgroup:[a-z0-9][a-z0-9-]*)$/;
 /** 输出名对应能力声明 outputs 里的键：具体的 lightgroup:<名>（名字合 3.1 的写法）看 lightgroup:*，别的输出名就是它自己 */
@@ -46,7 +48,7 @@ export const isDeclaredOutput = (caps, name) => {
 };
 /** 一次 render 能不能要这个输出：写法是输出名，并且声明过。规划出帧（宿主和插件两边）和 F1、F3 这些条文判 want 都用它 */
 export const isRequestableOutput = (caps, name) => isOutputName(name) && isDeclaredOutput(caps, name);
-/** PS 3.1 登记表里这个输出通道的分量（次序照登记表）；分灯组按 lightgroup:* 那一行。不在登记表里的名字是 undefined */
+/** PS 3.1 登记表里这个输出通道的分量（次序照登记表，冻结的数组，改不了）；分灯组按 lightgroup:* 那一行。不在登记表里的名字是 undefined */
 export const layerComponentsOf = (name) => {
   const key = outputKeyOf(name);
   return Object.hasOwn(PS31_COMPONENTS, key) ? PS31_COMPONENTS[key] : undefined;

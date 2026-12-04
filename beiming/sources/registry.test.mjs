@@ -2,7 +2,7 @@
 // 不依赖 FFmpeg、浏览器、Blender；临时路径比较用 realpathSync.native，脚本里的 URL 用 pathToFileURL 生成。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, after, before } from 'node:test';
@@ -11,7 +11,7 @@ import { evaluateSourceConformance } from '../kernel/conformance/suite.mjs';
 import { loadContracts } from '../kernel/contracts/validate.mjs';
 import { checkL1, runPureFunctionGate, verifySampledBboxes } from '../verify/index.mjs';
 import { caps as coreCaps, computeCoreExecutorDigest } from './core/caps.mjs';
-import { CAPS, EXECUTOR_DIGEST, NAME, planRender, SCENE, VERSION } from './ipc-demo-plugin.mjs';
+import { CAPS, EXECUTOR_DIGEST, NAME, planRender, renderFrame, SCENE, VERSION } from './ipc-demo-plugin.mjs';
 import * as sources from './index.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, descendantsOf, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender, WINDOWS_INHERITED_ENV } from './registry.mjs';
 
@@ -440,6 +440,32 @@ test('进程外出帧计划 planExtRender：要的输出必须声明过，快门
   for (const [caps, why] of [[CAPS, '没声明 lightgroup:*'], [{ ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': false } }, '声明成 false']]) {
     assert.equal(codeOf(() => planExtRender(caps, {}, [10, 10], 'final', {}, ['color', 'lightgroup:key'])), 'contract.unsupported-output', why);
   }
+});
+
+test('显式写的 null 不当成没写：opts.shutter、快门的 angleDeg、samples、position 和 opts 的 samples、scale 写了 null，planExtRender 和参考插件的 plan 都报 usage.bad-argument', () => {
+  const noShutter = { in: 0, out: 4 };
+  for (const [what, plan] of [['planExtRender', planExtRender], ['参考插件的 plan', planRender]]) {
+    // 0 度快门下 {"shutter":{"position":null}}：原先被 ?? 吞掉，按 start 照常出计划
+    for (const opts of [{ shutter: null }, { shutter: { position: null } }, { shutter: { angleDeg: null } }, { shutter: { samples: null } }, { shutter: { angleDeg: 0, samples: null, position: 'end' } }, { samples: null }, { scale: null }]) {
+      const error = thrownOf(() => plan(CAPS, noShutter, [10, 10], 'final', opts, ['meta']));
+      assert.equal(error?.code, 'usage.bad-argument', `${what}：${JSON.stringify(opts)}`);
+      assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name), `${what}：不往外漏原生异常`);
+    }
+    // 镜头条目里快门的三项写了 null 同样拒，不被当成没写
+    for (const shutter of [{ angleDeg: null }, { angleDeg: 0, samples: null }, { angleDeg: 0, position: null }]) {
+      assert.equal(codeOf(() => plan(CAPS, { ...noShutter, shutter }, [10, 10], 'final', {}, ['color'])), 'usage.bad-argument', `${what}：镜头条目的快门 ${JSON.stringify(shutter)}`);
+    }
+  }
+  // undefined 仍当没写：这次的没写就用镜头条目的，都没写是 start（参考插件的计划不带位置：它只接 0 度快门）
+  assert.equal(planExtRender(CAPS, { ...noShutter, shutter: { angleDeg: 0, position: 'center' } }, [10, 10], 'final', { shutter: { position: undefined } }, ['color']).position, 'center');
+  assert.equal(planExtRender(CAPS, noShutter, [10, 10], 'final', { shutter: { position: undefined } }, ['meta']).position, 'start');
+  assert.deepEqual(planRender(CAPS, noShutter, [10, 10], 'final', { shutter: { position: undefined } }, ['meta']), { angleDeg: 0, shutterSamples: 1, samples: 1, size: [10, 10], layers: [] });
+  // 报错点名是哪个参数
+  for (const [opts, name] of [[{ shutter: null }, 'opts.shutter'], [{ shutter: { angleDeg: null } }, 'opts.shutter.angleDeg'], [{ shutter: { samples: null } }, 'opts.shutter.samples'], [{ shutter: { position: null } }, 'opts.shutter.position'], [{ samples: null }, 'opts.samples'], [{ scale: null }, 'opts.scale']]) {
+    assert.ok(thrownOf(() => planExtRender(CAPS, noShutter, [10, 10], 'final', opts, ['meta'])).message.includes(`${name} 不能是 null`), JSON.stringify(opts));
+    assert.ok(thrownOf(() => planRender(CAPS, noShutter, [10, 10], 'final', opts, ['meta'])).message.includes(`${name} 不能是 null`), JSON.stringify(opts));
+  }
+  assert.match(thrownOf(() => planExtRender(CAPS, { ...noShutter, shutter: { angleDeg: 0, position: null } }, [10, 10], 'final', {}, ['color'])).message, /镜头条目的 shutter\.position 不能是 null/);
 });
 
 test('进程外驱动的选项校验：不起进程就报 usage.bad-argument', () => {
@@ -1047,6 +1073,67 @@ test('快门位置是 center 或 end 时第 0 帧的快门窗口伸到镜头之�
   }
 });
 
+test('显式 null 经真实进程外协议也拒收：0 度快门下 {"shutter":{"position":null}} 的 render 报 usage.bad-argument，驱动这边先拒、不发请求；真发到插件的，插件自己的 plan 也拒', { timeout: 60000 }, async (t) => {
+  const workspace = mkdtempSync(join(root, 'ws-null-'));
+  const opts = { shutter: { position: null } };
+  const why = 'opts.shutter.position 不能是 null';
+  const open = (source, id) => source.open(probeInput(1, id), { tier: 'final', workspace, lock: null });
+  // 驱动这边先拒：不发请求，一帧不出。驱动自己报的错不带「帧源 …：」前缀，插件报的带
+  // 驱动默认的出帧计划 planExtRender（没给 planRender 的驱动）：
+  const builtin = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS }).start();
+  t.after(() => builtin.stop());
+  const session = await open(builtin, 'null-position');
+  await assert.rejects(session.render(0, opts, ['meta']), (e) => coded('usage.bad-argument')(e) && e.message === why, '驱动的 planExtRender 拒');
+  // 登记成驱动计划的参考插件 plan（在驱动这边跑的同一个函数）：
+  const source = await demoDriver().start();
+  t.after(() => source.stop());
+  const registered = await open(source, 'null-registered');
+  await assert.rejects(registered.render(0, opts, ['meta']), (e) => coded('usage.bad-argument')(e) && e.message === why, '登记成驱动计划的 plan 拒');
+  assert.deepEqual(readdirSync(workspace), []);
+  // 驱动这边的计划不看快门（放行）：请求真发到插件，插件自己的 plan 拒收，回的还是已登记的码
+  const lax = await demoDriver({ planRender: (caps, shot, size, tier, o, want, locked) => planRender(caps, shot, size, tier, { samples: o.samples, scale: o.scale }, want, locked) }).start();
+  t.after(() => lax.stop());
+  const through = await open(lax, 'null-through');
+  await assert.rejects(through.render(0, opts, ['meta']), (e) => coded('usage.bad-argument')(e) && e.message === `帧源 ${NAME}：${why}`, '插件那边的 plan 拒收');
+  assert.deepEqual(readdirSync(workspace), []);
+  await session.close();
+  await registered.close();
+  await through.close();
+});
+
+test('参考插件只要元数据（want: [\'meta\']）：元数据合 M6，不光栅化、不在工作区里建帧目录', { timeout: 60000 }, async (t) => {
+  const input = probeInput(2, 'meta-only');
+  const noPixels = (meta) => {
+    assert.deepEqual([meta.stats, meta.hash.color, meta.timing.renderMs], [null, null, 0]);
+    assert.ok(meta.entities.length > 0 && meta.entities.every((e) => e.visible === null && Array.isArray(e.bbox2d) && typeof e.pxArea === 'number' && Array.isArray(e.depth)), 'visible 是 null，屏幕包围盒、屏占、深度范围照常有');
+  };
+  // 不起进程：工作区目录根本不存在也不去建（原先会建出一个空的 f0000/）
+  const absent = join(root, 'never-created-meta');
+  const { meta, layers } = renderFrame({ input, env: { tier: 'final', workspace: absent }, seed: 7, manifest: { frames: 2 }, locked: null }, 0, {}, ['meta']);
+  assert.deepEqual(layers, {});
+  noPixels(meta);
+  assert.equal(existsSync(absent), false, '只要元数据就不建目录');
+  // 起进程走协议也一样，回包过元数据契约（含 M6）；对照：要了颜色层的帧照常写层文件
+  const workspace = mkdtempSync(join(root, 'ws-meta-'));
+  const source = await demoDriver().start();
+  t.after(() => source.stop());
+  const session = await source.open(input, { tier: 'final', workspace, lock: null });
+  const { validate } = await loadContracts();
+  for (const frame of [0, 1]) {
+    const only = await session.render(frame, {}, ['meta']);
+    assert.deepEqual(only.layers, {});
+    noPixels(only.meta);
+    const report = validate(only.meta);
+    assert.deepEqual([report.schemaErrors, Object.entries(report.violations).filter(([, v]) => v.length)], [[], []], `第 ${frame} 帧只要元数据的回包合元数据契约（M6）`);
+    assert.deepEqual(readdirSync(workspace), [], `第 ${frame} 帧没建帧目录`);
+  }
+  const full = await session.render(1, {}, ['color', 'meta']);
+  assert.deepEqual(readdirSync(join(workspace, 'f0001')), ['color.f32'], '要了颜色层的帧照常写层文件');
+  assert.equal(full.meta.hash.color, full.layers.color.hash);
+  await session.close();
+  assert.deepEqual(await source.stop(), OK_STOP);
+});
+
 test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁读锁里的种子与子帧采样数、带快门的请求拒收', { timeout: 120000 }, async (t) => {
   const driver = demoDriver();
   const source = await driver.start();
@@ -1185,12 +1272,18 @@ test('Windows 上按 pid 找后代：插件退出之后它的 pid 上再有的�
   const live = { ...window, diedMs: null };
   assert.deepEqual(ids([row(root, 1, 1_000_020), row(510, root, 1_000_500)], live), [root, 510]);
   assert.deepEqual(ids([row(root, 1, 1_000_120), row(510, root, 1_000_500)], live), [root, 510], '窗口上界是起之后 100 毫秒');
+  // 下界收紧：插件还在时直接子进程不早于插件自己的创建时刻（原先放宽到起之前 100 毫秒，落在那一段里的别的进程会被误认）；更深的后代不早于自己的父进程（原先放宽 100 毫秒）
+  assert.deepEqual(ids([row(root, 1, 1_000_020), row(509, root, 1_000_019), row(510, root, 1_000_020), row(511, root, 1_000_500), row(512, 511, 1_000_499), row(513, 511, 1_000_500)], live), [root, 510, 511, 513], '和插件同一时刻生的子进程照认，早 1 毫秒的不认');
+  // 插件已经退出：创建时刻认不得，直接子进程的下界照旧是起之前 100 毫秒；更深的后代同样不早于自己的父进程
+  assert.deepEqual(ids([row(510, root, 999_950), row(511, 510, 999_949), row(512, 510, 999_950)]), [510, 512]);
   // 认不出根（pid 上没进程、创建时刻不在窗口里、pid 上有两个进程）：父子关系无从核实，null
   assert.equal(ids([], live), null, 'pid 上没有进程');
   assert.equal(ids([row(root, 1, 1_000_500)], live), null, '创建时刻晚于起它的窗口：pid 上是别的进程');
   assert.equal(ids([row(root, 1, 1_000_010), row(root, 1, 1_000_030)], live), null, 'pid 上不止一个进程');
-  // 脚本里不再有放宽的上界，也没有按 pid 认根的写法
+  // 脚本里不再有放宽的上界和下界容差，也没有按 pid 认根的写法
   const src = readFileSync(new URL('./registry.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /diedMs \?\? Date\.now\(\)\) \+ 500/);
+  assert.doesNotMatch(src, /bornMs - 100 && p\.born <= hi/);
+  assert.doesNotMatch(src, /born\.get\(p\.parent\) - 100/);
   assert.doesNotMatch(src, /mineRoot/);
 });
