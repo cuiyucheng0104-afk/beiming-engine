@@ -1425,7 +1425,8 @@ def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
         raise ValueError('世界光颜色必须是非负有限数')
     if env_meta is None:
         camera_visible = _world_camera_visibility(world, check_rays=any(color))
-    entry = dict(color=color, visibleToCamera=camera_visible)
+    # 胶片透明（Film > Transparent）时相机直接看到的背景不进画面、透明度记 0：场景包契约 3.6 里就是背景对相机不可见
+    entry = dict(color=color, visibleToCamera=camera_visible and not scene.render.film_transparent)
     if env_meta is not None:
         entry['env'] = env_meta
     if volume is not None:

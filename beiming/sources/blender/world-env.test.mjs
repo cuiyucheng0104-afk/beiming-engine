@@ -465,6 +465,58 @@ print('RESULT:' + json.dumps({
   }
 });
 
+test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'beiming-wenv-film-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const py = `
+import contextlib, importlib.util, json, math, pathlib, bpy
+
+spec = importlib.util.spec_from_file_location('export_pack', ${JSON.stringify(EXPORT_PACK_PY)})
+ep = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ep)
+root = pathlib.Path(${JSON.stringify(root)})
+
+@contextlib.contextmanager
+def noop_pose(_frame):
+    yield
+
+seen = {}
+for procedural in (False, True):
+    for transparent in (False, True):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        scene = bpy.context.scene
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=0.5)
+        bpy.context.active_object.name = 'ball'
+        cam = bpy.data.objects.new('cam', bpy.data.cameras.new('cam'))
+        cam.location = (0, -3.0, 0.3)
+        cam.rotation_euler = (math.radians(84), 0, 0)
+        scene.collection.objects.link(cam)
+        scene.camera = cam
+        world = bpy.data.worlds.new('w')
+        world.use_nodes = True
+        nt = world.node_tree
+        bg = next(n for n in nt.nodes if n.type == 'BACKGROUND')
+        bg.inputs['Color'].default_value = (0.2, 0.3, 0.4, 1.0)
+        if procedural:
+            tc = nt.nodes.new('ShaderNodeTexCoord')
+            sep = nt.nodes.new('ShaderNodeSeparateXYZ')
+            nt.links.new(tc.outputs['Generated'], sep.inputs['Vector'])
+            nt.links.new(sep.outputs['Z'], bg.inputs['Strength'])
+        world.cycles_visibility.camera = True
+        scene.world = world
+        scene.render.film_transparent = transparent
+        tag = f"{'proc' if procedural else 'const'}-{'film' if transparent else 'opaque'}"
+        ep.export_scene_pack(scene, [{'name': 'ball', 'class': 'part', 'id': 1, '_roots': ['ball']}], {
+            'outDir': str(root / tag), 'frames': [1], 'packId': f'pack:film-{tag}@1', 'sourceSha256': '0' * 64, 'label': tag, 'worldEnvSize': [64, 32],
+        }, noop_pose)
+        seen[tag] = json.loads((root / tag / 'pack.json').read_text())['world']['visibleToCamera']
+print('SEEN ' + json.dumps(seen, sort_keys=True))
+`;
+  const stdout = runBlender(py);
+  const seen = JSON.parse(stdout.split('\n').find((l) => l.startsWith('SEEN ')).slice(5));
+  assert.deepEqual(seen, { 'const-film': false, 'const-opaque': true, 'proc-film': false, 'proc-opaque': true });
+});
+
 test('方向性程序化世界：16 种子 Cycles v5.2.3 实渲对拍（visibleToCamera 真/假）与负对照（90° 旋转/错乘强度必挂）', { skip: SKIP_BLENDER, timeout: 180000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'beiming-wenv-parity-'));
   t.after(() => rm(root, { recursive: true, force: true }));
