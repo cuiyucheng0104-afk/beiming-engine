@@ -879,8 +879,10 @@ export function createWork({
 
   /** 作业的本地准入检查与预算归一化，不建作业、不入队：停机状态、委托作业的 brief 与预算、含核心镜头的 final 档 verify（contract.unsupported-mode）、
    *  核心 render 的 admitBudget（帧源接口契约 5.15 的码）；草稿档的核心核验作业不要求声明预算，墙钟取这一档的上限，由服务端填进作业记录，执行器照它收 core-render。
-   *  交回 { payload: 归一化后的, lane }。preadmit 与 submit 共用这一份：服务端在镜像进队列之前先跑一遍，镜像与本地作业消费同一份有效预算 */
-  function checkAdmission(id, kind, payload) {
+   *  交回 { payload: 归一化后的, lane }。preadmit 与 submit 共用这一份：服务端在镜像进队列之前先跑一遍，镜像与本地作业消费同一份有效预算。
+   *  opts.preadmitted：调用方刚对同一份 payload、同一个修订跑过 preadmit，停机与道的推导照做，只是核心预算 admitBudget 不再跑第二遍
+   *  （它同步起 core-render pack-info，一次请求只挡事件循环一次） */
+  function checkAdmission(id, kind, payload, { preadmitted = false } = {}) {
     assertNotClosing();
     const tier = payload.tier;
     if (kind === 'delegate') {
@@ -909,8 +911,8 @@ export function createWork({
       : kind === 'verify' && film.shots.some(isCore);
     const lane = core ? 'core' : kind === 'verify' ? 'verify' : tier === 'final' ? 'final' : 'draft';
     if (core && kind === 'verify' && WALL_MAX[tier] !== undefined) payload = { ...payload, budget: { maxWallMs: WALL_MAX[tier] } };
-    // 核心作业入队之前过准入：没声明预算、声明的采样超档位上限、场景包的三角形数超声明，都不进队列
-    if (lane === 'core' && kind === 'render') {
+    // 核心作业入队之前过准入：没声明预算、声明的采样超档位上限、场景包的三角形数超声明，都不进队列（服务端镜像之前刚跑过的，这里不再跑第二遍）
+    if (lane === 'core' && kind === 'render' && !preadmitted) {
       const shots = payload.plan.flatMap((p) => {
         const shot = film.shots.find((s) => s.id === p.shot);
         return isCore(shot) ? [{ shot, frames: p.frames.map((f) => f - shot.in) }] : [];
@@ -925,7 +927,8 @@ export function createWork({
     return { payload, lane };
   }
 
-  /** 预准入：只跑 checkAdmission，交回归一化后的 payload。给服务端在把作业镜像进外部队列之前用，镜像与之后的 submit 看到的是同一份准入结果与预算 */
+  /** 预准入：只跑 checkAdmission，交回归一化后的 payload。给服务端在把作业镜像进外部队列之前用，镜像与之后的 submit（带 preadmitted）看到的是同一份准入结果与预算，
+   *  核心预算只在这一次跑 */
   function preadmit(id, kind, payload) {
     return checkAdmission(id, kind, payload).payload;
   }
@@ -933,10 +936,11 @@ export function createWork({
   /** 提交作业并开跑：kind 是 render | verify | deliver，payload 进作业记录。交回作业号。
    *  admission 是准入方给的 { poolTarget, onSettle }：池目标随作业记录落盘，作业记录落成终态后通知一次 onSettle(jobOutcome, ledgerRow)。
    *  草稿档的渲染作业里有核心帧源的镜头、片子里有核心镜头的草稿档核验作业，走 core 道：同一个调度器（一块卡）上同时只跑一个，第二个排队。
-   *  本地准入在这里再跑一遍（服务端镜像之前的预准入挡不住绕过它的调用方） */
-  function submit(id, kind, payload, admission = {}) {
+   *  本地准入在这里再跑一遍（服务端镜像之前的预准入挡不住绕过它的调用方）。opts.preadmitted 只给服务端镜像之前刚跑过 preadmit 的那一条路：
+   *  停机与道的推导照做，核心预算（admitBudget）不跑第二遍；不传的调用方照旧跑完整准入 */
+  function submit(id, kind, payload, admission = {}, { preadmitted = false } = {}) {
     let lane;
-    ({ payload, lane } = checkAdmission(id, kind, payload));
+    ({ payload, lane } = checkAdmission(id, kind, payload, { preadmitted }));
     const jobId = store.nextJobId(id);
     const q = queue(id);
     // 准入方给的池目标随作业记录落盘（纯 JSON）；收尾通知留在进程里，按作业号取
@@ -1090,14 +1094,25 @@ export function createWork({
         settle(jobId, admission.onSettle, { job: jobId, film: id, kind: 'delegate', rev: ledgerRow.rev, status, ok: status === 'succeeded', wallMs, outcome, poolTarget: admission.poolTarget ?? null }, ledgerRow);
       } catch (e) {
         // 结论、账本或记录写不了盘：记录尽量收在 failed，等的人才不会一直轮询。这个 promise 没人接，不能 reject。
+        let failedPersisted = false, persistError = null;
         try {
           // 结论可能已经写下、账本没写上：删掉它，免得 failed 的记录配一份说成功的结论
           job.error = sanitizeErrorText(e?.message) || '委托结论落盘失败';
           finish('failed');
+          failedPersisted = true;
           rmSync(join(jobDir(id, jobId), 'outcome.json'), { force: true });
-        } catch { /* 盘还是写不了：记录留在 running，按 failed 通知 */}
-        // 走到这里终态只会是 failed：没有可交的结论与账本行
-        settle(jobId, admission.onSettle, { job: jobId, film: id, kind: 'delegate', rev: job.payload.rev, status: 'failed', ok: false, wallMs: Math.round(monotonicMs() - acc.start), outcome: null, poolTarget: admission.poolTarget ?? null }, null);
+        } catch (persist) {
+          // 盘还是写不了：内存与磁盘上的记录都还是 running
+          persistError = persist;
+        }
+        // 终态以落盘的记录为准（persisted terminal state guard）：failed 落了盘才通知，没有可交的结论与账本行。
+        // 连 failed 都写不上盘时 job.json 还是 running，这时不向策略钩子谎报结案（钩子回头查作业看到的是 running）：只记服务端日志，
+        // 这条作业的收尾通知不在这里补发，磁盘上遗留的 running 记录归重启后的恢复（recoverDelegate）收敛
+        if (failedPersisted) {
+          settle(jobId, admission.onSettle, { job: jobId, film: id, kind: 'delegate', rev: job.payload.rev, status: 'failed', ok: false, wallMs: Math.round(monotonicMs() - acc.start), outcome: null, poolTarget: admission.poolTarget ?? null }, null);
+        } else {
+          console.error(`[delegate] 作业 ${jobId} 的结论落盘失败（${formatErrorForLog(e)}），failed 终态也写不了盘（${formatErrorForLog(persistError)}）：作业记录仍是 running，不发收尾通知`);
+        }
       } finally {
         delegates.delete(jobId);
         progress.delete(jobId);

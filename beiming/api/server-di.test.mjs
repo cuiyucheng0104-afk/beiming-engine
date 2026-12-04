@@ -10,15 +10,18 @@ import { after, test } from 'node:test';
 import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer } from '../jobs/index.mjs';
 import { tools } from '../comp/index.mjs';
 import { platesPack, writePack } from '../sources/core/chassis/scenepack.mjs';
+import { SPP_MAX } from '../sources/core/source.mjs';
 import { createExecutorRegistry } from '../sources/registry.mjs';
 import { issueAccountToken, issueWorkspaceToken } from './auth.mjs';
 import { ApiError, isRegistered } from './envelope.mjs';
 import { ensureLut, loadCardLibrary } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { startServer } from './server.mjs';
-import { putDeliveryArtifacts } from './work.mjs';
+import { createWork, putDeliveryArtifacts } from './work.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
+// 假的 core-render 是 #! 脚本，Windows 起不了
+const NO_FAKE = process.platform === 'win32' && '假的 core-render 是 #! 脚本，Windows 上起不了';
 const roots = [], opened = [];
 after(async () => {
   for (const x of opened.reverse()) await x.close();
@@ -682,6 +685,42 @@ async function failingModel(t) {
   return { asks, endpoint: `http://127.0.0.1:${model.address().port}/v1` };
 }
 
+/** 假的 core-render：只答准入的 pack-info（每帧一行 0 个三角形，声明了预算就过），每次调用把子命令记进 log；serve 不应答直接退出，作业很快 failed。
+ *  这条测试里 BEIMING_CORE_RENDER 指向它，测完复原。交回 packInfo()：到现在为止起了几次 pack-info */
+function countingRenderer(t) {
+  const root = tmpRoot('beiming-api-di-renderer-');
+  const log = join(root, 'calls.log');
+  const bin = join(root, 'core-render');
+  writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const [cmd] = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, cmd + '\\n');
+if (cmd === 'pack-info') {
+  const i = process.argv.indexOf('--frames');
+  process.stdout.write(process.argv[i + 1].split(',').map(() => '{"triangles":0}').join('\\n') + '\\n');
+} else process.exit(9);
+`, { mode: 0o755 });
+  const prev = process.env.BEIMING_CORE_RENDER;
+  process.env.BEIMING_CORE_RENDER = bin;
+  t.after(() => { if (prev === undefined) delete process.env.BEIMING_CORE_RENDER; else process.env.BEIMING_CORE_RENDER = prev; });
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+  return { packInfo: () => calls().filter((cmd) => cmd === 'pack-info').length };
+}
+
+/** 假模型端点：收到请求先通知测试（entered），等测试放行（release）再回 500。想在编排还在跑的时候动磁盘就用这个 */
+async function gatedModel(t) {
+  let enter, open;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const gate = new Promise((resolve) => { open = resolve; });
+  const model = createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => { enter(); await gate; res.writeHead(500, { 'content-type': 'application/json' }); res.end('{}'); });
+  });
+  await new Promise((resolve) => model.listen(0, '127.0.0.1', resolve));
+  t.after(() => { model.closeAllConnections(); model.close(); });
+  return { entered, release: () => open(), endpoint: `http://127.0.0.1:${model.address().port}/v1` };
+}
+
 test('本地预准入在镜像之前：含核心镜头的终渲档核验、核心渲染缺预算或墙钟超档、委托预算 wallSeconds 为小数，都在入队前拒收，queue.enqueue 一次都不调、不建本地作业', async (t) => {
   const { enqueued, driver } = spiedQueue();
   let delegatePatch = null;
@@ -728,6 +767,48 @@ test('草稿档的核心核验作业：墙钟预算取这一档的上限（60000
   assert.equal(settles.length, 1);
   assert.equal(settles[0].outcome.status, data.status);
   assert.equal(settles[0].ledgerRow.status, data.status);
+});
+
+test('核心预算只跑一遍（single-pass preadmit）：没注入 queue 时 /render 的准入只在 submit 跑，注入 queue 时在 mirror 之前跑一遍、submit 不再跑第二遍，' +
+  '同一次请求 core-render pack-info 只起一次；缺预算照样 400，绕过服务端直接调 work.submit 不带 preadmitted 仍完整校验预算', { skip: NO_FAKE }, async (t) => {
+  const renderer = countingRenderer(t);
+  const budget = { maxTriangles: 1, spp: SPP_MAX.draft, maxWallMs: 600000 };
+  // 缺省路径：没注入 queue，mirror 是空操作，准入整个留给 submit 跑一遍（与改造前完全一样）
+  const plain = await serveCore(t);
+  let res = await call(plain.api, 'POST', '/v1/films/f_001/render', plain.token, { tier: 'draft' }, 400);
+  assert.equal(res.env.error.code, 'usage.budget-required');
+  assert.equal(renderer.packInfo(), 0, '缺预算在起 core-render 之前就拒');
+  res = await call(plain.api, 'POST', '/v1/films/f_001/render', plain.token, { tier: 'draft', budget }, 200);
+  assert.equal(renderer.packInfo(), 1, '缺省路径：一次请求 pack-info 只起一次');
+  await settled(plain.api, plain.token, 'f_001', res.env.data.job);
+  assert.equal(renderer.packInfo(), 1, '作业执行途中不再起 pack-info');
+  assert.deepEqual(jobRecord(plain.api, 'f_001', res.env.data.job).payload.budget, budget);
+
+  // 注入 queue：准入在 mirror 之前跑一遍（镜像用的是归一化后的预算），submit 带上 preadmitted、核心预算不再跑第二遍
+  const { enqueued, driver } = spiedQueue();
+  const mirrored = await serveCore(t, { queue: driver });
+  res = await call(mirrored.api, 'POST', '/v1/films/f_001/render', mirrored.token, { tier: 'draft' }, 400);
+  assert.deepEqual([res.status, res.env.error.code], [400, 'usage.budget-required'], res.text);
+  assert.equal(renderer.packInfo(), 1);
+  res = await call(mirrored.api, 'POST', '/v1/films/f_001/render', mirrored.token, { tier: 'draft', budget }, 200);
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].maxWallMs, 600000);
+  assert.equal(renderer.packInfo(), 2, '注入 queue 的路径：一次请求 pack-info 也只起一次');
+  await settled(mirrored.api, mirrored.token, 'f_001', res.env.data.job);
+  assert.equal(renderer.packInfo(), 2);
+  assert.deepEqual(jobRecord(mirrored.api, 'f_001', res.env.data.job).payload.budget, budget);
+
+  // 绕过服务端直接调 work（服务端之外的调用方都走这条路）。nextJobId 抛错的 store 把 submit 拦在建作业之前：准入跑没跑、跑了几次只看 pack-info 的次数
+  const plan = [{ shot: 's01', frames: [0] }, { shot: 's02', frames: [1] }];
+  const direct = createWork({ store: { ...mirrored.api.deps.store, nextJobId: () => { throw new Error('不建作业'); } }, library: loadCardLibrary, reviewer: null });
+  // 不带 preadmitted：完整准入，缺预算就拒
+  assert.throws(() => direct.submit('f_001', 'render', { tier: 'draft', rev: 1, plan }), (e) => e.code === 'usage.budget-required');
+  const payload = direct.preadmit('f_001', 'render', { tier: 'draft', rev: 1, budget, plan });
+  assert.equal(renderer.packInfo(), 3);
+  assert.throws(() => direct.submit('f_001', 'render', payload), /不建作业/);
+  assert.equal(renderer.packInfo(), 4, '不带 preadmitted 的 submit 再跑一遍核心预算');
+  assert.throws(() => direct.submit('f_001', 'render', payload, {}, { preadmitted: true }), /不建作业/);
+  assert.equal(renderer.packInfo(), 4, '带 preadmitted 的 submit 不再跑核心预算');
 });
 
 test('交付产物进产物库：上传流显式创建、挂了 error 监听，存成了、同步抛、异步拒三种情况都关掉（destroy 且 close 已触发）；存不进去的 code 都是登记过的', async (t) => {
@@ -833,6 +914,36 @@ test('委托作业的结论或账本写不了盘：按 failed 通知、ok 为 fa
   assert.deepEqual([outcome.status, outcome.ok, outcome.outcome, ledgerRow], ['failed', false, null, null]);
   assert.equal(jobRecord(api, filmId, job).status, 'failed');
   assert.equal(existsSync(outcomeFile(api.deps.dataDir, filmId, job)), false);
+});
+
+test('委托作业连 failed 终态都写不了盘（persisted terminal state guard）：job.json 停在 running 时 afterSettle 一次都不通知，只记服务端日志', { timeout: 60_000 }, async (t) => {
+  const logs = quietConsoleError(t);
+  const model = await gatedModel(t);
+  const settles = [];
+  const { api, account } = await serve(t, {
+    delegate: { endpoint: model.endpoint, apiKey: 'k', directorModel: 'd', workerModel: 'w' },
+    hooks: { afterSettle: (reqCtx, outcome, ledgerRow) => settles.push({ outcome, ledgerRow }) },
+  });
+  const { env } = await call(api, 'POST', '/v1/films', account, { mode: 'delegate', brief: '做一部关于海的片子', budget: { tokens: 200_000, wallSeconds: 300 } }, 200);
+  const { film, job } = env.data;
+  const file = join(api.deps.dataDir, 'films', film, 'jobs', job, 'job.json');
+  assert.equal(jobRecord(api, film, job).status, 'running');
+  // 编排还在跑（模型请求已到、没放行）：作业记录是先写 job.json.tmp 再改名落盘的，在临时文件的位置放一个目录，之后的终态一写就撞 EISDIR。
+  // 结论与账本在别的目录，照常写得下：挡住的只是记录本身
+  await model.entered;
+  mkdirSync(`${file}.tmp`);
+  t.after(() => rmSync(`${file}.tmp`, { recursive: true, force: true }));
+  model.release();
+  // 账本行一写，后面的收尾（写终态、兜底、通知）是同步跑完的：看到账本行时通知要么已发、要么不会发
+  for (let i = 0; i < 3000 && !jobLedger(api, film).some((r) => r.job === job); i++) await sleep(20);
+  assert.ok(jobLedger(api, film).some((r) => r.step === 'job.delegate' && r.job === job), '结论与账本应照常落下');
+  await sleep(100);
+  assert.equal(existsSync(outcomeFile(api.deps.dataDir, film, job)), true);
+  assert.equal(jobRecord(api, film, job).status, 'running');
+  assert.equal(settles.length, 0);
+  const logged = logs.filter((l) => l.startsWith('[delegate] 作业'));
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /EISDIR.*作业记录仍是 running，不发收尾通知$/);
 });
 
 test('委托作业的 brief 与预算统一取准入合并后的：meta.json 存收紧后的 budget.tokens，后面的 token 预留（/review 的 budgetCheck）按收紧后的上限拦', { skip: mediaSkip(), timeout: 300000 }, async (t) => {

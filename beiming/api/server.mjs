@@ -595,11 +595,15 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
         let payload = envelope.payload;
         if (route.id === 'render') payload = { ...payload, plan: planOf(film, payload) };
         if (route.id === 'verify') planOf(film, { shots: payload.shots, tier: 'draft' });
-        // 本地准入（停机、终渲核验、核心预算、预算归一化）放在镜像之前：本地不收的请求不往外部队列留可认领的孤立条目，镜像用的也是归一化后的预算
-        payload = work.preadmit(id, route.id, payload);
+        // 本地准入（停机、终渲核验、核心预算、预算归一化）放在镜像之前：本地不收的请求不往外部队列留可认领的孤立条目，镜像用的也是归一化后的预算。
+        // 只在真要镜像（注入了 queue）时在这里跑（single-pass preadmit）：没注入时 mirror 是空操作，准入留给下面的 submit 跑一遍，与从前一样；
+        // 跑过了就告诉 submit 核心预算不再跑第二遍（admitBudget 同步起 core-render pack-info，一次请求只挡事件循环一次）。
+        // mirror 之后 assertRev 核对过修订号，片子没变，预准入的结果对 submit 仍然有效
+        const preadmitted = Boolean(injected.queue);
+        if (preadmitted) payload = work.preadmit(id, route.id, payload);
         const admission = await mirror(id, payload);
         assertRev();
-        const jobId = work.submit(id, route.id, payload, admission);
+        const jobId = work.submit(id, route.id, payload, admission, { preadmitted });
         await work.wait(id, jobId, waitSec);
         return jobResult(work, id, jobId);
       }
