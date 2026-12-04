@@ -387,6 +387,8 @@ export const command = defineCommand({
     if (o.transport === 'pull-lease') {
       const { createPullLeaseFarmServer, schedulePullLeaseShards } = await loadPullLeaseFarm();
       const { host, port } = parseListen(o.listen);
+      const readyFile = o['ready-file'] ? path.resolve(o['ready-file']) : null;
+      if (readyFile && readyFile === out) throw usageError('bad-value', '--ready-file 不能与 --out 指向同一文件', '为 --ready-file 指定独立路径');
       const authToken = o['auth-token'] ?? readAuthTokenFile(o['auth-token-file']) ?? randomBytes(24).toString('hex');
       const runId = `${process.pid}-${randomBytes(4).toString('hex')}`;
       const abort = new AbortController();
@@ -399,7 +401,6 @@ export const command = defineCommand({
           onReap: ({ shardId, workerId, nextState }) => ctx.log.warn('busy.lease-expired', `切片 ${shardId}（节点 ${workerId}）租约过期 → ${nextState}`, null),
         });
       } catch (e) { throw toCliError(e); }
-      const readyFile = o['ready-file'] ? path.resolve(o['ready-file']) : null;
       const tokenFile = path.join(workDir, '.auth-token');
       let tmpReady = null;
       const localWorkerProcs = [];

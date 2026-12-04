@@ -6,6 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
@@ -116,7 +117,7 @@ function createFarmCas(casDir) {
   };
   return Object.freeze({
     root,
-    async put(source, { maxBytes = Infinity } = {}) {
+    async put(source, { maxBytes = Infinity, minBytes = 0, expectedSha256 = null } = {}) {
       const staging = path.join(root, 'tmp', `.put-${randomUUID()}`);
       const h = createHash('sha256');
       let bytes = 0, handle = null;
@@ -133,7 +134,10 @@ function createFarmCas(casDir) {
           }
         }
         await handle.close(); handle = null;
-        const hex = h.digest('hex'), blob = blobPath(hex);
+        const hex = h.digest('hex');
+        if (bytes < minBytes) throw new PullLeaseError('contract.delivery-mismatch', '上传为空文件。', { status: 422 });
+        if (expectedSha256 && hex !== expectedSha256) throw new PullLeaseError('contract.delivery-mismatch', '传输摘要不符。', { status: 422 });
+        const blob = blobPath(hex);
         fs.mkdirSync(path.dirname(blob), { recursive: true });
         if (fs.lstatSync(blob, { throwIfNoEntry: false })?.isFile()) fs.rmSync(staging, { force: true });
         else { if (process.platform !== 'win32') fs.chmodSync(staging, 0o444); fs.renameSync(staging, blob); }
@@ -392,9 +396,7 @@ export async function createPullLeaseFarmServer({
     if (expectedSha !== null && !HEX64.test(expectedSha)) throw new PullLeaseError('usage.bad-argument', 'x-shard-sha256 必须是 64 位小写 hex。', { status: 400 });
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > maxArtifactBytes) throw new PullLeaseError('contract.over-budget', `切片体积超上限 ${maxArtifactBytes}。`, { status: 413 });
-    const stored = await cas.put(Readable.from(req), { maxBytes: maxArtifactBytes });
-    if (stored.bytes <= 0) throw new PullLeaseError('contract.delivery-mismatch', `切片 ${shardId} 上传为空文件。`, { status: 422 });
-    if (expectedSha && stored.sha256 !== expectedSha) throw new PullLeaseError('contract.delivery-mismatch', `切片 ${shardId} 传输摘要不符。`, { status: 422 });
+    const stored = await cas.put(Readable.from(req), { maxBytes: maxArtifactBytes, minBytes: 1, expectedSha256: expectedSha });
     sendJson(res, 200, okEnv(stored));
   }
 
@@ -502,11 +504,14 @@ export async function schedulePullLeaseShards({
     }
     if (pending === 0) break;
     if (hasLiveWorkers && !hasLiveWorkers() && leased === 0) {
-      for (const { item, snap } of unfinished) {
-        results[item.index] = { ok: false, from: item.from, to: item.to, file: path.join(workDir, `${item.shardId}.mp4`), attempts: snap.attempt, error: { code: snap.lastError?.code || 'failure.shard', message: snap.lastError?.message || `所有本地工作节点已退出，切片 ${item.from}:${item.to} 未完成` } };
-        onShardDone?.(results[item.index], item.index);
-      }
-      break;
+      const envOnly = unfinished.length > 0 && unfinished.every(({ snap }) => String(snap.lastError?.code || '').startsWith('env.'));
+      const firstErr = unfinished.find(({ snap }) => snap.lastError)?.snap.lastError;
+      const summary = unfinished.map(({ item }) => `${item.from}:${item.to}`).join('、');
+      throw new CliError(
+        envOnly ? 'env.shards' : 'failure.shards',
+        `所有活跃工作节点已退出或被隔离，仍有 ${unfinished.length}/${shards.length} 个切片未完成（${summary}）：${firstErr?.message || '无可用节点'}`,
+        null,
+      );
     }
     if (Date.now() > deadline) throw new CliError('timeout.budget', `pull-lease 切片调度超时（剩余 ${pending}/${shards.length} 片）`, '确认工作节点在线或调大 --farm-timeout-ms');
     await sleep(pollMs, signal);
@@ -569,12 +574,16 @@ export function createOffscreenSubprocessExecutor({ root = ROOT, daemonOverride 
       '--gop', String(payload.gop), '--timescale', String(payload.timescale), '--frame-hashes', 'on', '--json',
     ];
     const r = await new Promise((resolve) => {
-      let stdout = '', stderr = '';
+      let stdout = '', stderr = '', killTimer = null;
       const child = spawn(process.execPath, argv, { cwd: realRoot, windowsHide: true });
-      const onAbort = () => { try { child.kill('SIGKILL'); } catch { /* exited */ } };
+      const onAbort = () => {
+        try { child.kill('SIGTERM'); } catch { /* exited */ }
+        killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 300);
+        killTimer.unref?.();
+      };
       signal?.addEventListener('abort', onAbort, { once: true });
       child.stdout.on('data', (d) => { stdout += d; }); child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-8192); });
-      const done = (res) => { signal?.removeEventListener('abort', onAbort); resolve(res); };
+      const done = (res) => { if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', onAbort); resolve(res); };
       child.once('error', (err) => done({ code: null, stdout, stderr: `${stderr}${err.message}` }));
       child.once('close', (code) => done({ code: code ?? 1, stdout, stderr }));
     });
@@ -615,12 +624,12 @@ export async function runPullLeaseWorker({
           quarantined = true; lastError = { code: err.code, message: err.message }; onEvent?.({ type: 'quarantined', workerId, message: err.message }); break;
         }
         const st = await fetchStatus({ baseUrl: client.baseUrl, authToken, timeoutMs: requestTimeoutMs }).catch(() => null);
-        if (st?.done || (!st && completed > 0)) break;
+        if (st?.done) break;
         throw err;
       }
       if (!lease) {
         const st = await fetchStatus({ baseUrl: client.baseUrl, authToken, timeoutMs: requestTimeoutMs }).catch(() => null);
-        if (st?.done || (!st && completed > 0)) break;
+        if (st?.done) break;
         if (idleSince === null) idleSince = Date.now();
         if (idleExitMs > 0 && Date.now() - idleSince >= idleExitMs) break;
         await sleep(pollMs, signal); continue;
@@ -630,16 +639,32 @@ export async function runPullLeaseWorker({
       const outFile = path.join(scratchDir, `${shardId}-${lease.attempt}.mp4`);
       const leaseAbort = new AbortController(), onOuterAbort = () => leaseAbort.abort();
       signal?.addEventListener('abort', onOuterAbort, { once: true });
-      let leaseLost = false, hbInFlight = false;
+      let leaseLost = false, hbInFlight = false, confirmedDeadline = performance.now() + leaseMs, deadlineTimer = null;
+      const armDeadline = (ms) => {
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        confirmedDeadline = performance.now() + ms;
+        deadlineTimer = setTimeout(() => { if (!leaseAbort.signal.aborted) { leaseLost = true; leaseAbort.abort(); } }, Math.max(1, ms));
+        deadlineTimer.unref?.();
+      };
+      armDeadline(leaseMs);
       const startedAt = Date.now();
       const hbTimer = setInterval(async () => {
         if (hbInFlight || leaseAbort.signal.aborted) return;
+        if (performance.now() >= confirmedDeadline) { leaseLost = true; leaseAbort.abort(); return; }
         hbInFlight = true;
+        const hbStart = performance.now();
         try {
           await client.heartbeat(lease.leaseId, { progress: { shardId, elapsedMs: Date.now() - startedAt, state: 'rendering' }, extendMs: leaseMs });
-          onEvent?.({ type: 'heartbeat', workerId, shardId, leaseId: lease.leaseId });
+          if (!leaseAbort.signal.aborted) {
+            armDeadline(Math.max(1, leaseMs - (performance.now() - hbStart)));
+            onEvent?.({ type: 'heartbeat', workerId, shardId, leaseId: lease.leaseId });
+          }
         } catch (err) {
-          if (err instanceof PullLeaseError && (err.code === 'busy.lease-expired' || err.code === 'auth.policy-denied')) { leaseLost = true; if (err.code === 'auth.policy-denied') quarantined = true; leaseAbort.abort(); }
+          if (err instanceof PullLeaseError && (err.code === 'busy.lease-expired' || err.code === 'auth.policy-denied')) {
+            leaseLost = true; if (err.code === 'auth.policy-denied') quarantined = true; leaseAbort.abort();
+          } else if (performance.now() >= confirmedDeadline) {
+            leaseLost = true; leaseAbort.abort();
+          }
         } finally { hbInFlight = false; }
       }, heartbeatMs);
       hbTimer.unref?.();
@@ -662,7 +687,7 @@ export async function runPullLeaseWorker({
         onEvent?.({ type: 'failed', workerId, shardId, code: lastError.code, message: lastError.message });
         if (String(err?.code || '').startsWith('env.') || quarantined || consecutive >= maxConsecutiveFailures) break;
       } finally {
-        clearInterval(hbTimer); signal?.removeEventListener('abort', onOuterAbort);
+        clearInterval(hbTimer); if (deadlineTimer) clearTimeout(deadlineTimer); signal?.removeEventListener('abort', onOuterAbort);
         try { fs.rmSync(outFile, { force: true }); } catch { /* ignore */ }
       }
     }
