@@ -824,11 +824,23 @@ test('LocalFsCas：构造期与发布前都验 blobs/meta/tmp，回收不吞路�
   const second = await cas.put(Buffer.from('second'));
   assert.equal(second.uri, secondUri);
 
-  // 物化目标落在产物库里（已有的 blob、库里尚不存在的路径、库根本身）：一律拒，库里的字节完好
+  // 物化目标落在产物库里（已有的 blob、库里尚不存在的路径、库根本身、以 .. 开头的库内文件名如 ..evil）：一律拒，库里的字节完好
   const blobOfFirst = blobFileOf(cas, first);
-  for (const inside of [blobOfFirst, path.join(cas.root, 'blobs', 'zz', 'new.bin'), path.join(cas.root, 'tmp', 'x.bin'), cas.root]) {
+  for (const inside of [
+    blobOfFirst,
+    path.join(cas.root, 'blobs', 'zz', 'new.bin'),
+    path.join(cas.root, 'tmp', 'x.bin'),
+    cas.root,
+    path.join(cas.root, '..evil'),
+    path.join(cas.root, '..evil', 'nested.bin'),
+  ]) {
     await assert.rejects(() => cas.materializeLocal(second.uri, inside), rejectedCode('contract.bad-path'), inside);
   }
+  assert.equal(fs.existsSync(path.join(cas.root, '..evil')), false, '库内 ..evil 路径不得落盘');
+  // 对照：库外兄弟路径（名以 .. 开头但相对路径以 .. + path.sep 逃出库根）仍允许物化
+  const outsideDots = path.join(dir, '..outside.bin');
+  const okOutside = await cas.materializeLocal(second.uri, outsideDots);
+  assert.equal(fs.readFileSync(okOutside.path, 'utf8'), 'second');
   if (canSymlink) {
     fs.symlinkSync(cas.root, path.join(dir, 'cas-link'), 'dir');
     await assert.rejects(() => cas.materializeLocal(second.uri, path.join(dir, 'cas-link', 'meta', `${second.sha256}.json`)), rejectedCode('contract.bad-path'));
@@ -1096,4 +1108,60 @@ test('LocalFsCas：同一产物反复物化到已是它硬链接的目标位，�
     assert.equal(fs.statSync(target).ino, blobStat.ino, '目标位确实是 blob 的硬链接：走的是同节点 rename 无操作的那条路径');
   }
   assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'repeat-materialize');
+});
+
+test('LocalFsCas 与 LocalPullQueue：chmodSync 失败清理 pending、NaN 写入量拦截、loadTable 共享冲突退避重试', async (t) => {
+  const dir = makeTempDir(t, 'bm-cas-edge-');
+  const cas = createLocalFsCas(path.join(dir, 'cas'));
+  const entry = await cas.put(Buffer.from('edge-payload'));
+
+  // copyFileSync 成功后 chmodSync 失败：pending 必须在 finally 里清掉，不得残留 .materialize-*.tmp
+  const work = path.join(dir, 'chmod-fail');
+  const realChmodSync = fs.chmodSync;
+  fs.chmodSync = (file, mode) => {
+    if (path.basename(String(file)).startsWith('.materialize-')) {
+      const err = new Error('simulated chmod failure');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return realChmodSync(file, mode);
+  };
+  try {
+    await assert.rejects(
+      () => cas.materializeLocal(entry.uri, path.join(work, 'out.bin'), { writable: true }),
+      (err) => err.code === 'EPERM',
+    );
+  } finally {
+    fs.chmodSync = realChmodSync;
+  }
+  assert.deepEqual(fs.readdirSync(work).filter((name) => name.startsWith('.materialize-')), [], 'chmodSync 失败时不得遗留 pending 暂存文件');
+
+  // put() 零进展守卫：bytesWritten 为 NaN 时同样立即拒绝，不得悄悄退出写循环
+  const behave = shortWrites(t);
+  behave({ limit: 1, report: () => Number.NaN });
+  await assert.rejects(() => cas.put(Buffer.from('nan-write-check')), plainError(/没有前进/));
+
+  // LocalPullQueue.loadTable() 碰到瞬态共享冲突（EBUSY）时退避重试后成功读回队列
+  const qDir = path.join(dir, 'queue');
+  const q = createLocalPullQueue(qDir);
+  const { jobId } = await q.enqueue({ idempotencyKey: 'retry-read', pool: 'p', lane: 'l', capsRequired: [], localityGroup: 'local', maxWallMs: 5_000 });
+  const queueFile = path.join(qDir, 'queue.json');
+  const realOpenSync = fs.openSync;
+  let busyHits = 0;
+  fs.openSync = (target, ...rest) => {
+    if (target === queueFile && busyHits < 2) {
+      busyHits += 1;
+      const err = new Error('EBUSY: simulated sharing violation');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return realOpenSync(target, ...rest);
+  };
+  try {
+    const snap = await q.getJob(jobId);
+    assert.equal(snap.jobId, jobId);
+    assert.equal(busyHits, 2, '应触发两次 EBUSY 并经 retrySharing 退避重试读回');
+  } finally {
+    fs.openSync = realOpenSync;
+  }
 });

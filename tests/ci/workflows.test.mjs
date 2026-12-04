@@ -149,6 +149,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
   assert.match(jobs.filter, /fetch-depth: 0\b/);
   assert.match(jobs.filter, /CI_FULL_ONLY: \$\{\{ vars\.CI_FULL_ONLY \}\}/);
+  assert.match(jobs.filter, /\[ -n "\$FROM_CALL" \]/, 'classify 与 runner 一致：任何非空 FROM_CALL 都按 workflow_call 复用全量执行');
   assert.match(jobs.filter, /\[ "\$CI_FULL_ONLY" = "true" \]; then\n {12}node tests\/ci\/ci-filter\.mjs --full >> "\$GITHUB_OUTPUT"\n/);
   assert.match(jobs.filter, /docs_or_site_only: \$\{\{ steps\.classify\.outputs\.docs_or_site_only \}\}/);
   assert.match(jobs.filter, /run_render: \$\{\{ steps\.classify\.outputs\.run_render \}\}/);
@@ -211,7 +212,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.doesNotMatch(read('tests/ci/gate-legs.mjs'), /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
     // env-smoke 的三平台是手写的；smoke-render 与 windows-paths 要核对的各路取 filter 的分片计划（按分流计划真跑汇总门见本文件 unit 汇总门一测）
     const planKey = { 'smoke-render': 'render_gate', 'windows-paths': 'windows_gate' }[jobName];
-    const declaredLegs = planKey ? [...(jobName === 'smoke-render' ? ['unit-node24'] : []), `\${{ fromJSON(needs.filter.outputs.plan).${planKey} }}`] : expectedLegs;
+    const declaredLegs = planKey ? [...(jobName === 'smoke-render' ? ['unit-node24'] : []), `\${{ fromJSON(needs.filter.outputs.plan || '{}').${planKey} }}`] : expectedLegs;
     const block = /\n {10}EXPECTED_LEGS:(?: \|\n((?: {12}[^\n]+\n)+)| ([^\n]+)\n)/.exec(jobs[jobName]).slice(1).find(Boolean);
     assert.deepEqual(block.trim().split(/\r?\n/).map(s => s.trim()), declaredLegs, `${jobName} 的 EXPECTED_LEGS 必须与上游矩阵各路逐项一致`);
     if (planKey) assert.deepEqual(FULL[planKey].split('\n'), expectedLegs.slice(jobName === 'smoke-render' ? 1 : 0), `${jobName} 全量计划的各路必须与本处列的逐项一致`);
@@ -800,7 +801,7 @@ test('ci.yml：三个动态矩阵（unit-matrix、render、windows-paths-matrix�
     const matrix = parsed.jobs[job].strategy.matrix;
     assert.ok(matrix && typeof matrix === 'object' && !Array.isArray(matrix), `${job} 的 strategy.matrix 必须是对象映射，不能是数组`);
     assert.deepEqual(Object.keys(matrix), ['include'], `${job} 的 strategy.matrix 只能有 include 一个键`);
-    assert.equal(matrix.include, `\${{ fromJSON(needs.filter.outputs.plan).${key} }}`, `${job} 的 include 要取 filter 的分片计划`);
+    assert.equal(matrix.include, `\${{ fromJSON(needs.filter.outputs.plan || '{}').${key} }}`, `${job} 的 include 要取 filter 的分片计划`);
     for (const plan of plans) {
       const legs = plan[key];
       assert.ok(Array.isArray(legs) && legs.length > 0, `${job}：任何计划都至少有一路，否则 include 展开出空矩阵`);
@@ -817,10 +818,10 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
 
   // 0) 三个矩阵与要核对的各路都不手写，取 filter 的同一份计划；ci.yml 里不再有手写的分片清单
   for (const [job, key, gate] of [['unit-matrix', 'unit', 'unit'], ['render', 'render', 'smoke-render'], ['windows-paths-matrix', 'windows', 'windows-paths']]) {
-    assert.ok(jobs[job].includes(`include: \${{ fromJSON(needs.filter.outputs.plan).${key} }}`), `${job} 的矩阵要取 filter 的分片计划`);
+    assert.ok(jobs[job].includes(`include: \${{ fromJSON(needs.filter.outputs.plan || '{}').${key} }}`), `${job} 的矩阵要取 filter 的分片计划`);
     assert.ok(!/^ {6}matrix: \{\{/m.test(jobs[job]), `${job} 不得把数组表达式直接赋给 strategy.matrix（写成 matrix.include）`);
     assert.doesNotMatch(jobs[job], /- part: /, `${job} 不再手写分片清单`);
-    assert.ok(jobs[gate].includes(`fromJSON(needs.filter.outputs.plan).${key}_gate`), `${gate} 要核对的各路要取 filter 的分片计划`);
+    assert.ok(jobs[gate].includes(`fromJSON(needs.filter.outputs.plan || '{}').${key}_gate`), `${gate} 要核对的各路要取 filter 的分片计划`);
   }
 
   // 1) windows-paths 四片测试不重不漏（core 只跑检查与路径编码，不跑测试）
@@ -877,7 +878,11 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
   const domainToLeg = new Map();
   for (const leg of node24Legs) {
     // 带 shard 的两片只跑 splitBeiming 分给它的文件（与 tests/ci/shard-tests.mjs 同一个函数）
-    const suites = listSuites(leg.args).map(s => (leg.shard ? { ...s, files: splitBeiming(s.files)[leg.shard] } : s));
+    const suites = listSuites(leg.args).map(s => {
+      if (!leg.shard) return s;
+      assert.equal(s.id, 'beiming:node', `${leg.part} 分片目前只支持 beiming:node，发现 ${s.id}（如 beiming:python）时请先扩展 tests/ci/shard-tests.mjs 与分片表`);
+      return { ...s, files: splitBeiming(s.files)[leg.shard] };
+    });
     for (const s of suites) {
       const key = `${s.domain}${leg.shard ? `#${leg.shard}` : ''}`;
       if (domainToLeg.has(key)) assert.equal(domainToLeg.get(key), leg, `域 ${key} 被拆到多个 Node 24 分片`);
@@ -932,7 +937,7 @@ test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、�
   assert.match(jobs.unit, /^ {4}name: unit \(Node 22\)$/m);
   assert.match(jobs.unit, /needs: \[filter, unit-matrix\]\n/);
   assert.match(jobs.unit, /if: always\(\)/);
-  assert.match(jobs.unit, /EXPECTED_LEGS: \$\{\{ fromJSON\(needs\.filter\.outputs\.plan\)\.unit_gate \}\}/, '要核对的各片取 filter 的计划（文档类 PR 也是全量四片）');
+  assert.match(jobs.unit, /EXPECTED_LEGS: \$\{\{ fromJSON\(needs\.filter\.outputs\.plan \|\| '\{\}'\)\.unit_gate \}\}/, '要核对的各片取 filter 的计划（文档类 PR 也是全量四片）');
   assert.match(jobs.unit, /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n/);
   assert.match(jobs.unit, /GATE_PREFIX: unit-shard\n/);
   const blocks = runBlocks(jobs.unit, '.github/workflows/ci.yml');
