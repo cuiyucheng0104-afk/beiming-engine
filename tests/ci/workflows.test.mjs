@@ -191,8 +191,12 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.doesNotMatch(jobs[jobName], /WORKFLOW_CANCELLED/, `${jobName} 不得在 env 或脚本中使用非法的 WORKFLOW_CANCELLED`);
     assert.match(jobs[jobName], /NEEDS_RESULTS: \$\{\{ toJson\(needs\.\*\.result\) \}\}/, `${jobName} 必须透传 needs.*.result`);
     assert.match(jobs[jobName], /GH_TOKEN: \$\{\{ github\.token \}\}/, `${jobName} 必须透传 github.token 给 gh api`);
-    assert.match(jobs[jobName], /\/actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
-    assert.doesNotMatch(jobs[jobName], /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
+    assert.match(read('tests/ci/gate-legs.mjs'), /\/actions\/runs\/\$\{env\.GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 共用脚本必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
+    assert.match(jobs[jobName], /node tests\/ci\/gate-legs\.mjs\n/, `${jobName} 要调用共用的 tests/ci/gate-legs.mjs，不再各抄一份逻辑`);
+    assert.doesNotMatch(jobs[jobName], /gh api|check_legs/, `${jobName} 里不得再内联查询与判定逻辑`);
+    assert.match(jobs[jobName], /sparse-checkout: tests\/ci\/gate-legs\.mjs/, `${jobName} 要检出共用脚本`);
+    assert.match(jobs[jobName], /ref: \$\{\{ github\.sha \}\}/, `${jobName} 要从与工作流定义同一提交取脚本（旧标签里没有它）`);
+    assert.doesNotMatch(read('tests/ci/gate-legs.mjs'), /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
     for (const leg of expectedLegs) {
       assert.ok(jobs[jobName].includes(leg), `${jobName} 的 EXPECTED_LEGS 缺少矩阵一路：${leg}`);
     }
@@ -208,7 +212,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
     assert.ok(checkStart > 0, `${jobName} 缺少矩阵 API 结论核验段`);
     const checkTail = script.slice(checkStart);
     if (sharedCheckLegsTail === null) sharedCheckLegsTail = checkTail;
-    else assert.equal(checkTail, sharedCheckLegsTail, `${jobName} 的 check_legs 与只读轮询逻辑必须与其他汇总门保持逐字一致`);
+    else assert.equal(checkTail, sharedCheckLegsTail, `${jobName} 的 调用共用脚本的写法必须与其他汇总门保持逐字一致`);
     const okExtra = extraResultVar ? { [extraResultVar]: 'success' } : {};
     const skipExtra = extraResultVar ? { [extraResultVar]: 'skipped' } : {};
     const baseEnv = {
@@ -237,11 +241,11 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
       ] : []),
     ];
     if (process.platform !== 'win32') {
-      const cancelRun = spawnSync('bash', ['-c', cancelScript], { env: baseEnv, encoding: 'utf8' });
+      const cancelRun = spawnSync('bash', ['-c', cancelScript], { cwd: REPO, env: baseEnv, encoding: 'utf8' });
       assert.equal(cancelRun.status, 1, `${jobName} 取消兜底步骤必须以退出码 1 拒绝通过：${cancelRun.stdout} ${cancelRun.stderr}`);
       assert.match(cancelRun.stdout + cancelRun.stderr, /::error::/, `${jobName} 取消兜底步骤应输出 ::error:: 注解`);
       for (const [env, want] of cases) {
-        const r = spawnSync('bash', ['-c', script], { env: { ...baseEnv, ...env }, encoding: 'utf8' });
+        const r = spawnSync('bash', ['-c', script], { cwd: REPO, env: { ...baseEnv, ...env }, encoding: 'utf8' });
         assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
         if (want === 0 && env[runFlagVar] === 'false') {
           assert.match(r.stdout, /跳过/, `${jobName} 按路径过滤跳过放行时应清晰打印跳过原因`);
@@ -313,6 +317,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
         for (const [label, payload, want, extraEnv] of legCases) {
           const f = writeJobs(label.replace(/[^a-z0-9]/gi, '_'), payload);
           const r = spawnSync('bash', ['-c', script], {
+            cwd: REPO,
             env: { ...baseEnv, FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f, ...extraEnv },
             encoding: 'utf8',
           });
@@ -330,6 +335,10 @@ if [ -f "$MOCK_GH_COUNT_FILE" ]; then
 fi
 count=$((count + 1))
 printf '%s' "$count" > "$MOCK_GH_COUNT_FILE"
+if [ -n "\${MOCK_GH_FAIL_UNTIL:-}" ] && [ "$count" -le "$MOCK_GH_FAIL_UNTIL" ]; then
+  echo "\${MOCK_GH_FAIL_MSG:-}" >&2
+  exit 1
+fi
 if [ -n "\${MOCK_GH_FAIL_EXIT:-}" ]; then
   echo "mock gh api error" >&2
   exit "$MOCK_GH_FAIL_EXIT"
@@ -352,6 +361,7 @@ fi
           const lastPayload = responses[responses.length - 1];
           fs.writeFileSync(path.join(seqDir, 'last.json'), typeof lastPayload === 'string' ? lastPayload : JSON.stringify(lastPayload));
           const r = spawnSync('bash', ['-c', script], {
+            cwd: REPO,
             env: {
               ...baseEnv,
               PATH: `${mockBin}:${process.env.PATH || ''}`,
@@ -423,6 +433,30 @@ fi
         assert.equal(rExhaust.status, 1, `${jobName} [持续 in_progress 超限] 必须退出 1：${rExhaust.stdout} ${rExhaust.stderr}`);
         assert.equal(rExhaust.calls, 6, `${jobName} 默认最多重试 5 次（共 6 次 API 查询）`);
         assert.match(rExhaust.stderr, /::error::/, `${jobName} 耗尽重试后应输出 ::error::`);
+
+        // 接口故障（5xx、限流 429、网络错误）有上限地重试；4xx 与认不出的错误不重试
+        const flaky = { GATE_API_BACKOFF_SEC: '0' };
+        for (const [tag, msg] of [['502', 'gh: Bad Gateway (HTTP 502)'], ['429', 'gh: API rate limit exceeded (HTTP 429)'], ['net', 'Get "https://api.github.com/": dial tcp: i/o timeout']]) {
+          const r1 = runLivePoll(`api-${tag}-then-ok`, [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '2', MOCK_GH_FAIL_MSG: msg });
+          assert.equal(r1.status, 0, `${jobName} [接口先 ${tag} 后成功] 必须通过：${r1.stdout} ${r1.stderr}`);
+          assert.equal(r1.calls, 3, `${jobName} [接口先 ${tag} 后成功] 应在第 3 次查询通过`);
+        }
+        const r502 = runLivePoll('api-502-forever', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)' });
+        assert.equal(r502.status, 0, `${jobName} [接口一直 502] 退回 needs 结果通过（调用方已核对 needs 全 success）：${r502.stdout} ${r502.stderr}`);
+        assert.equal(r502.calls, 4, `${jobName} [接口一直 502] 首次加 3 次重试，共 4 次查询`);
+        assert.match(r502.stderr, /::warning::GitHub 接口不可用.*已按 needs 结果判定/, `${jobName} [接口一直 502] 要打 warning 注解写明接口不可用`);
+        assert.doesNotMatch(r502.stderr, /::error::/, `${jobName} [接口一直 502] 不得变红`);
+        // 退回 needs 结果的前提：needs 不是 success 时脚本在调用共用脚本之前就失败，接口不可用救不了它
+        const rNeedsBad = runLivePoll('api-502-needs-failure', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Bad Gateway (HTTP 502)', [resultVar]: 'failure', NEEDS_RESULTS: '["success","failure"]' });
+        assert.equal(rNeedsBad.status, 1, `${jobName} [接口 502 且 needs 有失败] 必须失败`);
+        assert.equal(rNeedsBad.calls, 0, `${jobName} [接口 502 且 needs 有失败] 不应走到接口查询`);
+        // 接口正常返回却查出失败，照旧拒绝
+        const r408 = runLivePoll('api-408', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: request timed out (HTTP 408)' });
+        assert.equal(r408.calls, 1, `${jobName} [HTTP 408] 有明确的 4xx 状态，不得因含 timed out 字样而重试`);
+        const r403 = runLivePoll('api-403', [allDone], { ...flaky, MOCK_GH_FAIL_UNTIL: '99', MOCK_GH_FAIL_MSG: 'gh: Resource not accessible by integration (HTTP 403)' });
+        assert.equal(r403.status, 1, `${jobName} [403] 必须失败`);
+        assert.equal(r403.calls, 1, `${jobName} [403] 不得重试`);
+        assert.doesNotMatch(r403.stderr, /GitHub 接口问题/, `${jobName} [403] 不是接口故障，不能报成接口问题`);
 
         // gh api 自身返回非零退出码 → 立即退出 1，零重试
         const rGhErr = runLivePoll('gh-api-error', [allDone], { MOCK_GH_FAIL_EXIT: '1' });
@@ -659,7 +693,7 @@ test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、�
   const [cancelScript, script] = [blocks[0].text, blocks[1].text];
   const tailOf = t => t.slice(t.indexOf('if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then'));
   const winBlocks = runBlocks(jobs['windows-paths'], '.github/workflows/ci.yml');
-  assert.equal(tailOf(script), tailOf(winBlocks[1].text), 'check_legs 与只读轮询逻辑必须与 windows-paths 汇总门逐字一致');
+  assert.equal(tailOf(script), tailOf(winBlocks[1].text), '调用共用脚本的写法必须与 windows-paths 汇总门逐字一致');
   if (process.platform === 'win32') return;
   const legs = ['tests-beiming', 'tests-audio', 'tests-media', 'tests-rest'].map(p => `unit-shard (${p})`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-unit-gate-'));
@@ -671,11 +705,11 @@ test('ci.yml：unit (Node 22) 汇总门沿用旧检查名，任一片失败、�
         fs.writeFileSync(f, JSON.stringify({ jobs: jobsJson }));
         env2.JOBS_JSON_FILE = f;
       }
-      return spawnSync('bash', ['-c', script], { env: env2, encoding: 'utf8' });
+      return spawnSync('bash', ['-c', script], { cwd: REPO, env: env2, encoding: 'utf8' });
     };
     const ok = legs.map((name, i) => ({ id: i + 1, run_attempt: 1, name, status: 'completed', conclusion: 'success' }));
     const mk = (idx, patch) => ok.map((j, i) => (i === idx ? { ...j, ...patch } : j));
-    assert.equal(spawnSync('bash', ['-c', cancelScript], { encoding: 'utf8' }).status, 1, '取消兜底步骤必须失败');
+    assert.equal(spawnSync('bash', ['-c', cancelScript], { cwd: REPO, encoding: 'utf8' }).status, 1, '取消兜底步骤必须失败');
     assert.equal(run({ UNIT_RESULT: 'success', NEEDS_RESULTS: '["success"]' }).status, 0);
     for (const r of ['failure', 'cancelled', 'skipped', '']) {
       assert.equal(run({ UNIT_RESULT: r, NEEDS_RESULTS: JSON.stringify([r]) }).status, 1, `unit-matrix 为 ${r || '空'} 时汇总门必须失败`);
