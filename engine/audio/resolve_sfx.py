@@ -1,20 +1,26 @@
 # -*- coding: utf-8 -*-
 """北冥引擎 · 统一声源路由层（resolve_sfx）与确定性资产锁（audio.lock.json）。"""
 from __future__ import annotations
+import contextlib, hashlib, inspect, json, math, os, re, shutil, sqlite3, struct, tempfile, threading, wave  # noqa: E401
 from dataclasses import dataclass, field
-import hashlib, json, math, os, re, shutil, sqlite3, tempfile, wave  # noqa: E401
 from pathlib import Path
 from typing import Any
 AUDIO_LOCK_SCHEMA, ENV_POLICY, ENV_OFFLINE = 'beiming.audio-lock/1', 'BEIMING_SFX_POLICY', 'BEIMING_SFX_OFFLINE'
 POLICY_REAL_FIRST, POLICY_GPU_BNE_FIRST = 'real_first', 'gpu_bne_first'
 VALID_POLICIES, VALID_TIERS = frozenset({POLICY_REAL_FIRST, POLICY_GPU_BNE_FIRST}), frozenset({'tier0_lock', 'tier1_byo', 'tier1_bne', 'tier2_freesound', 'tier3_procedural'})
 ALLOWED_LICENSES = frozenset({'cc0', 'byo-commercial', 'owner-confirmed', 'procedural-generated', 'mit', 'apache-2.0'})
-_HEX64_RE, _WIN_DRIVE_RE = re.compile(r'^[0-9a-f]{64}$'), re.compile(r'^[A-Za-z]:')
-_TOK_RE, _BANNED_META = re.compile(r'[0-9a-zA-Z\u4e00-\u9fff]+'), ('path', 'root_dir', 'folder_id', 'token', 'remote')
+_ALLOWED_META_KEYS = frozenset({'norm_cat', 'source_root', 'bne_asset', 'seed', 'sr', 'generator', 'tags', 'category', 'title', 'author', 'attribution', 'duration_s'})
+_HEX64_RE, _WIN_DRIVE_RE, _TOK_RE = re.compile(r'^[0-9a-f]{64}$'), re.compile(r'^[A-Za-z]:'), re.compile(r'[0-9a-zA-Z\u4e00-\u9fff]+')
+_PRIV_IP_RE = re.compile(r'(?<![0-9.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?![0-9.])')
+_SENSITIVE_RE = re.compile(r'(?i)(?:://[^\s/@]+@|/(?:home|Users)/|[A-Za-z]:[/\\]|/mnt/data\d+/|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|\b(?:token|secret|password|passwd|authorization)\b)')
+_LOCK_GUARD, _PATH_LOCKS = threading.Lock(), {}
 class AudioLockError(ValueError): """audio.lock.json 损坏、路径穿越、缺条目或 sha256 校验失败（Fail-Closed）。"""
 @dataclass(frozen=True)
 class ResolvedSfx:
     path: str; tier: str; source_id: str; license: str; sha256: str; policy: str; cache_hit: bool; duration_s: float; meta: dict[str, Any] = field(default_factory=dict)
+def _check_seed(seed: Any) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, int): raise ValueError(f'seed 须为整数：{seed!r}')
+    return seed
 def _resolve_policy(policy: str | None) -> str:
     raw = os.environ.get(ENV_POLICY) if policy is None else policy
     if raw is None or (isinstance(raw, str) and not raw.strip()): return POLICY_REAL_FIRST
@@ -43,14 +49,37 @@ def _atomic_write(dst: Path, writer: Any, *, suffix: str = '.tmp') -> Path:
     finally:
         if tmp: Path(tmp).unlink(missing_ok=True)
     return dst
+@contextlib.contextmanager
+def _lock_file(lock_path: Path):
+    lp = lock_path.expanduser().resolve()
+    with _LOCK_GUARD: tlock = _PATH_LOCKS.setdefault(lp, threading.Lock())
+    sidecar = lp.with_name(lp.name + '.lock')
+    with tlock:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        with open(sidecar, 'a+b') as fh:
+            if os.name == 'nt':
+                import msvcrt; fh.seek(0, os.SEEK_END); (fh.write(b'\0'), fh.flush()) if fh.tell() == 0 else None; fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else: import fcntl; fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try: yield
+            finally:
+                if os.name == 'nt': import msvcrt; fh.seek(0); msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else: import fcntl; fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def _has_sensitive_text(s: str) -> bool: return bool(_PRIV_IP_RE.search(s) or _SENSITIVE_RE.search(s))
 def _sanitize_meta(meta: Any) -> dict[str, Any]:
-    return {k: v for k, v in meta.items() if isinstance(k, str) and not any(b in k.lower() for b in _BANNED_META) and ((isinstance(v, (str, int, bool)) or v is None) or (isinstance(v, float) and math.isfinite(v)))} if isinstance(meta, dict) else {}
+    if not isinstance(meta, dict): return {}
+    out: dict[str, Any] = {}
+    for k, v in meta.items():
+        if not isinstance(k, str) or k not in _ALLOWED_META_KEYS: continue
+        if isinstance(v, str) and not _has_sensitive_text(v): out[k] = v
+        elif k == 'tags' and isinstance(v, (list, tuple)): out[k] = [x for x in v if isinstance(x, str) and not _has_sensitive_text(x)]
+        elif not isinstance(v, str) and (isinstance(v, (int, bool)) or v is None or (isinstance(v, float) and math.isfinite(v))): out[k] = v
+    return out
 def _validate_entry(entry: Any, cid: str = '') -> dict[str, Any]:
     if not isinstance(entry, dict): raise AudioLockError(f'锁条目 {cid!r} 须为对象')
     rel, sha = _validate_rel_path(entry.get('cache_path')), entry.get('sha256')
     if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha.lower()): raise AudioLockError(f'锁条目 {cid!r} sha256 非法：{sha!r}')
     tier, sid, lic, pol, dur = entry.get('tier'), entry.get('source_id'), entry.get('license'), entry.get('policy'), entry.get('duration_s', 0.0)
-    if not isinstance(tier, str) or tier not in VALID_TIERS or not isinstance(sid, str) or not sid.strip(): raise AudioLockError(f'锁条目 {cid!r} tier/source_id 非法')
+    if not isinstance(tier, str) or tier not in VALID_TIERS or not isinstance(sid, str) or not sid.strip() or _has_sensitive_text(sid): raise AudioLockError(f'锁条目 {cid!r} tier/source_id 非法或含敏感信息')
     if not isinstance(lic, str) or lic.strip().lower() not in ALLOWED_LICENSES or not isinstance(pol, str) or pol not in VALID_POLICIES: raise AudioLockError(f'锁条目 {cid!r} license/policy 非法')
     if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0: raise AudioLockError(f'锁条目 {cid!r} duration_s 非法：{dur!r}')
     return {'cache_path': rel, 'sha256': sha.lower(), 'tier': tier, 'source_id': sid.strip(), 'license': lic.strip().lower(), 'policy': pol, 'duration_s': round(float(dur), 6), 'meta': _sanitize_meta(entry.get('meta'))}
@@ -98,6 +127,7 @@ def _default_cache_dir(lock_path: Any, cache_dir: Any, sfx_config: Any) -> Path:
     if lock_path is not None: return (Path(lock_path).expanduser().resolve().parent / 'audio_cache').resolve()
     from . import sfx_library; return sfx_library.default_cache_dir(config_path=sfx_config if isinstance(sfx_config, (str, os.PathLike)) else None).resolve()
 def _cue_key(query: str, cue_id: str | None, category: str | None, seed: int, duration_s: float, sr: int) -> str:
+    _check_seed(seed)
     if cue_id is not None:
         if not isinstance(cue_id, str) or not cue_id.strip(): raise ValueError(f'cue_id 须为非空字符串：{cue_id!r}')
         return cue_id.strip()
@@ -111,19 +141,34 @@ def _valid_lic(raw: Any) -> str | None:
     try: lic = sfx_library.validate_license(raw)
     except sfx_library.SfxConfigError: return None
     return lic if lic in ALLOWED_LICENSES else None
-def _probe_audio_duration_s(path: Path) -> float | None:
-    if not _is_nonempty_file(path): return None
-    try: import soundfile as sf
-    except ImportError:
-        if path.suffix.lower() != '.wav': return None
-        try:
-            with wave.open(str(path), 'rb') as wf: d = wf.getnframes() / float(wf.getframerate()) if wf.getframerate() > 0 and wf.getnframes() > 0 and len(wf.readframes(1)) > 0 else 0.0
-        except Exception: return None
-        return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else None
+def _probe_audio_duration_s(path: Path) -> float:
+    if not _is_nonempty_file(path): return 0.0
     try:
-        with sf.SoundFile(str(path)) as f: d = float(f.frames) / float(f.samplerate) if f.frames > 0 and f.samplerate > 0 and len(f.read(frames=1, always_2d=True)) > 0 else 0.0
-    except Exception: return None
-    return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else None
+        st_size = path.stat().st_size
+        with open(path, 'rb') as fh: hdr = fh.read(12)
+    except OSError: return 0.0
+    if len(hdr) == 12 and hdr[:4] == b'RIFF' and hdr[8:12] == b'WAVE' and (rsz := struct.unpack('<I', hdr[4:8])[0]) != 0xFFFFFFFF and rsz + 8 > st_size: return 0.0
+    try: import numpy as np, soundfile as sf  # noqa: E401
+    except ImportError:
+        if path.suffix.lower() != '.wav': return 0.0
+        try:
+            with wave.open(str(path), 'rb') as wf:
+                sr, decl, sw, nc, tot_b = wf.getframerate(), wf.getnframes(), wf.getsampwidth(), wf.getnchannels(), 0
+                if sr <= 0 or decl <= 0 or sw <= 0 or nc <= 0: return 0.0
+                while chunk := wf.readframes(65536): tot_b += len(chunk)
+                d = (decl / float(sr)) if tot_b == decl * sw * nc else 0.0
+        except Exception: return 0.0
+        return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
+    try:
+        with sf.SoundFile(str(path)) as f:
+            sr, decl, total_frames = int(f.samplerate), int(f.frames), 0
+            if sr <= 0: return 0.0
+            while len(blk := f.read(65536, always_2d=True)) > 0:
+                if not np.all(np.isfinite(blk)): return 0.0
+                total_frames += len(blk)
+            d = (total_frames / float(sr)) if total_frames > 0 and (decl <= 0 or total_frames >= decl) else 0.0
+    except Exception: return 0.0
+    return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
 def _stage_file(cache_dir: Path, tier: str, tag: str, src: Path, *, move: bool = False) -> tuple[str, Path, str]:
     digest, safe, ext = _sha256_file(src), re.sub(r'[^0-9A-Za-z._-]+', '_', str(tag)).strip('._')[:48] or 'asset', src.suffix.lower() or '.wav'
     rel = f'{tier}/{tier}_{safe}_{digest[:16]}{ext}'; dst = _safe_under(cache_dir, rel); dst.parent.mkdir(parents=True, exist_ok=True)
@@ -139,9 +184,17 @@ def _stage_file(cache_dir: Path, tier: str, tag: str, src: Path, *, move: bool =
     elif move and src.resolve() != dst: src.unlink(missing_ok=True)
     return rel, dst, digest
 def _write_staged_wav(cache_dir: Path, tier: str, tag: str, arr: Any, sr: int, *, judge_fn: Any = None) -> tuple[str, Path, str] | None:
-    import soundfile as sf; tdir = cache_dir / tier; tdir.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(tdir), prefix='.stage_', suffix='.wav'); os.close(fd); tmp_p = Path(tmp)
-    try: sf.write(tmp, arr, int(sr), subtype='PCM_24'); return _stage_file(cache_dir, tier, tag, tmp_p, move=True) if _pass_judge(judge_fn, tmp_p) else None
+    try:
+        import numpy as np, soundfile as sf  # noqa: E401
+        if (a := np.asarray(arr)).size == 0 or len(a) == 0 or not np.all(np.isfinite(a)): return None
+    except Exception: return None
+    tdir = cache_dir / tier; tdir.mkdir(parents=True, exist_ok=True); fd, tmp = tempfile.mkstemp(dir=str(tdir), prefix='.stage_', suffix='.wav'); os.close(fd); tmp_p = Path(tmp)
+    try:
+        sf.write(tmp, a, int(sr), subtype='PCM_24')
+        if _probe_audio_duration_s(tmp_p) <= 0.0 or not _pass_judge(judge_fn, tmp_p): return None
+        staged = _stage_file(cache_dir, tier, tag, tmp_p, move=True)
+        if _probe_audio_duration_s(staged[1]) <= 0.0: staged[1].unlink(missing_ok=True); return None
+        return staged
     finally: tmp_p.unlink(missing_ok=True)
 def _canon_roots(roots: list[dict[str, Any]]) -> list[tuple[str, str, str, float]]: return sorted((str(r['name']), str(Path(r['path']).expanduser().resolve()) if Path(r['path']).expanduser().is_dir() else str(r['path']), str(r['license']).strip().lower(), round(float(r.get('weight', 1.0)), 6)) for r in roots)
 def _live_audio_sig(reach: list[dict[str, Any]], audio_exts: frozenset[str]) -> set[tuple[str, str, int, int]] | None:
@@ -164,10 +217,12 @@ def _live_audio_sig(reach: list[dict[str, Any]], audio_exts: frozenset[str]) -> 
 def _live_sig_hash(live_sig: set[tuple[str, str, int, int]]) -> str: return hashlib.sha256(json.dumps(sorted(live_sig), ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 def _index_matches_roots(db_dir: Path, expected: list[tuple[str, str, str, float]], live_sig: set[tuple[str, str, int, int]] | None, reach_names: set[str], sig_hash: str | None = None) -> bool:
     from . import sfx_library; db = sfx_library._fts_db_path(cache_dir=db_dir)
-    if not sfx_library._fts_db_has_v3_schema(db): return False
+    if not db.is_file(): return False
     try:
-        con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        con = sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True)
         try:
+            row = con.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+            if not (row and row[0] == sfx_library._FTS_SCHEMA_VERSION): return False
             if _canon_roots([{'name': n, 'path': p, 'license': lc, 'weight': w} for n, p, lc, w in con.execute('SELECT name, path, license, weight FROM roots')]) != expected: return False
             if live_sig is not None and (db_sig := {(n, rp, int(sz), int(mt)) for n, rp, sz, mt in con.execute('SELECT r.name, i.rel_path, i.size, i.mtime_ns FROM items i JOIN roots r ON r.root_id = i.root_id') if n in reach_names}) != live_sig:
                 try: saved = (db_dir / 'live_sig.sha256').read_text(encoding='utf-8').strip()
@@ -194,8 +249,9 @@ def _try_tier1_byo(query: str, category: str | None, cache_dir: Path, sfx_config
         sig_hash = _live_sig_hash(live_sig) if live_sig is not None else None
         fts_dir = None if live_sig is None else next((d for d in ([scoped, cache_dir] + ([def_c] if def_c != cache_dir else [])) if _index_matches_roots(d, expected, live_sig, reach_names, sig_hash)), None)
         if fts_dir is None:
-            sfx_library.scan_roots(v_roots, cache_dir=scoped, incremental=True); fts_dir = scoped; sig_p = scoped / 'live_sig.sha256'
-            if sig_hash is not None: _atomic_write(sig_p, lambda tmp: Path(tmp).write_text(sig_hash + '\n', encoding='utf-8'), suffix='.tmp')
+            scan_stats = sfx_library.scan_roots(v_roots, cache_dir=scoped, incremental=True); fts_dir = scoped; sig_p = scoped / 'live_sig.sha256'
+            walk_errs = int((scan_stats or {}).get('walk_errors', 0)) if isinstance(scan_stats, dict) else 0
+            if sig_hash is not None and walk_errs == 0: _atomic_write(sig_p, lambda tmp: Path(tmp).write_text(sig_hash + '\n', encoding='utf-8'), suffix='.tmp')
             else: sig_p.unlink(missing_ok=True)
     elif (fts_dir := next((d for d in ([cache_dir] + ([def_c] if def_c != cache_dir else [])) if sfx_library.available(cache_dir=d, config_path=cfg_p)), None)) is None: return None
     nc = category.strip().lower() if isinstance(category, str) and category.strip().lower() in sfx_library.NORM_CATEGORIES else None
@@ -206,9 +262,10 @@ def _try_tier1_byo(query: str, category: str | None, cache_dir: Path, sfx_config
         if not (local := sfx_library.resolve(h['id'], fetch=False, cache_dir=fts_dir, config_path=cfg_p) if lic in ALLOWED_LICENSES else None): continue
         try: src = Path(local).resolve()
         except OSError: continue
-        if (reach and not any(src.is_relative_to(b) for b in allowed_bases)) or (dur := _probe_audio_duration_s(src)) is None or not _pass_judge(judge_fn, src): continue
-        rel, dst, _digest = _stage_file(cache_dir, 'tier1_byo', str(h['id']), src)
-        return {'cache_path': rel, 'full_path': dst, 'tier': 'tier1_byo', 'source_id': str(h['id']), 'license': lic, 'duration_s': dur, 'meta': {'norm_cat': h.get('norm_cat', ''), 'source_root': h.get('source_root', '')}}
+        if (reach and not any(src.is_relative_to(b) for b in allowed_bases)) or (dur := _probe_audio_duration_s(src)) <= 0.0 or not _pass_judge(judge_fn, src): continue
+        raw_sid = str(h['id']).strip(); sid = raw_sid if raw_sid and not _has_sensitive_text(raw_sid) else ('byo_' + hashlib.sha256(raw_sid.encode()).hexdigest()[:12])
+        rel, dst, _digest = _stage_file(cache_dir, 'tier1_byo', sid, src)
+        return {'cache_path': rel, 'full_path': dst, 'tier': 'tier1_byo', 'source_id': sid, 'license': lic, 'duration_s': dur, 'meta': _sanitize_meta({'norm_cat': h.get('norm_cat', ''), 'source_root': h.get('source_root', '')})}
     return None
 def _norm_key(raw: Any) -> str:
     s = raw.replace('\\', '/').strip() if isinstance(raw, str) else ''
@@ -218,76 +275,97 @@ def _lookup_bne_manifest(manifest: Any, keys: tuple[str, ...]) -> tuple[bool, An
     wk = ('assets', 'entries', 'files', 'items')
     dicts = ([manifest] if isinstance(manifest, dict) else []) + ([v for k in wk if isinstance(manifest, dict) and isinstance(v := manifest.get(k), dict)])
     lists = ([manifest] if isinstance(manifest, list) else []) + ([v for k in wk if isinstance(manifest, dict) and isinstance(v := manifest.get(k), list)])
-    for k in keys:
-        for d in dicts:
-            for mk, mv in d.items():
-                if d is manifest and mk in wk and isinstance(mv, (dict, list)): continue
-                if _norm_key(mk) == k:
-                    if not isinstance(mv, dict): return True, mv
-                    if 'license' in mv: return True, mv['license']
-        for lst in lists:
-            for it in lst:
-                if isinstance(it, dict) and 'license' in it and any(_norm_key(it.get(f)) == k for f in ('path', 'rel_path', 'file', 'name', 'stem')): return True, it['license']
+    for ci in (False, True):
+        for k in keys:
+            tk = k.lower() if ci else k
+            for d in dicts:
+                for mk, mv in d.items():
+                    if d is manifest and mk in wk and isinstance(mv, (dict, list)): continue
+                    if ((_norm_key(mk).lower() if ci else _norm_key(mk)) == tk): return True, (mv.get('license') if isinstance(mv, dict) else mv)
+            for lst in lists:
+                for it in lst:
+                    if isinstance(it, dict) and any(((_norm_key(it.get(f)).lower() if ci else _norm_key(it.get(f))) == tk) for f in ('path', 'rel_path', 'file', 'name', 'stem')): return True, it.get('license')
     return False, None
-def _bne_asset_license(p: Path, rel_bne: str, manifest: Any, bne_license: str | None) -> str | None:
-    if (meta_p := p.with_name(f'{p.stem}.meta.json')).is_file():
-        try: meta = json.loads(meta_p.read_text(encoding='utf-8'))
+def _bne_asset_license(p: Path, rel_bne: str, bank: Path, manifest: Any, bne_license: str | None) -> str | None:
+    side_hit, side_lic, meta_p = False, None, p.with_name(f'{p.stem}.meta.json')
+    if not (meta_p.exists() or meta_p.is_symlink()):
+        try: meta_p = next((c for c in p.parent.iterdir() if c.name.lower() == f'{p.stem.lower()}.meta.json'), meta_p)
+        except OSError: pass
+    if meta_p.exists() or meta_p.is_symlink():
+        try:
+            if not (mr := meta_p.resolve()).is_relative_to(bank) or not mr.is_file(): return None
+            meta = json.loads(mr.read_text(encoding='utf-8'))
         except (OSError, UnicodeDecodeError, ValueError): return None
-        if not isinstance(meta, dict): return None
-        if 'license' in meta: return _valid_lic(meta['license'])
+        if not isinstance(meta, dict) or (side_lic := _valid_lic(meta.get('license'))) is None: return None
+        side_hit = True
     if manifest is False: return None
-    if manifest is not None and (hit := _lookup_bne_manifest(manifest, (rel_bne, p.name, p.stem)))[0]: return _valid_lic(hit[1])
-    return _valid_lic(bne_license) if bne_license is not None else None
+    man_hit, man_lic = False, None
+    if manifest is not None and (hit := _lookup_bne_manifest(manifest, (rel_bne, p.name, p.stem)))[0]:
+        if (man_lic := _valid_lic(hit[1])) is None: return None
+        man_hit = True
+    return (side_lic if side_lic == man_lic else None) if (side_hit and man_hit) else (side_lic if side_hit else (man_lic if man_hit else (_valid_lic(bne_license) if bne_license is not None else None)))
+def _merge_bne_licenses(a: str, b: str) -> str | None: return a if a == b else (b if a == 'cc0' else (a if b == 'cc0' else None))
 def _try_tier1_bne(query: str, cue_id: str | None, category: str | None, bne_bank_dir: Any, cache_dir: Path, seed: int, sr: int, judge_fn: Any, bne_license: str | None = None) -> dict[str, Any] | None:
+    s0 = _check_seed(seed) & 0x7FFFFFFF
     if not bne_bank_dir or not Path(bne_bank_dir).expanduser().is_dir(): return None
-    bank, q_toks, cands = Path(bne_bank_dir).expanduser().resolve(), {t.lower() for t in _TOK_RE.findall(f'{cue_id or ""} {query} {category or ""}') if len(t) >= 2}, []
-    for p in sorted(bank.rglob('*.bne')):
-        stem = p.stem.lower()
-        if stem.endswith('_evt') and p.with_name(p.stem[:-4] + '_tex.bne').is_file(): continue
+    bank, q_toks, all_bne, by_dir, cands = Path(bne_bank_dir).expanduser().resolve(), {t.lower() for t in _TOK_RE.findall(f'{cue_id or ""} {query} {category or ""}') if len(t) >= 2}, [], {}, []
+    for p in sorted(bank.rglob('*')):
+        if p.suffix.lower() != '.bne' or not p.is_file(): continue
         try: rel_bne = p.resolve().relative_to(bank).as_posix()
-        except ValueError: continue
+        except (OSError, ValueError): continue
+        all_bne.append((p, rel_bne)); by_dir.setdefault((p.parent, p.stem.lower()), (p, rel_bne))
+    for p, rel_bne in all_bne:
+        stem = p.stem.lower()
+        if stem.endswith('_evt') and (p.parent, stem[:-4] + '_tex') in by_dir: continue
         if (sc := len(q_toks & {t.lower() for t in _TOK_RE.findall(rel_bne[:-4]) if len(t) >= 2}) + (10 if cue_id and cue_id.strip().lower() == stem else 0)) > 0: cands.append((sc, rel_bne, p))
     if not cands: return None
     mp, manifest = bank / 'manifest.json', None
-    if mp.is_file():
-        try: manifest = json.loads(mp.read_text(encoding='utf-8'))
+    if mp.exists() or mp.is_symlink():
+        try: mp_res = mp.resolve(); manifest = json.loads(mp_res.read_text(encoding='utf-8')) if mp_res.is_relative_to(bank) and mp_res.is_file() else False
         except (OSError, UnicodeDecodeError, ValueError): manifest = False
-    import numpy as np; from scipy.signal import resample_poly; from . import bne; s0 = int(seed) & 0x7FFFFFFF
+    import numpy as np; from scipy.signal import resample_poly; from . import bne
     for _sc, rel_bne, p in sorted(cands, key=lambda x: (-x[0], x[1])):
-        if (lic := _bne_asset_license(p, rel_bne, manifest, bne_license)) is None: continue
-        evt_p = p.with_name(p.stem[:-4] + '_evt.bne') if p.stem.lower().endswith('_tex') else None
-        if evt_p and evt_p.is_file():
-            try: evt_lic = _bne_asset_license(evt_p, evt_p.resolve().relative_to(bank).as_posix(), manifest, bne_license)
-            except ValueError: continue
-            if evt_lic is None: continue
-            if evt_lic != lic: lic = 'byo-commercial' if 'byo-commercial' in (lic, evt_lic) else ('owner-confirmed' if 'owner-confirmed' in (lic, evt_lic) else lic)
-        try: y, s = bne.full_render(zt := bne.load_bne(p), bne.load_bne(evt_p), int(zt['c_n']), seed=s0) if evt_p and evt_p.is_file() else bne.render_layer(bne.load_bne(p), seed=s0); x = np.asarray(bne.ms_to_lr(y, s), dtype=np.float64)
+        if (lic := _bne_asset_license(p, rel_bne, bank, manifest, bne_license)) is None: continue
+        evt_info = by_dir.get((p.parent, p.stem.lower()[:-4] + '_evt')) if p.stem.lower().endswith('_tex') else None
+        if evt_info and ((evt_lic := _bne_asset_license(evt_info[0], evt_info[1], bank, manifest, bne_license)) is None or (lic := _merge_bne_licenses(lic, evt_lic)) is None): continue
+        try:
+            if evt_info is not None:
+                if int((zt := bne.load_bne(p)).get('c_n', 0)) <= 0: continue
+                y, s = bne.full_render(zt, bne.load_bne(evt_info[0]), int(zt['c_n']), seed=s0)
+            else: y, s = bne.render_layer(bne.load_bne(p), seed=s0)
+            x = np.asarray(bne.ms_to_lr(y, s), dtype=np.float64)
         except Exception: continue
+        if x.size == 0 or len(x) == 0 or not np.all(np.isfinite(x)): continue
         if sr != bne.SR: g = math.gcd(int(sr), bne.SR); x = resample_poly(x, int(sr) // g, bne.SR // g, axis=0)
-        pk = float(np.max(np.abs(x))) if len(x) else 0.0; x = x * (0.95 / pk) if pk > 0.99 else x
-        if (staged := _write_staged_wav(cache_dir, 'tier1_bne', p.stem, x, sr, judge_fn=judge_fn)) is not None:
+        if x.size == 0 or len(x) == 0 or not np.all(np.isfinite(x)) or not math.isfinite(pk := float(np.max(np.abs(x)))): continue
+        x = x * (0.95 / pk) if pk > 0.99 else x
+        if np.all(np.isfinite(x)) and (staged := _write_staged_wav(cache_dir, 'tier1_bne', p.stem, x, sr, judge_fn=judge_fn)) is not None:
             return {'cache_path': staged[0], 'full_path': staged[1], 'tier': 'tier1_bne', 'source_id': f'bne:{p.stem}', 'license': lic, 'duration_s': round(len(x) / float(sr), 6), 'meta': {'bne_asset': p.name, 'seed': s0, 'sr': int(sr)}}
     return None
 def _try_tier2_freesound(query: str, category: str | None, cache_dir: Path, fetcher: Any, offline: bool, duration_s: float, sr: int, judge_fn: Any) -> dict[str, Any] | None:
     if offline or fetcher is None: return None
     t2_dir = cache_dir / 'tier2_freesound'; t2_dir.mkdir(parents=True, exist_ok=True)
-    try: res = fetcher(query=query, category=category, cache_dir=str(t2_dir), duration_s=duration_s, sr=sr)
-    except TypeError:
-        try: res = fetcher(query, str(t2_dir))
-        except Exception: return None
+    kw_args, use_kw = {'query': query, 'category': category, 'cache_dir': str(t2_dir), 'duration_s': duration_s, 'sr': sr}, True
+    try: sig = inspect.signature(fetcher)
+    except (TypeError, ValueError): sig = None
+    if sig is not None:
+        try: sig.bind(**kw_args)
+        except TypeError:
+            try: sig.bind(query, str(t2_dir)); use_kw = False
+            except TypeError: return None
+    try: res = fetcher(**kw_args) if use_kw else fetcher(query, str(t2_dir))
     except Exception: return None
     if not res or isinstance(res, (str, bytes, os.PathLike)): return None
     src_raw, sid, raw_lic, extra = ((res.get('path'), res.get('source_id'), res.get('license'), res.get('meta')) if isinstance(res, dict) else (getattr(res, 'path', None), getattr(res, 'source_id', None), getattr(res, 'license', None), getattr(res, 'meta', None)))
-    if (lic_low := _valid_lic(raw_lic)) is None or not isinstance(src_raw, (str, os.PathLike)) or not str(src_raw).strip(): return None
-    src = Path(src_raw)
-    if (dur := _probe_audio_duration_s(src)) is None or not _pass_judge(judge_fn, src): return None
-    tag = str(sid).strip() if isinstance(sid, str) and sid.strip() else ('fs_' + hashlib.sha256(f'{query}|{src.name}'.encode()).hexdigest()[:12])
+    if (lic_low := _valid_lic(raw_lic)) is None or not isinstance(src_raw, (str, os.PathLike)) or not str(src_raw).strip() or (dur := _probe_audio_duration_s(src := Path(src_raw))) <= 0.0 or not _pass_judge(judge_fn, src): return None
+    tag = str(sid).strip() if isinstance(sid, str) and sid.strip() and not _has_sensitive_text(sid) else ('fs_' + hashlib.sha256(f'{query}|{src.name}'.encode()).hexdigest()[:12])
     rel, dst, _digest = _stage_file(cache_dir, 'tier2_freesound', tag, src)
     return {'cache_path': rel, 'full_path': dst, 'tier': 'tier2_freesound', 'source_id': tag, 'license': lic_low, 'duration_s': dur, 'meta': _sanitize_meta(extra)}
 def _synthesize_procedural(query: str, category: str | None, cache_dir: Path, seed: int, duration_s: float, sr: int) -> dict[str, Any]:
-    import numpy as np; from scipy.signal import resample_poly; from . import dsp, procedural as P
-    dur, txt = max(0.08, float(duration_s)), f'{category or ""} {query}'.lower()
-    s0 = int(hashlib.sha256(f'{query}|{category or ""}|{seed}'.encode()).hexdigest()[:8], 16) & 0x7FFFFFFF
+    _check_seed(seed); import numpy as np; from scipy.signal import resample_poly; from . import dsp, procedural as P
+    nq, nc = query.strip().lower(), (category or '').strip().lower()
+    dur, txt = max(0.08, float(duration_s)), f'{nc} {nq}'
+    s0 = int(hashlib.sha256(f'{nq}|{nc}|{seed}'.encode()).hexdigest()[:8], 16) & 0x7FFFFFFF
     rules = (
         (('scissor', 'shear', 'paper', 'cloth', '剪', '纸', '布'), lambda: (P.shearing_cut(dur=dur, material='silk_fabric' if any(k in txt for k in ('cloth', 'silk', '布', '衣')) else 'xuan_paper', seed=s0)[0], 'shearing_cut')),
         (('pour', 'water', 'cup', 'tea', 'coffee', '倒水', '注水', '水'), lambda: (P.pouring_vessel(dur=dur, seed=s0)[0], 'pouring_vessel')),
@@ -314,8 +392,8 @@ def _synthesize_procedural(query: str, category: str | None, cache_dir: Path, se
     st = dsp.fade(dsp.norm(st, 0.75), min(0.005, dur * 0.05), min(0.015, dur * 0.12))
     if len(st): st[0], st[-1] = 0.0, 0.0
     if int(sr) != dsp.SR: g = math.gcd(int(sr), dsp.SR); st = resample_poly(st, int(sr) // g, dsp.SR // g, axis=0)
-    rel, dst, _digest = _write_staged_wav(cache_dir, 'tier3_procedural', f'{gen}_{s0}', st, sr)
-    return {'cache_path': rel, 'full_path': dst, 'tier': 'tier3_procedural', 'source_id': f'proc:{gen}:seed={s0}', 'license': 'procedural-generated', 'duration_s': round(len(st) / float(sr), 6), 'meta': {'generator': gen, 'seed': s0, 'sr': int(sr)}}
+    if (staged := _write_staged_wav(cache_dir, 'tier3_procedural', f'{gen}_{s0}', st, sr)) is None: raise AudioLockError(f'程序化合成写出校验失败：{gen}')
+    return {'cache_path': staged[0], 'full_path': staged[1], 'tier': 'tier3_procedural', 'source_id': f'proc:{gen}:seed={s0}', 'license': 'procedural-generated', 'duration_s': round(len(st) / float(sr), 6), 'meta': {'generator': gen, 'seed': s0, 'sr': int(sr)}}
 def _locked_result(entry: dict[str, Any], verified: Path, pol: str) -> ResolvedSfx: return ResolvedSfx(str(verified), 'tier0_lock', entry['source_id'], entry['license'], entry['sha256'], entry.get('policy', pol), True, float(entry.get('duration_s', 0.0)), {**dict(entry.get('meta') or {}), 'origin_tier': entry['tier']})
 def resolve_sfx(query: str, *, cue_id: str | None = None, category: str | None = None, policy: str | None = None, lock_path: str | os.PathLike | None = None, lock: AudioLock | dict[str, Any] | None = None,
                 cache_dir: str | os.PathLike | None = None, sfx_config: str | os.PathLike | dict[str, Any] | None = None, bne_bank_dir: str | os.PathLike | None = None, bne_license: str | None = None, freesound_fetcher: Any = None,
@@ -324,27 +402,41 @@ def resolve_sfx(query: str, *, cue_id: str | None = None, category: str | None =
     if not isinstance(query, str) or not query.strip(): raise ValueError(f'query 须为非空字符串：{query!r}')
     if isinstance(seed, bool) or not isinstance(seed, int) or isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0: raise ValueError(f'seed/sr 参数非法：seed={seed!r}, sr={sr!r}')
     if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) or not math.isfinite(duration_s) or duration_s <= 0: raise ValueError(f'duration_s 须为正有限数：{duration_s!r}')
-    eff_policy, is_offline = _resolve_policy(policy), bool(offline) if offline is not None else os.environ.get(ENV_OFFLINE, '').strip().lower() in ('1', 'true', 'yes', 'on')
-    eff_cache, key = _default_cache_dir(lock_path, cache_dir, sfx_config), _cue_key(query, cue_id, category, seed, duration_s, sr)
-    lock_obj = (lock if isinstance(lock, AudioLock) else AudioLock(_validate_lock(lock)['entries'], policy=_validate_lock(lock)['policy'])) if lock is not None else ((AudioLock.load_lock(lock_path) if Path(lock_path).is_file() else AudioLock(policy=eff_policy)) if lock_path is not None else None)
+    eff_policy, env_offline = _resolve_policy(policy), str(os.environ.get(ENV_OFFLINE, '')).strip().lower() in ('1', 'true', 'yes', 'on')
+    is_offline, eff_cache, key = env_offline or bool(offline), _default_cache_dir(lock_path, cache_dir, sfx_config), _cue_key(query, cue_id, category, seed, duration_s, sr)
+    if lock is not None: lock_obj = lock if isinstance(lock, AudioLock) else AudioLock((vl := _validate_lock(lock))['entries'], policy=vl['policy'])
+    elif lock_path is not None:
+        lp = Path(lock_path)
+        with (_lock_file(lp) if _persist_lock else contextlib.nullcontext()): lock_obj = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
+    else: lock_obj = None
     if lock_obj is not None and key in lock_obj.entries: return _locked_result(lock_obj.entries[key], AudioLock.verify_entry(lock_obj.entries[key], eff_cache), eff_policy)
     picked = (_try_tier1_bne(query, cue_id, category, bne_bank_dir, eff_cache, seed, sr, judge_fn, bne_license=bne_license) if eff_policy == POLICY_GPU_BNE_FIRST else None) or _try_tier1_byo(query, category, eff_cache, sfx_config, judge_fn) or _try_tier2_freesound(query, category, eff_cache, freesound_fetcher, is_offline, duration_s, sr, judge_fn) or _synthesize_procedural(query, category, eff_cache, seed, duration_s, sr)
     digest = _sha256_file(picked['full_path']); entry = _validate_entry({**picked, 'sha256': digest, 'policy': eff_policy}, key)
     if lock_obj is not None:
-        lock_obj.entries[key] = entry
-        if isinstance(lock, dict): lock.setdefault('entries', {})[key] = entry
-        if lock_path is not None and _persist_lock: AudioLock.save_lock(lock_path, lock_obj)
+        if lock_path is not None and _persist_lock:
+            with _lock_file(lp := Path(lock_path)):
+                disk = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=lock_obj.policy); merged = {**lock_obj.entries, **disk.entries, key: entry}
+                AudioLock.save_lock(lp, AudioLock(merged, policy=lock_obj.policy, schema=lock_obj.schema)); lock_obj.entries.update(merged)
+                if isinstance(lock, dict): lock.setdefault('entries', {}).update(merged)
+        else:
+            lock_obj.entries[key] = entry
+            if isinstance(lock, dict): lock.setdefault('entries', {})[key] = entry
     return ResolvedSfx(str(picked['full_path']), entry['tier'], entry['source_id'], entry['license'], digest, eff_policy, False, entry['duration_s'], dict(entry['meta']))
 def prepare_audio_lock(cues: list[dict[str, Any]] | dict[str, Any], lock_path: str | os.PathLike, **kwargs: Any) -> dict[str, ResolvedSfx]:
     """渲染前批量选材并原子写入 audio.lock.json。"""
-    eff_policy, lp = _resolve_policy(kwargs.get('policy')), Path(lock_path); lock_obj = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
+    eff_policy, lp = _resolve_policy(kwargs.get('policy')), Path(lock_path)
+    with _lock_file(lp): lock_obj = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
     items = [(cid, {'query': s} if isinstance(s, str) else dict(s)) for cid, s in cues.items()] if isinstance(cues, dict) else [(s.get('cue_id'), {k: v for k, v in s.items() if k != 'cue_id'}) for s in cues]
     results: dict[str, ResolvedSfx] = {}
     for cid, spec in items:
-        q, merged = spec.pop('query', None), {k: v for k, v in {**kwargs, **spec}.items() if k not in ('lock', 'lock_path')}
-        eff_cid = cid or _cue_key(q or '', None, merged.get('category'), merged.get('seed', 0), merged.get('duration_s', 0.6), merged.get('sr', 48000))
+        q, merged = spec.pop('query', None), {k: v for k, v in {**kwargs, **spec}.items() if k not in ('lock', 'lock_path', '_persist_lock')}
+        if not isinstance(q, str) or not q.strip(): raise ValueError(f'query 须为非空字符串：{q!r}')
+        eff_cid = _cue_key(q, cid, merged.get('category'), merged.get('seed', 0), merged.get('duration_s', 0.6), merged.get('sr', 48000))
         results[eff_cid] = resolve_sfx(q, cue_id=eff_cid, lock=lock_obj, lock_path=lp, _persist_lock=False, **merged)
-    AudioLock.save_lock(lp, lock_obj); return results
+    with _lock_file(lp):
+        disk = AudioLock.load_lock(lp) if lp.is_file() else AudioLock(policy=eff_policy)
+        AudioLock.save_lock(lp, AudioLock({**disk.entries, **{k: lock_obj.entries[k] for k in results}}, policy=eff_policy))
+    return results
 def resolve_from_lock_only(lock_path: str | os.PathLike, cue_id: str, cache_dir: str | os.PathLike | None = None) -> ResolvedSfx:
     """渲染期严格读锁：零网络、零扫盘、零重合成；缺锁、缺条目或哈希不匹配一律 Fail-Closed。"""
     if not isinstance(cue_id, str) or not cue_id.strip(): raise AudioLockError(f'cue_id 须为非空字符串：{cue_id!r}')
