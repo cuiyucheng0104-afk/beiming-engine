@@ -705,11 +705,15 @@ export function renderNightlyMarkdownReport(report) {
       ? ''
       : sources?.boardHistory === 'unconnected'
         ? '（未接入看板历史）'
-        : sources?.boardHistory === 'board-dir-empty' || sources?.boardHistory === 'input-empty'
-          ? '（看板历史为空）'
-          : sources?.boardHistory === 'board-dir' || sources?.boardHistory === 'input'
-            ? '（历史行缺少通过题数）'
-            : '';
+        : sources?.boardHistory === 'board-dir-missing'
+          ? '（看板历史文件缺失）'
+          : sources?.boardHistory === 'board-dir-none-as-of-date'
+            ? '（截至采集日无看板历史记录）'
+            : sources?.boardHistory === 'board-dir-empty' || sources?.boardHistory === 'input-empty'
+              ? '（看板历史为空）'
+              : sources?.boardHistory === 'board-dir' || sources?.boardHistory === 'input'
+                ? '（历史行缺少通过题数）'
+                : '';
     lines.push('## 治理与风控摘要', '',
       `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}${breakingNote}。`,
       `- 对齐提交 ${a.alignmentCount}/${a.totalCount}（${fmtPct(a.ratio)}）${a.fanoutPaused ? '，暂停扇出' : ''}。`,

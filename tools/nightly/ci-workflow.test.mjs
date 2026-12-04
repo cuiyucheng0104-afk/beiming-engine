@@ -7,6 +7,8 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   checkPreviousBudgetCache,
+  extractBudgetCacheDateFromKey,
+  fetchLatestRemoteBudgetCacheDate,
   fetchWorkflowRunCreatedAt,
   isValidBudgetSample,
   preflightGit,
@@ -154,10 +156,10 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
   // 保存端不会用零帧失败报告覆盖已有有效缓存
   const stateFile = path.join(dir, 'state', 'prev-report.json');
   const validDay3 = path.join(dir, 'day3.json');
-  fs.writeFileSync(validDay3, `${JSON.stringify(makeBaseReport({ date: '2026-12-03' }), null, 2)}\n`, 'utf8');
-  assert.equal(updateBudgetCache({ reportFile: validDay3, stateFile }).saved, true);
+  fs.writeFileSync(validDay3, `${JSON.stringify(makeBaseReport({ date: '2026-12-03', budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } }), null, 2)}\n`, 'utf8');
+  assert.equal((await updateBudgetCache({ reportFile: validDay3, stateFile, env: {} })).saved, true);
   const beforeBytes = fs.readFileSync(stateFile, 'utf8');
-  const zeroSave = updateBudgetCache({ reportFile: path.join(zeroOut, 'report.json'), stateFile });
+  const zeroSave = await updateBudgetCache({ reportFile: path.join(zeroOut, 'report.json'), stateFile, env: {} });
   assert.equal(zeroSave.saved, false);
   assert.equal(zeroSave.reason, 'invalid-sample');
   assert.equal(fs.readFileSync(stateFile, 'utf8'), beforeBytes, '零帧失败绝不得覆写既有有效缓存');
@@ -179,6 +181,7 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     exitCode: 1,
     wallMs: 7_201_000,
     budget: { date: '2026-12-04', maxWallSec: 7200, actualWallSec: 7201, withinBudget: false, deadlineExceeded: true },
+    alerts: [{ source: 'budget', code: 'nightly.budget-deadline-exceeded', message: 'deadline' }],
     published: null,
   });
   const tolRed = makeBaseReport({
@@ -194,33 +197,102 @@ test('isValidBudgetSample 与 checkPreviousBudgetCache / updateBudgetCache 拒�
     assert.equal(isValidBudgetSample(good), true);
   }
 
-  // 3. 负耗时、矛盾状态、Git 早退、exit 2 / exit 3 在恢复端与保存端均被同一判定拒绝
+  // 3. 负耗时、自相矛盾（如 ok=true + exitCode=0 + 1ms + 错位 budget.date 却宣称 deadlineExceeded）、Git 早退、exit 2/3 均被拒绝
   for (const bad of [
     { wallMs: -1, withinBudget: false },
     makeBaseReport({ exitCode: 2, ok: false, pass: false }),
     makeBaseReport({ exitCode: 3, ok: false, pass: false }),
     makeBaseReport({ ok: false, pass: false, exitCode: 1, error: { code: 'nightly.governance-git-failed', message: 'fail' }, published: null }),
     makeBaseReport({ budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: -1, withinBudget: false, deadlineExceeded: false } }),
-    makeBaseReport({ budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false } }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 100_000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 100, withinBudget: false, deadlineExceeded: false }, published: null }),
+    makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1, budget: { date: '2026-12-01', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, published: null }),
+    makeBaseReport({ ok: false, pass: false, exitCode: 1, wallMs: 1, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 0.001, withinBudget: false, deadlineExceeded: true }, alerts: [], published: null }),
+    makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 600_000, budget: { date: '2026-12-02', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } }),
+    makeBaseReport({ ok: true, pass: true, exitCode: 0, wallMs: 1000, budget: { date: '2026-12-03', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } }),
   ]) {
     assert.equal(isValidBudgetSample(bad), false);
     const badFile = path.join(dir, 'bad-cache.json');
     fs.writeFileSync(badFile, JSON.stringify(bad), 'utf8');
     assert.equal(checkPreviousBudgetCache({ file: badFile, currentDate: '2026-12-04' }).usable, false);
+    assert.equal((await updateBudgetCache({ reportFile: badFile, stateFile: path.join(dir, 'unused.json'), env: {} })).saved, false);
   }
 
-  // 4. 采集日防逆序覆盖：较新日期（12-04）已落盘后，晚完成的旧运行（12-03）不得覆写缓存；旧运行重跑也忽略未来缓存（12-04）
+  // 4. 采集日防逆序覆盖（本地 + 跨作业远端共享缓存双防线）
   const day4File = path.join(dir, 'day4-over.json');
   fs.writeFileSync(day4File, `${JSON.stringify(overBudget, null, 2)}\n`, 'utf8');
-  assert.equal(updateBudgetCache({ reportFile: day4File, stateFile }).saved, true);
+  assert.equal((await updateBudgetCache({ reportFile: day4File, stateFile, env: {} })).saved, true);
   assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-05' }).usable, true);
   assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-03' }).usable, false);
   assert.equal(checkPreviousBudgetCache({ file: stateFile, currentDate: '2026-12-03' }).reason, 'newer-than-current-date');
 
-  const lateDay3Save = updateBudgetCache({ reportFile: validDay3, stateFile });
+  const lateDay3Save = await updateBudgetCache({ reportFile: validDay3, stateFile, env: {} });
   assert.equal(lateDay3Save.saved, false);
   assert.equal(lateDay3Save.reason, 'older-than-existing');
   assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).date, '2026-12-04');
+
+  // 模拟两个独立作业都从 12-02 本地缓存启动：较新作业先写入远端 12-04 缓存，晚完成的 12-03 作业必须被远端缓存列表拦截
+  assert.equal(extractBudgetCacheDateFromKey('nightly-rebuild-state-main-2026-12-04-999-1', 'main'), '2026-12-04');
+  assert.equal(extractBudgetCacheDateFromKey('nightly-rebuild-state-release/1.0-rc1-2026-12-04-999-1', 'release/1.0-rc1'), '2026-12-04');
+  assert.equal(extractBudgetCacheDateFromKey('nightly-rebuild-state-main-2026-02-30-999-1', 'main'), null);
+
+  const day2State = path.join(dir, 'concurrent-job-a', 'prev-report.json');
+  fs.mkdirSync(path.dirname(day2State), { recursive: true });
+  fs.writeFileSync(
+    day2State,
+    JSON.stringify(makeBaseReport({ date: '2026-12-02', budget: { date: '2026-12-02', maxWallSec: 7200, actualWallSec: 600, withinBudget: true, deadlineExceeded: false } })),
+    'utf8',
+  );
+  const ghSaveEnv = {
+    GITHUB_ACTIONS: 'true',
+    GITHUB_API_URL: 'https://api.github.com',
+    GITHUB_REPOSITORY: 'example-org/beiming-engine',
+    GITHUB_REF_NAME: 'main',
+    GH_TOKEN: 'secret-token-cache-check',
+  };
+  const remoteLatest = await fetchLatestRemoteBudgetCacheDate({
+    apiUrl: ghSaveEnv.GITHUB_API_URL,
+    repository: ghSaveEnv.GITHUB_REPOSITORY,
+    refName: 'main',
+    token: ghSaveEnv.GH_TOKEN,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          actions_caches: [
+            { key: 'nightly-rebuild-state-main-2026-12-04-200-1' },
+            { key: 'nightly-rebuild-state-main-2026-12-02-198-1' },
+          ],
+        };
+      },
+    }),
+  });
+  assert.equal(remoteLatest, '2026-12-04');
+  const remoteBlocked = await updateBudgetCache({
+    reportFile: validDay3,
+    stateFile: day2State,
+    env: ghSaveEnv,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { actions_caches: [{ key: 'nightly-rebuild-state-main-2026-12-04-200-1' }] };
+      },
+    }),
+  });
+  assert.equal(remoteBlocked.saved, false);
+  assert.equal(remoteBlocked.reason, 'older-than-remote-cache');
+  assert.equal(JSON.parse(fs.readFileSync(day2State, 'utf8')).date, '2026-12-02', '被远端新日期拦下时绝不得覆写本地状态');
+
+  // 远端缓存查询失败时 fail-closed，不冒险上传可能倒退的缓存
+  const remoteErrBlocked = await updateBudgetCache({
+    reportFile: validDay3,
+    stateFile: day2State,
+    env: ghSaveEnv,
+    fetchImpl: async () => ({ ok: false, status: 500, async json() { return {}; } }),
+  });
+  assert.equal(remoteErrBlocked.saved, false);
+  assert.equal(remoteErrBlocked.reason, 'remote-cache-check-failed');
 });
 
 test('preflight-git 与 CLI 子命令捕获全部 Git stderr，绝不向日志透传邮箱或路径，并识别浅克隆', (t) => {

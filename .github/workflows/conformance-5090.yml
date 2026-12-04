@@ -90,7 +90,7 @@ jobs:
             out/exam/report.json
             out/exam/nightly-date.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
   conformance-5090:
     needs: [filter, exam]
@@ -182,8 +182,14 @@ jobs:
       !cancelled() && needs['conformance-5090'].result == 'success' &&
       !((github.event_name == 'pull_request' && !inputs.from_call) || (inputs.from_call && inputs.mode == 'pr')) &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      actions: read
     runs-on: [self-hosted, linux, x64, rtx5090]
     timeout-minutes: 130
+    concurrency:
+      group: nightly-rebuild-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -210,11 +216,16 @@ jobs:
         env:
           BEIMING_ANGLE: vulkan
           CONFORMANCE_RESULT: ${{ needs['conformance-5090'].result }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           npm ci
           node tools/nightly/ci-workflow.mjs preflight-git
           NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
+          echo "nightly_date=$NIGHTLY_DATE" >> "$GITHUB_OUTPUT"
           node tools/nightly/ci-workflow.mjs prepare-exam-stage --exam-report out/exam/report.json --out out/nightly-stage-results.json
           PREV_ARGS=()
           if [ -f .nightly-state/prev-report.json ]; then
@@ -230,12 +241,12 @@ jobs:
             echo "budget_state_valid=false" >> "$GITHUB_OUTPUT"
           fi
           exit "$rc"
-      - name: 跨夜保存有效夜间预算状态（含超预算红灯，排除早退短耗时样本）
+      - name: 跨夜保存有效夜间预算状态（含超预算红灯，排除早退短耗时与旧日倒退覆盖）
         if: always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .nightly-state
-          key: nightly-rebuild-state-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: nightly-rebuild-state-${{ github.ref_name }}-${{ steps.nightly.outputs.nightly_date }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 上传夜间重建每日报告与看板可控栏产物
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

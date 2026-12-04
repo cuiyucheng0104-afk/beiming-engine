@@ -2284,7 +2284,19 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const gitFailMd = fs.readFileSync(path.join(gitFailDir, 'report.md'), 'utf8');
   assert.equal(gitFailRaw.includes(fakeEmail), false, '红灯 report.json 不得透传 git stderr 个人邮箱');
   assert.equal(gitFailMd.includes(fakeEmail), false, '红灯 report.md 不得透传 git stderr 个人邮箱');
-  // 真实 CLI 走 git 子进程失败（注入含个人邮箱的坏 git 配置），CLI 输出与落盘报告均不得泄露 stderr
+  // 真实 CLI 走 git 子进程失败（注入同时含个人邮箱与本机绝对路径的坏 git 配置），先确认原始 stderr 确实带两者，再确认 CLI 输出与落盘文件均零泄露
+  const fakeSecretPath = ['', 'srv', 'secret-workstation', 'private-repo'].join('/');
+  const badGitEnv = {
+    ...process.env,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.bare',
+    GIT_CONFIG_VALUE_0: `bad-${fakeEmail}-${fakeSecretPath}`,
+  };
+  const rawGitCheck = spawnSync('git', ['log', '--max-count=0', '--'], { encoding: 'utf8', env: badGitEnv });
+  assert.notEqual(rawGitCheck.status, 0);
+  assert.equal(rawGitCheck.stderr.includes(fakeEmail), true, '前提：原始 git stderr 应包含模拟邮箱');
+  assert.equal(rawGitCheck.stderr.includes(fakeSecretPath), true, '前提：原始 git stderr 应包含模拟绝对路径');
+
   const gitCliFailDir = path.join(dir, 'git-cli-fail-out');
   const gitCliFail = spawnSync(
     process.execPath,
@@ -2292,26 +2304,24 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     {
       encoding: 'utf8',
       timeout: 15_000,
-      env: {
-        ...process.env,
-        GIT_CONFIG_COUNT: '1',
-        GIT_CONFIG_KEY_0: 'core.bare',
-        GIT_CONFIG_VALUE_0: `bad-${fakeEmail}`,
-      },
+      env: badGitEnv,
     },
   );
   assert.equal(gitCliFail.status, 1);
   assert.equal(gitCliFail.stdout.includes(fakeEmail), false);
   assert.equal(gitCliFail.stderr.includes(fakeEmail), false);
+  assert.equal(gitCliFail.stdout.includes(fakeSecretPath), false);
+  assert.equal(gitCliFail.stderr.includes(fakeSecretPath), false);
   assert.equal(JSON.parse(gitCliFail.stdout).error.code, 'nightly.governance-git-failed');
   assert.match(JSON.parse(gitCliFail.stdout).error.message, /^无法读取治理所需的 git 提交记录：git 提交记录读取失败（退出码 \d+）$/);
   for (const fname of ['report.json', 'report.md', 'board-controllability.json']) {
     const diskText = fs.readFileSync(path.join(gitCliFailDir, fname), 'utf8');
     assert.equal(diskText.includes(fakeEmail), false, `${fname} 不得泄露 git stderr 邮箱`);
-    assert.equal(diskText.includes(gitCliFailDir), false, `${fname} 不得泄露本机绝对路径`);
+    assert.equal(diskText.includes(fakeSecretPath), false, `${fname} 不得泄露 git stderr 绝对路径`);
+    assert.equal(diskText.includes(gitCliFailDir), false, `${fname} 不得泄露本机输出目录路径`);
   }
 
-  // 治理缺测三态区分：未接入 vs 已接入但缺少通过题数 vs 显式实测为零
+  // 治理缺测细粒度区分：未接入 / 文件缺失 / 截至采集日无记录 / 历史行缺少通过题数 / 显式实测 passedCount=0
   const outUnconnected = path.join(dir, 'gov-unconnected');
   const resUnconnected = await runNightlyRebuild({
     outDir: outUnconnected,
@@ -2327,6 +2337,40 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const mdUnconnected = fs.readFileSync(path.join(outUnconnected, 'report.md'), 'utf8');
   assert.match(mdUnconnected, /契约破坏性变更 0 次，上限 2 次（未接入变更明细）/);
   assert.match(mdUnconnected, /连续观测 0\/7 天（未接入看板历史）/);
+
+  const missingBoardDir = path.join(dir, 'gov-board-missing');
+  fs.mkdirSync(missingBoardDir, { recursive: true });
+  const outBoardMissing = path.join(dir, 'gov-out-board-missing');
+  const resBoardMissing = await runNightlyRebuild({
+    outDir: outBoardMissing,
+    boardOutDir: missingBoardDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resBoardMissing.ok, true);
+  assert.equal(resBoardMissing.governanceSources.boardHistory, 'board-dir-missing');
+  assert.match(fs.readFileSync(path.join(outBoardMissing, 'report.md'), 'utf8'), /连续观测 0\/7 天（看板历史文件缺失）/);
+
+  const futureOnlyBoardDir = path.join(dir, 'gov-board-future-only');
+  fs.mkdirSync(futureOnlyBoardDir, { recursive: true });
+  const futureHist = buildBoard({ asOf: '2026-12-09' }).history;
+  fs.writeFileSync(path.join(futureOnlyBoardDir, 'history.json'), JSON.stringify(futureHist), 'utf8');
+  const outFutureOnly = path.join(dir, 'gov-out-future-only');
+  const resFutureOnly = await runNightlyRebuild({
+    outDir: outFutureOnly,
+    boardOutDir: futureOnlyBoardDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resFutureOnly.ok, true);
+  assert.equal(resFutureOnly.governanceSources.boardHistory, 'board-dir-none-as-of-date');
+  assert.match(fs.readFileSync(path.join(outFutureOnly, 'report.md'), 'utf8'), /连续观测 0\/7 天（截至采集日无看板历史记录）/);
 
   const outPartialHist = path.join(dir, 'gov-partial-hist');
   const resPartialHist = await runNightlyRebuild({
@@ -2345,6 +2389,21 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   const mdPartialHist = fs.readFileSync(path.join(outPartialHist, 'report.md'), 'utf8');
   assert.match(mdPartialHist, /契约破坏性变更 0 次，上限 2 次。/);
   assert.match(mdPartialHist, /连续观测 0\/7 天（历史行缺少通过题数）/);
+
+  const outZeroMeasured = path.join(dir, 'gov-zero-measured');
+  const resZeroMeasured = await runNightlyRebuild({
+    outDir: outZeroMeasured,
+    date: '2026-12-07',
+    governanceInput: {
+      entries: [],
+      historyRows: [{ asOf: '2026-12-06', passedCount: 0 }],
+    },
+    renderLocked: makeSyntheticRenderer(),
+    writeMarkdown: true,
+  });
+  assert.equal(resZeroMeasured.ok, true);
+  const mdZeroMeasured = fs.readFileSync(path.join(outZeroMeasured, 'report.md'), 'utf8');
+  assert.match(mdZeroMeasured, /连续观测 1\/7 天，通过题进展 0 题。/);
 
   // 6. 真实 CLI：--help 与坏 --governance-input（重复键/目录）返回 exit 2
   const helpCli = spawnSync(process.execPath, [REBUILD_CLI, '--help'], { encoding: 'utf8', timeout: 15_000 });

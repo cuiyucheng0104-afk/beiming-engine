@@ -177,33 +177,134 @@ export function preflightGit({ cwd = process.cwd(), execFileImpl = execFileSync 
 /**
  * 恢复与保存共用的有效预算样本判定：
  * - 必须是合法 nightly-rebuild-report/0.1，非参数错误（exit 2）/ 浏览器缺失（exit 3）/ Git 早退；
- * - budget 字段完整自洽且耗时非负；
- * - 必须具备真实工作量证据：真实超预算（actualWallSec > maxWallSec 且 withinBudget=false）、
- *   真实触发预算截止（deadlineExceeded=true），或已发布作品实际完成至少 1 帧渲染（totalFramesRendered > 0）。
- *   全零帧渲染失败、首帧前早退与负耗时/矛盾缓存均被拒绝。
+ * - 顶层 ok/pass/exitCode、budget.date/actualWallSec/withinBudget/deadlineExceeded 与 wallMs 必须交叉自洽；
+ * - 必须具备真实工作量证据：真实超预算（ok=false, exitCode=1, withinBudget=false, actualWallSec > maxWallSec）、
+ *   真实触发预算截止（ok=false, exitCode=1, withinBudget=false, deadlineExceeded=true, actualWallSec > 0 且含超时告警或接近上限），
+ *   或已发布作品实际完成至少 1 帧渲染（totalFramesRendered > 0）。
+ *   全零帧渲染失败、首帧前早退与自相矛盾/负耗时缓存均被拒绝。
  */
 export function isValidBudgetSample(report) {
   if (!isPlainObj(report)) return false;
   if (report.format !== NIGHTLY_REBUILD_FORMAT) return false;
+  if (typeof report.ok !== 'boolean' || report.pass !== report.ok) return false;
   if (!Number.isInteger(report.exitCode) || report.exitCode === 2 || report.exitCode === 3) return false;
+  if ((report.exitCode === 0) !== report.ok) return false;
   if (report.error?.code === 'nightly.governance-git-failed') return false;
   if (!isCalendarDate(report.date)) return false;
   if (typeof report.wallMs !== 'number' || !Number.isFinite(report.wallMs) || report.wallMs < 0) return false;
 
   const b = report.budget;
   if (!isPlainObj(b)) return false;
+  if (b.date !== report.date) return false;
   if (typeof b.actualWallSec !== 'number' || !Number.isFinite(b.actualWallSec) || b.actualWallSec < 0) return false;
+  if (Math.abs(b.actualWallSec - report.wallMs / 1000) > 0.002) return false;
   if (typeof b.maxWallSec !== 'number' || !Number.isFinite(b.maxWallSec) || b.maxWallSec <= 0) return false;
   if (typeof b.withinBudget !== 'boolean' || typeof b.deadlineExceeded !== 'boolean') return false;
   if (b.withinBudget && (b.deadlineExceeded || b.actualWallSec > b.maxWallSec)) return false;
   if (!b.withinBudget && !b.deadlineExceeded && !(b.actualWallSec > b.maxWallSec)) return false;
+  if ((!b.withinBudget || b.deadlineExceeded) && (report.ok !== false || report.exitCode !== 1)) return false;
 
-  const realBudgetRed = b.deadlineExceeded === true || (b.withinBudget === false && b.actualWallSec > b.maxWallSec);
+  const hasDeadlineAlert = report.error?.code === 'nightly.budget-deadline-exceeded'
+    || report.published?.deadlineExceeded === true
+    || (Array.isArray(report.alerts) && report.alerts.some((a) => isPlainObj(a) && a.code === 'nightly.budget-deadline-exceeded'));
+  const realOverBudget = b.withinBudget === false && b.actualWallSec > b.maxWallSec && report.ok === false && report.exitCode === 1;
+  const realDeadlineRed = b.deadlineExceeded === true
+    && b.withinBudget === false
+    && report.ok === false
+    && report.exitCode === 1
+    && b.actualWallSec > 0
+    && (b.actualWallSec >= b.maxWallSec * 0.99 || hasDeadlineAlert);
+  const realBudgetRed = realOverBudget || realDeadlineRed;
   const works = Array.isArray(report.published?.works) ? report.published.works : [];
   const renderedAnyPublishedFrame = works.some(
     (w) => isPlainObj(w) && Number.isInteger(w.totalFramesRendered) && w.totalFramesRendered > 0,
   );
   return realBudgetRed || renderedAnyPublishedFrame;
+}
+
+/** 从带采集日的预算缓存键中提取 YYYY-MM-DD（nightly-rebuild-state-<ref>-<YYYY-MM-DD>-<runId>-<attempt>）。 */
+export function extractBudgetCacheDateFromKey(key, refName) {
+  if (typeof key !== 'string' || typeof refName !== 'string' || !refName.trim()) return null;
+  const prefix = `nightly-rebuild-state-${refName}-`;
+  if (!key.startsWith(prefix)) return null;
+  const rest = key.slice(prefix.length);
+  const m = /^(\d{4}-\d{2}-\d{2})-\d+-\d+$/.exec(rest);
+  if (!m || !isCalendarDate(m[1])) return null;
+  return m[1];
+}
+
+/** 查询共享远端 GitHub Actions Cache 中同分支已落盘的最新采集日，防并发/晚完成旧运行倒退覆盖。 */
+export async function fetchLatestRemoteBudgetCacheDate({
+  apiUrl = 'https://api.github.com',
+  repository,
+  refName,
+  token = '',
+  fetchImpl = globalThis.fetch,
+  maxPages = 5,
+  maxAttempts = 3,
+  timeoutMs = 15_000,
+  allowInsecureTestUrl = false,
+} = {}) {
+  if (typeof repository !== 'string' || !REPO_SLUG_RE.test(repository)) {
+    throw new RangeError('GITHUB_REPOSITORY 格式无效');
+  }
+  if (typeof refName !== 'string' || !refName.trim()) {
+    throw new RangeError('GITHUB_REF_NAME 缺失或为空');
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new TypeError('当前运行环境缺少 fetch 实现');
+  }
+  let baseUrl;
+  try {
+    baseUrl = new URL(apiUrl || 'https://api.github.com');
+  } catch {
+    throw new RangeError('GITHUB_API_URL 不是合法链接');
+  }
+  if (baseUrl.protocol !== 'https:' && !(allowInsecureTestUrl && baseUrl.protocol === 'http:')) {
+    throw new RangeError('GITHUB_API_URL 必须使用 https 协议');
+  }
+  const base = baseUrl.toString().replace(/\/+$/, '');
+  const prefix = `nightly-rebuild-state-${refName}-`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'beiming-nightly-ci',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  let latestDate = null;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const endpoint = `${base}/repos/${repository}/actions/caches?key=${encodeURIComponent(prefix)}&sort=created_at&direction=desc&per_page=100&page=${page}`;
+    let pageData = null;
+    let lastReason = '请求失败';
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      timer.unref?.();
+      try {
+        const resp = await fetchImpl(endpoint, { method: 'GET', headers, signal: controller.signal });
+        if (resp.ok) {
+          pageData = await resp.json();
+          break;
+        }
+        lastReason = `HTTP ${resp.status}`;
+        if (resp.status < 500 && resp.status !== 429) break;
+      } catch (err) {
+        lastReason = err?.name === 'AbortError' ? '请求超时' : '网络错误';
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (!pageData || !Array.isArray(pageData.actions_caches)) {
+      throw Object.assign(new Error(`无法查询远端预算缓存列表（${lastReason}）`), { safePublic: true });
+    }
+    for (const item of pageData.actions_caches) {
+      const d = extractBudgetCacheDateFromKey(item?.key, refName);
+      if (d && (!latestDate || d > latestDate)) latestDate = d;
+    }
+    if (pageData.actions_caches.length < 100) break;
+  }
+  return latestDate;
 }
 
 function readJsonStrict(filePath) {
@@ -255,9 +356,16 @@ function writeFileAtomic(targetPath, content) {
 /**
  * 决定是否将本次报告写回跨夜预算缓存：
  * - 新报告必须通过 isValidBudgetSample；
- * - 若已有有效缓存且其采集日期晚于本次报告（旧运行晚完成），拒绝倒退覆盖。
+ * - 若本地已有有效缓存且采集日期晚于本次报告（旧运行晚完成），拒绝倒退覆盖；
+ * - 在 GitHub Actions 环境中再查询远端共享缓存键中的最新采集日，防止跨作业并发/错序导致旧日盖过新日。
  */
-export function updateBudgetCache({ reportFile, stateFile } = {}) {
+export async function updateBudgetCache({
+  reportFile,
+  stateFile,
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  allowInsecureTestUrl = false,
+} = {}) {
   if (!reportFile || !fs.existsSync(reportFile)) return { saved: false, reason: 'missing-report' };
   let nextRaw;
   let nextData;
@@ -283,6 +391,31 @@ export function updateBudgetCache({ reportFile, stateFile } = {}) {
       // 既有损坏缓存可被新有效样本安全替换
     }
   }
+
+  if (env?.GITHUB_ACTIONS === 'true') {
+    let remoteLatestDate;
+    try {
+      remoteLatestDate = await fetchLatestRemoteBudgetCacheDate({
+        apiUrl: env.GITHUB_API_URL || 'https://api.github.com',
+        repository: env.GITHUB_REPOSITORY,
+        refName: env.GITHUB_REF_NAME,
+        token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
+        fetchImpl,
+        allowInsecureTestUrl,
+      });
+    } catch {
+      return { saved: false, reason: 'remote-cache-check-failed' };
+    }
+    if (remoteLatestDate && remoteLatestDate > nextData.date) {
+      return {
+        saved: false,
+        reason: 'older-than-remote-cache',
+        existingDate: remoteLatestDate,
+        candidateDate: nextData.date,
+      };
+    }
+  }
+
   writeFileAtomic(stateFile, nextRaw);
   return { saved: true, date: nextData.date };
 }
@@ -366,7 +499,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (cmd === 'update-budget-cache') {
       const opts = parseFlags(rest, ['report', 'state']);
       if (!opts.report || !opts.state) throw new RangeError('缺少 --report 或 --state');
-      const res = updateBudgetCache({ reportFile: opts.report, stateFile: opts.state });
+      const res = await updateBudgetCache({ reportFile: opts.report, stateFile: opts.state, env: process.env });
       return res.saved ? 0 : 1;
     }
     process.stderr.write('::error::未知子命令，支持 resolve-window / read-date / preflight-git / prepare-exam-stage / check-prev-cache / update-budget-cache\n');

@@ -881,10 +881,18 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   }
   const parsedWorkflow = parseYaml(text, { strict: true, uniqueKeys: true });
   assert.deepEqual(parsedWorkflow.jobs.exam.permissions, { contents: 'read', actions: 'read' }, 'exam 需只读 actions: read 以按 run.created_at 锁定原始运行日期');
-  assert.match(jobs.exam, /node tools\/nightly\/ci-workflow\.mjs resolve-window --out out\/exam\/nightly-date\.txt/, 'exam 需用 ci-workflow.mjs resolve-window 按不可变 run.created_at 锁定采集日期');
-  assert.match(jobs.exam, /out\/exam\/nightly-date\.txt/, 'exam 需在触发初期锁定最近一个已结束 UTC 日历日供夜间重建消费');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].permissions, { contents: 'read', actions: 'read' }, 'nightly-rebuild 需只读 actions: read 以查询远端共享缓存采集日');
+  assert.deepEqual(parsedWorkflow.jobs['nightly-rebuild'].concurrency, { group: 'nightly-rebuild-${{ github.ref_name }}', 'cancel-in-progress': false }, 'nightly-rebuild 需独立串行并发组防同分支竞态且不占用 gpu-5090');
+  const examSteps = parsedWorkflow.jobs.exam.steps;
+  const examResolveStep = examSteps.find(s => typeof s.run === 'string' && s.run.includes('node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt'));
+  assert.ok(examResolveStep, 'exam 需用 ci-workflow.mjs resolve-window 按不可变 run.created_at 锁定采集日期');
+  const examUploadStep = examSteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@'));
+  assert.ok(examUploadStep, 'exam 缺 upload-artifact 步骤');
+  const examUploadPaths = String(examUploadStep.with?.path ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  assert.ok(examUploadPaths.includes('out/exam/report.json'), 'exam 上传产物需包含 out/exam/report.json');
+  assert.ok(examUploadPaths.includes('out/exam/nightly-date.txt'), 'exam 上传产物需包含 out/exam/nightly-date.txt');
+  assert.ok(Number(examUploadStep.with?.['retention-days']) >= 30, 'exam 产物保留期须覆盖 GitHub 30 天重跑窗口');
   assert.match(jobs.exam, /run:\s*npm ci && node beiming\/bench\/exam\.mjs\b/);
-  assert.match(jobs.exam, /uses:\s*actions\/upload-artifact@/);
   assert.match(nightly, /timeout-minutes:\s*130\b/, 'nightly-rebuild 作业超时需为 130 分钟（120 分钟预算 + 10 分钟红灯落盘余量）');
   assert.doesNotMatch(nightly, /\bsave-always:\s*true\b/, 'actions/cache post-if 受 success() 限制，不得依赖 save-always: true 保存红灯预算缓存');
   const nightlySteps = parsedWorkflow.jobs['nightly-rebuild'].steps;
@@ -896,14 +904,17 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.ok(cacheRestoreStep, 'nightly-rebuild 需用 actions/cache/restore 恢复 .nightly-state 预算缓存');
   assert.ok(cacheSaveStep, 'nightly-rebuild 需用独立 actions/cache/save 保存有效预算状态（含超预算红灯）');
   assert.match(String(cacheRestoreStep.with?.key ?? ''), /^nightly-rebuild-state-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/);
-  assert.match(String(cacheSaveStep.with?.key ?? ''), /^nightly-rebuild-state-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/);
+  assert.match(String(cacheSaveStep.with?.key ?? ''), /^nightly-rebuild-state-\$\{\{\s*github\.ref_name\s*\}\}-\$\{\{\s*steps\.nightly\.outputs\.nightly_date\s*\}\}-\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/);
   assert.equal(cacheSaveStep.if, "always() && !cancelled() && steps.nightly.outputs.budget_state_valid == 'true'");
-  assert.match(nightly, /uses:\s*actions\/download-artifact@/, 'nightly-rebuild 需下载上游 exam 考试报告');
+  const nightlyDownloadStep = nightlySteps.find(s => typeof s.uses === 'string' && s.uses.startsWith('actions/download-artifact@'));
+  assert.ok(nightlyDownloadStep, 'nightly-rebuild 需下载上游 exam 考试报告');
+  assert.equal(nightlyDownloadStep.with?.name, examUploadStep.with?.name, '上下游 exam 产物名称必须一致');
   const nightlyRunStep = nightlySteps.find(s => s.id === 'nightly');
   assert.ok(nightlyRunStep && typeof nightlyRunStep.run === 'string', 'nightly-rebuild 缺 id: nightly 执行步骤');
   const activeNightlyLines = nightlyRunStep.run.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs preflight-git\s*$/m, '重活前需经 ci-workflow.mjs preflight-git 静默核验完整历史与 --since-as-filter');
   assert.match(activeNightlyLines, /NIGHTLY_DATE="\$\(node tools\/nightly\/ci-workflow\.mjs read-date --file out\/exam\/nightly-date\.txt\)"/, '需读取上游锁定的采集日期文件');
+  assert.match(activeNightlyLines, /^\s*echo "nightly_date=\$NIGHTLY_DATE" >> "\$GITHUB_OUTPUT"\s*$/m, '需将锁定采集日期输出供保存缓存键携带');
   assert.match(activeNightlyLines, /^\s*node tools\/nightly\/ci-workflow\.mjs prepare-exam-stage --exam-report out\/exam\/report\.json --out out\/nightly-stage-results\.json\s*$/m);
   assert.match(activeNightlyLines, /node tools\/nightly\/ci-workflow\.mjs check-prev-cache --file \.nightly-state\/prev-report\.json --current-date "\$NIGHTLY_DATE"/, '恢复历史缓存前需经共享校验并核对采集日期');
   assert.match(

@@ -841,7 +841,7 @@ function readBoardHistoryForGovernance(boardOutDir, date, boardMod, { filterFutu
   try {
     st = fs.lstatSync(historyFile);
   } catch (e) {
-    if (e?.code === 'ENOENT') return [];
+    if (e?.code === 'ENOENT') return { rows: [], status: 'missing-file' };
     throw Object.assign(new Error(`无法检查看板历史文件（${e?.code ?? e?.name ?? 'error'}）`), {
       code: 'usage.invalid-governance-history',
       exitCode: 2,
@@ -893,7 +893,10 @@ function readBoardHistoryForGovernance(boardOutDir, date, boardMod, { filterFutu
       }
       prevAsOf = row.asOf;
     }
-    return filterFuture ? rows.filter((row) => row.asOf <= date) : rows;
+    if (rows.length === 0) return { rows: [], status: 'empty-file' };
+    const filtered = filterFuture ? rows.filter((row) => row.asOf <= date) : rows;
+    if (filtered.length === 0) return { rows: [], status: 'none-as-of-date' };
+    return { rows: filtered, status: 'loaded' };
   } catch (e) {
     throw Object.assign(new Error(`看板历史文件 history.json 无效：${redactGovernanceText(e.message)}`), {
       code: 'usage.invalid-governance-history',
@@ -1330,7 +1333,7 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
       });
     });
     const validatedHistory = existing.includes('history.json')
-      ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false })
+      ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false }).rows
       : undefined;
 
     let existingBoard = null;
@@ -1835,9 +1838,10 @@ export async function runNightlyRebuild(options = {}) {
     const boardMod = options.boardOutDir || governanceRequested
       ? await loadRepoModule('beiming', 'bench', 'board.mjs')
       : null;
-    const boardHistory = options.boardOutDir
+    const boardHistoryInfo = options.boardOutDir
       ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
-      : [];
+      : { rows: [], status: 'unconnected' };
+    const boardHistory = boardHistoryInfo.rows;
     assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: true });
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
@@ -1861,6 +1865,13 @@ export async function runNightlyRebuild(options = {}) {
     if (governanceSnapshot !== undefined) {
       const govIn = isPlainObj(options.governanceInput) ? options.governanceInput : null;
       const fromDirectSnapshot = options.governance !== undefined;
+      const boardDirHistorySource = boardHistoryInfo.status === 'loaded'
+        ? 'board-dir'
+        : boardHistoryInfo.status === 'missing-file'
+          ? 'board-dir-missing'
+          : boardHistoryInfo.status === 'none-as-of-date'
+            ? 'board-dir-none-as-of-date'
+            : 'board-dir-empty';
       governanceSources = {
         breakingEntries: fromDirectSnapshot
           ? 'snapshot'
@@ -1870,7 +1881,7 @@ export async function runNightlyRebuild(options = {}) {
           : (govIn && Object.hasOwn(govIn, 'historyRows')
             ? (Array.isArray(govIn.historyRows) && govIn.historyRows.length > 0 ? 'input' : 'input-empty')
             : (options.collectGovernance === true && options.boardOutDir
-              ? (boardHistory.length > 0 ? 'board-dir' : 'board-dir-empty')
+              ? boardDirHistorySource
               : 'unconnected')),
         gitCommits: fromDirectSnapshot
           ? 'snapshot'
