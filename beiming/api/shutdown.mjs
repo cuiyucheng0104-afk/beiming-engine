@@ -379,19 +379,18 @@ function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, o
   return { command, final, costGap, ...(partial && { partialCost: partial }), ...(Array.isArray(summary?.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }) };
 }
 
-function isReceiptFinalized(file) {
-  try {
-    if (!file) return false;
-    const safety = checkUsageTargetSafety(file);
-    if (!safety.ok) return false;
-    const parsed = JSON.parse(fs.readFileSync(safety.target, 'utf8'));
-    return parsed?.metered === true && parsed?.final === true;
-  } catch { return false; }
-}
-
-/** 兜底回执：已经是定稿就不覆盖，免得把完整用量改写成不完整 */
+/** 兜底回执：确认回执还不存在或不是定稿才写；已是定稿、或读不准（例如一次 I/O 错误）就不写，免得把完整用量覆盖成不完整 */
 export function writeFallbackReceipt(file, body) {
-  return !isReceiptFinalized(file) && writeUsageReceipt(body, { file });
+  const safety = checkUsageTargetSafety(file);
+  if (!safety.ok) return false;
+  let text;
+  try { text = fs.readFileSync(safety.target, 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') return false; }
+  if (text !== undefined) {
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch {}
+    if (parsed?.metered === true && parsed?.final === true) return false;
+  }
+  return writeUsageReceipt(body, { file });
 }
 
 // 监督进程硬截止时写兜底回执的子进程：从标准输入读完 { file, body } 才动回执。回执所在的卷卡死（包括内核里杀不掉的等待）只卡住它，不卡监督进程
@@ -541,9 +540,14 @@ export function superviseServerProcess({
     if (finished || forcing) return;
     forcing = true;
     clearTimeout(deadlineTimer); cancelProbe();
-    const finish = () => { clearTimeout(budget); finishWithExit(code, 25); };
-    const budget = setTimeout(finish, FINALIZE_BUDGET_MS);
     let writer = null;
+    // 放弃等待时结束写回执的子进程：它即使卡在内核里，这次调用一返回就会结束，不会迟到地把这一轮的兜底提交到之后复用同一路径的运行上
+    const finish = () => {
+      clearTimeout(budget);
+      if (writer && !hasExited(writer)) { try { writer.kill('SIGKILL'); } catch {} }
+      finishWithExit(code, 25);
+    };
+    const budget = setTimeout(finish, FINALIZE_BUDGET_MS);
     const writeFallback = () => {
       if (!writer || hasExited(writer)) { finish(); return; }
       writer.once('exit', finish);

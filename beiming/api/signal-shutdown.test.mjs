@@ -1571,7 +1571,7 @@ const withPreload = (file) => ({ ...process.env, NODE_OPTIONS: [process.env.NODE
 
 test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它已退出才交给子进程写兜底；回执所在的卷卡死或工作进程杀不掉时都按原退出码按时退出', { timeout: 120000 }, async (t) => {
   // 子场景共用：不理停止请求、只能被强杀的工作进程，挂着预加载模块、80ms 截止的监督进程
-  const runSupervisor = async (st, name, preloadSrc) => {
+  const runSupervisor = async (st, name, preloadSrc, workerPrelude = '') => {
     const dir = mkdtempSync(join(tmpdir(), `beiming-api-sup-${name}-`));
     const files = { receipt: join(dir, 'usage.json'), workerPid: join(dir, 'worker.pid'), mark: join(dir, 'fallback-saw.txt'), stuckPid: join(dir, 'stuck.pid') };
     const leftovers = [];
@@ -1584,7 +1584,9 @@ test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它�
     const workerFile = join(dir, 'worker.mjs'), preloadFile = join(dir, 'preload.mjs');
     writeFileSync(workerFile, `
       import { writeFileSync } from 'node:fs';
+      import { writeUsageReceipt } from ${JSON.stringify(SHUTDOWN_URL)};
       writeFileSync(${JSON.stringify(files.workerPid)}, String(process.pid));
+      ${workerPrelude.replaceAll('RECEIPT', JSON.stringify(files.receipt))}
       process.on('message', () => {});
       process.on('SIGTERM', () => {});
       setInterval(() => {}, 60_000);
@@ -1618,7 +1620,7 @@ test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它�
     assert.deepEqual(res, { code: 143, signal: null }, `${name}: 监督进程应按原停机退出码自行退出，不是被强杀 err=${err}`);
     assert.ok(elapsed < FINALIZE_BUDGET_MS + 8000, `${name}: 监督进程应在收尾上限后不久退出，实测 ${elapsed.toFixed(0)}ms`);
     return {
-      workerPid, supPid: sup.pid, stuckPid,
+      files, workerPid, supPid: sup.pid, stuckPid,
       mark: existsSync(files.mark) ? readFileSync(files.mark, 'utf8') : null,
       receipt: JSON.parse(readFileSync(files.receipt, 'utf8')),
     };
@@ -1647,6 +1649,7 @@ test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它�
     `);
     assert.equal(r.mark, 'worker-gone', '兜底回执只能在工作进程确实退出之后才开始写');
     assert.ok(r.stuckPid && r.stuckPid !== r.supPid, `卡在写回执里的不得是监督进程自己 (${r.stuckPid})`);
+    assert.equal(await waitPidsExit([r.stuckPid], 5000), true, `监督进程放弃等待时须结束卡住的写回执子进程，免得它之后迟到提交 (${r.stuckPid})`);
     assert.equal(await waitPidsExit([r.workerPid], 5000), true, `工作进程必须退出 (${r.workerPid})`);
     assert.equal(r.receipt.final, false, '兜底没写成时回执停在未定稿的占位');
   });
@@ -1674,6 +1677,28 @@ test('21) 监督进程硬截止与兜底回执：先杀工作进程，确认它�
     `);
     assert.equal(r.mark, null, `工作进程没确认退出前不得写兜底回执，实际写入时工作进程 ${r.mark}`);
     assert.equal(r.receipt.final, false, '没写兜底时回执停在未定稿的占位');
+  });
+
+  await t.test('工作进程已写好定稿、写兜底的子进程读回执时碰到一次 I/O 错误：读不准就不写，定稿保持不变', async (st) => {
+    // 只在写兜底的子进程里注入（命令行没有脚本路径的是监督进程或它，监督进程不读回执）：它第一次读回执时抛一次 EIO
+    const r = await runSupervisor(st, 'final-eio', (files) => `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const read = fs.readFileSync, write = fs.writeFileSync;
+      let failed = process.argv.length > 1;
+      fs.readFileSync = function (p, ...rest) {
+        if (!failed && typeof p === 'string' && path.basename(p) === 'usage.json') {
+          failed = true;
+          write(${JSON.stringify(`${files.mark}.eio`)}, String(process.pid));
+          throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+        }
+        return read.call(this, p, ...rest);
+      };
+    `, "writeUsageReceipt({ command: 'beiming/api/cli.mjs serve', final: true, cost: { gpuSeconds: 1.5, renderedFrames: 6 } }, { file: RECEIPT });");
+    assert.ok(existsSync(`${r.files.mark}.eio`), '写兜底的子进程应当读过回执并碰到注入的 I/O 错误');
+    assert.equal(r.receipt.final, true, `已写好的定稿不得被兜底覆盖：${JSON.stringify(r.receipt)}`);
+    assert.deepEqual(r.receipt.cost, { gpuSeconds: 1.5, renderedFrames: 6 });
+    assert.equal(r.receipt.costGap, undefined);
   });
 });
 
