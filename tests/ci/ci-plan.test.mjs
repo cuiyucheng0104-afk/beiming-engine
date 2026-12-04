@@ -93,7 +93,7 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   // 可分流的路径混进一条不可分流的、空输入、读不到目标树、大小写冲突（仓库里已有 audio/X.mjs，这次又提交 audio/x.mjs）：同样全量。
   // push main / workflow_call / CI_FULL_ONLY=true 走 --full（workflows.test.mjs 守卫）
   for (const r of [classifyCiPaths(['audio/x.mjs', 'newdir/y.mjs']), classifyCiPaths([]), classifyCiPaths(['audio/x.mjs'], { treeError: true }), classifyCiPaths(['audio/x.mjs'], { gitNull: true, treePaths: ['audio/X.mjs', 'audio/x.mjs'] })]) assert.deepEqual(r.plan, FULL);
-  assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), ['tests-beiming tests-audio tests-media tests-rest', 'tests-beiming-a tests-beiming-b tests-audio tests-beiming-api tests-beiming-bench tests-engine tests-render-env tests-rest smoke', 'core tests-audio tests-beiming tests-bench tests-rest']);
+  assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), ['tests-beiming tests-audio tests-media tests-rest', 'tests-beiming-a tests-beiming-b tests-audio tests-beiming-api tests-beiming-bench tests-engine tests-render-env tests-rest smoke', 'core tests-audio tests-beiming tests-offscreen tests-bench tests-core-media tests-rest']);
   // 命中 windows_blocking 但不在 blocking 内的路径（如 site/dev/stage/check.mjs）混入可分流路径时，windows 矩阵强制回退全量兜底
   const winFallback = classifyCiPaths(['beiming/infer/x.mjs', 'site/dev/stage/check.mjs']);
   assert.equal(partsOf(winFallback.plan, 'unit'), 'tests-beiming');
@@ -110,16 +110,17 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
 test('精确命中：五个可分流区域与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
   const x = area => `${area}x.mjs`;
   for (const [p, want] of [
-    [x('audio/'), 'tests-audio tests-media tests-rest | tests-audio tests-render-env tests-rest smoke | core tests-audio tests-rest'],
-    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-render-env tests-rest smoke | core tests-beiming tests-rest'],
-    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-beiming-bench tests-render-env tests-rest smoke | core tests-beiming tests-bench tests-rest'],
+    [x('audio/'), 'tests-audio tests-media tests-rest | tests-audio tests-render-env tests-rest smoke | core tests-audio tests-core-media tests-rest'],
+    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-render-env tests-rest smoke | core tests-beiming tests-core-media tests-rest'],
+    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-beiming-bench tests-render-env tests-rest smoke | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
     [x('beiming/calib/'), 'tests-beiming tests-rest | tests-beiming-a tests-beiming-b smoke | core tests-beiming tests-rest'],   // ci 域在 render 的每片里都被跳过
     [x('beiming/infer/'), 'tests-beiming | tests-beiming-b smoke | core tests-beiming'],
     [x('beiming/api/') + ' docs/a.md', textOf(planCi(ROUTABLE['beiming/api/']))],   // 纯文档不参与分流
     ['beiming/jobs/x.test.mjs', 'tests-beiming | tests-beiming-b | core tests-beiming'],
     ['beiming/cards/x.test.mjs', 'tests-beiming | tests-beiming-a | core tests-beiming'],
     ['engine/audio/x.test.mjs', 'tests-audio | tests-audio | core tests-audio'],
-    ['tests/render/x.test.mjs', 'tests-rest | tests-render-env | core tests-rest'],
+    ['tests/offscreen/x.test.mjs', 'tests-rest | tests-rest | core tests-offscreen'],
+    ['tests/render/x.test.mjs', 'tests-rest | tests-render-env | core tests-core-media'],
     ['tests/ci/x.test.mjs', textOf(FULL)],   // 纯单测域（render 矩阵里每片都跳过它）：render 没有可跑的片，退回全量
   ]) {
     const r = classifyCiPaths(p.split(' '));
