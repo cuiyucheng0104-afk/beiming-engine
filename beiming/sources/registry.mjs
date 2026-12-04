@@ -659,6 +659,32 @@ export function createIpcSourceDriver(options) {
     };
   }
 
+  /** SWEEP-PROBE（临时诊断，不入库）：分清 PowerShell 冷启与 WMI 查询各占多少 */
+  async function sweepProbes() {
+    const run = (label, args, ms) => new Promise((resolve) => {
+      const t0 = performance.now();
+      let out = '';
+      let err = '';
+      let firstByte = -1;
+      let proc;
+      try { proc = spawn(args[0], args.slice(1), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }); } catch { return resolve(); }
+      proc.stdout.on('data', (chunk) => { out += chunk; if (firstByte < 0) firstByte = performance.now() - t0; });
+      proc.stderr.on('data', (chunk) => { err += chunk; });
+      const timer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* 已经退了 */ } report('timeout'); }, ms);
+      const report = (why) => process.stderr.write(`SWEEP-PROBE ${label} why=${why} elapsedMs=${Math.round(performance.now() - t0)} firstByteMs=${Math.round(firstByte)} outLen=${out.length} lines=${out.split('\n').filter(Boolean).length} err=${JSON.stringify(err.slice(0, 300))} head=${JSON.stringify(out.slice(0, 160))}\n`);
+      proc.once('error', (e) => { clearTimeout(timer); report(`spawn-error ${e.code}`); resolve(); });
+      proc.once('close', (code) => { clearTimeout(timer); report(`close code=${code}`); resolve(); });
+    });
+    const ps = (body) => ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', body];
+    await run('A-startup-exit0', ps('exit 0'), 40000);
+    await run('D-dotnet-getprocesses', ps('$n = [System.Diagnostics.Process]::GetProcesses().Count; "N=$n"'), 40000);
+    await run('F-perfcounter-instances', ps('$n = [System.Diagnostics.PerformanceCounterCategory]::new("Process").GetInstanceNames().Count; "N=$n"'), 40000);
+    await run('B-wmisearcher', ps(WINDOWS_PROCESS_LISTING), 40000);
+    await run('B2-ciminstance', ps(['$ErrorActionPreference = "Stop"', 'try { $r = @(Get-CimInstance Win32_Process -ErrorAction Stop -Property ProcessId, ParentProcessId, CreationDate); "N=$($r.Count)" } catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 }'].join('\n')), 40000);
+    await run('G-wmi-count-only', ps('$s = [wmisearcher]"SELECT ProcessId FROM Win32_Process"; try { "N=$(@($s.Get()).Count)" } finally { $s.Dispose() }'), 40000);
+    await run('E-tasklist', ['tasklist.exe', '/FO', 'CSV', '/NH'], 40000);
+  }
+
   /**
    * 进程自己退了之后把还在的后代清干净，并核实一个都不剩。POSIX 上插件自成进程组（组号 -pid），父进程走了组里的后代还在；
    * Windows 上没有进程组，父进程退出后后代的 ParentProcessId 仍指向它，按父子关系找出来逐个 taskkill /T /F。
@@ -710,7 +736,7 @@ export function createIpcSourceDriver(options) {
       const left = deadline - performance.now();
       if (left <= 0) return false;
       const out = await powershell(script, left);
-      if (out === null) return false;
+      if (out === null) { await sweepProbes(); return false; }
       const table = parseWindowsListing(out);
       if (table === null) return false;
       const mine = descendantsOf(table, pid, ctl);
