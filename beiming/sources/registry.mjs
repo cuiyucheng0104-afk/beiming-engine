@@ -687,17 +687,21 @@ export function createIpcSourceDriver(options) {
     const powershell = (script, ms) => new Promise((resolve) => {
       let proc;
       let out = '';
+      let err = '';
       let settled = false;
-      const finish = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
-      const timer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* 已经退了 */ } finish(null); }, Math.max(1, Math.ceil(ms)));
+      const t0 = performance.now();
+      const debug = (why) => process.stderr.write(`SWEEP-DEBUG why=${why} budgetMs=${Math.round(ms)} elapsedMs=${Math.round(performance.now() - t0)} out=${JSON.stringify(out.slice(0, 300))} err=${JSON.stringify(err.slice(0, 600))}\n`);
+      const finish = (value, why) => { if (settled) return; settled = true; clearTimeout(timer); if (value === null) debug(why); resolve(value); };
+      const timer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* 已经退了 */ } finish(null, 'timeout'); }, Math.max(1, Math.ceil(ms)));
       try {
-        proc = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        proc = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       } catch {
-        return finish(null);
+        return finish(null, 'spawn-threw');
       }
       proc.stdout.on('data', (chunk) => { out += chunk; });
-      proc.once('error', () => finish(null));
-      proc.once('close', (code) => finish(code === 0 && !out.includes('ERROR=') ? out : null));
+      proc.stderr.on('data', (chunk) => { err += chunk; });
+      proc.once('error', (e) => finish(null, `spawn-error ${e.code}`));
+      proc.once('close', (code) => finish(code === 0 && !out.includes('ERROR=') ? out : null, `close code=${code}`));
     });
     const killThenList = (ids) => [`foreach ($id in ${ids.join(', ')}) { & taskkill.exe /PID $id /T /F | Out-Null }`, 'Start-Sleep -Milliseconds 150', WINDOWS_PROCESS_LISTING].join('\n');
     const deadline = performance.now() + budget;
