@@ -2,22 +2,24 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { after, test } from 'node:test';
+import { computeFrameCacheKey } from '../jobs/cache.mjs';
 import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer } from '../jobs/index.mjs';
 import { tools } from '../comp/index.mjs';
 import { platesPack, writePack } from '../sources/core/chassis/scenepack.mjs';
 import { SPP_MAX } from '../sources/core/source.mjs';
-import { createExecutorRegistry } from '../sources/registry.mjs';
+import { createBuiltinRegistry, createExecutorRegistry } from '../sources/index.mjs';
 import { issueAccountToken, issueWorkspaceToken } from './auth.mjs';
 import { ApiError, isRegistered } from './envelope.mjs';
+import { buildShotCacheInputs } from './pipeline.mjs';
 import { ensureLut, loadCardLibrary } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { startServer } from './server.mjs';
-import { createWork, putDeliveryArtifacts } from './work.mjs';
+import { createWork, planOf, putDeliveryArtifacts } from './work.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
 // 假的 core-render 是 #! 脚本，Windows 起不了
@@ -929,16 +931,15 @@ test('委托作业连 failed 终态都写不了盘（persisted terminal state gu
   const file = join(api.deps.dataDir, 'films', film, 'jobs', job, 'job.json');
   assert.equal(jobRecord(api, film, job).status, 'running');
   // 编排还在跑（模型请求已到、没放行）：作业记录是先写 job.json.tmp 再改名落盘的，在临时文件的位置放一个目录，之后的终态一写就撞 EISDIR。
-  // 结论与账本在别的目录，照常写得下：挡住的只是记录本身
+  // 终态落盘先于账本追加：连 failed 都写不了盘时 job.json 仍是 running，也不提前写终态账本行
   await model.entered;
   mkdirSync(`${file}.tmp`);
   t.after(() => rmSync(`${file}.tmp`, { recursive: true, force: true }));
   model.release();
-  // 账本行一写，后面的收尾（写终态、兜底、通知）是同步跑完的：看到账本行时通知要么已发、要么不会发
-  for (let i = 0; i < 3000 && !jobLedger(api, film).some((r) => r.job === job); i++) await sleep(20);
-  assert.ok(jobLedger(api, film).some((r) => r.step === 'job.delegate' && r.job === job), '结论与账本应照常落下');
+  for (let i = 0; i < 3000 && !logs.some((l) => l.startsWith('[delegate] 作业')); i++) await sleep(20);
   await sleep(100);
   assert.equal(existsSync(outcomeFile(api.deps.dataDir, film, job)), true);
+  assert.equal(jobLedger(api, film).some((r) => r.step === 'job.delegate' && r.job === job), false, '终态未落盘时不得提前写入终态账本行');
   assert.equal(jobRecord(api, film, job).status, 'running');
   assert.equal(settles.length, 0);
   const logged = logs.filter((l) => l.startsWith('[delegate] 作业'));
@@ -1168,4 +1169,318 @@ test('钩子与队列用没法转成文本的值报错（Object.create(null)、S
   await sleep(150);
   assert.equal(logs.filter((l) => l.startsWith('[onSettle]')).length, 2);
   assert.equal(unhandled, 0);
+});
+
+/* ---------------- 缓存键驱动身份、准入映射释放、委托终态对账、计划参数校验与队列错误脱敏 ---------------- */
+
+test('DI 注入同名替身 three / blender 驱动：按内建驱动身份判定是否省略 executorDigest，替身驱动必须纳入 executorDigest 隔离缓存键', () => {
+  const root = tmpRoot('beiming-api-di-cache-id-');
+  const lock = { format: 'film-lock/0.1', film: 'f_001', rev: 1, sources: {}, cards: {}, assets: {}, seeds: {}, shots: {} };
+  const keyOf = (inputs) => {
+    const { determinism: _d, tier, samples, size, subs, firstSubs: _f, layers, ...five } = inputs;
+    return computeFrameCacheKey({ ...five, renderSpec: { tier, samples, size, frame: 0, subs, layers } }).key;
+  };
+  const d1 = `sha256:${'a'.repeat(64)}`;
+  const d2 = `sha256:${'b'.repeat(64)}`;
+  const builtin = createBuiltinRegistry();
+  for (const source of ['three', 'blender']) {
+    const shot = { id: 's01', in: 0, out: 2, colorRef: 'display', source, host: source === 'three' ? 'page' : 'blender', mode: 'cards-data' };
+    const film = { format: 'film/3.0', id: 'f_001', output: { size: [160, 90], fps: '24/1', frames: 2 }, shots: [shot], events: [] };
+    const realDriver = builtin.get(source);
+    const builtinInputs = buildShotCacheInputs({ film, lock, shot, filmDir: root, tier: 'final', registry: builtin });
+    assert.equal(builtinInputs.runtimeEnv.executorDigest, undefined, `${source} 内建驱动保持省略 executorDigest`);
+    assert.equal(Object.keys(builtinInputs.runtimeEnv).length, 5);
+
+    // DI 注入同名替身驱动（静态 executorDigest）
+    const fakeV1 = createExecutorRegistry([{
+      ...realDriver,
+      executorDigest: d1,
+      start: () => ({ stop: async () => {} }),
+    }]);
+    const fakeV2 = createExecutorRegistry([{
+      ...realDriver,
+      executorDigest: d2,
+      start: () => ({ stop: async () => {} }),
+    }]);
+    // DI 注入同名替身驱动（caps().executorDigest 覆盖）
+    const fakeCaps = createExecutorRegistry([{
+      ...realDriver,
+      caps: () => ({ ...realDriver.caps(), executorDigest: d2 }),
+      start: () => ({ stop: async () => {} }),
+    }]);
+    // DI 克隆内建驱动仅替换 start（保留原 static executorDigest）：身份已非内建，仍必须纳入 executorDigest 区分缓存键
+    const fakeCloned = createExecutorRegistry([{
+      ...realDriver,
+      start: () => ({ stop: async () => {} }),
+    }]);
+
+    const inV1 = buildShotCacheInputs({ film, lock, shot, filmDir: root, tier: 'final', registry: fakeV1 });
+    const inV2 = buildShotCacheInputs({ film, lock, shot, filmDir: root, tier: 'final', registry: fakeV2 });
+    const inCaps = buildShotCacheInputs({ film, lock, shot, filmDir: root, tier: 'final', registry: fakeCaps });
+    const inCloned = buildShotCacheInputs({ film, lock, shot, filmDir: root, tier: 'final', registry: fakeCloned });
+
+    assert.equal(inV1.runtimeEnv.executorDigest, d1, `${source} DI 替身驱动必须携带静态 executorDigest`);
+    assert.equal(inV2.runtimeEnv.executorDigest, d2);
+    assert.equal(inCaps.runtimeEnv.executorDigest, d2, `${source} DI 替身驱动 caps().executorDigest 必须进键`);
+    assert.equal(inCloned.runtimeEnv.executorDigest, realDriver.executorDigest, `${source} 替换 start 的克隆替身必须纳入 executorDigest`);
+    assert.notEqual(keyOf(inV1), keyOf(builtinInputs), `${source} 替身驱动不得与内建驱动共享缓存键`);
+    assert.notEqual(keyOf(inCloned), keyOf(builtinInputs), `${source} 替换 start 的克隆替身不得与内建驱动共享缓存键`);
+    assert.notEqual(keyOf(inV1), keyOf(inV2), `${source} 不同版本替身驱动不得共享缓存键`);
+  }
+});
+
+test('admissions 映射零泄漏：q.runJob 同步抛错、返回 rejected Promise，以及 submitDelegate 在首笔 save 之前/之中抛错均原子释放', async (t) => {
+  let unhandled = 0;
+  const onRejection = () => { unhandled += 1; };
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+
+  const root = tmpRoot('beiming-api-di-adm-leak-');
+  const store = createStore(root);
+  const film = {
+    format: 'film/3.0', id: 'f_001', output: { size: [160, 90], fps: '24/1', frames: 2 },
+    shots: [{ id: 's01', in: 0, out: 2, colorRef: 'display', source: 'three', host: 'page', mode: 'cards-data' }],
+    style: { view: { scene: 'agx-mhc', display: 'srgb' } }, predicates: { base: ['floor@1'] }, delivery: { master: 'h264-crf14-bt709' },
+  };
+  store.writeMeta('f_001', { id: 'f_001' });
+  await store.commit('f_001', film, 1, { library: loadCardLibrary(), lut: await ensureLut(root) });
+
+  // 1) q.runJob 同步抛错
+  const syncFailWork = createWork({
+    store, library: loadCardLibrary, reviewer: null,
+    openQueue: () => ({
+      enqueue: () => {},
+      runJob: () => { throw new Error('runJob sync boom'); },
+      close: () => {},
+    }),
+  });
+  assert.throws(
+    () => syncFailWork.submit('f_001', 'render', { tier: 'draft', rev: 1, plan: [{ shot: 's01', frames: [0] }] }, { onSettle: () => {} }),
+    /runJob sync boom/,
+  );
+  assert.equal(syncFailWork.pendingAdmissions(), 0, 'q.runJob 同步抛错后 admissions 不得残留');
+
+  // 2) q.runJob 返回 rejected Promise
+  const asyncFailWork = createWork({
+    store, library: loadCardLibrary, reviewer: null,
+    openQueue: () => ({
+      enqueue: () => {},
+      runJob: () => Promise.reject(new Error('runJob async reject')),
+      close: () => {},
+    }),
+  });
+  asyncFailWork.submit('f_001', 'render', { tier: 'draft', rev: 1, plan: [{ shot: 's01', frames: [0] }] }, { onSettle: () => {} });
+  for (let i = 0; i < 50 && asyncFailWork.pendingAdmissions() > 0; i++) await sleep(5);
+  assert.equal(asyncFailWork.pendingAdmissions(), 0, 'q.runJob 异步 reject 后 admissions 必须由 finally 释放');
+
+  // 3) submitDelegate 在首笔 save() 之前（jobFile 抛错）
+  const jobFileFailWork = createWork({
+    store, library: loadCardLibrary, reviewer: null,
+    openQueue: () => ({
+      jobFile: () => { throw new Error('jobFile boom'); },
+      close: () => {},
+    }),
+  });
+  assert.throws(() => jobFileFailWork.submitDelegate('f_001', async () => ({ status: 'succeeded' }), { onSettle: () => {} }), /jobFile boom/);
+  assert.equal(jobFileFailWork.pendingAdmissions(), 0, 'submitDelegate jobFile 抛错后 admissions 不得残留');
+
+  // 4) submitDelegate 在首笔 save() 之前（store.rev 抛错）
+  const revFailWork = createWork({
+    store: { ...store, rev: () => { throw new Error('rev boom'); } },
+    library: loadCardLibrary, reviewer: null,
+  });
+  assert.throws(() => revFailWork.submitDelegate('f_001', async () => ({ status: 'succeeded' }), { onSettle: () => {} }), /rev boom/);
+  assert.equal(revFailWork.pendingAdmissions(), 0, 'submitDelegate store.rev 抛错后 admissions 不得残留');
+
+  // 5) submitDelegate 在首笔 save() 中抛错
+  const saveFailWork = createWork({
+    store, library: loadCardLibrary, reviewer: null,
+    writeDelegateJob: () => { throw new Error('save boom'); },
+  });
+  assert.throws(() => saveFailWork.submitDelegate('f_001', async () => ({ status: 'succeeded' }), { onSettle: () => {} }), /save boom/);
+  assert.equal(saveFailWork.pendingAdmissions(), 0, 'submitDelegate save 抛错后 admissions 不得残留');
+  assert.equal(unhandled, 0, '不得产生未处理的 Promise rejection');
+});
+
+test('submitDelegate 首次 finish() 瞬时失败而兜底 finish(failed) 成功：job.json 与 ledger.jsonl 终态严格一致为 failed，无 succeeded 账本残留', async () => {
+  const root = tmpRoot('beiming-api-di-del-split-');
+  const store = createStore(root);
+  const film = {
+    format: 'film/3.0', id: 'f_001', output: { size: [160, 90], fps: '24/1', frames: 2 },
+    shots: [{ id: 's01', in: 0, out: 2, colorRef: 'display', source: 'three', host: 'page', mode: 'cards-data' }],
+    style: { view: { scene: 'agx-mhc', display: 'srgb' } }, predicates: { base: ['floor@1'] }, delivery: { master: 'h264-crf14-bt709' },
+  };
+  store.writeMeta('f_001', { id: 'f_001' });
+  await store.commit('f_001', film, 1, { library: loadCardLibrary(), lut: await ensureLut(root) });
+
+  let writeCalls = 0;
+  const writeDelegateJob = (file, target) => {
+    writeCalls += 1;
+    // 第 1 次写 running 成功；第 2 次首次 finish('succeeded') 注入瞬时 EIO；第 3 次兜底 finish('failed') 成功
+    if (writeCalls === 2) throw Object.assign(new Error('transient disk error'), { code: 'EIO' });
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(target, null, 2)}\n`);
+    renameSync(`${file}.tmp`, file);
+  };
+
+  const settles = [];
+  const work = createWork({ store, library: loadCardLibrary, reviewer: null, writeDelegateJob });
+  const jobId = work.submitDelegate('f_001', async () => ({
+    status: 'succeeded', bestRev: 1, cost: { tokens: 88, gpuSeconds: 0 }, outputs: [],
+  }), {
+    poolTarget: { pool: 'local' },
+    onSettle: (outcome, ledgerRow) => {
+      const diskStatus = JSON.parse(readFileSync(join(root, 'films', 'f_001', 'jobs', outcome.job, 'job.json'), 'utf8')).status;
+      settles.push({ outcome, ledgerRow, diskStatus });
+    },
+  });
+
+  await work.wait('f_001', jobId, 5);
+  assert.equal(writeCalls, 3, '应依次经历 running 落盘、首次 finish 失败、兜底 finish(failed) 成功');
+  const jobJson = JSON.parse(readFileSync(join(root, 'films', 'f_001', 'jobs', jobId, 'job.json'), 'utf8'));
+  const ledgerRows = store.readLedger('f_001').filter((r) => r.step === 'job.delegate' && r.job === jobId);
+  assert.equal(jobJson.status, 'failed');
+  assert.equal(jobJson.events.filter((e) => e.type === 'step-end').length, 1, '终态事件链不得重复');
+  assert.equal(ledgerRows.length, 1, 'ledger.jsonl 应仅记录唯一一条收敛终态行');
+  assert.equal(ledgerRows[0].status, 'failed', 'ledger.jsonl 终态必须与 job.json 严格一致，不得残留 succeeded');
+  assert.equal(ledgerRows[0].ok, false);
+  assert.equal(existsSync(outcomeFile(root, 'f_001', jobId)), false, '过期 succeeded outcome.json 必须清除');
+  assert.equal(settles.length, 1);
+  assert.equal(settles[0].diskStatus, 'failed', 'afterSettle 回调同步可见已落盘的 failed 终态');
+  assert.deepEqual([settles[0].outcome.status, settles[0].outcome.ok, settles[0].outcome.outcome], ['failed', false, null]);
+  assert.equal(settles[0].ledgerRow?.status, 'failed');
+  assert.equal(settles[0].ledgerRow?.ok, false);
+  assert.equal(work.pendingAdmissions(), 0);
+});
+
+test('beforeEnqueue 注入非法 shots / frames 与 planOf 直接校验：拒绝非数组、负数、浮点数、NaN、字符串、稀疏数组，统一报 contract.bad-value（422）不入队', async (t) => {
+  let patch = null;
+  let resolveCalls = 0;
+  const { api, root, account } = await serve(t, {
+    hooks: {
+      beforeEnqueue: (reqCtx, envelope) => (patch ? { payload: { ...envelope.payload, ...patch } } : undefined),
+      resolvePoolTarget: () => { resolveCalls += 1; return undefined; },
+    },
+  });
+  const film = await createFilm(api, account);
+  const storedFilm = api.deps.store.readFilm(film.film);
+  const badPatches = [
+    ['render', { frames: [0.5] }],
+    ['render', { frames: [-1] }],
+    ['render', { frames: ['0'] }],
+    ['render', { frames: [true] }],
+    ['render', { frames: [null] }],
+    ['render', { frames: '01' }],
+    ['render', { frames: 123 }],
+    ['render', { frames: null }],
+    ['render', { frames: { length: 1 } }],
+    ['render', { shots: 's01' }],
+    ['render', { shots: 123 }],
+    ['render', { shots: null }],
+    ['render', { shots: { length: 1 } }],
+    ['render', { shots: [1] }],
+    ['render', { shots: [''] }],
+    ['render', { shots: [null] }],
+    ['verify', { shots: 's01' }],
+    ['verify', { shots: [42] }],
+    ['verify', { shots: null }],
+  ];
+  for (const [kind, badPatch] of badPatches) {
+    patch = badPatch;
+    const { status, env, text } = await call(api, 'POST', `/v1/films/${film.film}/${kind}`, film.token, { tier: 'draft' });
+    assert.deepEqual([status, env.error?.code], [422, 'contract.bad-value'], `${kind} ${JSON.stringify(badPatch)}：${text}`);
+  }
+  assert.equal(resolveCalls, 0, '非法补丁在 resolvePoolTarget 之前就被拦截');
+  assert.deepEqual(jobFiles(root, film.film), [], '任何非法补丁都不应建作业');
+
+  // 直接调用 planOf 同样 fail-closed 拦截（含 NaN、Infinity、稀疏数组等）
+  const sparseFrames = [];
+  sparseFrames[1] = 0;
+  const sparseShots = [];
+  sparseShots[1] = storedFilm.shots[0].id;
+  for (const badArgs of [
+    { frames: [Number.NaN] },
+    { frames: [Number.POSITIVE_INFINITY] },
+    { frames: [-1] },
+    { frames: [0.5] },
+    { frames: ['0'] },
+    { frames: sparseFrames },
+    { frames: '0' },
+    { frames: null },
+    { shots: 's01' },
+    { shots: null },
+    { shots: [123] },
+    { shots: [''] },
+    { shots: sparseShots },
+  ]) {
+    assert.throws(
+      () => planOf(storedFilm, { tier: 'draft', ...badArgs }),
+      (e) => e instanceof ApiError && e.code === 'contract.bad-value' && e.status === 422,
+      `planOf 应拒绝 ${JSON.stringify(badArgs)}`,
+    );
+  }
+});
+
+test('mirrorToQueue 出站错误白名单脱敏：绝不透传外部 QueueDriver 原样 message / hint / data / diagnostics / status，敏感凭据与路径响应体零泄露', async (t) => {
+  const logs = quietConsoleError(t);
+  const secrets = [
+    'sk_live_secret_token_998877',
+    'bm_deadbeefcafebabe01234567',
+    '/srv/internal/queue/creds.conf',
+    'redis://admin:superpass@queue.example.invalid:6379/0',
+    'at internalQueuePush (/app/private/driver.mjs:42:9)',
+    'secret-diag-payload',
+  ];
+  let nextErr = null;
+  const queue = {
+    enqueue: async () => { throw nextErr; },
+    claim: async () => null, heartbeat: async () => {}, complete: async () => {}, fail: async () => {}, getJob: async () => null,
+  };
+  const { api, root, account } = await serve(t, { queue });
+  const film = await createFilm(api, account);
+  const path = `/v1/films/${film.film}/render`;
+
+  // 1) 白名单已登记码（普通 Error 带敏感字段 + 伪造 status）
+  nextErr = Object.assign(
+    new Error(`Auth failed Bearer ${secrets[0]} at ${secrets[2]}\n  ${secrets[4]}`),
+    {
+      code: 'busy.rev-conflict',
+      status: 418,
+      hint: `check ${secrets[3]}`,
+      data: { token: secrets[1], host: 'queue.example.invalid' },
+      diagnostics: [{ code: 'busy.rev-conflict', message: secrets[5] }],
+    },
+  );
+  const r1 = await call(api, 'POST', path, film.token, { tier: 'draft' });
+  assert.deepEqual([r1.status, r1.env.error?.code], [409, 'busy.rev-conflict'], r1.text);
+  assert.deepEqual(r1.env.data, {});
+  assert.deepEqual(r1.env.diagnostics, []);
+  for (const s of secrets) assert.equal(r1.text.includes(s), false, `响应体泄露了 ${s}`);
+
+  // 2) 白名单已登记码（ApiError 带敏感字段）
+  nextErr = new ApiError('auth.policy-denied', `Denied ${secrets[0]} ${secrets[2]}`, {
+    status: 403,
+    hint: secrets[3],
+    data: { leak: secrets[1] },
+    diagnostics: [{ code: 'auth.policy-denied', message: secrets[5] }],
+  });
+  const r2 = await call(api, 'POST', path, film.token, { tier: 'draft' });
+  assert.deepEqual([r2.status, r2.env.error?.code], [403, 'auth.policy-denied'], r2.text);
+  assert.deepEqual(r2.env.data, {});
+  assert.deepEqual(r2.env.diagnostics, []);
+  for (const s of secrets) assert.equal(r2.text.includes(s), false, `ApiError 响应体泄露了 ${s}`);
+
+  // 3) 非白名单已登记码：收敛为 500，同样零泄露
+  nextErr = Object.assign(
+    new Error(`Worker crash ${secrets[0]} ${secrets[2]}`),
+    { code: 'failure.source-worker', hint: secrets[3], data: { leak: secrets[1] }, diagnostics: [{ code: 'failure.source-worker', message: secrets[5] }] },
+  );
+  const r3 = await call(api, 'POST', path, film.token, { tier: 'draft' });
+  assert.deepEqual([r3.status, r3.env.error?.code, r3.env.error?.message], [500, 'usage.bad-argument', '服务端处理失败'], r3.text);
+  assert.deepEqual(r3.env.data, {});
+  assert.deepEqual(r3.env.diagnostics, []);
+  for (const s of secrets) assert.equal(r3.text.includes(s), false, `500 响应体泄露了 ${s}`);
+
+  assert.deepEqual(jobFiles(root, film.film), []);
+  assert.equal(logs.filter((l) => l.startsWith('[queue]')).length, 3);
 });

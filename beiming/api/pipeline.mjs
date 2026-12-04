@@ -10,11 +10,14 @@
 //   <镜头>/png/f<全片帧号>.png                             过显示变换的预览（联系表的输入）
 // 给了镜头帧缓存（jobs/cache.mjs，A16）时每帧先按六项键查缓存：命中的帧把层文件还原到 <镜头>/layers/cache-f####/，不调帧源；
 // 一个镜头全部命中就不为它起帧源会话；交付的 L2 纯函数门对这样的镜头照缓存里这一版过门的记录用。
+import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { release } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
+import process from 'node:process';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright-core';
@@ -66,6 +69,24 @@ const stopReport = (value) => {
 // 池不走它：池会往注册表里登记进程外帧源、停了再注销，一个池登记的不该让别的池看见
 let builtin = null;
 const defaultRegistry = () => (builtin ??= createBuiltinRegistry());
+const fnSourceOf = (fn) => {
+  if (typeof fn !== 'function') return null;
+  try { return Function.prototype.toString.call(fn); } catch { return null; }
+};
+/** 判定驱动是否为内建 three / blender 驱动（按内建驱动对象身份与实现成员核对，而非仅看帧源名字符串；DI 注入的同名替身驱动一律返回 false） */
+function isBuiltinLegacyDriver(source, driver, caps) {
+  if (source !== 'three' && source !== 'blender') return false;
+  const ref = defaultRegistry().get(source);
+  if (driver === ref) return caps?.executorDigest === undefined;
+  return Boolean(driver)
+    && driver.name === ref.name
+    && driver.pool === ref.pool
+    && driver.planRender === ref.planRender
+    && driver.executorDigest === ref.executorDigest
+    && caps?.executorDigest === undefined
+    && fnSourceOf(driver.caps) === fnSourceOf(ref.caps)
+    && fnSourceOf(driver.start) === fnSourceOf(ref.start);
+}
 
 async function raceMonotonic(promise, deadlineMs) {
   let timer;
@@ -610,9 +631,9 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
   const shutter = r.shutter ?? shot.shutter ?? {};
   const angleDeg = shutter.angleDeg ?? shutter.angle ?? 0, shutterSamples = lock.shots?.[shot.id]?.shutterSamples ?? shutter.samples ?? 1, position = shutter.position ?? 'start';
   const first = shotShutterAt(angleDeg, position, 0);
-  // 执行器摘要：能力声明里带的优先，其次是驱动自己写的静态元数据；内建的 three、blender 的摘要只是驱动元数据（按帧源名和版本算），
-  // 不进缓存键，runtimeEnv 保持原来的五项
-  const executorDigest = source === 'three' || source === 'blender' ? undefined : executorDigestOf(driver, caps);
+  // 执行器摘要：能力声明里带的优先，其次是驱动自己写的静态元数据；仅当驱动确为内建 three、blender 对象身份时省略其静态元数据摘要
+  // （runtimeEnv 保持原来的五项），DI 注入的同名替身驱动必须纳入 executorDigest 以隔离 .shot-cache 键
+  const executorDigest = isBuiltinLegacyDriver(source, driver, caps) ? undefined : executorDigestOf(driver, caps);
   return {
     shot: keyShotOf(shot),
     events: events.events,
