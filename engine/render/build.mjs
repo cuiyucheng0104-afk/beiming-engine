@@ -220,6 +220,47 @@ function filmPySources(ctx) {
   walk(ctx.film.dir, '');
   return entries.length ? ctx.hashJson(entries) : null;
 }
+const JS_AUDIO_EXTS = new Set(['.mjs', '.js', '.cjs']);
+const JS_DEP_SUFFIXES = ['', '.mjs', '.js', '.cjs', '.json'];
+const JS_DIR_INDEXES = ['index.mjs', 'index.js', 'index.cjs', 'index.json'];
+const JS_REL_IMPORT_RE = /(?<![.$\w])(?:import|export)(?:\s+|\s*(?=[{*]))[^;='"`()]+?\bfrom\s*(['"])(\.\.?\/[^'"\r\n]*)\1|(?<![.$\w])import\s*(['"])(\.\.?\/[^'"\r\n]*)\3|(?<![.$\w])(?:import|require)\s*\(\s*(['"])(\.\.?\/[^'"\r\n]*)\5\s*[,)]/g;
+const stripJsComments = s => s.replace(/`(?:\\[\s\S]|[^\\`])*`|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, m => (m[0] === '/' ? ' ' : m));
+function resolveJsAudioDep(fromFile, spec, filmReal) {
+  const clean = spec.split(/[?#]/, 1)[0];
+  if (!clean) return null;
+  const base = path.resolve(path.dirname(fromFile), clean);
+  const cands = clean.endsWith('/')
+    ? JS_DIR_INDEXES.map(idx => path.join(base, idx))
+    : [...JS_DEP_SUFFIXES.map(ext => `${base}${ext}`), ...JS_DIR_INDEXES.map(idx => path.join(base, idx))];
+  for (const cand of cands) {
+    if (!hasFile(cand)) continue;
+    let real;
+    try { real = fs.realpathSync(cand); } catch { continue; }
+    if (isWithinDir(real, filmReal)) return real;
+  }
+  return null;
+}
+function filmJsAudioDeps(ctx) {
+  if (ctx.audio.mode !== 'script' || !hasFile(ctx.audio.path) || !hasDir(ctx.film.dir)) return null;
+  if (!JS_AUDIO_EXTS.has(path.extname(ctx.audio.path).toLowerCase())) return null;
+  let filmReal, entryReal;
+  try { filmReal = fs.realpathSync(ctx.film.dir); entryReal = fs.realpathSync(ctx.audio.path); } catch { return null; }
+  if (!isWithinDir(entryReal, filmReal)) return null;
+  const visited = new Set([entryReal]), queue = [entryReal], byRel = new Map();
+  while (queue.length) {
+    const cur = queue.shift();
+    let src;
+    try { src = stripJsComments(fs.readFileSync(cur, 'utf8')); } catch { continue; }
+    for (const m of src.matchAll(JS_REL_IMPORT_RE)) {
+      const dep = resolveJsAudioDep(cur, m[2] || m[4] || m[6], filmReal);
+      if (!dep || visited.has(dep)) continue;
+      visited.add(dep);
+      byRel.set(ctx.rel(dep), ctx.fileHash(dep));
+      if (JS_AUDIO_EXTS.has(path.extname(dep).toLowerCase())) queue.push(dep);
+    }
+  }
+  return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+}
 function effectiveJsonFile(ctx, artPath, fallbackName) {
   if (hasFile(artPath)) return artPath;
   if (fallbackName === 'kinematics.json' && ctx.run?.dir && hasFile(path.join(ctx.run.dir, fallbackName))) return path.join(ctx.run.dir, fallbackName);
@@ -396,6 +437,7 @@ export const mix = {
       audioLock: hasFile(lockFile) ? ctx.fileHash(lockFile) : null,
       audioSubtree: hasDir(audioSubDir) ? ctx.hashTree(audioSubDir, { exclude: ['out', 'stems', 'samples'] }) : null,
       filmPySources: ctx.audio.mode === 'script' ? filmPySources(ctx) : null,
+      filmJsAudioDeps: filmJsAudioDeps(ctx),
       audioCues: cuesRes?.exists && hasFile(cuesRes.path) ? ctx.fileHash(cuesRes.path) : null,
       audioForegroundEvents: fgRes?.exists && hasFile(fgRes.path) ? ctx.fileHash(fgRes.path) : null,
       audioStems: audioStemHashes(ctx, stemsRes, cuesRes),

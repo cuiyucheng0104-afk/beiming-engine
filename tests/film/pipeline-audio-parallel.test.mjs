@@ -350,3 +350,42 @@ test('6. Route D pathtrace-steps 中止时 work/frames 被 finally 彻底清理�
     assert.equal(fs.existsSync(path.join(ctx.run.work, 'frames')), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }));
+
+test('7. JS 声音脚本本地相对依赖追踪（mix@3 追踪传递依赖且严格隔离纯视觉 JS 与目录外路径）', async () => withCleanEnv({}, async () => {
+  const root = mkTmp();
+  try {
+    const filmDir = path.join(root, 'films', 'demo'), outRoot = path.join(root, 'out');
+    fs.mkdirSync(filmDir, { recursive: true });
+    fs.writeFileSync(path.join(root, 'outside.mjs'), 'export const SECRET = 1;\n');
+    fs.writeFileSync(path.join(filmDir, 'audio-scale.json'), JSON.stringify({ scale: [0, 2, 4, 7] }) + '\n');
+    fs.writeFileSync(path.join(filmDir, 'audio-config.mjs'), [
+      "import scale from './audio-scale.json' with { type: 'json' };",
+      "export { default as back } from './mix.mjs';",
+      "import '../../outside.mjs';",
+      'export const GAIN = 0.8 + scale.scale.length;',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(filmDir, 'mix.mjs'), "// import './scene.js'\nimport { GAIN } from './audio-config.mjs';\nexport default GAIN;\n");
+    fs.writeFileSync(path.join(filmDir, 'scene.js'), 'window.RENDER_V = 1;\n');
+    const rawFilm = { schemaVersion: 2, id: 'demo', dur: 2, fps: 24, size: [1920, 1080], output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 48 }, audio: { mode: 'script', script: 'mix.mjs' } };
+    const jsAudio = { mode: 'script', path: path.join(filmDir, 'mix.mjs') };
+    const hashed = new Set();
+    const trackedHash = p => { hashed.add(path.basename(p)); return fileHash(p); };
+
+    const k1 = buildMix.key(makeCtx(root, filmDir, outRoot, 'r-js1', rawFilm, { audio: jsAudio, fileHash: trackedHash }));
+    assert.ok(hashed.has('audio-config.mjs') && hashed.has('audio-scale.json'));
+    assert.equal(hashed.has('scene.js'), false);
+    assert.equal(hashed.has('outside.mjs'), false);
+
+    // 仅修改无关视觉文件 scene.js：mix@3 缓存键必须保持不变
+    fs.writeFileSync(path.join(filmDir, 'scene.js'), 'window.RENDER_V = 2;\n');
+    assert.equal(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-js-vis', rawFilm, { audio: jsAudio, fileHash: trackedHash })), k1);
+    assert.equal(hashed.has('scene.js'), false);
+
+    // 修改直接依赖 ./audio-config.mjs 或传递依赖 ./audio-scale.json：mix@3 缓存键必须变化
+    fs.writeFileSync(path.join(filmDir, 'audio-config.mjs'), "import scale from './audio-scale.json' with { type: 'json' };\nexport const GAIN = 0.5 + scale.scale.length;\n");
+    const kCfg = buildMix.key(makeCtx(root, filmDir, outRoot, 'r-js-cfg', rawFilm, { audio: jsAudio }));
+    assert.notEqual(kCfg, k1);
+    fs.writeFileSync(path.join(filmDir, 'audio-scale.json'), JSON.stringify({ scale: [0, 3, 5, 7] }) + '\n');
+    assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-js-scale', rawFilm, { audio: jsAudio })), kCfg);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}));
