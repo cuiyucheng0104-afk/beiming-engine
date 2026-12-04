@@ -226,7 +226,8 @@ export function createBuiltinRegistry() {
 
 /**
  * 进程外的外部帧源插件用的出帧计划（纯函数，不起进程）：和内建帧源同一个口径——要的输出必须声明过，快门参数、档位、缩放、采样数出值域报错，
- * 取值次序是这次调用 → 镜头条目 → 能力声明。插件那边真出帧时按同样的规则算，两边算出的画幅必须一样。
+ * 取值次序是这次调用 → 镜头条目 → 能力声明。快门位置（时间键契约 5.5）也是：这次调用 → 镜头条目，都没写是 start。
+ * 插件那边真出帧时按同样的规则算，两边算出的画幅必须一样。
  * 要的输出名按契约的同一个判法查：名字得是输出名（lightgroup:* 只是能力声明里的键，不能要），并且声明过；
  * 具体的 lightgroup:<名>（名字合 3.1 的写法）看能力声明里的 lightgroup:*，交付时仍按具体的名字交。
  * 宿主和作者模式按生效的渲染器（镜头条目的 renderer 优先）校验。
@@ -252,6 +253,9 @@ export function planExtRender(caps, shot, size, tier, opts = {}, want, locked = 
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) fail(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
   if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) fail(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
+  // 快门位置出值域在计划这一步拒；窗口伸到镜头第一帧之前的 render 在出帧入口拒（帧源接口契约 5.13）
+  const position = optShutter.position ?? shotShutter.position ?? 'start';
+  if (!['start', 'center', 'end'].includes(position)) fail(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   if (!TIERS.includes(tier) || !plain(caps?.[tier])) fail(`未知档位 ${show(tier)}`);
   const preset = plain(shot?.tiers?.[tier]) ? shot.tiers[tier] : {};
   const scale = opts.scale ?? preset.scale ?? caps[tier].scale;
@@ -259,7 +263,7 @@ export function planExtRender(caps, shot, size, tier, opts = {}, want, locked = 
   if (typeof scale !== 'number' || !(scale > 0 && scale <= 1)) fail(`scale 必须在 (0, 1]，给的是 ${show(scale)}`);
   if (!Number.isInteger(samples) || samples < 1) fail(`每像素采样数必须是不小于 1 的整数，给的是 ${show(samples)}`);
   return {
-    angleDeg, shutterSamples, samples,
+    angleDeg, position, shutterSamples, samples,
     size: [Math.max(1, Math.round(size[0] * scale)), Math.max(1, Math.round(size[1] * scale))],
     // 没要颜色层就是「只要元数据」：不出像素
     layers: want.includes('color') ? want.filter((n) => n !== 'meta') : [],
@@ -598,6 +602,9 @@ export function createIpcSourceDriver(options) {
       async render(frame, opts, want) {
         frameIn(frame);
         const plan = planFor(opts, want);
+        // 以帧起点为中心、在帧起点关上的快门在镜头第一帧伸到镜头之前（时间键契约 5.5、帧源接口契约 5.13）：不发请求就报错，不把窗口挪回镜头之内出帧。
+        // 自带的 planRender 没写快门位置的，照没写快门位置的调用一样是从帧起点打开
+        if (frame === 0 && plan.angleDeg > 0 && (plan.position ?? 'start') !== 'start') throw bad(`快门位置是 ${plan.position} 时第 0 帧的快门窗口伸到镜头之前`);
         return frameResult(caps, await ctl.request('render', { sessionId, frame, opts, want }), plan, env.workspace);
       },
       async query(frame, query) {

@@ -79,6 +79,9 @@ export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
   if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw coded('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
+  // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start；出值域在计划这一步拒（窗口伸到镜头第一帧之前的请求由驱动在出帧入口拒）
+  const position = optShutter.position ?? shotShutter.position ?? 'start';
+  if (!['start', 'center', 'end'].includes(position)) throw bad(`快门位置必须是 start、center、end 之一，给的是 ${show(position)}`);
   // 没做子帧累积就不能收下带快门的请求：按整数帧出一张、还把元数据的快门角写成 0，是静默交一张错的帧（F12、F18）
   if (angleDeg > 0) throw coded('contract.unsupported-option', `这个帧源不做子帧累积，接不了生效快门角 ${angleDeg} 度的请求（只接 0 度）`);
   if (!['draft', 'final'].includes(tier) || !isPlain(caps[tier])) throw bad(`未知档位 ${show(tier)}`);

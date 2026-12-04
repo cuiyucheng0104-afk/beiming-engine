@@ -397,14 +397,22 @@ test('核心帧源的执行器摘要：按规范化 JSON 算，键的次序不�
 
 test('进程外出帧计划 planExtRender：要的输出必须声明过，快门、档位、缩放、采样出值域报已登记的码', () => {
   const shot = { in: 0, out: 4, shutter: { angleDeg: 180, samples: 2 } };
-  assert.deepEqual(planExtRender(CAPS, shot, [100, 50], 'final', {}, ['color', 'meta', 'objectId']), { angleDeg: 180, shutterSamples: 2, samples: 1, size: [100, 50], layers: ['color', 'objectId'] });
-  assert.deepEqual(planExtRender(CAPS, {}, [100, 50], 'draft', { scale: 0.25 }, ['meta']), { angleDeg: 0, shutterSamples: 1, samples: 1, size: [25, 13], layers: [] }, '只要元数据就不出像素');
+  assert.deepEqual(planExtRender(CAPS, shot, [100, 50], 'final', {}, ['color', 'meta', 'objectId']), { angleDeg: 180, position: 'start', shutterSamples: 2, samples: 1, size: [100, 50], layers: ['color', 'objectId'] });
+  assert.deepEqual(planExtRender(CAPS, {}, [100, 50], 'draft', { scale: 0.25 }, ['meta']), { angleDeg: 0, position: 'start', shutterSamples: 1, samples: 1, size: [25, 13], layers: [] }, '只要元数据就不出像素');
   assert.deepEqual(planExtRender(CAPS, { tiers: { final: { scale: 0.5, samples: 1 } } }, [100, 50], 'final', {}, ['color']).size, [50, 25], '镜头条目的档位预设在能力声明之前');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', {}, ['color', 'motion'])), 'contract.unsupported-output');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', {}, ['color', 'color'])), 'usage.bad-argument');
   assert.equal(codeOf(() => planExtRender(CAPS, { shutter: { angleDeg: 0, samples: 4 } }, [10, 10], 'final', {}, ['color'])), 'contract.shutter-conflict');
   assert.equal(codeOf(() => planExtRender(CAPS, shot, [10, 10], 'final', { shutter: { angleDeg: 0, samples: 2 } }, ['color'])), 'contract.shutter-conflict', '快门角取这次的，子帧采样数也是这次的');
-  assert.deepEqual(planExtRender(CAPS, shot, [10, 10], 'final', { shutter: { samples: 4 } }, ['color']), { angleDeg: 180, shutterSamples: 4, samples: 1, size: [10, 10], layers: ['color'] }, '快门角取镜头的，子帧采样数取这次的');
+  assert.deepEqual(planExtRender(CAPS, shot, [10, 10], 'final', { shutter: { samples: 4 } }, ['color']), { angleDeg: 180, position: 'start', shutterSamples: 4, samples: 1, size: [10, 10], layers: ['color'] }, '快门角取镜头的，子帧采样数取这次的');
+  // 快门位置（时间键契约 5.5）：这次调用 → 镜头条目，都没写是 start
+  assert.equal(planExtRender(CAPS, shot, [10, 10], 'final', { shutter: { position: 'end' } }, ['color']).position, 'end', '快门位置取这次的');
+  assert.equal(planExtRender(CAPS, { shutter: { angleDeg: 90, position: 'center' } }, [10, 10], 'final', {}, ['color']).position, 'center', '快门位置取镜头的');
+  assert.equal(planExtRender(CAPS, { shutter: { angleDeg: 90, position: 'center' } }, [10, 10], 'final', { shutter: { position: 'start' } }, ['color']).position, 'start');
+  for (const position of ['middle', 'Center', '', 0]) {
+    assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { shutter: { position } }, ['color'])), 'usage.bad-argument', `这次的快门位置 ${String(position)}`);
+    assert.equal(codeOf(() => planExtRender(CAPS, { shutter: { position } }, [10, 10], 'final', {}, ['color'])), 'usage.bad-argument', `镜头的快门位置 ${String(position)}`);
+  }
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { scale: 2 }, ['color'])), 'usage.bad-argument');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { samples: 0 }, ['color'])), 'usage.bad-argument');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { nope: 1 }, ['color'])), 'usage.bad-argument');
@@ -1011,6 +1019,34 @@ test('灯组经真握手出帧：交付的层按具体的灯组名，分量数�
   assert.deepEqual(await four.stop(), OK_STOP);
 });
 
+test('快门位置是 center 或 end 时第 0 帧的快门窗口伸到镜头之前：驱动在出帧入口拒、不发请求；计划里没写位置的照 start 处理', { timeout: 120000 }, async (t) => {
+  // 参考插件不做子帧累积，收不了带快门的请求；这里换一个收 180 度快门的计划来探驱动自己的那道检查
+  const blurry = (position) => (caps, shot, size, tier, opts, want, locked) => ({ ...planRender(caps, shot, size, tier, { ...opts, shutter: undefined }, want, locked), angleDeg: 180, ...(position ? { position } : {}) });
+  const wsPos = mkdtempSync(join(root, 'ws-pos-'));
+  const input = { film: 'f_ipc_demo', output: { size: SIZE, fps: '24/1' }, shot: { id: 's01', source: NAME, host: 'process', mode: 'native-code', in: 0, out: 3, seed: 7, colorRef: 'scene', params: { piece: 'demo_piece' } }, assets: { demo_piece: 'asset:demo@1' }, events: { events: [] } };
+  const want = ['color', 'meta'];
+  const opts = { shutter: { angleDeg: 180 } };
+  for (const position of ['center', 'end']) {
+    const source = await demoDriver({ planRender: blurry(position) }).start();
+    t.after(() => source.stop());
+    const session = await source.open(input, { tier: 'final', workspace: wsPos, lock: null });
+    // 不发请求就报已登记的码：工作目录里一帧都没有
+    await assert.rejects(session.render(0, opts, want), (e) => coded('usage.bad-argument')(e) && e.message.includes(`快门位置是 ${position}`));
+    assert.deepEqual(readdirSync(wsPos), []);
+    // 第 0 帧以后窗口落在镜头之内：请求发到插件，由插件照自己的能力回答
+    await assert.rejects(session.render(1, opts, want), coded('contract.unsupported-option'));
+    await session.close();
+  }
+  // 计划里没写快门位置的自带 planRender：照 start 处理，第 0 帧不拦
+  for (const position of [undefined, 'start']) {
+    const source = await demoDriver({ planRender: blurry(position) }).start();
+    t.after(() => source.stop());
+    const session = await source.open(input, { tier: 'final', workspace: wsPos, lock: null });
+    await assert.rejects(session.render(0, opts, want), coded('contract.unsupported-option'), '请求发到插件，报的是插件的码，不是驱动的');
+    await session.close();
+  }
+});
+
 test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁读锁里的种子与子帧采样数、带快门的请求拒收', { timeout: 120000 }, async (t) => {
   const driver = demoDriver();
   const source = await driver.start();
@@ -1036,7 +1072,19 @@ test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁�
   await assert.rejects(blur.render(0, { shutter: { angleDeg: 0, samples: 4 } }, want), coded('contract.shutter-conflict'));
   const sharp = await blur.render(0, {}, want);
   assert.equal(sharp.meta.camera.shutterAngleDeg, 0, '只接 0 度的请求，元数据的快门角就是生效的 0（F12）');
+  // 快门位置（时间键契约 5.5）：出值域在计划这一步拒；快门角是 0 时窗口没有宽度，写了位置照样出帧
+  for (const opts of [{ shutter: { position: 'middle' } }, { shutter: { angleDeg: 0, position: 'middle' } }]) {
+    await assert.rejects(blur.render(0, opts, want), coded('usage.bad-argument'), JSON.stringify(opts));
+  }
+  assert.equal((await blur.render(0, { shutter: { angleDeg: 0, position: 'center' } }, want)).meta.camera.shutterAngleDeg, 0);
+  await assert.rejects(blur.render(0, { shutter: { angleDeg: 180, position: 'middle' } }, want), coded('usage.bad-argument'), '值域先于「不做子帧累积」判');
   await blur.close();
+  const offRange = await source.open(inputOf({ ...base, shutter: { angleDeg: 0, position: 'mid' } }), blurEnv);
+  await assert.rejects(offRange.render(0, {}, want), coded('usage.bad-argument'), '镜头条目里的快门位置出值域同样拒');
+  await offRange.close();
+  const centered = await source.open(inputOf({ ...base, shutter: { angleDeg: 0, position: 'center' } }), blurEnv);
+  assert.equal((await centered.render(0, {}, want)).meta.camera.shutterAngleDeg, 0);
+  await centered.close();
 
   // 生效的渲染器：写了 renderer 就按它校验 host/mode，顶层写错不算数
   const overridden = await source.open(inputOf({ ...base, host: 'page', mode: 'cards-data', renderer: { source: NAME, host: 'process', mode: 'native-code' } }), { tier: 'final', workspace: root, lock: null });
