@@ -1,6 +1,10 @@
 // 执行器注册表、内建帧源驱动、进程外外部帧源插件驱动的单元测试。进程外部分只起 process.execPath（参考实现 ipc-demo-plugin.mjs 和几个临时脚本），
 // 不依赖 FFmpeg、浏览器、Blender；临时路径比较用 realpathSync.native，脚本里的 URL 用 pathToFileURL 生成。
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1288,7 +1292,7 @@ test('Windows 上按 pid 找后代：插件退出之后它的 pid 上再有的�
   assert.doesNotMatch(src, /mineRoot/);
 });
 
-test('Windows 上枚举进程表的脚本不加载 CimCmdlets：只向 WMI 要 pid、父 pid、创建时刻三列，查不到就交 ERROR= 并非零退出；回包按 pid|父pid|创建时刻毫秒解析，解析不了算核实不了', () => {
+test('Windows 上枚举进程表：帧源启动等到 WMI 就绪，stop 重新枚举；首字节过期要杀进程并报核实失败', async (t) => {
   // Get-CimInstance 在并发 CI 负载下光冷启模块、拉全部属性就要几秒，打穿 stop 的 5 秒预算；[wmisearcher] 是 PowerShell 内置的类型加速器
   assert.match(WINDOWS_PROCESS_LISTING, /\$searcher = \[wmisearcher\]"SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process"/);
   // 建 searcher、取集合都在 try 里；查完（出错也一样）把集合和 searcher 都释放
@@ -1298,13 +1302,6 @@ test('Windows 上枚举进程表的脚本不加载 CimCmdlets：只向 WMI 要 p
   for (const heavy of ['Get-CimInstance', 'CimCmdlets', 'Add-Type', 'Import-Module', 'Get-WmiObject', 'Where-Object', 'Select-Object']) {
     assert.ok(!WINDOWS_PROCESS_LISTING.includes(heavy), `枚举脚本里有 ${heavy}`);
   }
-  const src = readFileSync(new URL('./registry.mjs', import.meta.url), 'utf8');
-  // 起 PowerShell 一律带 -NoLogo；stderr 受限收集只作诊断（windowsSweepFailure），不混进回包
-  assert.match(src, /\['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script\]/);
-  assert.equal((src.match(/spawn\('powershell\.exe', powershellArgs\(/g) ?? []).length, 2, 'stop 时的枚举和起插件时的预热都走同一套参数');
-  assert.equal(src.split("stdio: ['ignore', 'pipe', 'pipe']").length - 1, 1, 'stop 时的枚举收着 stderr');
-  assert.match(src, /proc\.stderr\.on\('data', \(chunk\) => \{ err = \(err \+ chunk\)\.slice\(-2048\); \}\);/);
-  assert.equal(windowsSweepFailure(), null, '没枚举失败过就没有诊断记录');
   // 回包：一行一个进程；换行带不带 \r、末尾有没有空行都照样解析
   assert.deepEqual(parseWindowsListing('4|0|12\r\n4242|4|50\r\n'), [{ id: 4, parent: 0, born: 12 }, { id: 4242, parent: 4, born: 50 }]);
   assert.deepEqual(parseWindowsListing('4242|4|-5'), [{ id: 4242, parent: 4, born: -5 }]);
@@ -1315,4 +1312,75 @@ test('Windows 上枚举进程表的脚本不加载 CimCmdlets：只向 WMI 要 p
   // 解析出来的进程表原样交给 descendantsOf：认出的还是插件那棵树（创建时刻照脚本换算后的 epoch 毫秒）
   const mine = descendantsOf(parseWindowsListing('1|0|0\n4242|1|1000045\n510|4242|1000050\n511|510|1000060\n999|1|1000300\n'), 4242, { bornMs: 1_000_000, spawnedMs: 1_000_040, diedMs: 1_000_900 });
   assert.deepEqual(mine.map((p) => p.id), [510, 511]);
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const spawn = childProcess.spawn;
+  const helpers = [];
+  let plugin;
+  let answerScan = true;
+  let releaseStartup;
+  const waiting = new Promise((resolve) => { releaseStartup = resolve; });
+  let signalRequest;
+  const firstRequest = new Promise((resolve) => { signalRequest = resolve; });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+  t.after(() => {
+    Object.defineProperty(process, 'platform', platform);
+    childProcess.spawn = spawn;
+    syncBuiltinESMExports();
+  });
+  childProcess.spawn = (file, args, options) => {
+    if (file !== 'powershell.exe') {
+      const child = spawn(file, args, options);
+      if (file === process.execPath) plugin = child;
+      return child;
+    }
+    const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), requests: [], unref() {} });
+    helpers.push(proc);
+    proc.kill = () => { proc.killed = true; proc.emit('close', null, 'SIGKILL'); return true; };
+    if (helpers.length === 1) signalRequest();
+    proc.stdin.on('data', async (chunk) => {
+      proc.requests.push(String(chunk).trim());
+      if (proc.requests.length === 1) await waiting;
+      const respond = () => proc.stdout.write('42|0|100\r\nEND\r\n');
+      if (proc.requests.length === 1 || answerScan) respond();
+      else {
+        const timer = setTimeout(respond, 6500);
+        proc.once('close', () => clearTimeout(timer));
+      }
+    });
+    return proc;
+  };
+  syncBuiltinESMExports();
+  const driver = demoDriver();
+  const starting = driver.start();
+  await firstRequest;
+  const gated = await Promise.race([starting.then(() => false), new Promise((resolve) => setTimeout(resolve, 150, true))]);
+  releaseStartup();
+  const source = await starting;
+  try {
+    assert.ok(gated, '首次枚举还没返回就交出了帧源');
+    assert.equal((await source.stop()).ok, true);
+    assert.equal(helpers.length, 1);
+    assert.deepEqual(helpers[0].requests, ['list', 'list']);
+    assert.ok(helpers[0].killed);
+    answerScan = false;
+    const stalled = await driver.start();
+    const closed = once(helpers[1], 'close');
+    assert.deepEqual(await stalled.stop(), { ok: false, complete: false, timedOut: false, errors: ['source-stop-descendants'] });
+    await closed;
+    assert.deepEqual(windowsSweepFailure(), { why: 'timeout', stderr: '' });
+    assert.ok(helpers[1].killed);
+    answerScan = true;
+    assert.equal((await stalled.stop()).ok, true);
+    assert.ok(helpers[2].killed);
+    const crashed = await driver.start();
+    const released = once(helpers[3], 'close');
+    plugin.kill();
+    await released;
+    assert.equal((await crashed.stop()).ok, true);
+    assert.ok(helpers[4].killed);
+    await assert.rejects(demoDriver({ command: join(root, 'absent-plugin') }).start(), { code: 'env.missing-tool' });
+    assert.ok(helpers[5].killed);
+  } finally {
+    await source.stop({ timeoutMs: 100 });
+  }
 });

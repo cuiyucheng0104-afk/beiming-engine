@@ -3,7 +3,6 @@
 // 进程外部分只起 process.execPath（参考实现 sources/ipc-demo-plugin.mjs），不依赖 FFmpeg、浏览器、Blender；临时路径比较用 realpathSync.native。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { channel } from 'node:diagnostics_channel';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -12,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import { computeFrameCacheKey, openShotCache } from '../jobs/index.mjs';
 import { CAPS, EXECUTOR_DIGEST, NAME, planRender } from '../sources/ipc-demo-plugin.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver } from '../sources/index.mjs';
-import { windowsSweepFailure } from '../sources/registry.mjs';
 import { readExr } from '../verify/exr/exr.mjs';
 import * as pipeline from './pipeline.mjs';
 
@@ -28,28 +26,6 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const u32Of = (file) => new Uint32Array(Uint8Array.from(readFileSync(file)).buffer);
 
 let root;
-const observePowerShell = ({ process: child }) => {
-  const started = performance.now();
-  child.once('spawn', () => {
-    if (child.spawnfile !== 'powershell.exe') return;
-    let firstByteMs = null;
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (chunk) => {
-      firstByteMs ??= Math.round(performance.now() - started);
-      stdout = (stdout + chunk).slice(0, 512);
-    });
-    child.stderr?.on('data', (chunk) => { stderr = (stderr + chunk).slice(-1024); });
-    child.once('close', (code, signal) => {
-      console.error('SWEEP-DEBUG', JSON.stringify({ phase: child.stdout ? 'sweep' : 'warm', code, signal, elapsedMs: Math.round(performance.now() - started), firstByteMs, stdout, stderr }));
-    });
-  });
-};
-if (process.platform === 'win32') {
-  const children = channel('child_process');
-  before(() => children.subscribe(observePowerShell));
-  after(() => children.unsubscribe(observePowerShell));
-}
 before(() => { root = mkdtempSync(join(tmpdir(), 'beiming-registry-pipeline-')); });
 after(() => { rmSync(root, { recursive: true, force: true }); });
 
@@ -151,8 +127,7 @@ test('注册表里只有 ext.full-demo：sourcePool → renderPlan 出帧、元�
   assert.equal(sha256(readFileSync(hot.records[2].color)), sha256(readFileSync(cold.records[2].color)), '还原的层和真渲的逐字节一样');
 
   // stop：进程退出、槽清空、幂等
-  const stopped = await pool.stop();
-  assert.deepEqual(stopped, { ok: true, complete: true, timedOut: false, errors: [] }, JSON.stringify({ stopped, sweep: windowsSweepFailure() }));
+  assert.deepEqual(await pool.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
   assert.equal(pool.activeCount(), 0);
   assert.deepEqual(await pool.stop(), { ok: true, complete: true, timedOut: false, errors: [] }, 'stop 幂等');
   assert.deepEqual(await hotPool.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
@@ -192,8 +167,7 @@ test('推理锁与负摘要经 renderPlan 进缓存键：作业级与镜头级�
   const shotOtherAgain = await run({ plan: [{ shot: { ...extShot, inferLocks: [other], payloadDigest: PAYLOAD }, frames: [0, 1] }] });
   assert.deepEqual([shotOtherAgain.renderedFrames, shotOtherAgain.cachedFrames], [0, 2], '同一个生效的锁再来命中');
   assert.equal(pool.renders.s01, 10);
-  const stopped = await pool.stop();
-  assert.deepEqual(stopped, { ok: true, complete: true, timedOut: false, errors: [] }, JSON.stringify({ stopped, sweep: windowsSweepFailure() }));
+  assert.deepEqual(await pool.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
 
 test('没登记的帧源名：get、算键、renderPlan 都报 contract.unknown-source（不是裸 TypeError），池保持干净', { timeout: 60000 }, async (t) => {
