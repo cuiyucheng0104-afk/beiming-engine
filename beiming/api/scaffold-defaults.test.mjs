@@ -89,6 +89,7 @@ test('M1b-2 Blender 帧源能力声明与出帧计划：final 档默认 64 采�
   const plan = planBlender(c, shot, [1280, 720], 'final', {}, ['color'], { shutterSamples: 1 });
   assert.deepEqual(plan, {
     angleDeg: 180,
+    position: 'start',
     shutterSamples: 1,
     size: [1280, 720],
     samples: 64,
