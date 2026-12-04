@@ -446,16 +446,20 @@ export function createLocalFsCas(casDir, { maxBytes = Infinity, clock = () => Da
       need(regular(blob), `产物不存在：${uri}`);
       // 先打开并核验是普通文件，再去刷访问时间：打不开、类型不对、元数据坏了都不留句柄，也不留下「访问过」的记录。
       const fd = badPathOn(() => fs.openSync(blob, REGULAR_READ), blob);
-      let meta;
       try {
         if (!fs.fstatSync(fd).isFile()) throw badPath(`${blob} 不是普通文件。`);
-        meta = readMeta(hex);
+        const meta = readMeta(hex);
+        if (meta) touch(hex, { ...meta, lastAccessMs: clockNow(clock) });
+        // 建流成功后句柄归流所有、由流负责关闭；之前任何一步失败都在这里关掉，不留泄漏
+        return fs.createReadStream(blob, { fd });
       } catch (error) {
-        fs.closeSync(fd);
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // 清理失败不盖掉真正的原因
+        }
         throw error;
       }
-      if (meta) touch(hex, { ...meta, lastAccessMs: clockNow(clock) });
-      return fs.createReadStream(blob, { fd });
     },
     async materializeLocal(uri, destPath, { writable = false } = {}) {
       const hex = hexOf(uri);

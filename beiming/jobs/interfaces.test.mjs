@@ -1015,3 +1015,61 @@ test('LocalPullQueue：四个进程同时认领，每条作业恰好被领走一
   assert.deepEqual([...new Set(taken)].sort(), [...jobIds].sort());
   assert.equal((await queue.listJobs({ state: 'leased' })).length, 24);
 });
+
+// 写访问元数据失败或建流失败时，已经打开的句柄必须关掉再拒收。meta/ 设成只读是真实的 EACCES，
+// 但 root 不看权限位、Windows 的只读目录不拦建文件：这两种环境靠 clock 抛错的分支（任意平台都真触发）兜住同一条清理路径。
+test('LocalFsCas：getStream 刷访问时间或建流失败时关掉已打开的句柄再拒收，不留泄漏', async (t) => {
+  const cas = createLocalFsCas(path.join(makeTempDir(t, 'bm-cas-touch-'), 'cas'));
+  const entry = await cas.put(Buffer.from('touch-fail'));
+  const blob = blobFileOf(cas, entry);
+  const metaDir = path.join(cas.root, 'meta');
+  const metaFile = path.join(metaDir, `${entry.sha256}.json`);
+  const metaBefore = fs.readFileSync(metaFile, 'utf8');
+  // 劫持 openSync 抓住 getStream 打开的句柄号；getStream 在第一个 await 之前就同步打开了 blob，reject 之前号码还没被复用
+  const realOpenSync = fs.openSync;
+  let openedFd = null;
+  fs.openSync = (file, ...rest) => {
+    const fd = realOpenSync(file, ...rest);
+    if (file === blob) openedFd = fd;
+    return fd;
+  };
+  t.after(() => { fs.openSync = realOpenSync; });
+  const assertFailsClosed = async (what, run, rejects) => {
+    openedFd = null;
+    await assert.rejects(run, rejects, what);
+    assert.equal(typeof openedFd, 'number', `${what}：测试没抓到 getStream 打开的句柄`);
+    assert.throws(() => fs.fstatSync(openedFd), (error) => error.code === 'EBADF', `${what}：拒收时句柄必须关掉`);
+    assert.equal(fs.readFileSync(metaFile, 'utf8'), metaBefore, `${what}：拒收时不得改写元数据`);
+  };
+
+  // 分支一：只读的 meta/ 下 atomicWrite 建不了暂存目录（EACCES）；root 与 Windows 跳过，由分支二覆盖同一条路径
+  if (POSIX && process.getuid?.() !== 0) {
+    fs.chmodSync(metaDir, 0o555);
+    try {
+      await assertFailsClosed('meta/ 只读', () => cas.getStream(entry.uri), (error) => isPlainError(error) && error.code === 'EACCES');
+    } finally {
+      fs.chmodSync(metaDir, 0o755);
+    }
+  }
+  // 分支二：clock() 抛错或返回非安全整数，clockNow 在 touch 之前失败
+  for (const [clock, rejects] of [
+    [() => { throw new Error('clock-exploded'); }, plainError(/clock-exploded/)],
+    [() => Number.NaN, rejectedCode('usage.bad-argument')],
+  ]) {
+    const broken = createLocalFsCas(cas.root, { clock });
+    await assertFailsClosed('clock 坏了', () => broken.getStream(entry.uri), rejects);
+  }
+  // 分支三：createReadStream 同步抛错
+  const realCreateReadStream = fs.createReadStream;
+  fs.createReadStream = () => { throw new Error('stream-exploded'); };
+  try {
+    // 建流在刷访问时间之后才失败：元数据已经记了这次访问，这里只核句柄
+    openedFd = null;
+    await assert.rejects(() => cas.getStream(entry.uri), plainError(/stream-exploded/), 'createReadStream 抛错');
+    assert.equal(typeof openedFd, 'number', 'createReadStream 抛错：测试没抓到 getStream 打开的句柄');
+    assert.throws(() => fs.fstatSync(openedFd), (error) => error.code === 'EBADF', 'createReadStream 抛错：拒收时句柄必须关掉');
+  } finally {
+    fs.createReadStream = realCreateReadStream;
+  }
+  assert.equal((await readStream(await cas.getStream(entry.uri))).toString(), 'touch-fail');
+});
