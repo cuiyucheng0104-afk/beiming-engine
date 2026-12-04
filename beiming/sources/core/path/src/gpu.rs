@@ -48,8 +48,8 @@ pub struct Gpu {
     /// THREERT_MERGED=1 (software traversal, the device held to eight too).
     pub merged: bool,
     /// By (material-function code hash, the features that change the source: `KernelVariant::flags`, 北冥：要不要辅助层
-    /// `KernelVariant::aux`).
-    modules: std::sync::Mutex<std::collections::HashMap<(u64, u32, FilmSwitches), wgpu::ShaderModule>>,
+    /// `KernelVariant::aux`, opt-in SER raygen mode).
+    modules: std::sync::Mutex<std::collections::HashMap<(u64, u32, FilmSwitches, bool), wgpu::ShaderModule>>,
     pipeline_layout: wgpu::PipelineLayout,
     /// Kernel variants by (feature mask, material-function code hash, 北冥：要不要辅助层, 入口): `FEAT` compiles out the
     /// features a scene does not use (they cost registers even when idle).
@@ -2078,7 +2078,7 @@ impl Gpu {
     pub fn pipeline_of(&self, k: &Kernel, film: FilmSwitches, entry: &'static str) -> wgpu::ComputePipeline {
         let mut cache = self.pipelines.lock().unwrap();
         cached(&mut cache, (k.features, k.hash, film, entry), || {
-                let module = self.kernel_module(k, film);
+                let module = self.kernel_module_for(k, film, false);
                 let constants = k.constants();
                 let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("pathtrace"),
@@ -2095,33 +2095,38 @@ impl Gpu {
 
     /// Opt-in SER ray-tracing pipeline for `COLOR_ENTRY` (`self.ser.active == true`).
     pub fn rt_pipeline_of(&self, k: &Kernel, film: FilmSwitches, entry: &'static str) -> wgpu::RayTracingPipeline {
-        let miss = self.ser_miss.as_ref().expect("rt_pipeline_of called without active SER");
+        let stub = self.ser_miss.as_ref().expect("rt_pipeline_of called without active SER");
         let mut cache = self.rt_pipelines.lock().unwrap();
         cached(&mut cache, (k.features, k.hash, film, entry), || {
-            let module = self.kernel_module(k, film);
+            let module = self.kernel_module_for(k, film, true);
             let constants = k.constants();
-            let p = crate::ser::create_rt_pipeline(&self.device, &self.pipeline_layout, &module, miss, entry, &constants, self.cache());
+            let p = crate::ser::create_rt_pipeline(&self.device, &self.pipeline_layout, &module, stub, entry, &constants, self.cache());
             self.save_pipeline_cache();
             p
         })
     }
 
     /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
+    #[cfg(test)]
     pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
-        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ser: self.ser.active, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+        self.kernel_variant_for(k, film, self.ser.active)
+    }
+
+    fn kernel_variant_for(&self, k: &Kernel, film: FilmSwitches, use_ser: bool) -> KernelVariant {
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ser: use_ser, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
-    fn kernel_module(&self, k: &Kernel, film: FilmSwitches) -> wgpu::ShaderModule {
+    fn kernel_module_for(&self, k: &Kernel, film: FilmSwitches, use_ser: bool) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
-        if film == FilmSwitches::default() && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() && k.graph_functions.is_empty() {
+        if use_ser == self.ser.active && film == FilmSwitches::default() && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() && k.graph_functions.is_empty() {
             return self.module.clone();
         }
         let mut mods = self.modules.lock().unwrap();
-        cached(&mut mods, (k.hash, patches, film), || {
+        cached(&mut mods, (k.hash, patches, film, use_ser), || {
                 let src = kernel_source(&self.source, k);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
-                let v = self.kernel_variant(k, film);
+                let v = self.kernel_variant_for(k, film, use_ser);
                 // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
                 // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
                 // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
@@ -2553,7 +2558,7 @@ impl Gpu {
                 }
                 // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
                 let custom = if huge_scene { i as u32 } else { first as u32 };
-                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask, crate::ser::SER_TRIANGLE_INTERSECTION_INDEX, wgpu::AccelerationStructureInstanceFlags::empty()));
                 base += 1;
             }
             for (k, inst) in scene.instances.iter().enumerate() {
@@ -2561,7 +2566,7 @@ impl Gpu {
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
+                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden), crate::ser::SER_TRIANGLE_INTERSECTION_INDEX, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
@@ -2992,12 +2997,13 @@ impl Gpu {
             },
         };
         // 北冥：颜色与光路通道（请求了光路通道时）合在同一个管线里一趟出图，见 `FilmSwitches`
-        if self.ser.active {
+        let use_ser = self.ser.active && crate::ser::check_scene_ser_compat(self.ser.requested, (up.kernel.features & F_PROC) != 0)?;
+        if use_ser {
             crate::ser::check_dispatch_dims(w, h, d.limits().max_ray_dispatch_count)?;
         }
         let film = FilmSwitches::of(&base, aux);
-        let color_pipeline = (!self.ser.active).then(|| self.pipeline_of(&up.kernel, film, COLOR_ENTRY));
-        let ser_pipeline = self.ser.active.then(|| self.rt_pipeline_of(&up.kernel, film, COLOR_ENTRY));
+        let color_pipeline = (!use_ser).then(|| self.pipeline_of(&up.kernel, film, COLOR_ENTRY));
+        let ser_pipeline = use_ser.then(|| self.rt_pipeline_of(&up.kernel, film, COLOR_ENTRY));
         let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
         let b_film = up.film.clone();
         let (b_params, bg) = (&up.params, &up.bg);
@@ -3165,8 +3171,12 @@ impl Gpu {
                     p.integrator.pass_kind = PASS_KIND_COLOR;
                     let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    let c_pipe = (!self.ser.active).then(|| self.pipeline_of(&moment.kernel, film, COLOR_ENTRY));
-                    let r_pipe = self.ser.active.then(|| self.rt_pipeline_of(&moment.kernel, film, COLOR_ENTRY));
+                    let step_ser = self.ser.active && crate::ser::check_scene_ser_compat(self.ser.requested, (moment.kernel.features & F_PROC) != 0)?;
+                    if step_ser {
+                        crate::ser::check_dispatch_dims(w, h, d.limits().max_ray_dispatch_count)?;
+                    }
+                    let c_pipe = (!step_ser).then(|| self.pipeline_of(&moment.kernel, film, COLOR_ENTRY));
+                    let r_pipe = step_ser.then(|| self.rt_pipeline_of(&moment.kernel, film, COLOR_ENTRY));
                     run(moment, c_pipe.as_ref(), r_pipe.as_ref(), p, start, end, &mut submits, &mut syncs)?;
                 }
                 timings.push(("shutter_upload_ms".into(), upload_ms));

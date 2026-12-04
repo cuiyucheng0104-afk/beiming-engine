@@ -241,9 +241,33 @@ impl SerState {
     }
 }
 
-/// Trivial `@miss` shader required by `wgpu::RayTracingPipelineDescriptor` (unused: raygen uses inline `ray_query`).
-pub const SER_MISS_WGSL: &str = "enable wgpu_ray_tracing_pipeline;\nvar<incoming_ray_payload> _ser_unused_payload: u32;\n@miss\n@incoming_payload(_ser_unused_payload)\nfn ser_miss() {}\n";
+/// Intersection-group layout constants shared between TLAS instances and SER `RayTracingPipeline`.
+/// `wgpu-core` (`command/ray_tracing.rs` `AsAction::TraceTlas`) validates every bound TLAS's
+/// `intersection_index` against `pipeline.intersections.len()` and `required_intersection_ty`
+/// even when `@ray_generation` only uses inline `ray_query`.
+pub const SER_TRIANGLE_INTERSECTION_INDEX: u32 = 0;
+pub const SER_INTERSECTION_GROUP_COUNT: usize = 1;
+
+/// Per-scene Fail-Closed check: `wgpu` trunk `53f6f96e` exposes only `RayTracingIntersectionDescriptor::Triangle`
+/// (no AABB variant yet), so scenes with procedural AABB BLASes (`F_PROC`) cannot bind their TLAS to a
+/// `RayTracingPass`. In `Auto`, fall back cleanly to `@compute`; in `Require`, fail closed.
+pub fn check_scene_ser_compat(requested: SerMode, has_proc_aabb: bool) -> Result<bool> {
+    if !has_proc_aabb {
+        return Ok(true);
+    }
+    match requested {
+        SerMode::Off | SerMode::Auto => Ok(false),
+        SerMode::Require => Err(anyhow!(
+            "SER required (--ser=require / BEIMING_SER=require) but scene uses procedural AABB BLAS (F_PROC); current wgpu RayTracingIntersectionDescriptor supports Triangle intersection groups only"
+        )),
+    }
+}
+
+/// Trivial `@miss` + `@closest_hit` stub shader required by `wgpu::RayTracingPipelineDescriptor`
+/// and `wgpu-core`'s `AsAction::TraceTlas` SBT validation (unused: raygen uses inline `ray_query`).
+pub const SER_MISS_WGSL: &str = "enable wgpu_ray_tracing_pipeline;\nvar<incoming_ray_payload> _ser_unused_payload: u32;\n@miss\n@incoming_payload(_ser_unused_payload)\nfn ser_miss() {}\n@closest_hit\n@incoming_payload(_ser_unused_payload)\nfn ser_closest_hit() {}\n";
 pub const SER_MISS_ENTRY: &str = "ser_miss";
+pub const SER_CLOSEST_HIT_ENTRY: &str = "ser_closest_hit";
 
 /// Rewrite only `fn main` from `@compute @workgroup_size(...)` + `global_invocation_id` to `@ray_generation` + `ray_invocation_id`.
 pub fn rewrite_main_as_raygen(tu: &mut wesl::syntax::TranslationUnit) {
@@ -280,11 +304,20 @@ pub fn create_rt_pipeline(
     device: &wgpu::Device,
     pipeline_layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
-    miss_module: &wgpu::ShaderModule,
+    stub_module: &wgpu::ShaderModule,
     entry: &str,
     constants: &[(&str, f64)],
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RayTracingPipeline {
+    let intersections = [wgpu::RayTracingIntersectionDescriptor::Triangle {
+        closest_hit: wgpu::RayTracingStage {
+            module: stub_module,
+            entry_point: Some(SER_CLOSEST_HIT_ENTRY),
+            compilation_options: Default::default(),
+        },
+        any_hit: None,
+    }];
+    debug_assert_eq!(intersections.len(), SER_INTERSECTION_GROUP_COUNT);
     device.create_ray_tracing_pipeline(&wgpu::RayTracingPipelineDescriptor {
         label: Some("pathtrace-ser"),
         layout: Some(pipeline_layout),
@@ -294,11 +327,11 @@ pub fn create_rt_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
         },
         miss: wgpu::RayTracingStage {
-            module: miss_module,
+            module: stub_module,
             entry_point: Some(SER_MISS_ENTRY),
             compilation_options: Default::default(),
         },
-        intersections: &[],
+        intersections: &intersections,
         max_recursion_depth: 1,
         cache,
     })
@@ -482,9 +515,151 @@ mod tests {
     #[test]
     fn ser_miss_wgsl_validates_and_generates_spirv() {
         let m = naga::front::wgsl::parse_str(SER_MISS_WGSL).expect("SER_MISS_WGSL parses");
+        let stages: Vec<(&str, naga::ShaderStage)> = m.entry_points.iter().map(|e| (e.name.as_str(), e.stage)).collect();
+        assert!(stages.contains(&(SER_MISS_ENTRY, naga::ShaderStage::Miss)), "missing @miss entry: {stages:?}");
+        assert!(stages.contains(&(SER_CLOSEST_HIT_ENTRY, naga::ShaderStage::ClosestHit)), "missing @closest_hit entry: {stages:?}");
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).expect("SER_MISS_WGSL validates");
         let spv = naga::back::spv::Options { lang_version: (1, 4), fake_missing_bindings: true, ..Default::default() };
         assert!(!naga::back::spv::write_vec(&m, &info, &spv, None).expect("SPIR-V").is_empty());
+    }
+
+    #[test]
+    fn sbt_hit_group_bounds_and_proc_aabb_compat() {
+        // Lock invariant: Triangle TLAS instance intersection_index (0) is strictly in bounds of SBT hit groups.
+        assert!((SER_TRIANGLE_INTERSECTION_INDEX as usize) < SER_INTERSECTION_GROUP_COUNT);
+        assert_eq!(SER_INTERSECTION_GROUP_COUNT, 1);
+        // Triangle scenes always stay on SER path; F_PROC AABB scenes fall back in Auto and fail closed in Require.
+        assert_eq!(check_scene_ser_compat(SerMode::Off, false).unwrap(), true);
+        assert_eq!(check_scene_ser_compat(SerMode::Auto, false).unwrap(), true);
+        assert_eq!(check_scene_ser_compat(SerMode::Require, false).unwrap(), true);
+        assert_eq!(check_scene_ser_compat(SerMode::Off, true).unwrap(), false);
+        assert_eq!(check_scene_ser_compat(SerMode::Auto, true).unwrap(), false);
+        assert!(check_scene_ser_compat(SerMode::Require, true).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ser_rt_pipeline_sbt_and_tlas_submit_on_gpu() {
+        use wgpu::util::DeviceExt;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return eprintln!("skipped: no GPU adapter");
+        };
+        let need = wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES;
+        if !adapter.features().contains(need) {
+            return eprintln!("skipped: adapter {} lacks ray tracing pipelines", adapter.get_info().name);
+        }
+        let ts_feats = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let has_ts = adapter.features().contains(ts_feats);
+        let req_feats = if has_ts { need | ts_feats } else { need };
+        let al = adapter.limits();
+        if al.max_ray_dispatch_count == 0 || al.max_ray_recursion_depth == 0 {
+            return eprintln!("skipped: adapter {} reports zero ray dispatch/recursion limits", adapter.get_info().name);
+        }
+        let mut limits = wgpu::Limits::default().or_worse_values_from(&al);
+        limits.max_acceleration_structures_per_shader_stage = al.max_acceleration_structures_per_shader_stage;
+        limits.max_blas_geometry_count = al.max_blas_geometry_count;
+        limits.max_blas_primitive_count = al.max_blas_primitive_count;
+        limits.max_tlas_instance_count = al.max_tlas_instance_count;
+        limits.max_ray_dispatch_count = al.max_ray_dispatch_count;
+        limits.max_ray_recursion_depth = al.max_ray_recursion_depth.min(1);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ser-sbt-test"),
+            required_features: req_feats,
+            required_limits: limits,
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        })).expect("request_device");
+
+        // Build a 1-triangle BLAS and a TLAS with intersection_index = SER_TRIANGLE_INTERSECTION_INDEX (0).
+        let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]];
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tri"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3, vertex_count: 3, index_format: None, index_count: None,
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let blas = device.create_blas(
+            &wgpu::CreateBlasDescriptor { label: Some("blas"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
+            wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+        );
+        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("tlas"), max_instances: 1, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff, SER_TRIANGLE_INTERSECTION_INDEX, wgpu::AccelerationStructureInstanceFlags::empty()));
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.build_acceleration_structures(
+            [&wgpu::BlasBuildEntry {
+                blas: &blas,
+                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                    size: &size, vertex_buffer: &vbuf, first_vertex: 0, vertex_stride: 12,
+                    index_buffer: None, first_index: None, transform_buffer: None, transform_buffer_offset: None,
+                }]),
+            }],
+            [&tlas],
+        );
+        queue.submit([enc.finish()]);
+
+        // Raygen shader using inline ray_query (matching SER kernel architecture) through create_rt_pipeline + dispatch_raygen.
+        let rgen_wgsl = r#"
+enable wgpu_ray_query;
+enable wgpu_ray_tracing_pipeline;
+@group(0) @binding(0) var acc: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> out: array<u32, 2>;
+@ray_generation
+fn main(@builtin(ray_invocation_id) id: vec3<u32>) {
+    var rq: ray_query;
+    let dir = select(vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0), id.x == 1u);
+    rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xffu, 0.001, 100.0, vec3<f32>(0.0), dir));
+    rayQueryProceed(&rq);
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    out[id.x] = select(0u, 1u, hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE);
+}
+"#;
+        let vis = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::RAY_GENERATION;
+        let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bg0"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: vis, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: vis, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("bg1"), entries: &[] });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl0), Some(&bgl1)], immediate_size: 0 });
+        let rgen_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rgen"), source: wgpu::ShaderSource::Wgsl(rgen_wgsl.into()) });
+        let stub_mod = create_miss_module(&device);
+        let pipe = create_rt_pipeline(&device, &pl, &rgen_mod, &stub_mod, "main", &[], None);
+
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("out"), size: 8, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("read"), size: 8, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &bgl0,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: tlas.as_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
+            ],
+        });
+        let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &bgl1, entries: &[] });
+
+        let qs = has_ts.then(|| device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("ser-ts"), ty: wgpu::QueryType::Timestamp, count: 2 }));
+        let ts_res = has_ts.then(|| device.create_buffer(&wgpu::BufferDescriptor { label: Some("ser-ts-res"), size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE, mapped_at_creation: false }));
+        let mut enc = device.create_command_encoder(&Default::default());
+        dispatch_raygen(&mut enc, &pipe, &bg0, &bg1, 2, 1, qs.as_ref().map(|q| (q, 0, 1)));
+        if let (Some(q), Some(r)) = (&qs, &ts_res) {
+            enc.resolve_query_set(q, 0..2, r, 0);
+        }
+        enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, 8);
+        queue.submit([enc.finish()]);
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = read_buf.slice(..).get_mapped_range().unwrap();
+        let vals: &[u32] = bytemuck::cast_slice(&data);
+        assert_eq!(vals, &[0u32, 1u32], "ray 0 must miss, ray 1 must hit via inline ray_query in @ray_generation");
     }
 
     #[test]
