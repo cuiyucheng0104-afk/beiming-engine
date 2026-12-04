@@ -391,6 +391,8 @@ function computeSceneKey(ctx, rt, bundlePath, cfg, effectiveDenoise) {
 export function createPathtraceStep(opts = {}) {
   return {
     id: 'pathtrace', title: '逐帧物理路径追踪与编码（threert-render serve + FFmpeg）',
+    parallelGroup: 'audio-video',
+    parallelBranch: 'video',
     key: async ctx => {
       const rt = await ensurePathtraceRuntime(ctx, opts);
       const cfg = resolvePathtraceConfig(ctx.film, ctx.shots, ctx.kind);
@@ -410,6 +412,7 @@ export function createPathtraceStep(opts = {}) {
       if (meta?.device) ctx.nativeDevice = meta.device;
     },
     async run(ctx) {
+      if (ctx.signal?.aborted) throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error('路径追踪已中止');
       const rt = await ensurePathtraceRuntime(ctx, opts);
       const bundlePath = ctx.art.bundle || path.join(ctx.run.work, 'scene.bundle.js');
       const cfg = resolvePathtraceConfig(ctx.film, ctx.shots, ctx.kind);

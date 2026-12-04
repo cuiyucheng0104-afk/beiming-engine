@@ -125,8 +125,52 @@ export const legacyOut = ctx => [...new Set([
   ...(ctx.film.pathBase ? [path.join(ctx.film.pathBase, 'out')] : []),
 ])];
 const dialoguePathOf = ctx => path.join(ctx.film.dir, 'dialogue.json');
+const audioLockPathOf = ctx => path.join(ctx.film.dir, 'audio.lock.json');
 const hasDialogueSpec = ctx => ctx.audio.mode === 'script' && ctx.film.raw?.audio?.dialogue !== false && fs.existsSync(dialoguePathOf(ctx));
 const shouldRunAudioQa = ctx => ctx.kind === 'build' && !ctx.opts.noQa && !ctx.sizeWork && ctx.film.raw?.audio?.qa !== false;
+const hasFile = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isFile());
+const hasDir = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
+const isWithinDir = (target, dir) => {
+  const r = path.relative(path.resolve(dir), path.resolve(target));
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+};
+const abortErrorOf = ctx => {
+  const r = ctx?.signal?.reason;
+  if (r instanceof Error) return r;
+  const err = new Error(typeof r === 'string' && r ? r : '步骤已中止（AbortSignal）');
+  err.name = 'AbortError';
+  return err;
+};
+const assertNotAborted = ctx => { if (ctx?.signal?.aborted) throw abortErrorOf(ctx); };
+const signalOpt = ctx => (ctx?.signal ? { signal: ctx.signal } : {});
+
+function filmAudioSpec(ctx) {
+  const raw = ctx.film?.raw;
+  if (!raw || typeof raw !== 'object') return null;
+  const shots = Array.isArray(raw.shots)
+    ? raw.shots.map(s => ({
+      id: s?.id ?? null,
+      in: s?.in ?? null,
+      out: s?.out ?? null,
+      dur: s?.dur ?? null,
+      frames: s?.frames ?? null,
+      audio: s?.audio ?? null,
+    }))
+    : null;
+  return {
+    dur: raw.dur ?? null,
+    fps: raw.output?.fps ?? raw.fps ?? null,
+    frames: raw.output?.frameCount ?? raw.frames ?? null,
+    audio: raw.audio ?? null,
+    cuecheck: raw.cuecheck ?? null,
+    events: raw.events ?? null,
+    foregroundEvents: raw.foregroundEvents ?? null,
+    timeline: raw.timeline ?? null,
+    tempo: raw.tempo ?? null,
+    cues: raw.cues ?? null,
+    shots,
+  };
+}
 
 function placeEventsForLegacy(ctx) {
   // C 路线 mix.py / cuecheck 只认作品目录里的 events.json、timeline.json（及可选 kinematics.json）：临时放一份，运行结束还原
@@ -154,6 +198,7 @@ async function runDialogueBuild(ctx, audioDir) {
     stallSec: ctx.opts.stall || 300,
     quiet: true,
     okCodes: [0, 3, 4],
+    ...signalOpt(ctx),
   });
   let env;
   try { env = JSON.parse(String(r.stdout || '').trim()); } catch { env = null; }
@@ -185,6 +230,7 @@ async function runAudioQa(ctx, wavFile, audioDir) {
     quiet: true,
     sweep: false,
     okCodes: [0, 4],
+    ...signalOpt(ctx),
   });
   let env;
   try { env = JSON.parse(String(r.stdout || '').trim()); } catch { env = null; }
@@ -214,20 +260,41 @@ async function runAudioQa(ctx, wavFile, audioDir) {
 
 export const mix = {
   id: 'mix', title: '声音',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'audio',
   when: ctx => (ctx.audio.mode === 'none' ? '无声片（audio.mode = none）' : true),
   key: ctx => {
     const dlgFile = dialoguePathOf(ctx);
     const useDlg = hasDialogueSpec(ctx);
+    const lockFile = audioLockPathOf(ctx);
+    const audioSubDir = path.join(ctx.film.dir, 'audio');
+    const cuesSpec = ctx.film.raw?.audio?.cues;
+    const cuesFile = typeof cuesSpec === 'string' && cuesSpec
+      ? path.resolve(ctx.film.pathBase || ctx.film.dir, cuesSpec)
+      : null;
     return ctx.hashJson({
-      step: 'mix@2', mode: ctx.audio.mode, path: ctx.rel(ctx.audio.path), audio: ctx.fileHash(ctx.audio.path),
-      scriptDir: ctx.audio.mode === 'script' && !ctx.audio.path.startsWith(ctx.film.dir + path.sep) ? ctx.hashTree(path.dirname(ctx.audio.path), { exclude: ['out', 'check', 'stems', 'samples'] }) : null,
-      film: ctx.hashTree(ctx.film.dir, { exclude: FILM_EXCLUDE }), engineAudio: ctx.hashTree(path.join(ROOT, 'engine/audio')),
-      events: ctx.art.events ? ctx.fileHash(ctx.art.events) : null, timeline: ctx.art.timeline ? ctx.fileHash(ctx.art.timeline) : null,
-      kinematics: ctx.art.kinematics ? ctx.fileHash(ctx.art.kinematics) : null,
-      dialogue: fs.existsSync(dlgFile) && ctx.film.raw?.audio?.dialogue !== false ? ctx.fileHash(dlgFile) : null,
+      step: 'mix@3',
+      mode: ctx.audio.mode,
+      path: ctx.audio.path ? ctx.rel(ctx.audio.path) : null,
+      audio: ctx.audio.path ? ctx.fileHash(ctx.audio.path) : null,
+      audioLock: hasFile(lockFile) ? ctx.fileHash(lockFile) : null,
+      audioSubtree: hasDir(audioSubDir) ? ctx.hashTree(audioSubDir, { exclude: ['out', 'stems', 'samples'] }) : null,
+      audioCues: hasFile(cuesFile) ? ctx.fileHash(cuesFile) : null,
+      scriptDir: ctx.audio.mode === 'script' && ctx.audio.path && !isWithinDir(ctx.audio.path, ctx.film.dir)
+        ? ctx.hashTree(path.dirname(ctx.audio.path), { exclude: ['out', 'check', 'stems', 'samples'] })
+        : null,
+      filmAudioSpec: filmAudioSpec(ctx),
+      engineAudio: ctx.hashTree(path.join(ROOT, 'engine/audio')),
+      events: hasFile(ctx.art?.events) ? ctx.fileHash(ctx.art.events) : null,
+      timeline: hasFile(ctx.art?.timeline) ? ctx.fileHash(ctx.art.timeline) : null,
+      kinematics: hasFile(ctx.art?.kinematics) ? ctx.fileHash(ctx.art.kinematics) : null,
+      dialogue: hasFile(dlgFile) && ctx.film.raw?.audio?.dialogue !== false ? ctx.fileHash(dlgFile) : null,
       dialogueProvider: useDlg && ctx.kind === 'animatic' ? 'synthetic' : null,
-      python: ctx.tools.python || null, samples: process.env.BEIMING_SAMPLES || null, frames: ctx.frames, fps: ctx.fps,
-      profile: ctx.profile.custom ? null : ctx.profile.id, // 响度/真峰值门限随档位变，audio/qa.json 不能跨档位复用
+      python: ctx.tools?.python || null,
+      samples: process.env.BEIMING_SAMPLES || null,
+      frames: ctx.frames,
+      fps: ctx.fps,
+      profile: ctx.profile?.custom ? null : (ctx.profile?.id ?? null), // 响度/真峰值门限随档位变，audio/qa.json 不能跨档位复用
     });
   },
   outputs: ctx => ({
@@ -250,6 +317,7 @@ export const mix = {
     for (const msg of meta?.audioQa?.qaWarnings || []) ctx.warn('audio-qa-warn', msg);
   },
   async run(ctx) {
+    assertNotAborted(ctx);
     const audioDir = path.join(ctx.run.dir, 'audio');
     const stemsDir = path.join(audioDir, 'stems');
     fs.mkdirSync(audioDir, { recursive: true });
@@ -257,6 +325,7 @@ export const mix = {
     if (ctx.audio.mode === 'wav') {
       fs.copyFileSync(ctx.audio.path, out);
       const wavMeta = await checkWav(ctx, out, { source: ctx.rel(ctx.audio.path) });
+      assertNotAborted(ctx);
       const audioQa = shouldRunAudioQa(ctx) ? await runAudioQa(ctx, out, audioDir) : null;
       return { ...wavMeta, ...(audioQa ? { audioQa } : {}) };
     }
@@ -271,10 +340,13 @@ export const mix = {
       dialogueDir = dlgRes.dir;
       dialogueMeta = dlgRes.data;
     }
+    assertNotAborted(ctx);
     const kinFile = ctx.art.kinematics || path.join(ctx.run.dir, 'kinematics.json');
     const kinPath = fs.existsSync(kinFile) ? kinFile : '';
+    const lockFile = audioLockPathOf(ctx);
     const env = {
       ...ctx.env,
+      ...(hasFile(lockFile) ? { BEIMING_AUDIO_LOCK: path.resolve(lockFile) } : {}),
       BEIMING_FILM: ctx.film.dir, BEIMING_RUN: ctx.run.dir, BEIMING_AUDIO_OUT: out,
       BEIMING_AUDIO_STEMS: stemsDir, BEIMING_DIALOGUE_DIR: dialogueDir, BEIMING_KINEMATICS: kinPath,
       BEIMING_EVENTS: ctx.art.events || '', BEIMING_TIMELINE: ctx.art.timeline || '',
@@ -283,14 +355,15 @@ export const mix = {
     };
     const t0 = Date.now() - 2000;
     const isMirrorRepoScript = ctx.film.mirror?.paths === 'repo'
-      && !path.resolve(script).startsWith(path.resolve(ctx.film.dir) + path.sep);
+      && !isWithinDir(script, ctx.film.dir);
     const scriptArgs = isMirrorRepoScript ? [] : [ctx.film.dir];
     const [cmd, args] = ext === '.py' ? ctx.py([script, ...scriptArgs])
       : ext === '.sh' ? [ctx.sh || 'sh', [script]]
         : ['.mjs', '.js'].includes(ext) ? [process.execPath, [script, ...scriptArgs]]
           : [null, null];
     if (!cmd) ctx.fail(4, 'audio-script-type', `声音脚本只支持 .py / .sh / .mjs：${ctx.rel(script)}`);
-    await ctx.exec(cmd, args, { label: `声音脚本 ${ctx.rel(script)}`, env, timeoutSec: ctx.opts.timeout || 1800, stallSec: ctx.opts.stall || 600 });
+    await ctx.exec(cmd, args, { label: `声音脚本 ${ctx.rel(script)}`, env, timeoutSec: ctx.opts.timeout || 1800, stallSec: ctx.opts.stall || 600, ...signalOpt(ctx) });
+    assertNotAborted(ctx);
     if (!fs.existsSync(out)) {
       const hit = outs.map(o => path.join(o, 'mix.wav')).find(f => fs.existsSync(f) && fs.statSync(f).mtimeMs >= t0);
       if (!hit) ctx.fail(1, 'mix-no-output', `声音脚本跑完了，但没有写出 mix.wav`, `脚本应写到 $BEIMING_AUDIO_OUT（${ctx.rel(out)}），或按旧约定写 <作品>/out/mix.wav`);
@@ -320,7 +393,7 @@ export const mix = {
 };
 
 async function checkWav(ctx, file, extra) {
-  const r = await ctx.exec(ctx.media.FFPROBE(), ['-v', 'error', '-show_entries', 'stream=codec_type,sample_rate,channels:format=duration', '-of', 'json', file], { label: 'ffprobe mix.wav', quiet: true, sweep: false });
+  const r = await ctx.exec(ctx.media.FFPROBE(), ['-v', 'error', '-show_entries', 'stream=codec_type,sample_rate,channels:format=duration', '-of', 'json', file], { label: 'ffprobe mix.wav', quiet: true, sweep: false, ...signalOpt(ctx) });
   let j = {};
   try { j = JSON.parse(r.stdout); } catch { /* 下面判 */ }
   const a = (j.streams || []).find(s => s.codec_type === 'audio');
@@ -334,6 +407,8 @@ async function checkWav(ctx, file, extra) {
 
 export const cuecheck = {
   id: 'cuecheck', title: '声画拍点核对（engine.audio.cuecheck）',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'audio',
   when: ctx => (!ctx.film.cuecheck ? 'film.json 没有 cuecheck' : !ctx.art.mix ? '没有混音' : !ctx.art.timeline ? '页面没有导出 window.TIMELINE' : true),
   key: ctx => ctx.hashJson({
     step: 'cuecheck@1', cfg: ctx.film.cuecheck, frames: ctx.frames, fps: ctx.fps, events: ctx.fileHash(ctx.art.events), timeline: ctx.fileHash(ctx.art.timeline),
@@ -341,6 +416,7 @@ export const cuecheck = {
   }),
   outputs: () => ({ cuecheckLog: 'audio/cuecheck.txt' }),
   async run(ctx) {
+    assertNotAborted(ctx);
     placeEventsForLegacy(ctx);
     const fo = path.join(ctx.film.dir, 'out');
     ctx.legacy.place(path.join(fo, 'mix.wav'), ctx.art.mix);
@@ -350,7 +426,8 @@ export const cuecheck = {
     if (c.grid) a.push('--grid', String(c.grid));
     if (c.tolMs != null) a.push('--tol-ms', String(c.tolMs));
     if (c.quietDb != null) a.push('--quiet-db', String(c.quietDb));
-    const r = await ctx.exec(...ctx.py(a), { label: '拍点核对', timeoutSec: 600, okCodes: [0, 1] });
+    const r = await ctx.exec(...ctx.py(a), { label: '拍点核对', timeoutSec: 600, okCodes: [0, 1], ...signalOpt(ctx) });
+    assertNotAborted(ctx);
     fs.writeFileSync(path.join(ctx.run.dir, 'audio', 'cuecheck.txt'), r.stdout);
     if (r.code !== 0 || !/CUECHECK OK/.test(r.stdout)) ctx.fail(4, 'cuecheck-failed', '声画拍点核对不通过（CUECHECK FAIL）', `逐条偏差见 ${ctx.rel(path.join(ctx.run.dir, 'audio', 'cuecheck.txt'))}；改 timeline.js 的打点或 mix.py 的起音`);
     return { ok: true };
@@ -364,6 +441,7 @@ const offscreenEncode = ctx => resolveEncode({ mode: ctx.opts.mode, encoder: ctx
 // 离屏出片（--renderer offscreen）：同画幅、同帧率、同查询串，产物同样是 work/video.mp4，后面的封装、网页版、QA 不变。
 // 帧数、画幅、帧率照样核对；GPU 记 Dawn 报告的适配器。
 async function offscreenVideo(ctx) {
+  assertNotAborted(ctx);
   if (!fs.existsSync(offscreenEntry(ctx))) ctx.fail(2, 'no-offscreen-entry', `--renderer offscreen 要作品目录里有 offscreen.mjs：${path.relative(process.cwd(), offscreenEntry(ctx))} 不存在`, '作品要写成双实现（A 路线页面与离屏共用场景），做法见 docs/offscreen/README.md 7.11；不是双实现就去掉 --renderer');
   const out = path.join(ctx.run.work, 'video.mp4');
   // 显卡秒：离屏渲染器写 --usage 计量文件（口径见 lib/usage.mjs），出片编排在它确认退出后只认定稿（tools/film/lib/session.mjs 的 addUsageRecord 同一做法）
@@ -371,7 +449,8 @@ async function offscreenVideo(ctx) {
   (ctx.usageRecords ??= []).push(usage);
   // --usage 不进 offscreenArgs：那是缓存键的一部分，计量文件的位置每次不同。ipcStop：停止时先发 IPC 停止通知、等它写完定稿
   const r = await ctx.exec(process.execPath, [OFFSCREEN_CLI, ...offscreenArgs(ctx), '--out', out, '--usage', usage, '--json'],
-    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300, ipcStop: true });
+    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300, ipcStop: true, ...signalOpt(ctx) });
+  assertNotAborted(ctx);
   let offData = null;
   try { offData = JSON.parse(String(r?.stdout ?? '').trim()).data ?? null; } catch { /* --json 的 stdout 只有信封；读不到就只记离屏 */ }
   const adapter = offData?.adapter ?? null;
@@ -402,6 +481,8 @@ const PAGE_VIDEO_FILES = [
 
 const video = {
   id: 'video', title: '逐帧渲染（engine/render/video.mjs，或 --renderer offscreen 时 engine/offscreen/cli.mjs）',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'video',
   key: ctx => {
     if (ctx.opts.renderer !== 'offscreen') {
       return ctx.hashJson({
@@ -426,6 +507,7 @@ const video = {
   // 整步复用缓存：这一轮没渲，不登记用量记录（出片编排据此记 0）
   restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; },
   async run(ctx) {
+    assertNotAborted(ctx);
     // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里（离屏渲染器写 --usage 计量文件），
     // 出片编排在渲染器确认退出后读定稿（tools/film/lib/session.mjs）；起渲染器之前先登记记录的位置
     if (ctx.opts.renderer === 'offscreen') return offscreenVideo(ctx);
@@ -437,11 +519,12 @@ const video = {
       const qaFilm = ctx.filmEffective?.path || path.join(ctx.film.dir, 'film.json');
       await ctx.exec(process.execPath, [R('video.mjs'), ctx.film.pageDir, ...videoArgs(ctx), '--out', out, '--qa-records', ctx.run.work, '--qa-film', qaFilm],
         // ipcStop：停止时先发 IPC 停止通知、等它自己收尾写完定稿（跨平台，Windows 上不能靠信号），等不到再结束进程树
-        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300, ipcStop: true });
+        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300, ipcStop: true, ...signalOpt(ctx) });
     } finally {
       // video.mjs 在部分失败路径上会留下 .segs-*（加固计划 TOOLS-08）：段目录只会出现在输出旁，这里统一扫掉
       for (const n of fs.existsSync(ctx.run.work) ? fs.readdirSync(ctx.run.work) : []) if (n.startsWith('.segs-')) fs.rmSync(path.join(ctx.run.work, n), { recursive: true, force: true });
     }
+    assertNotAborted(ctx);
     const gpu = renderedGpu(out) || ctx.meta.probe?.gpu || null;
     const info = await ctx.media.probe(ctx.exec, out);
     const bad = [];

@@ -1,0 +1,1 @@
+- 出片编排升级音频缓存键至 `mix@3`（精准隔离音频与时长输入、`audio.lock.json` 与 `BEIMING_AUDIO_LOCK` 透传，调画面/着色器/HTML/CSS 时 O(1) 命中音频缓存），并支持 `(mix -> cuecheck) || video` 及 D 路线 `(mix -> cuecheck) || pathtrace` 并发解耦执行、共享 `AbortController` 失败早停、规范步骤序与 `parallelSavedSeconds` 遥测以及 `BEIMING_PIPELINE_SERIAL=1` 串行开关。
