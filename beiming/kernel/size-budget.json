@@ -4,7 +4,8 @@
   "components": {
     "beiming/api": {
       "baselineLines": 7315,
-      "maxLines": 9200
+      "maxLines": 11500,
+      "reason": "出片管线的帧源池如实汇总每个驱动的 stop 结果（没清尽的保留槽位供下一次 stop 补扫、同一轮并发调用共享一次执行），缓存键带上生效的执行器摘要并对推理锁的次序无关化，帧源回包在写盘和入缓存之前先核成形"
     },
     "beiming/bench": {
       "baselineLines": 19601,
@@ -43,8 +44,8 @@
     },
     "beiming/jobs": {
       "baselineLines": 5523,
-      "maxLines": 7600,
-      "reason": "新增宿主独占进程审计账本（防符号链接穿透、禁止工作区内写入、按作业与轮次汇总多步真实渲染证据、ENOSPC 不阻断终渲租约释放与重试落盘），以及异构接缝尾部尖峰 p999/ge15Ratio 门禁与 E3/E4 回归测试"
+      "maxLines": 9500,
+      "reason": "新增宿主独占进程审计账本（防符号链接穿透、禁止工作区内写入、按作业与轮次汇总多步真实渲染证据、ENOSPC 不阻断终渲租约释放与重试落盘），以及异构接缝尾部尖峰 p999/ge15Ratio 门禁与 E3/E4 回归测试；帧缓存 prune 逐文件核对帧文件的身份（只清认得出是旧格式的帧，当前格式的帧、无关文件和认不出的文件一律保留）"
     },
     "beiming/kernel": {
       "baselineLines": 2897,
@@ -68,7 +69,8 @@
     },
     "beiming/sources": {
       "baselineLines": 398,
-      "maxLines": 500
+      "maxLines": 1800,
+      "reason": "新增执行器注册表与进程外帧源插件驱动（beiming/sources/registry.mjs：注册、握手、JSON-lines 协议、限长读包、请求超时、每次 start() 独立的进程与句柄、进程退出后的后代清理与核实、render 回包逐项校核、灯组输出名归一），出口模块 index.mjs，以及只依赖 Node.js 的参考插件 ipc-demo-plugin.mjs（按生效渲染器校验宿主与作者模式、按锁文件取种子与子帧采样数、拒收带快门的请求；单测与一致性套件的进程外样本）"
     },
     "beiming/sources/blender": {
       "baselineLines": 5833,

@@ -1,0 +1,211 @@
+{
+  "format": "source-check/0.1",
+  "shot": "s01",
+  "caps": {
+    "format": "caps/0.1",
+    "id": "ext.full-demo",
+    "version": "1.0.0",
+    "language": "js",
+    "hosts": [
+      "process"
+    ],
+    "conformance": "full",
+    "outputs": {
+      "color": {
+        "type": "f32",
+        "transfer": "linear",
+        "primaries": "rec709"
+      },
+      "meta": true,
+      "depth": false,
+      "objectId": false,
+      "normal": false,
+      "motion": false
+    },
+    "sceneQuery": [],
+    "motionBlur": {
+      "mode": "accumulate",
+      "auxAt": "sub0",
+      "samples": 1
+    },
+    "determinism": "hash-same-machine",
+    "draft": {
+      "kind": "scale",
+      "samples": 1,
+      "scale": 0.5
+    },
+    "final": {
+      "samples": 1,
+      "scale": 1
+    },
+    "granularity": "frame",
+    "randomAccess": true,
+    "modes": [
+      "cards-data",
+      "build-script",
+      "native-code"
+    ],
+    "cost": {
+      "unit": "gpu-second"
+    },
+    "executorDigest": "sha256:b645f8ab2f1c36640b64bfb402a7ed869842940289aafd9d2564b0b4c73a3587"
+  },
+  "opens": [
+    {
+      "hasLock": true,
+      "hasSeed": true,
+      "usesCards": false,
+      "usesAssets": false,
+      "host": "process",
+      "mode": "native-code",
+      "status": "ok"
+    }
+  ],
+  "renders": [
+    {
+      "shotFrame": 3,
+      "want": [
+        "color",
+        "meta"
+      ],
+      "shutterAngleDeg": 0,
+      "status": "ok",
+      "meta": true,
+      "layers": [
+        "color"
+      ],
+      "metaShutterAngleDeg": 0,
+      "colorTransfer": "linear",
+      "colorRef": "scene",
+      "shotColorRef": "scene",
+      "size": [
+        640,
+        360
+      ],
+      "unsupportedOpts": [],
+      "unfitOutputs": [],
+      "layerRefs": [
+        {
+          "output": "color",
+          "shape": [
+            360,
+            640,
+            4
+          ],
+          "hash": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee",
+          "fileHash": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee",
+          "fileBytes": 3686400
+        }
+      ]
+    },
+    {
+      "shotFrame": 4,
+      "want": [
+        "color",
+        "depth"
+      ],
+      "shutterAngleDeg": 0,
+      "status": "error",
+      "code": "contract.unsupported-output"
+    },
+    {
+      "shotFrame": 5,
+      "want": [
+        "color",
+        "meta"
+      ],
+      "shutterAngleDeg": 0,
+      "shutterSamples": 4,
+      "status": "error",
+      "code": "contract.shutter-conflict"
+    }
+  ],
+  "orderRuns": [
+    {
+      "shotFrame": 3,
+      "mode": "single",
+      "digest": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee"
+    },
+    {
+      "shotFrame": 3,
+      "mode": "shuffled",
+      "digest": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee"
+    },
+    {
+      "shotFrame": 3,
+      "mode": "sequential",
+      "digest": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee"
+    },
+    {
+      "shotFrame": 3,
+      "mode": "repeat",
+      "digest": "sha256:f50633a58faf8886265fadb4175a36d1441fc3e1043c9dd8585a116cff3db5ee"
+    }
+  ],
+  "failures": [
+    {
+      "cause": "other",
+      "exitCode": 2,
+      "elapsedMs": 120,
+      "limitMs": 30000
+    }
+  ],
+  "queries": [
+    {
+      "kind": "bbox3d",
+      "status": "error",
+      "code": "contract.unsupported-query"
+    }
+  ],
+  "badArgs": [
+    {
+      "call": "render",
+      "arg": "f",
+      "status": "error",
+      "code": "usage.bad-argument"
+    }
+  ],
+  "manifest": {
+    "frames": 6,
+    "entities": [
+      {
+        "id": 1,
+        "name": "floor",
+        "class": "prop"
+      },
+      {
+        "id": 2,
+        "name": "kit",
+        "class": "assembly"
+      },
+      {
+        "id": 3,
+        "name": "kit.fan_L",
+        "class": "part"
+      }
+    ]
+  },
+  "metaEntities": [
+    {
+      "shotFrame": 3,
+      "entities": [
+        {
+          "id": 1,
+          "name": "floor",
+          "class": "prop"
+        },
+        {
+          "id": 2,
+          "name": "kit",
+          "class": "assembly"
+        },
+        {
+          "id": 3,
+          "name": "kit.fan_L",
+          "class": "part"
+        }
+      ]
+    }
+  ],
+  "scenePack": false
+}

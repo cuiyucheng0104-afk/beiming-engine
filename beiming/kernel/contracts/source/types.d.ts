@@ -40,7 +40,10 @@ export type Env = {
   filmDir: string;             // 片子描述所在的目录，出帧用的 entry 相对它，可以是绝对路径
 };
 
-/** 能力声明。字段见 CONTRACT.md 3.4 和 schema/caps.schema.json。 */
+/** 执行器摘要：`sha256:` 加 64 位小写十六进制，见 3.4 的 `executorDigest`。合规档 full 的 ext.<名字> 必须带（F31）；内建帧源可以带，带了帧缓存按它区分执行器。 */
+export type ExecutorDigest = string;
+
+/** 能力声明。字段见 CONTRACT.md 3.4 和 schema/caps.schema.json；合规档 full 的 ext.<名字> 带 executorDigest: ExecutorDigest（F31）。 */
 export type Caps = object;
 
 /** 通道名：输出通道契约（PS）3.1 登记表里的名字，含 `lightgroup:<名>`。 */
@@ -92,4 +95,15 @@ export interface FrameSource {
   /** 这六个函数是帧源对上层的全部接口；宿主和渲染器之间怎么接不立契约。 */
   /** host、mode 都声明过的镜头必须装得起来（F25）；镜头输入里有装不了的卡、资产、叠加层时报 contract.unsupported-input（F26）。 */
   open(input: ShotInput, env: Env): Promise<Session>;
+}
+
+/**
+ * 可起停的帧源：执行器注册表（beiming/sources/registry.mjs）里一个驱动 start() 的返回值。
+ * caps、open 同 FrameSource；stop 释放这个帧源起的进程和会话，timeoutMs 是单调时钟的时限，
+ * 停完的结论（ok、complete、timedOut、errors）由调用帧源池的一方汇总，单个帧源的 stop 可以什么都不返回。
+ */
+export interface StartableFrameSource {
+  caps(): Caps;
+  open(input: ShotInput, env: Env, extra?: { signal?: AbortSignal }): Promise<Session>;
+  stop(opts?: { timeoutMs?: number }): Promise<void | { ok: boolean; complete: boolean; timedOut: boolean; errors: unknown[] }>;
 }

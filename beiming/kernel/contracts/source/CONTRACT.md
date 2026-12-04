@@ -1,6 +1,6 @@
 # 帧源接口
 
-版本：0.2.0-draft
+版本：0.4.0-draft
 
 ## 1. 范围
 
@@ -9,7 +9,7 @@
 - 帧源名的值域。
 - 帧源对外的接口：`caps`、`open`，会话的 `manifest`、`render`、`query`、`close`。
 - `open` 收到的「镜头输入」和运行环境 `env`。
-- 能力声明 `Caps` 的字段，合规档 `conformance`，档是 `limited` 时免哪几条。
+- 能力声明 `Caps` 的字段，合规档 `conformance`，档是 `limited` 时免哪几条，外部帧源插件的执行器摘要 `executorDigest`。
 - 一次 `render` 能要哪些输出、必须交回什么；层文件的格式和层引用。
 - 帧源登记表 `source/0.1`：登记过的帧源各自能力的上限。
 - 场景查询 `SceneQuery` 和它的结果 `QueryResult`。
@@ -53,7 +53,8 @@
 | 静默降级 | 要的东西交不出，却不报错，少交或换一种交。 |
 | 原生运动模糊 | 由渲染器自己在一次渲染里算出的运动模糊，不是逐子帧累积。 |
 | 合规档 | 帧源要过多少条：`full` 是全部，`limited` 是按 3.5 的减免表免掉几条。 |
-| 私有外部插件 | 不在本仓库里、按 `limited` 档接进来的第三方运行时。 |
+| 外部帧源插件 | 不在本仓库里、按 `ext.<名字>` 接进来的第三方运行时。按帧交的可以声明 `full` 或 `limited`，整段范围出帧的只能 `limited`，见 3.5。 |
+| 执行器摘要 | 能力声明的 `executorDigest`：对这个帧源的执行器算的哈希，见 3.4。 |
 | 档位 | 一次出片是草稿还是终稿：`draft`、`final`。 |
 | 作者模式 | 帧源接受镜头用哪几种办法搭出来，列在能力声明的 `modes` 里。 |
 | 实体清单 | `manifest()` 交回的、这个镜头全部实体的编号、名字和类别。 |
@@ -74,9 +75,9 @@
 | `three` | three 帧源 |
 | `core` | 核心帧源 |
 | `legacy-page` | 本仓库 `sources/legacy-page` 里的旧页面作品，不交完整元数据 |
-| `ext.<名字>` | 私有外部插件；`<名字>` 只含小写字母、数字、连字符，首字符必须是小写字母或数字 |
+| `ext.<名字>` | 外部帧源插件；`<名字>` 只含小写字母、数字、连字符，首字符必须是小写字母或数字。两档都可以声明，见 3.5 |
 
-别的契约里出现「帧源名」，值域都是这一张表。
+别的契约里出现「帧源名」，值域都是这一张表。执行器注册表（`beiming/sources/registry.mjs` 的 `isValidSourceName`）按同一张表判帧源名；没在注册表里登记过的帧源名，解析时报 `contract.unknown-source`。
 
 ### 3.2 接口
 
@@ -175,15 +176,16 @@
 | `version` | 字符串 | 无 | 是 | 不空 | 帧源的版本 |
 | `language` | 字符串 | 无 | 是 | `python`、`js`、`wgsl` | 这个帧源里的代码用的语言；`python`、`js` 和镜头契约（S）的语言是同一组词 |
 | `hosts` | 数组 | 无 | 是 | 至少 1 项，字符串 | 这个帧源可以配哪几种宿主；一个镜头配哪个，由这个镜头出帧用的 `host` 定，见 3.2 |
-| `conformance` | 字符串 | 无 | 是 | `full`、`limited` | 合规档，见 3.5 |
+| `conformance` | 字符串 | 无 | 是 | `full`、`limited` | 合规档，见 3.5。内建帧源的档是定的（F10）；`ext.<名字>` 按帧交时两档都可以，整段范围出帧时必须是 `limited`（F30） |
 | `outputs` | 对象 | 无 | 是 | `color`、`meta`、`depth`、`objectId`、`normal`、`motion` 六个键必须出现；别的键只能是 PS 3.1 登记表里的通道名（具体的 `lightgroup:<名>` 不得作键，用 `lightgroup:*`） | 每个输出能不能交，见下表 |
 | `sceneQuery` | 数组 | 无 | 是 | `bbox3d`、`anchor`、`intersect`、`contact`、`belowGround`，不重复 | 能答哪几种场景查询；一种都不能答写空数组 |
 | `motionBlur` | 对象 | 无 | 是 | | 运动模糊怎么做，见下表 |
 | `determinism` | 字符串 | 无 | 是 | `hash-same-machine`、`tolerance` | 哈希档还是容差档 |
 | `draft` | 对象 | 无 | 是 | | 草稿档怎么出，见下表 |
 | `final` | 对象 | 无 | 是 | | 终稿档怎么出，见下表 |
-| `granularity` | 字符串 | 无 | 是 | `frame`、`range`；帧源名不是 `ext.<名字>` 时必须是 `frame`，是 `ext.<名字>` 且取 `range` 时必须同时满足 `conformance` 是 `limited`、`randomAccess` 是 `false`、`outputs.meta` 是 `false`（F30） | 最小能单独渲的单位；`range` 只用于整段范围出帧的私有外部插件 |
+| `granularity` | 字符串 | 无 | 是 | `frame`、`range`；帧源名不是 `ext.<名字>` 时必须是 `frame`，是 `ext.<名字>` 且取 `range` 时必须同时满足 `conformance` 是 `limited`、`randomAccess` 是 `false`、`outputs.meta` 是 `false`（F30） | 最小能单独渲的单位；`range` 只用于整段范围出帧的外部帧源插件 |
 | `randomAccess` | 布尔 | 无 | 是 | | 能不能任意帧单独渲 |
+| `executorDigest` | 字符串 | 无 | 合规档是 `full` 的 `ext.<名字>` 必填（F31），别的帧源可以不出现 | `sha256:` 加 64 位小写十六进制 | 执行器摘要：对这个帧源的执行器（渲染器、宿主适配代码和它加载的着色器等资源）的规范化描述算的哈希，写法照通用口径「哈希」。同一个帧源名换了执行器，摘要必须跟着变；帧缓存拿它区分不同执行器出的帧。怎么算由各帧源自己定，内建帧源由执行器注册表给出（第 6 节） |
 | `modes` | 数组 | 无 | 是 | 至少 1 项：`cards-data`、`build-script`、`native-code`，不重复 | 作者模式，也就是搭镜头的模式；三个词的定义见下表 |
 | `cost` | 对象 | 无 | 是 | `{ unit }`，`unit` 的值域是 `gpu-second` | 成本用什么单位记 |
 | `input` | 字符串 | 无 | 否 | 格式标识 | 帧源直接吃的场景格式，例如 `scene-pack/0.1` |
@@ -207,7 +209,7 @@
 | 键 | 类型 | 值域 | 说明 |
 |---|---|---|---|
 | `color` | 对象 | `{ type, transfer, primaries, note? }` | 颜色层。`transfer` 必须是 `linear`，`primaries` 必须是 `rec709`：数值是线性编码，原色是 Rec.709 |
-| `meta` | 布尔 | 帧源名不是 `ext.<名字>` 时必须是 `true`（F29）；是 `ext.<名字>` 时必须是 `false`（F28） | 交不交每帧元数据 |
+| `meta` | 布尔 | 帧源名不是 `ext.<名字>`、或者 `ext.<名字>` 的合规档是 `full` 时必须是 `true`（F29）；`ext.<名字>` 的合规档是 `limited` 时必须是 `false`（F28） | 交不交每帧元数据 |
 | `depth`、`objectId`、`normal`、`motion` | `false` 或对象 | `false`，或 `{ type, note? }` | `false` 表示交不出 |
 | PS 3.1 登记表里别的通道名（固定通道与光路通道） | `false` 或对象 | `false`，或 `{ type, note? }` | 可以不出现；不出现和 `false` 一样，表示交不出 |
 | `lightgroup:*` | `false` 或对象 | `false`，或 `{ type, note? }` | 可以不出现；不出现和 `false` 一样。取值不是 `false` 表示任何一个 `lightgroup:<名>` 都交得出。具体的 `lightgroup:<名>` 不得作键 |
@@ -248,7 +250,7 @@
 | `outputs` 里除 `meta` 之外的键 | 登记表写了类型的输出：能力声明要么是 `false`（或不出现），要么 `type` 和登记表相同。登记表写 `false` 或不出现的输出：能力声明必须是 `false` 或不出现 |
 | `motionBlur.mode`、`determinism` | 和登记表相同；登记表里这一格还是 `待探针` 时不比 |
 
-别的行 F15 不比。上面三行用到的格子另存成数据，放在本目录的 `source.json`，结构见 3.9；别的契约要查登记表，查的也是这一份。片子用了登记表里有、帧源的能力声明里还没有的宿主或作者模式时，`open` 报错（F16）。登记表里没有的帧源（`legacy-page`、`ext.<名字>`）F15 不查。
+别的行 F15 不比。上面三行用到的格子另存成数据，放在本目录的 `source.json`，结构见 3.9；别的契约要查登记表，查的也是这一份。片子用了登记表里有、帧源的能力声明里还没有的宿主或作者模式时，`open` 报错（F16）。登记表里没有的帧源没有自己那一项：`ext.<名字>` 的输出通道照 F15 的 `ext.<名字>` 一支查（在不在 PS 3.1 的登记表里），`legacy-page` F15 不查。
 
 已经登记的三个帧源各自的取值：
 
@@ -289,8 +291,11 @@
 | `core` | `full` | 无 | 输出通道契约（PS）的通道口径 |
 | `legacy-page` | `limited` | 元数据里的 `camera` 和 `entities`（写 `null`）；一致性套件里的深度口径、编号与元数据、法线空间、相机约定四项；T2、T11 对第三方源码的静态扫描（改判 T1 的行为门） | 文字框回读，见 5.3 |
 | `ext.<名字>` | `limited` | 逐帧的元数据（`outputs.meta` 是 `false`，不交 `meta/0.1`，只交来源信息，见表后）；F4；可以声明 `granularity` 为 `range`（须同时满足 `conformance` 是 `limited`、`randomAccess` 是 `false`、`outputs.meta` 是 `false`，见 F30）；T2、T11 对第三方源码的静态扫描（改判 T1 的行为门，T1 只判 `sequential` 重复两遍） | 整段成片过片子描述 `delivery` 里的交付规格和像素类检查 |
+| `ext.<名字>` | `full` | 无：本契约的不变量一条不免，一致性套件的七项（5.3）一项不免 | 只能按帧交（`granularity` 是 `frame`，F30）；`randomAccess` 是 `true`、`outputs.meta` 是 `true`（F4、F29）；带执行器摘要 `executorDigest`（F31）；每帧元数据过每帧元数据契约（M）的核对记录 |
 
-`ext.<名字>` 交的「来源信息」是一个接口值，不带 `format`：字段、必填和值域见每帧元数据契约（M）3.5 的 `source` 一段，本契约不另抄。它不是 `meta/0.1`。交几个、从哪个接口交，见第 6 节。
+`ext.<名字>` 的两档怎么选：帧源按帧交得出完整的 `meta/0.1`（相机、实体、统计都在）、任意一帧都能单独渲、同一帧换次序渲结果不变的，声明 `full`；只交得出颜色层、或者只能整段出的，声明 `limited`。声明了 `full` 就没有减免，一致性套件对它和对内建帧源一样七项全查。
+
+合规档 `limited` 的 `ext.<名字>` 交的「来源信息」是一个接口值，不带 `format`：字段、必填和值域见每帧元数据契约（M）3.5 的 `source` 一段，本契约不另抄。它不是 `meta/0.1`。交几个、从哪个接口交，见第 6 节。
 
 档是 `limited` 的帧源出的镜头，不参加依赖 `camera` 和 `entities` 的检查。
 
@@ -514,18 +519,18 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | F1 | 能力声明的 `outputs.meta` 是 `true` 时，成功的 `render` 必须交回元数据；`want` 里有 `color` 时，`layers` 的键必须正好是 `want` 里声明过的像素输出，不得多交；`want` 里没有 `color` 时 `layers` 必须是空的。 | `renders` 里 `status` 是 `ok` 的每一项：`caps.outputs.meta` 是 `true` 时 `meta` 必须是 `true`；`want` 含 `color` 时，`layers` 作为集合必须等于 `want` 去掉 `meta` 之后里面声明过的输出；不含 `color` 时 `layers` 必须是空数组 | `F1-color-not-delivered.json` |
 | F2 | 颜色层的数值必须是线性编码，元数据里的 `colorRef` 必须等于镜头声明的 `colorRef`。 | `renders` 每一项：`colorTransfer` 出现时必须是 `linear`；`colorRef` 出现时必须等于 `shotColorRef` | `F2-color-encoded.json`、`F2-color-ref-differs.json` |
 | F3 | `want` 里有没声明过的输出时，`render` 必须报错，错误码必须是 `contract.unsupported-output`，不得静默降级。 | `renders` 里 `want` 含有没声明过的输出（定义见第 2 节：`caps.outputs` 里不出现，或取值是 `false`）的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-output` | `F3-silent-downgrade.json`、`F3-undeclared-key-absent.json` |
-| F4 | 任意一帧必须能单独渲，哈希档的帧源同一帧不论单独渲、乱序渲、顺序渲还是重复渲，结果必须逐位相同。 | 帧源名是 `ext.<名字>` 时整条不查。能力声明（单独的，或记录里的 `caps`）：`randomAccess` 必须是 `true`。记录里 `caps.determinism` 是 `hash-same-machine` 时，`orderRuns` 里 `shotFrame` 相同的各项 `digest` 必须逐位相同。容差档怎么比见 5.4 | `F4-order-dependent.json`、`F4-caps-not-random-access.json` |
+| F4 | 任意一帧必须能单独渲，哈希档的帧源同一帧不论单独渲、乱序渲、顺序渲还是重复渲，结果必须逐位相同。 | 帧源名是 `ext.<名字>` 且合规档是 `limited` 时整条不查；合规档是 `full` 的 `ext.<名字>` 和内建帧源一样查（声明 `granularity` 为 `range` 的归 F30）。能力声明（单独的，或记录里的 `caps`）：`randomAccess` 必须是 `true`。记录里 `caps.determinism` 是 `hash-same-machine` 时，`orderRuns` 里 `shotFrame` 相同的各项 `digest` 必须逐位相同。容差档怎么比见 5.4 | `F4-order-dependent.json`、`F4-caps-not-random-access.json`、`F4-ext-full-not-random-access.json` |
 | F5 | 开着原生运动模糊时要了 `motionBlur.conflicts` 里列的声明过的输出，`render` 必须报错，错误码必须是 `contract.output-conflict`，不得出帧。 | `caps.motionBlur.mode` 是 `native` 时，`renders` 里 `shutterAngleDeg` 大于 0、`want` 里的输出都声明过、并且 `want` 和 `caps.motionBlur.conflicts` 有交集的每一项：`status` 必须是 `error`，`code` 必须是 `contract.output-conflict`。`want` 里有没声明过的输出的项归 F3 判 | `F5-motion-with-native-blur.json` |
 | F6 | 渲染失败时帧源进程必须在时限内以非零退出码结束。 | `failures` 每一项：`exitCode` 必须出现并且不等于 0，`elapsedMs` 必须不大于 `limitMs`。显卡错误算不算渲染失败这里不判，见 5.6 | `F6-gpu-error-exit-zero.json` |
 | F7 | 已撤。原句是对用层一方的要求，帧源核对记录判不了，挪到 5.12 | | |
 | F8 | `query` 问了能力声明的 `sceneQuery` 里没列的种类时必须报错，错误码必须是 `contract.unsupported-query`，不得给结果。 | `queries` 里 `kind` 不在 `caps.sceneQuery` 里的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-query` | `F8-undeclared-query-answered.json` |
 | F9 | `QueryResult.items` 不得超过 50 项，超过时必须只交回最严重的 50 项，并且在 `truncated` 里写被截掉的项数。 | `queries` 里 `status` 是 `ok` 的每一项：`returned` 必须等于 `total` 和 50 里小的那个；`total` 大于 50 时 `truncated` 必须等于 `total − 50`，否则 `truncated` 不得出现。留下的是不是最严重的 50 项现在不判，见 5.7 | `F9-query-not-truncated.json`、`F9-returned-too-few.json`、`F9-truncated-wrong-count.json`、`F9-truncated-without-cut.json` |
-| F10 | `blender`、`three`、`core` 的合规档必须是 `full`，`legacy-page` 和 `ext.<名字>` 的合规档必须是 `limited`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 是 `ext.<名字>` 且 `granularity` 是 `range` 时归 F30 判；其余情况 `id` 是前三个之一时 `conformance` 必须是 `full`，否则必须是 `limited` | `F10-blender-declares-limited.json`、`F10-legacy-declares-full.json` |
+| F10 | `blender`、`three`、`core` 的合规档必须是 `full`，`legacy-page` 的合规档必须是 `limited`；`ext.<名字>` 按帧交时 `full`、`limited` 都可以，整段范围出帧时必须是 `limited`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 是 `ext.<名字>` 时本条不判（合规档和 `granularity` 的搭配归 F30）；其余情况 `id` 是前三个之一时 `conformance` 必须是 `full`，否则必须是 `limited` | `F10-blender-declares-limited.json`、`F10-legacy-declares-full.json` |
 | F11 | 实体清单里的编号和名字都不得重复，每帧元数据里列出的每个实体的编号、名字、类别必须和实体清单里的同一项逐项相同。 | `manifest.entities` 的 `id` 没有重复、`name` 没有重复；`metaEntities` 每一项的每个实体，在 `manifest.entities` 里必须有一项 `id`、`name`、`class` 三样都相同 | `F11-entity-id-changes.json`、`F11-duplicate-id.json`、`F11-duplicate-name.json` |
 | F12 | 元数据的 `camera.shutterAngleDeg` 必须等于这次 `render` 生效的快门角。 | `renders` 里 `metaShutterAngleDeg` 出现的每一项：它必须等于 `shutterAngleDeg`，没有容差 | `F12-meta-shutter-differs.json` |
 | F13 | 生效的快门角是 0 而生效的子帧采样数大于 1 时，`render` 必须报错，错误码必须是 `contract.shutter-conflict`。 | `renders` 里 `shutterAngleDeg` 等于 0、`shutterSamples` 大于 1、并且 `want` 里的输出都声明过的每一项：`status` 必须是 `error`，`code` 必须是 `contract.shutter-conflict`。`want` 里有没声明过的输出的项归 F3 判 | `F13-zero-angle-multi-sample.json` |
 | F14 | `env.lock` 是 `null` 时，镜头条目没写 `seed`、或者镜头用了卡（叠加层展开出的卡也算）或资产，`open` 必须报错，错误码必须是 `env.lock-required`。 | `opens` 里 `hasLock` 是 `false`、`host` 在 `caps.hosts` 里、`mode` 在 `caps.modes` 里，并且 `hasSeed` 是 `false`、或 `usesCards` 是 `true`、或 `usesAssets` 是 `true` 的每一项：`status` 必须是 `error`，`code` 必须是 `env.lock-required`。`host` 或 `mode` 不在能力声明里的项归 F16 判 | `F14-no-seed-opened.json`、`F14-cards-opened.json`、`F14-assets-opened.json`、`F14-borrowed-mode-code.json`、`F14-overlays-only-input-code.json` |
-| F15 | 帧源登记表里有的帧源，能力声明必须落在登记表之内。 | 能力声明（单独的，或记录里的 `caps`）的 `id` 是登记表 `source.json` 的 `sources` 里的键时，拿那一项照 3.4 的「之内」比：`hosts`、`modes`、`sceneQuery` 的每一项登记表里都有；`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，登记表里必须有这个键、取值不是 `false`，并且 `type` 相等；`motionBlur.mode` 相等；登记表有 `determinism` 时 `determinism` 相等 | `F15-host-not-registered.json`、`F15-mode-not-registered.json`、`F15-query-not-registered.json`、`F15-output-type-differs.json`、`F15-output-registered-false.json`、`F15-output-not-registered.json`、`F15-blur-mode-differs.json`、`F15-determinism-differs.json` |
+| F15 | 帧源登记表里有的帧源，能力声明必须落在登记表之内；`ext.<名字>` 声明的输出通道必须是输出通道契约 3.1 登记表里的。 | 能力声明（单独的，或记录里的 `caps`）的 `id` 是登记表 `source.json` 的 `sources` 里的键时，拿那一项照 3.4 的「之内」比：`hosts`、`modes`、`sceneQuery` 的每一项登记表里都有；`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，登记表里必须有这个键、取值不是 `false`，并且 `type` 相等；`motionBlur.mode` 相等；登记表有 `determinism` 时 `determinism` 相等。`id` 不在登记表里而以 `ext.` 开头时只查输出：`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，必须是 PS 3.1 登记表里的通道名（灯组只用 `lightgroup:*` 这一个键），并且 `type` 和 PS 3.1 的登记表相等。别的帧源（`legacy-page`）不查 | `F15-host-not-registered.json`、`F15-mode-not-registered.json`、`F15-query-not-registered.json`、`F15-output-type-differs.json`、`F15-output-registered-false.json`、`F15-output-not-registered.json`、`F15-ext-output-not-registered.json`、`F15-blur-mode-differs.json`、`F15-determinism-differs.json` |
 | F16 | 镜头出帧用的 `host` 不在能力声明的 `hosts` 里、或者出帧用的 `mode` 不在 `modes` 里时，`open` 必须报错，错误码必须是 `contract.unsupported-mode`。 | `opens` 里 `host` 不在 `caps.hosts` 里、或 `mode` 不在 `caps.modes` 里的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-mode` | `F16-host-not-declared.json`、`F16-mode-not-declared.json`、`F16-borrowed-lock-code.json` |
 | F17 | 层引用的 `shape` 前两个数必须等于这次输出的高和宽，`hash` 必须等于层文件内容的哈希。 | `renders` 里 `layerRefs` 的每一项：`hash` 必须和 `fileHash` 逐字符相同；这次调用记了 `size` 时，`shape` 的第一个数必须等于 `size` 的第二个数（高），`shape` 的第二个数必须等于 `size` 的第一个数（宽） | `F17-shape-not-output-size.json`、`F17-hash-not-of-file.json` |
 | F18 | `RenderOpts` 给了帧源交不出的每像素采样数或缩放时，`render` 必须报错，错误码必须是 `contract.unsupported-option`，不得换一个值出帧。 | `renders` 里 `unsupportedOpts` 不空、并且 `want` 里的输出都声明过的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-option`。`want` 里有没声明过的输出的项归 F3 判 | `F18-samples-substituted.json`、`F18-scale-substituted.json`、`F18-borrowed-argument-code.json` |
@@ -538,9 +543,10 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | F25 | 镜头出帧用的 `host` 在能力声明的 `hosts` 里、出帧用的 `mode` 在 `modes` 里时，`open` 必须成功；F14、F26 管的情形除外。 | `opens` 里 `host` 在 `caps.hosts` 里、`mode` 在 `caps.modes` 里、不满足 F14 的条件（`hasLock` 是 `true`，或者 `hasSeed` 是 `true` 并且 `usesCards`、`usesAssets` 都是 `false`）、并且 `unfitInput` 不出现或是空数组的每一项：`status` 必须是 `ok` | `F25-declared-mode-open-fails.json` |
 | F26 | 镜头输入里有帧源装不了的卡、资产或叠加层时，`open` 必须报错，错误码必须是 `contract.unsupported-input`，不得少装一样照常装载。 | `opens` 里 `unfitInput` 不空、`host` 在 `caps.hosts` 里、`mode` 在 `caps.modes` 里、并且不满足 F14 的条件的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-input`。`host` 或 `mode` 不在能力声明里的项归 F16 判，满足 F14 条件的项归 F14 判 | `F26-overlays-ignored.json`、`F26-borrowed-argument-code.json` |
 | F27 | 层文件的字节数必须等于层引用的 `shape` 各项之积乘以 4。 | `renders` 里 `layerRefs` 的每一项：`fileBytes` 必须等于 `shape` 三个数之积乘以 4（3.3 的层文件格式） | `F27-file-shorter-than-shape.json` |
-| F28 | 帧源名是 `ext.<名字>` 的能力声明，`outputs.meta` 必须是 `false`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 是 `ext.<名字>` 且 `granularity` 是 `range` 时归 F30 判；其余 `id` 以 `ext.` 开头时，`outputs.meta` 必须是 `false` | `F28-ext-declares-meta.json` |
-| F29 | 帧源名不是 `ext.<名字>` 的能力声明，`outputs.meta` 必须是 `true`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 不以 `ext.` 开头时，`outputs.meta` 必须是 `true` | `F29-three-declares-no-meta.json` |
-| F30 | 帧源名不是 `ext.<名字>` 的能力声明，`granularity` 必须是 `frame`；帧源名是 `ext.<名字>` 且 `granularity` 是 `range` 时，必须同时满足 `conformance` 是 `limited`、`randomAccess` 是 `false`、`outputs.meta` 是 `false`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 不是合法的 `ext.<名字>` 时，`granularity` 必须是 `frame`；`id` 是合法的 `ext.<名字>` 且 `granularity` 是 `range` 时，`conformance` 必须是 `limited`、`randomAccess` 必须是 `false`、`outputs.meta` 必须是 `false`（这三项在 `granularity` 为 `range` 时统一归本条判，不重复触发 F10、F28） | `F30-non-ext-declares-range.json`、`F30-legacy-declares-range.json`、`F30-ext-range-declares-full.json`、`F30-ext-range-random-access.json`、`F30-ext-range-declares-meta.json` |
+| F28 | 帧源名是 `ext.<名字>` 且合规档是 `limited` 的能力声明，`outputs.meta` 必须是 `false`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 是 `ext.<名字>` 且 `granularity` 是 `range` 时归 F30 判；其余 `id` 以 `ext.` 开头、`conformance` 是 `limited` 时，`outputs.meta` 必须是 `false`。合规档是 `full` 的 `ext.<名字>` 归 F29 | `F28-ext-declares-meta.json` |
+| F29 | 帧源名不是 `ext.<名字>`、或者 `ext.<名字>` 的合规档是 `full` 的能力声明，`outputs.meta` 必须是 `true`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 以 `ext.` 开头且 `granularity` 是 `range` 时归 F30 判；其余 `id` 不以 `ext.` 开头、或者 `conformance` 是 `full` 时，`outputs.meta` 必须是 `true` | `F29-three-declares-no-meta.json`、`F29-ext-full-no-meta.json` |
+| F30 | 帧源名不是 `ext.<名字>` 的能力声明，`granularity` 必须是 `frame`；帧源名是 `ext.<名字>` 且 `granularity` 是 `range` 时，必须同时满足 `conformance` 是 `limited`、`randomAccess` 是 `false`、`outputs.meta` 是 `false`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 不是合法的 `ext.<名字>` 时，`granularity` 必须是 `frame`；`id` 是合法的 `ext.<名字>` 且 `granularity` 是 `range` 时，`conformance` 必须是 `limited`、`randomAccess` 必须是 `false`、`outputs.meta` 必须是 `false`（这三项在 `granularity` 为 `range` 时统一归本条判，不重复触发 F4、F10、F28、F29、F31） | `F30-non-ext-declares-range.json`、`F30-legacy-declares-range.json`、`F30-ext-range-declares-full.json`、`F30-ext-range-random-access.json`、`F30-ext-range-declares-meta.json` |
+| F31 | 帧源名是 `ext.<名字>` 且合规档是 `full` 的能力声明，必须带执行器摘要 `executorDigest`。 | 能力声明（单独的，或记录里的 `caps`）：`id` 以 `ext.` 开头、`conformance` 是 `full` 时，`executorDigest` 必须是 `sha256:` 加 64 位小写十六进制。声明 `granularity` 为 `range` 的归 F30 判；合规档 `limited` 的 `ext.<名字>` 和内建帧源本条不判（带了也必须是这个写法，由结构定义管） | `F31-ext-full-missing-digest.json` |
 
 ## 5. 口径
 
@@ -694,7 +700,7 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | 文字框回读的过线 | 留空；核对记录的 `textReadbacks` 只留观测，不判 | `待探针：文字框回读的过线` |
 | 文字框回读比什么、记什么 | 【起草者补】比元数据里的文字和从画面矩形里读回的文字；记录里一个文字框一项 `{ shotFrame, text, read }` | 过线定下来时一起确认 |
 | 例子 `caps-core.json` 里的 `version`、`determinism`、`channels` | 为了让例子成形填的示意值，不是结论；`hosts` 已经照上面按倾向定的写法 | 上面几行定了以后改例子 |
-| 私有外部插件的帧源名 | 【起草者补】`ext.<名字>` | 集成负责人确认 |
+| 外部帧源插件的帧源名 | 已定：`ext.<名字>`，`<名字>` 只含小写字母、数字、连字符，首字符是小写字母或数字（3.1）；执行器注册表按同一个正则判 | 已定 |
 | `language` 的写法 | 【起草者补】和镜头契约一致，写 `js`，不写全称 | 集成负责人确认 |
 | `outputs` 各项的形状 | 【起草者补】`false`，或 `{ type, note? }`；颜色层另带 `transfer`、`primaries`。各层的数值定义不在这里写 | 输出通道契约（PS） |
 | `outputs` 里的 `lightgroup:*` | 【起草者补】分灯组的名字跟着场景走，能力声明里写不出每一个，所以用这一个键表示「任何分灯组都交得出」 | 集成负责人确认 |
@@ -712,7 +718,8 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | `QueryResult.items[]` 在五种查询下各自的 `value` 量什么、`unit` 写什么、`at` 有几个数 | 不定；例子只给了 `intersect` 的一种写法 | 谓词登记表契约（PR） |
 | 「最严重的 50 项」按什么排 | 不定；定下来之前 F9 的这半句不判，见 5.7 | 谓词登记表契约（PR） |
 | `legacy-page` 除了减免表之外还要过哪些 | 两种说法：一种是「表里没写的一条不免」，一种只点了颜色层、F3、F4、F6 四样。取严的：本契约的不变量都不免 | 集成负责人确认 |
-| 私有外部插件交的「来源信息」 | 结构照每帧元数据契约（M）3.5 的 `source` 一段，见 3.5；一段成片交几个、从哪个接口交：不定 | 集成负责人确认 |
+| 外部帧源插件交的「来源信息」 | 结构照每帧元数据契约（M）3.5 的 `source` 一段，见 3.5；合规档 `limited` 的帧源一段成片交几个、从哪个接口交：不定 | 集成负责人确认 |
+| 执行器摘要 `executorDigest` 怎么算 | 写法已定（3.4：`sha256:` 加 64 位小写十六进制）。合规档 `full` 的 `ext.<名字>` 由它的驱动自己声明，进程外驱动握手时核对写法（F31）；内建帧源由执行器注册表 `beiming/sources/index.mjs` 的 `createBuiltinRegistry` 给出，核心帧源按规范化 JSON 的 SHA-256 算（`computeCoreExecutorDigest`）。摘要把执行器的哪几样算进去（渲染器版本、二进制和着色器的哈希）由各帧源自己定，本契约不统一 | 第一个按 `full` 档接入的外部帧源插件核对 |
 | 5.15 的预算、准入、墙钟预算和原生库校验 | 写成对帧源和作业的要求，没有立不变量。要求预算的帧源、预算项和各档上限只写在帧源自己的说明里，能力声明里没有字段可读 | 一致性测试工具要判这几样时，在核对记录里加字段；要让上限从能力声明里读到时，在 3.4 加可选字段 |
 | 本机的锁生成器 | 写法已定（LK 契约 5.8），程序还没有：本机出帧先生成本机锁再 `open`。生成器做出来之前，最小出帧链路带锁的那一次用照本机锁写法手写的夹具锁 | 卡、显示变换查找表在本机能跑时做生成器；接口不动 |
 | 能力声明按帧源一份，还是按（帧源，宿主）一份 | 现在按帧源一份 | `待探针：核心帧源在两个宿主上各自的确定性和草稿档读数` |
@@ -775,8 +782,28 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | 2026-11-27 | 第 1 节加一条，新加 5.15，第 6 节加一行 | 核心帧源的预算准入、墙钟预算和原生库校验要报的四个码登记进错误码表（ER 5.3），要有条文点名它们。只加了一节口径和对要求预算的帧源的要求，没加字段，已有的条文、结构定义和判定函数都没动；版本见下一行 |
 | 2026-11-27 | 版本行 0.1.0-draft 改成 0.2.0-draft；第 6 节加「打了标签的契约版本行还带 `-draft`」一行 | 上一行新立的 5.15 是冻结以后的修改，又不是加可选字段：照写法约定第 6 节的字面，算破坏性修改，要升次版本。上一行原来写的「不升次版本」引错了第 6 节，改掉。变更说明见下 |
 | 2026-11-28 | 3.4 `outputs` 一行的值域、`outputs` 子表「别的通道名」一行、帧源登记表 `core` 的「`outputs` 里别的键」一格；结构定义 `caps.schema.json` 的 `description`；`source.json` 与判定函数里的登记表跟着加八个光路通道 | 输出通道契约 0.3.0-draft 登记了八个可选的光路通道，`outputs` 原来只收固定通道名和 `lightgroup:*` 作键，交得出光路通道的帧源写不进能力声明：放宽成收 PS 3.1 登记表里的通道名。只是给 `outputs` 的键加可选值，已有的能力声明照旧合规，不升版 |
-| 2026-12-03 | 3.4 `granularity` 一行的值域、3.5 `ext.<名字>` 一行、第 6 节「`granularity` 的值域」一行；新立 F30，F10、F28 写明 `ext.<名字>` 且 `granularity` 为 `range` 时归 F30 判；结构定义 `caps.schema.json` 的 `granularity` 放宽为 `["frame", "range"]` | 支持整段范围出帧的私有外部插件在能力声明里写 `granularity: "range"`；通过 F30 锁定仓内全部非外部插件帧源保持 `frame`，并要求 `ext.<名字>` 声明 `range` 时必须同时满足 `conformance: "limited"`、`randomAccess: false`、`outputs.meta: false`。对已有能力声明与核对记录完全非破坏兼容，不升版 |
+| 2026-12-03 | 3.4 `granularity` 一行的值域、3.5 `ext.<名字>` 一行、第 6 节「`granularity` 的值域」一行；新立 F30，F10、F28 写明 `ext.<名字>` 且 `granularity` 为 `range` 时归 F30 判；结构定义 `caps.schema.json` 的 `granularity` 放宽为 `["frame", "range"]` | 支持整段范围出帧的外部帧源插件在能力声明里写 `granularity: "range"`；通过 F30 锁定仓内全部非外部插件帧源保持 `frame`，并要求 `ext.<名字>` 声明 `range` 时必须同时满足 `conformance: "limited"`、`randomAccess: false`、`outputs.meta: false`。对已有能力声明与核对记录完全非破坏兼容，不升版 |
+| 2026-12-03 | 版本行 0.2.0-draft 改成 0.3.0-draft；第 1、2 节，3.1、3.4 加可选字段 `executorDigest`，改 `conformance`、`granularity`、`outputs.meta` 三行的值域，3.5 加 `ext.<名字>` 的 `full` 一行和选档的一段；F4、F10、F28、F29、F30 的条文和查法改写，新立 F31；结构定义 `caps.schema.json` 加可选的 `executorDigest`；第 6 节改两行、加一行；`types.d.ts` 加 `ExecutorDigest` | 按帧交得出完整元数据的外部帧源插件原来只能声明 `limited`：交了元数据反而违反 F28，免掉 F4，帧缓存也分不出换了执行器。放开 `ext.<名字>` 声明 `full`：和内建帧源一样 F4、F29 照判、一致性套件七项全查，另立 F31 要求带执行器摘要。条文改写不是加可选字段，照写法约定第 6 节升次版本；已有的能力声明与核对记录零回归。变更说明见下 |
+| 2026-12-04 | F15 的条文和查法加 `ext.<名字>` 一支（只查输出通道在不在 PS 3.1 的登记表里），补反例 `F15-ext-output-not-registered.json`；3.4 登记表之后「登记表里没有的帧源 F15 不查」一句改写；版本行 0.3.0-draft 改成 0.4.0-draft | 3.4 的值域早就要求 `outputs` 的别的键只能是 PS 3.1 登记表里的通道名，可 `ext.<名字>` 没有登记项，F15 整条跳过，结构定义又只管写法：声明了登记表里没有的通道照样过校验，到了真握手才出错，离线和在线两头不一致。改一条不变量的查法不是加可选字段，照写法约定第 6 节升次版本；照 3.4 写的能力声明零回归。变更说明见下 |
 | 2026-12-04 | 3.3 `RenderOpts.shutter` 加可选的 `position`；5.9 加「生效的快门位置」一条；5.13 `f` 一行加快门位置的一句、加 `opts.shutter.position` 一行；结构定义 `badArgs[].arg` 加 `opts.shutter.position`。不变量、判定函数、格式标识没动，版本不升 | 帧源要能照这次调用或镜头出以帧起点为中心、在帧起点关上的快门（时间键契约第 6 节等的那一行）；照契约写法约定第 6 节，加可选字段不算破坏，不写快门位置的调用与镜头读法不变；镜头第一帧的窗口伸到镜头之前，算出值域，报 `usage.bad-argument`（F23） |
+
+### 0.4.0-draft 的变更说明
+
+- 改了什么：F15 加 `ext.<名字>` 一支：`id` 以 `ext.` 开头、不在帧源登记表里的能力声明，`outputs` 里除 `meta` 之外取值不是 `false` 的每个键必须是 PS 3.1 登记表里的通道名（灯组只用 `lightgroup:*`），`type` 和 PS 3.1 的登记表相等。登记表里有的帧源的查法、别的条文、结构定义和格式标识（`caps/0.1`、`source/0.1`、`source-check/0.1`）都没动。
+- 为什么是破坏性修改：照写法约定第 6 节，冻结以后只有加可选字段不算破坏；这次改了一条不变量的查法，所以升次版本。3.4 的值域早就要求 `outputs` 的别的键只能是 PS 3.1 登记表里的通道名，照 3.4 写的能力声明一个不用改，既有的正例、反例原样通过；只有本来就写了登记表里没有的通道名的 `ext.<名字>` 能力声明，现在会被 F15 拒。
+- 依赖方怎么迁移：
+  - 校验能力声明的代码不用改，重新跑一遍即可。`ext.<名字>` 的能力声明写了 PS 3.1 登记表里没有的输出通道名、或者 `type` 和 PS 3.1 不一样的，改成登记表里的通道名和类型，或者删掉那个键。
+  - 外部帧源插件的驱动（`beiming/sources/registry.mjs`）：登记时和握手时用同一组判定函数核能力声明，不过的按 `contract.bad-value` 拒收，不等到算出帧计划或者出帧时才报。
+
+### 0.3.0-draft 的变更说明
+
+- 改了什么：放开 `ext.<名字>` 声明合规档 `full`（只限 `granularity` 是 `frame`）。F10 不再要求 `ext.<名字>` 必须 `limited`；F4 的减免、F28 的「必须 `false`」收窄到合规档 `limited` 的 `ext.<名字>`；F29 扩成「不是 `ext.<名字>` 的，和合规档 `full` 的 `ext.<名字>`，`outputs.meta` 必须是 `true`」；新立 F31，要求合规档 `full` 的 `ext.<名字>` 带执行器摘要 `executorDigest`；结构定义 `caps.schema.json` 加可选字段 `executorDigest`。3.5 加 `ext.<名字>` 的 `full` 一行。格式标识 `caps/0.1`、`source/0.1`、`source-check/0.1` 都没变。
+- 为什么是破坏性修改：照写法约定第 6 节，冻结以后只有加可选字段不算破坏。这次除了加可选字段，还改写了四条不变量的条文和查法，所以升次版本。对已经合规的能力声明和核对记录零回归：合规档 `limited` 的 `ext.<名字>` 的要求一条没变（F4 照旧免、F28 照旧要求 `false`、F30 照旧管 `range`），内建帧源和 `legacy-page` 的要求一条没变；三个新反例和两个新正例之外，既有的正例、反例原样通过。只有原来就不合规的声明（`ext.<名字>` 写 `full`）现在可能合规。
+- 依赖方怎么迁移：
+  - 读能力声明的代码：合规档是 `full` 的 `ext.<名字>` 必须交 `meta/0.1`，照每帧元数据契约（M）核对，不得再按 `limited` 跳过依赖 `camera`、`entities` 的检查；一致性套件对它七项全查（`beiming/kernel/conformance/suite.mjs`）。
+  - 帧缓存：把 `executorDigest` 带进 `runtimeEnv`（`beiming/jobs/cache.mjs`，`frame-cache/0.3`），换了执行器的帧不得命中旧缓存。
+  - 外部帧源插件的驱动：声明 `full` 时能力声明里写 `executorDigest`，`outputs.meta` 写 `true`，`randomAccess` 写 `true`，`granularity` 写 `frame`；握手时写法不对按 F31 拒收。
+  - 只交颜色层的插件照旧声明 `limited`，不用改。
 
 ### 0.2.0-draft 的变更说明
 

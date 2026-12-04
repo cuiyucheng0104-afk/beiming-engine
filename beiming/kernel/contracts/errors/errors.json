@@ -115,6 +115,10 @@
       "meaning": "场景包里出现了节点登记表之外的图案节点"
     },
     {
+      "code": "contract.unknown-source",
+      "meaning": "请求或解析了未在执行器注册表中登记的帧源名"
+    },
+    {
       "code": "contract.unsupported-input",
       "meaning": "镜头输入里有帧源装不了的卡、资产或叠加层"
     },
@@ -169,6 +173,10 @@
     {
       "code": "failure.infer-backend",
       "meaning": "推理后端把作业判为失败或取消"
+    },
+    {
+      "code": "failure.source-worker",
+      "meaning": "外部帧源插件的进程外驱动启动、通信或执行失败"
     },
     {
       "code": "timeout.budget",

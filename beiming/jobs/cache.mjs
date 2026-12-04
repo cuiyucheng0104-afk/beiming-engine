@@ -1,4 +1,5 @@
 // 内容寻址帧缓存（A16）：一帧的键由设计文档「缓存键」的六项哈希在一起；容差档混用旧帧与新帧后查接缝尖峰。
+// frame-cache/0.3：第 5 项可带执行器摘要（换了执行器的帧不得命中旧缓存），第 1 项可带推理锁与负摘要；旧格式的镜头版本只清不命中。
 import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,20 +7,28 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isPlainObject, withFileLock } from './ledger.mjs';
 import { atomicWrite, makeDirectory, retrySharing, safePath } from './workspace.mjs';
 
-const FORMAT = 'frame-cache/0.2';
+export const FORMAT = 'frame-cache/0.3';
+// 旧格式的条目键算法不同，0.3 永远算不出它们的键：prune 见到就按过期清掉，get 读到按坏帧处理
+export const LEGACY_FORMATS = Object.freeze(['frame-cache/0.2']);
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000; // 毫秒
 const SEAM_BINS = 64;
 const TIERS = ['draft', 'final'];
 const DETERMINISM = ['hash-same-machine', 'tolerance'];
-const SPEC_KEYS = ['shot', 'events', 'film', 'loadedFiles', 'tracksHash', 'cards', 'runtimeEnv', 'renderSpec'];
+const SPEC_KEYS = ['shot', 'events', 'film', 'loadedFiles', 'tracksHash', 'cards', 'runtimeEnv', 'renderSpec', 'inferLocks', 'payloadDigest'];
 const ENV_KEYS = ['source', 'runtimeVersion', 'browserBuild', 'gpuBackend', 'driver'];
+const ENV_OPTIONAL_KEYS = ['executorDigest'];
 const RENDER_KEYS = ['tier', 'samples', 'size', 'frame', 'subs'];
+const HEADER_PEEK_BYTES = 64 * 1024;
+const HEADER_MAX_BYTES = 1024 * 1024;
+// 帧文件的名字：条目键去掉 sha256: 前缀的 64 位小写十六进制加 .frame
+const FRAME_FILE_RE = /^[a-f0-9]{64}\.frame$/;
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const digest = value => `sha256:${sha256(canonicalJson(value))}`;
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
 const isHex = value => matches(/^[a-f0-9]{64}$/, value);
 const isDigest = value => matches(/^sha256:[a-f0-9]{64}$/, value);
+const isCasRef = value => matches(/^cas:\/\/sha256\/[a-f0-9]{64}$/, value);
 const isShotId = value => matches(/^[a-z][a-z0-9-]*$/, value);
 const isCount = value => Number.isSafeInteger(value) && value > 0;
 const hasExactly = (value, keys) => isPlainObject(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -53,9 +62,10 @@ export function canonicalJson(value) {
 }
 
 // 六项缺一不可：没有轨道写 'none'，没有卡写 []，环境里不适用的项写 'none'。
+// 可选的 inferLocks（推理锁，内容地址列表）、payloadDigest（负摘要）折进第 1 项：不带时第 1 项和以前一样算。
 export function computeFrameCacheKey(spec) {
   need(isPlainObject(spec) && Object.keys(spec).every(key => SPEC_KEYS.includes(key)), `缓存键输入只能有 ${SPEC_KEYS.join('、')}。`);
-  const { shot, events = null, film = null, loadedFiles, tracksHash, cards, runtimeEnv, renderSpec } = spec;
+  const { shot, events = null, film = null, loadedFiles, tracksHash, cards, runtimeEnv, renderSpec, inferLocks = [], payloadDigest } = spec;
   need(film === null || isPlainObject(film), 'film 必须是本镜头使用的片级参数对象。');
 
   need(isPlainObject(shot) && isShotId(shot.id), '第 1 项 shot 必须是带合法 id 的镜头条目。');
@@ -63,6 +73,10 @@ export function computeFrameCacheKey(spec) {
   need(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start, '第 1 项 shot 的 in、out 必须是整数帧，out 大于 in。');
   // 交给镜头代码和卡的只有镜头局部帧号，所以进键的是帧数而不是全片位置：前面的镜头改长，这个镜头照样命中。
   const frames = end - start;
+  // 推理锁是一组内容地址，次序无关：排好序再进键，同一组锁换次序照样命中；多一把、少一把、换一把都失效
+  need(Array.isArray(inferLocks) && inferLocks.every(isCasRef) && isUnique(inferLocks), '可选的 inferLocks 必须是不重复的 cas://sha256/<64 位十六进制> 列表。');
+  const locks = [...inferLocks].sort(byText);
+  need(payloadDigest === undefined || isDigest(payloadDigest), "可选的 payloadDigest 必须是 'sha256:…'。");
 
   need(Array.isArray(loadedFiles) && loadedFiles.every(file => isPlainObject(file) && isHex(file.sha256) &&
     typeof file.path === 'string' && file.path !== '' && !/^\/|\\|(^|\/)\.\.?(\/|$)/.test(file.path)) &&
@@ -71,8 +85,12 @@ export function computeFrameCacheKey(spec) {
   need(Array.isArray(cards) && cards.every(card => isPlainObject(card) && typeof card.id === 'string' && card.id !== '' &&
     matches(/^\d+\.\d+\.\d+$/, card.version) && isHex(card.sha256)) &&
     isUnique(cards.map(card => card.id)), '第 4 项 cards 必须是不重复的 { id, version: 三段版本, sha256 } 列表。');
-  need(hasExactly(runtimeEnv, ENV_KEYS) && ENV_KEYS.every(key => typeof runtimeEnv[key] === 'string' && runtimeEnv[key] !== ''),
-    `第 5 项 runtimeEnv 必须正好有 ${ENV_KEYS.join('、')} 五个非空字符串。`);
+  // executorDigest 可选：执行器（帧源实现）的摘要，有就进键；不带它的调用方和以前一样算
+  need(isPlainObject(runtimeEnv) && ENV_KEYS.every(key => typeof runtimeEnv[key] === 'string' && runtimeEnv[key] !== '') &&
+    Object.keys(runtimeEnv).every(key => ENV_KEYS.includes(key) || (ENV_OPTIONAL_KEYS.includes(key) && (runtimeEnv[key] === undefined || isDigest(runtimeEnv[key])))),
+  `第 5 项 runtimeEnv 必须正好有 ${ENV_KEYS.join('、')} 五个非空字符串，可以另带 executorDigest（'sha256:…'）。`);
+  const env = { ...runtimeEnv };
+  for (const key of ENV_OPTIONAL_KEYS) if (env[key] === undefined) delete env[key];
   // layers 可以不写：调用方一帧要存哪些层（出片链路是请求的通道集合），写了就进键，换一组层不会命中缺层的旧条目
   need(isPlainObject(renderSpec) && hasExactly({ ...renderSpec, layers: 0 }, [...RENDER_KEYS, 'layers']), `第 6 项 renderSpec 必须正好有 ${RENDER_KEYS.join('、')}，可以另带 layers。`);
   const { tier, samples, size, frame, subs, layers } = renderSpec;
@@ -84,11 +102,11 @@ export function computeFrameCacheKey(spec) {
 
   const picture = { tier, samples, size, subs: sortedSubs(subs), ...(layers && { layers: [...layers].sort(byText) }) };
   const components = {
-    shot: digest({ entry, frames, events, film }),
+    shot: digest({ entry, frames, events, film, ...(locks.length && { inferLocks: locks }), ...(payloadDigest !== undefined && { payloadDigest }) }),
     loadedFiles: digest(loadedFiles.map(file => ({ path: file.path, sha256: file.sha256 })).sort((a, b) => byText(a.path, b.path))),
     tracks: tracksHash,
     cards: digest(cards.map(card => ({ id: card.id, version: card.version, sha256: card.sha256 })).sort((a, b) => byText(a.id, b.id))),
-    runtimeEnv: digest(runtimeEnv),
+    runtimeEnv: digest(env),
     renderSpec: digest({ ...picture, frame }),
   };
   return {
@@ -337,7 +355,48 @@ export function openShotCache(cacheDir) {
   }
   const modified = file => lstat(file)?.mtimeMs ?? 0;
 
-  // 保留策略（设计文档「中间产物留多久」）：草稿由调用方在作业结束时清，终稿每个镜头只留最近用过的一版，超过期限的都删。
+  // 逐文件认格式：只读符合帧缓存命名（<64 位十六进制>.frame）的文件的头一行 JSON。
+  // 认得出 format 和 key、并且 key 和文件名对得上才算数；名字不合规范、读不到、认不出、对不上的都算 unknown，绝不当成旧格式误删
+  function frameHeaderOf(file) {
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const parts = [];
+      let total = 0;
+      for (;;) {
+        const chunk = Buffer.alloc(total === 0 ? 4096 : HEADER_PEEK_BYTES);
+        const read = fs.readSync(fd, chunk, 0, chunk.length, total);
+        if (read <= 0) return null;
+        const piece = chunk.subarray(0, read);
+        total += read;
+        const nl = piece.indexOf(10);
+        if (nl >= 0) return JSON.parse(Buffer.concat([...parts, piece.subarray(0, nl)]).toString('utf8'));
+        parts.push(piece);
+        if (total >= HEADER_MAX_BYTES) return null;
+      }
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // 关不上也不影响判断
+        }
+      }
+    }
+  }
+
+  // current 是当前格式（0.3）的帧，legacy 是旧格式（0.2）的帧，unknown 是认不出的（不是帧文件、头读不出、格式不认识、key 和文件名对不上）
+  function frameKind(file, name) {
+    if (!FRAME_FILE_RE.test(name)) return 'unknown';
+    const head = frameHeaderOf(file);
+    if (!isPlainObject(head) || typeof head.format !== 'string' || !isDigest(head.key) || head.key.slice(7) !== name.slice(0, -'.frame'.length)) return 'unknown';
+    if (head.format === FORMAT) return 'current';
+    return LEGACY_FORMATS.includes(head.format) ? 'legacy' : 'unknown';
+  }
+
+  // 保留策略（设计文档「中间产物留多久」）：草稿由调用方在作业结束时清，终稿每个镜头只留最近用过的一版，超过期限的都删。删不删按每个文件自己的身份定（见 frameKind）：认得出是旧格式（0.2）的帧一律删，当前格式的帧按保留策略删，认不出的文件一个都不动。
   function prune({ maxAgeMs = WEEK_MS, clearDraft = false, now = Date.now(), lockTimeoutMs } = {}) {
     need(Number.isFinite(maxAgeMs) && maxAgeMs >= 0 && Number.isFinite(now), '清理期限无效。');
     checkRoot();
@@ -346,17 +405,23 @@ export function openShotCache(cacheDir) {
       for (const shot of list(child(root, tier, true)).filter(item => item.isDirectory())) {
         const versions = list(path.join(root, tier, shot.name)).filter(item => item.isDirectory()).map(version => {
           const dir = path.join(root, tier, shot.name, version.name);
-          const files = list(dir).filter(item => item.isFile()).map(item => path.join(dir, item.name)).map(file => {
+          const files = list(dir).filter(item => item.isFile()).map(item => {
+            const file = path.join(dir, item.name);
             const snap = stamp(file);
-            return { file, snap, at: snap ? Number(snap.mtimeNs) / 1e6 : 0 };
+            return { file, snap, at: snap ? Number(snap.mtimeNs) / 1e6 : 0, kind: frameKind(file, item.name) };
           });
-          return { dir, files, latest: files.reduce((latest, item) => Math.max(latest, item.at), 0) };
+          const current = files.filter(item => item.kind === 'current');
+          return { dir, files, current, latest: current.reduce((latest, item) => Math.max(latest, item.at), 0) };
         });
         versions.sort((a, b) => b.latest - a.latest || byText(a.dir, b.dir));
+        // 旧格式的版本不参与「最近用过的一版」的排序：它再新也不会命中，不能把 0.3 的一版挤成「旧版」清掉
+        const newest = versions.find(version => version.current.length > 0) ?? versions[0];
         for (const version of versions) {
-          const whole = tier === 'draft' ? clearDraft : version !== versions[0];
-          for (const { file, snap, at } of version.files) {
-            if (!whole && now - at <= maxAgeMs) continue;
+          const whole = tier === 'draft' ? clearDraft : version !== newest;
+          for (const { file, snap, at, kind } of version.files) {
+            // 认不出身份的文件一个都不动；认得出是旧格式的帧一律删；当前格式的帧按保留策略删
+            if (kind === 'unknown') continue;
+            if (kind === 'current' && !whole && now - at <= maxAgeMs) continue;
             if (removeSame(file, snap, lockTimeoutMs)) removed += 1;
           }
           try {

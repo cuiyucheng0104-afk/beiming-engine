@@ -1,5 +1,5 @@
 // 帧源接口契约的判定函数：每条不变量一个，照 CONTRACT.md 第 4 节「怎么查」一栏写。
-// F4、F10、F15、F28、F29、F30 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
+// F4、F10、F15、F28、F29、F30、F31 收单独的能力声明（caps/0.1）和核对记录（source-check/0.1）里的 caps，F21 收单独的层引用，F22 收帧源登记表（source/0.1），其余各条只收核对记录。
 // 记录里没出现的段不判；实体清单、场景查询、镜头输入这些不带 format 的内嵌值不归这些条文管，一律返回空数组。
 
 const FULL_IDS = ['blender', 'three', 'core'];
@@ -20,16 +20,50 @@ const REGISTERED = {
 };
 const QUERY_LIMIT = 50;
 
-/** 声明过的输出：outputs 里出现并且取值不是 false；lightgroup:<名> 看 lightgroup:* 这个键 */
-const declared = (caps, name) => {
-  const key = name.startsWith('lightgroup:') ? 'lightgroup:*' : name;
-  return Object.hasOwn(caps.outputs, key) && caps.outputs[key] !== false;
+/** 输出通道契约 3.1 登记表里的像素输出通道和类型：ext.<名字> 的能力声明只能从这里挑（F15 的 ext 一支） */
+const PS31_OUTPUTS = { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32', ...LIGHT_PATHS };
+/** 冻结的分量数组：layerComponentsOf 把登记表里的数组原样交给调用方（驱动拿它当核层引用的标准），交出去的不能被原地改 */
+const frozen = (...names) => Object.freeze(names);
+/**
+ * PS 3.1 登记表里每个像素输出通道的分量，次序照登记表：层引用的 components 必须逐项等于它（3.3「名字和次序照输出通道契约（PS）3.1」）。
+ * 编号层只列 id：带覆盖率的装法契约待定，层引用只收 id 一个分量。登记表和每个通道的分量数组都是冻结的
+ */
+const PS31_COMPONENTS = Object.freeze({
+  color: frozen('R', 'G', 'B', 'A'), depth: frozen('Z'), objectId: frozen('id'), normal: frozen('X', 'Y', 'Z'), motion: frozen('X', 'Y'), denoiseAlbedo: frozen('R', 'G', 'B'), denoiseNormal: frozen('X', 'Y', 'Z'),
+  'lightgroup:*': frozen('R', 'G', 'B'), ...Object.fromEntries(Object.keys(LIGHT_PATHS).map((n) => [n, frozen('R', 'G', 'B')])),
+});
+const LIGHTGROUP_NAME_RE = /^lightgroup:[a-z0-9][a-z0-9-]*$/;
+const OUTPUT_NAME_RE = /^(?:meta|[a-z][A-Za-z0-9]*|lightgroup:[a-z0-9][a-z0-9-]*)$/;
+/** 输出名对应能力声明 outputs 里的键：具体的 lightgroup:<名>（名字合 3.1 的写法）看 lightgroup:*，别的输出名就是它自己 */
+export const outputKeyOf = (name) => (typeof name === 'string' && LIGHTGROUP_NAME_RE.test(name) ? 'lightgroup:*' : name);
+/** 3.1 的输出名 OutputName 的写法：meta，或 PS 3.1 的通道名（具体的 lightgroup:<名>）。lightgroup:* 只是能力声明 outputs 里的键，不是输出名 */
+export const isOutputName = (name) => typeof name === 'string' && OUTPUT_NAME_RE.test(name);
+/** 声明过的输出：outputs 里出现并且取值不是 false；meta 要恰好是 true。登记能力声明时按它查 outputs 的键 */
+export const isDeclaredOutput = (caps, name) => {
+  const outputs = caps?.outputs;
+  if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) return false;
+  if (name === 'meta') return outputs.meta === true;
+  const key = outputKeyOf(name);
+  return Object.hasOwn(outputs, key) && outputs[key] !== false;
 };
+/** 一次 render 能不能要这个输出：写法是输出名，并且声明过。规划出帧（宿主和插件两边）和 F1、F3 这些条文判 want 都用它 */
+export const isRequestableOutput = (caps, name) => isOutputName(name) && isDeclaredOutput(caps, name);
+/** PS 3.1 登记表里这个输出通道的分量（次序照登记表，冻结的数组，改不了）；分灯组按 lightgroup:* 那一行。不在登记表里的名字是 undefined */
+export const layerComponentsOf = (name) => {
+  const key = outputKeyOf(name);
+  return Object.hasOwn(PS31_COMPONENTS, key) ? PS31_COMPONENTS[key] : undefined;
+};
+const declared = isRequestableOutput;
 const allDeclared = (caps, want) => want.every((n) => declared(caps, n));
 const EXT_ID_RE = /^ext\.[a-z0-9][a-z0-9-]*$/;
+const EXECUTOR_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const isExt = (caps) => typeof caps?.id === 'string' && caps.id.startsWith('ext.');
 const isValidExtId = (caps) => typeof caps?.id === 'string' && EXT_ID_RE.test(caps.id);
 const isExtRange = (caps) => isValidExtId(caps) && caps?.granularity === 'range';
+/** 合规档是 limited 的 ext.<名字>：3.5 整条免掉的那一档 */
+const isExtLimited = (caps) => isExt(caps) && caps.conformance === 'limited';
+/** 合规档是 full 的 ext.<名字>：按帧交，和内建帧源一样查 */
+const isExtFull = (caps) => isExt(caps) && caps.conformance === 'full';
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 const at = (r) => `第 ${r.shotFrame} 帧的 render`;
 const failedWith = (x, code) => x.status === 'error' && x.code === code;
@@ -166,11 +200,12 @@ const onRecord = (fn) => (obj) => (obj?.format === 'source-check/0.1' ? fn(obj) 
 /** 单独的能力声明，或核对记录里的 caps；别的对象是 null */
 const capsOf = (obj) => (obj?.format === 'caps/0.1' ? obj : obj?.format === 'source-check/0.1' ? obj.caps : null);
 
-// ext.<名字> 按 3.5 整条免掉；randomAccess 一半两种对象都判，digest 一半只有核对记录有。
+// 合规档 limited 的 ext.<名字> 按 3.5 整条免掉；声明 range 的归 F30（它强制 limited），不重复报。
+// 合规档 full 的 ext.<名字> 和内建帧源一样查：randomAccess 一半两种对象都判，digest 一半只有核对记录有。
 // 容差档的几句现在是对帧源的要求，记录里没有判它们要用的量，这里只查 randomAccess（见 5.4）
 const F4 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExt(caps)) return [];
+  if (!caps || isExtRange(caps) || isExtLimited(caps)) return [];
   const out = caps.randomAccess === true ? [] : [`能力声明的 randomAccess 是 ${caps.randomAccess}`];
   if (caps.determinism !== 'hash-same-machine') return out;
   const byFrame = new Map();
@@ -179,22 +214,26 @@ const F4 = (obj) => {
   return out;
 };
 
+// 内建帧源的档是定的；ext.<名字> 按帧交时两档都可以，整段范围出帧的必须是 limited（F30）
 const F10 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExtRange(caps)) return [];
+  if (!caps || isExt(caps)) return [];
   const want = FULL_IDS.includes(caps.id) ? 'full' : 'limited';
   return caps.conformance === want ? [] : [`帧源 ${caps.id} 的合规档是 ${caps.conformance}，应该是 ${want}`];
 };
 
+// 合规档 limited 的 ext.<名字> 不交每帧元数据；声明 range 的归 F30（它也要求 false）
 const F28 = (obj) => {
   const caps = capsOf(obj);
-  if (!caps || isExtRange(caps)) return [];
-  return isExt(caps) && caps.outputs.meta !== false ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，ext.<名字> 必须是 false`] : [];
+  if (!caps || isExtRange(caps) || !isExtLimited(caps)) return [];
+  return caps.outputs?.meta !== false ? [`帧源 ${caps.id} 的合规档是 limited，outputs.meta 是 ${caps.outputs?.meta}，limited 档的 ext.<名字> 必须是 false`] : [];
 };
 
+// 不是 ext.<名字> 的，和合规档 full 的 ext.<名字>，必须交每帧元数据；声明 range 的归 F30
 const F29 = (obj) => {
   const caps = capsOf(obj);
-  return caps && !isExt(caps) && caps.outputs.meta !== true ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs.meta}，不是 ext.<名字> 的必须是 true`] : [];
+  if (!caps || isExtRange(caps) || isExtLimited(caps)) return [];
+  return caps.outputs?.meta !== true ? [`帧源 ${caps.id} 的 outputs.meta 是 ${caps.outputs?.meta}，合规档 full 的帧源必须是 true`] : [];
 };
 
 const F30 = (obj) => {
@@ -222,11 +261,30 @@ const F30 = (obj) => {
   return out;
 };
 
-// 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。登记表里没有的帧源不查
+// 合规档 full 的 ext.<名字> 必须带执行器摘要（3.4 executorDigest）：帧缓存拿它区分不同执行器出的帧；声明 range 的归 F30
+const F31 = (obj) => {
+  const caps = capsOf(obj);
+  if (!caps || isExtRange(caps) || !isExtFull(caps)) return [];
+  return typeof caps.executorDigest === 'string' && EXECUTOR_DIGEST_RE.test(caps.executorDigest)
+    ? []
+    : [`帧源 ${caps.id} 的合规档是 full，executorDigest 是 ${caps.executorDigest === undefined ? '没写' : JSON.stringify(caps.executorDigest)}，必须是 sha256: 加 64 位小写十六进制`];
+};
+
+// 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。
+// id 不在登记表里的 ext.<名字> 没有自己那一项，只查输出：除 meta 之外取值不是 false 的每个键必须是 PS 3.1 登记表里的通道名、type 相同。
+// 登记表里没有的别的帧源（legacy-page）不查
+const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const extOutputProblems = (caps) => Object.entries(caps.outputs).flatMap(([name, v]) => {
+  if (name === 'meta' || v === false) return [];
+  const type = Object.hasOwn(PS31_OUTPUTS, name) ? PS31_OUTPUTS[name] : false;
+  if (type === false) return [`能力声明声明了输出 ${name}，输出通道契约 3.1 的登记表里没有它`];
+  return v?.type === type ? [] : [`输出 ${name} 的 type 是 ${v?.type}，登记表是 ${type}`];
+});
 const F15 = (obj, { registries }) => {
   const caps = capsOf(obj);
+  if (!caps) return [];
   const all = registries.source.sources;
-  if (!caps || !Object.hasOwn(all, caps.id)) return [];
+  if (!Object.hasOwn(all, caps.id)) return isExt(caps) && isObject(caps.outputs) ? extOutputProblems(caps) : [];
   const reg = all[caps.id];
   const out = [];
   for (const key of ['hosts', 'modes', 'sceneQuery']) {
@@ -236,7 +294,7 @@ const F15 = (obj, { registries }) => {
     if (name === 'meta' || v === false) continue;
     const type = Object.hasOwn(reg.outputs, name) ? reg.outputs[name] : false;
     if (type === false) out.push(`能力声明声明了输出 ${name}，登记表里 ${caps.id} 交不出它`);
-    else if (v.type !== type) out.push(`输出 ${name} 的 type 是 ${v.type}，登记表是 ${type}`);
+    else if (v?.type !== type) out.push(`输出 ${name} 的 type 是 ${v?.type}，登记表是 ${type}`);
   }
   if (caps.motionBlur.mode !== reg.motionBlur.mode) out.push(`motionBlur.mode 是 ${caps.motionBlur.mode}，登记表是 ${reg.motionBlur.mode}`);
   if (reg.determinism !== undefined && caps.determinism !== reg.determinism) out.push(`determinism 是 ${caps.determinism}，登记表是 ${reg.determinism}`);
@@ -273,4 +331,5 @@ export const checks = {
   F28,
   F29,
   F30,
+  F31,
 };
