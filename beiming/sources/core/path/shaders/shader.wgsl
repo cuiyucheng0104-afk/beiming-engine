@@ -936,7 +936,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
 // 路径到这里结束。返回这一点是不是外观脸。`N`：闭包用的法线（材质输入值的 N）。
 @if(toon_closure) fn toon_camera_face(sd: ptr<function, ShadingPoint>, flags: u32, N: vec3<f32>) -> bool {
     if (((flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) != MATERIAL_CLASS_TOON) { return false; }
-    if (state.diffuse_bounce != 0u || state.bounce > 3u) { return false; }
+    // （过程几何没有三角形属性：卡通材质只从场景包来，场景包里没有过程几何，这一句只防读出界）
+    if (state.diffuse_bounce != 0u || state.bounce > 3u || (has(F_PROC) && ((*sd).prim & PROC_BIT) != 0u)) { return false; }
     let t = toon_material_at(bitcast<u32>(tri_attr((*sd).prim).uv.w));
     // 主光的方向（指向灯）与它照不照得到这一点；没有主光时照 toon.js 取固定的方向、不投影
     var L = normalize(vec3<f32>(0.3, 0.8, 0.5));
