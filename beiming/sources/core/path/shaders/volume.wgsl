@@ -868,13 +868,13 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
             let pick_one = has(F_MANY_LOCAL) && nl > RIS_EXACT;
             let loop_n = select(nl, 1u, pick_one);
             var local_scale = select(1.0, f32(nl), pick_one);
-            var pick_p = 1.0;
+            var pick_mis = 1.0;
             var picked_j = 0u;
             if (pick_one) {
                 if (lamp_pick_on()) {
                     picked_j = lamp_pick(rng1(rng_sub(rd, 0x1001u))) - nd;
-                    pick_p = lamp_pick_share(nd + picked_j);
-                    local_scale = 1.0 / pick_p;
+                    local_scale = 1.0 / lamp_pick_share(nd + picked_j);
+                    pick_mis = lamp_pick_mis(nd + picked_j);
                 } else {
                     picked_j = min(u32(rng1(rng_sub(rd, 0x1000u)) * f32(nl)), nl - 1u);
                 }
@@ -944,7 +944,7 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
                 if (!(ls.pdf > 0.0)) { continue; }
                 let pe = volume_shader_phase_eval(state.volume_stack, ray_D, ls.D);
                 let phase_pdf_mis = select(0.0, pe.pdf, (li.cy.w & SHADER_USE_MIS) != 0u);
-                let mis_l = power_heuristic(ls.pdf * pick_p, phase_pdf_mis);
+                let mis_l = power_heuristic(ls.pdf * pick_mis, phase_pdf_mis);
                 let c = weight_t_no_s * pe.eval_s * (le * (ls.eval_fac / ls.pdf * mis_l));
                 if (all(c <= vec3<f32>(0.0))) { continue; }
                 let vis = shadow_tr_cycles_vol(P_s, ls.D, ls.t, li.ext.w >= 0.5, 0u, rng_sub(rd, 0x3200u + k), state.volume_stack);

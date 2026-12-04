@@ -366,9 +366,11 @@ pub fn light_groups(lights: &[scene::GpuLight]) -> Vec<[f32; 4]> {
 }
 
 /// 北冥：本地灯多于 `gpu::RIS_EXACT` 盏时内核每个着色点挑一盏（light.wgsl `lamp_pick_on`）。灯的功率不全相同时按功率挑：本地灯
-/// 记录（在内核的灯序里，平行光之后）的 `x[3]` 写累积分布，到这一盏为止的份额，最后一盏是 1；盏数不多、功率全相同或全黑时都写 0，
-/// 内核照均匀挑，与按功率挑之前逐位相同。功率照 Cycles 灯光树的口径（scene/light_tree.cpp：强度绝对值的平均，乘上 eval_fac 里的
-/// 常数）：点光与聚光是辐射强度，矩形面光是辐亮度乘面积。场景准备时写一次（`prepare_inner`），灯表照这一份上传。
+/// 记录（在内核的灯序里，平行光之后）的 `x[3]` 写累积分布，到这一盏为止的份额，最后一盏是 1；盏数不多、功率全相同（相对差不到
+/// 1e-5：同瓦数、不同尺寸的矩形面光从辐亮度乘面积算回来末位不一样）或全黑时都写 0，内核照均匀挑，与按功率挑之前逐位相同。功率照
+/// Cycles 灯光树的口径（scene/light_tree.cpp：强度绝对值的平均，乘上 eval_fac 里的常数）：点光与聚光是辐射强度，矩形面光是辐亮度
+/// 乘面积。有功率的灯每盏至少留 `LAMP_PICK_FLOOR` 除以这样的盏数的份额：份额太小时它的区间在单精度的累积分布里会挤成零宽、或比
+/// 随机数的间隔还窄，点光又没有材质一侧来补，那盏灯的光就丢了。场景准备时写一次（`prepare_inner`），灯表照这一份上传。
 pub fn lamp_pick_cdf(lights: &mut [scene::GpuLight]) {
     let nd = lights.iter().take_while(|l| l.pos[3] == 0.0).count();
     let local = &mut lights[nd..];
@@ -384,16 +386,23 @@ pub fn lamp_pick_cdf(lights: &mut [scene::GpuLight]) {
     };
     let w: Vec<f64> = local.iter().map(power).collect();
     let total: f64 = w.iter().sum();
-    if !(total > 0.0 && total.is_finite()) || w.iter().all(|&x| x == w[0]) {
+    let max = w.iter().copied().fold(0.0, f64::max);
+    if !(total > 0.0 && total.is_finite()) || w.iter().all(|&x| (x - w[0]).abs() <= 1e-5 * max) {
         return;
     }
+    let lit = w.iter().filter(|&&x| x > 0.0).count() as f64;
     let mut acc = 0.0;
     for (l, x) in local.iter_mut().zip(&w) {
-        acc += x;
-        l.x[3] = (acc / total) as f32;
+        if *x > 0.0 {
+            acc += (1.0 - LAMP_PICK_FLOOR) * x / total + LAMP_PICK_FLOOR / lit;
+        }
+        l.x[3] = acc as f32;
     }
     local[local.len() - 1].x[3] = 1.0;
 }
+
+/// 按功率挑灯时平分给有功率的灯的那一份（`lamp_pick_cdf`）
+pub const LAMP_PICK_FLOOR: f64 = 0.05;
 
 /// Buckets of the emitter CDF's guide table (pathtrace.wgsl `EMITTER_GUIDE`, a power of two).
 pub const EMITTER_GUIDE: usize = 65536;
@@ -1423,8 +1432,9 @@ mod light_lod_tests {
         assert_eq!(t[1][3], -1.0);
     }
 
-    /// 北冥：按功率挑灯的累积分布（`lamp_pick_cdf`）：本地灯多于 RIS_EXACT 盏、功率不全相同时，相邻两盏之差与功率（点光是强度，
-    /// 矩形面光是辐亮度乘面积）成比例、最后一盏正好是 1，平行光不写；功率全相同、全黑或盏数不多时全写 0（内核照均匀挑）
+    /// 北冥：按功率挑灯的累积分布（`lamp_pick_cdf`）：本地灯多于 RIS_EXACT 盏、功率不全相同时，相邻两盏之差是功率（点光是强度，
+    /// 矩形面光是辐亮度乘面积）的份额乘 1 − LAMP_PICK_FLOOR 再加上平分的那一份，没有功率的灯是 0，最后一盏正好是 1，平行光不写；
+    /// 再弱的灯也有一段能挑到的区间。功率全相同（相对差不到 1e-5）、全黑、算出非有限值或盏数不多时全写 0（内核照均匀挑）
     #[test]
     fn lamp_pick_cdf_follows_power() {
         let sun = scene::GpuLight { pos: [0.0, 0.0, 0.0, 0.0], x: [1.0, 1.0, 0.0, 0.5], ..Default::default() };
@@ -1438,21 +1448,33 @@ mod light_lod_tests {
         lamp_pick_cdf(&mut lights);
         assert_eq!(lights[0].x[3], 0.5, "平行光不写");
         let total = (1..=gpu::RIS_EXACT).sum::<usize>() as f64 + 1.0;
+        let lit = gpu::RIS_EXACT as f64 + 1.0;
         let cdf: Vec<f64> = lights[1..].iter().map(|l| l.x[3] as f64).collect();
         assert_eq!(*cdf.last().unwrap(), 1.0);
         let mut prev = 0.0;
-        for (k, want) in (1..=gpu::RIS_EXACT).map(|k| k as f64).chain([1.0, 0.0]).enumerate() {
-            assert!((cdf[k] - prev - want / total).abs() < 1e-6, "第 {k} 盏：{} 对 {}", cdf[k] - prev, want / total);
+        for (k, w) in (1..=gpu::RIS_EXACT).map(|k| k as f64).chain([1.0, 0.0]).enumerate() {
+            let want = if w > 0.0 { (1.0 - LAMP_PICK_FLOOR) * w / total + LAMP_PICK_FLOOR / lit } else { 0.0 };
+            assert!((cdf[k] - prev - want).abs() < 1e-6, "第 {k} 盏：{} 对 {want}", cdf[k] - prev);
             prev = cdf[k];
         }
-        // 功率全相同（颜色相同的点光）：全写 0，原来写在那一格的数也清掉
+        // 很弱的点光（前 8 盏各 1000，这一盏 1e-7）照样有一段能挑到的区间，不少于平分的那一份
+        let mut faint: Vec<_> = (0..gpu::RIS_EXACT).map(|_| point(1000.0)).chain([point(1e-7)]).collect();
+        lamp_pick_cdf(&mut faint);
+        assert!(faint[gpu::RIS_EXACT].x[3] - faint[gpu::RIS_EXACT - 1].x[3] >= (LAMP_PICK_FLOOR / (gpu::RIS_EXACT as f64 + 1.0)) as f32 * 0.999);
+        // 功率全相同（颜色相同的点光），或只差单精度末位（同瓦数、不同尺寸的矩形面光算回来那样）：全写 0，原来写在那一格的数也清掉
         let mut same: Vec<_> = (0..gpu::RIS_EXACT + 1).map(|_| point(300.0)).collect();
         lamp_pick_cdf(&mut same);
         assert!(same.iter().all(|l| l.x[3] == 0.0));
-        // 全黑、不多于 RIS_EXACT 盏：全写 0
+        let mut near: Vec<_> = (0..gpu::RIS_EXACT + 1).map(|k| point(if k % 2 == 0 { 31.830988 } else { 31.83099 })).collect();
+        lamp_pick_cdf(&mut near);
+        assert!(near.iter().all(|l| l.x[3] == 0.0));
+        // 全黑、算出非有限值、不多于 RIS_EXACT 盏：全写 0
         let mut dark: Vec<_> = (0..gpu::RIS_EXACT + 4).map(|_| point(0.0)).collect();
         lamp_pick_cdf(&mut dark);
         assert!(dark.iter().all(|l| l.x[3] == 0.0));
+        let mut bad: Vec<_> = (0..gpu::RIS_EXACT + 1).map(|k| point(if k == 3 { f32::NAN } else { 1.0 + k as f32 })).collect();
+        lamp_pick_cdf(&mut bad);
+        assert!(bad.iter().all(|l| l.x[3] == 0.0));
         let mut few: Vec<_> = (0..gpu::RIS_EXACT).map(|k| point(1.0 + k as f32)).collect();
         lamp_pick_cdf(&mut few);
         assert!(few.iter().all(|l| l.x[3] == 0.0));

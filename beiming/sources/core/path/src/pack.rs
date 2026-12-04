@@ -3529,7 +3529,7 @@ mod tests {
             Err(e) => return eprintln!("skipped: {e}"),
         };
         let template = crate::gpu::kernel_template();
-        let nee = [("select(ls.pdf, ls.pdf * pick_p, k == lamp_end)", "ls.pdf"), ("power_heuristic(ls.pdf * pick_p, phase_pdf_mis)", "power_heuristic(ls.pdf, phase_pdf_mis)")];
+        let nee = [("select(ls.pdf, ls.pdf * pick_mis, k == lamp_end)", "ls.pdf"), ("power_heuristic(ls.pdf * pick_mis, phase_pdf_mis)", "power_heuristic(ls.pdf, phase_pdf_mis)")];
         let fwd = ("if (pick_on) { e.pdf *= lamp_pick_share(i); }", "");
         assert_eq!((template.matches(nee[0].0).count(), template.matches(nee[1].0).count(), template.matches(fwd.0).count()), (2, 1, 3), "挑中概率进权重的写法改了，这条测试跟着改");
         let mutant = |src: String| crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap().with_template(src);

@@ -349,9 +349,12 @@ fn lamp_pick_on() -> bool {
     return has(F_MANY_LOCAL) && light_at(P.counts.x - 1u).x.w > 0.0;
 }
 
-// 按功率挑时第 i 盏本地灯被挑中的概率：它与前一盏的累积分布之差
+// 按功率挑时第 i 盏本地灯被挑中的概率：它与前一盏的累积分布之差（第一盏本地灯前面是 0；用分支不用 select，select 两边都求值，
+// 没有平行光时第 0 盏会去读第 0xffffffff 盏）
 fn lamp_pick_share(i: u32) -> f32 {
-    return light_at(i).x.w - select(0.0, light_at(i - 1u).x.w, i > P.counts2.x);
+    let c = light_at(i).x.w;
+    if (i == P.counts2.x) { return c; }
+    return c - light_at(i - 1u).x.w;
 }
 
 // 按功率挑：累积分布第一个大于 r 的那一盏（r 在 [0, 1) 里，最后一盏是 1；份额是 0 的灯挑不到）
@@ -365,9 +368,11 @@ fn lamp_pick(r: f32) -> u32 {
     return lo;
 }
 
-// 第 i 盏本地灯在多重重要性采样权重里乘的挑中概率：按功率挑时是它的份额，否则是 1
+// 第 i 盏本地灯在多重重要性采样权重里乘的挑中概率：按功率挑时是它的份额，否则是 1。路径在这个顶点之后不再按材质采样
+// （到了弹射上限：last_direct 的最后一个表面顶点、均质体积在上限那一次弹射）时，材质一侧没有射线来补，权重里不乘它，与均匀挑
+// 的期望相同（照旧也只有光源一侧，乘了会让这一处的光多丢）
 fn lamp_pick_mis(i: u32) -> f32 {
-    if (lamp_pick_on()) { return lamp_pick_share(i); }
+    if (lamp_pick_on() && state.bounce < P.counts.z) { return lamp_pick_share(i); }
     return 1.0;
 }
 
@@ -1460,6 +1465,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     var lamp_count = lamp_end;
     var picked = 0u;
     var pick_p = 1.0;
+    var pick_mis = 1.0;
     // （抽灯这一段只在本地灯多于 RIS_EXACT 盏的场景里（场景特性位 F_MANY_LOCAL）：别的场景编译期去掉）
     // （均匀挑那一支一字不改：同一个随机数、同一个下标算法、同一个式子。按功率挑另取一个随机数，两支不共用一个求出来的数，
     // 苹果显卡的着色器编译器才不会把均匀挑那一支的乘法换个结合次序，在少数样本上挑出另一盏）
@@ -1467,6 +1473,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         if (lamp_pick_on()) {
             picked = lamp_pick(rng1(rng_sub(rng_legacy(D_LOCAL), 0xfffffffdu)));
             pick_p = lamp_pick_share(picked);
+            pick_mis = lamp_pick_mis(picked);
             local_w /= pick_p;
             lamp_count = lamp_end + 1u;
         } else {
@@ -1508,8 +1515,8 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         // （Cycles 的 light_sample 在密度不大于 0 时不算这盏灯）
         if (!(ls.pdf > 0.0)) { continue; }
         let e = surface_shader_bsdf_eval(sd, ls.D, li.cy.w & SHADER_USE_MIS);
-        // （挑出来的那一盏：权重里光源一侧的密度乘挑中概率，均匀挑时 pick_p 是 1）
-        var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(select(ls.pdf, ls.pdf * pick_p, k == lamp_end), e.pdf)));
+        // （挑出来的那一盏：权重里光源一侧的密度乘挑中概率；均匀挑时与到了弹射上限时 pick_mis 是 1，见 lamp_pick_mis）
+        var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(select(ls.pdf, ls.pdf * pick_mis, k == lamp_end), e.pdf)));
         // 抽样的补偿在夹取之后乘（film_add_direct）；--signals 与光路通道记的份额照样带上它
         let scale = select(local_w, 1.0, sun);
         if (all(c == vec3<f32>(0.0))) { continue; }
@@ -1922,10 +1929,12 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         var lamp_count = lamp_end;
         var picked = 0u;
         var pick_p = 1.0;
+        var pick_mis = 1.0;
         if (has(F_MANY_LOCAL) && ported && want_local && !lamp_local && n_local > 0u) {
             if (lamp_pick_on()) {
                 picked = lamp_pick(rng1(rng_sub(rng_legacy(D_LOCAL), 0xfffffffdu)));
                 pick_p = lamp_pick_share(picked);
+                pick_mis = lamp_pick_mis(picked);
                 local_w /= pick_p;
                 lamp_count = lamp_end + 1u;
             } else {
@@ -1964,7 +1973,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             }
             if (!(ls.pdf > 0.0)) { continue; }
             let e = surface_shader_bsdf_eval_p(sd, ls.D, li.cy.w & SHADER_USE_MIS);
-            var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(select(ls.pdf, ls.pdf * pick_p, k == lamp_end), e.pdf)));
+            var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(select(ls.pdf, ls.pdf * pick_mis, k == lamp_end), e.pdf)));
             let scale = select(local_w, 1.0, sun);
             if (all(c == vec3<f32>(0.0))) { continue; }
             @if(!n2_vol_homo) let vis = shadow_ray_vis(tri, shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, ls.D, ls.P, sun), li.ext.w >= 0.5, rd_vis);
