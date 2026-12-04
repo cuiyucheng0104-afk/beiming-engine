@@ -1,7 +1,7 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.16",
+  "version": "1.2.17",
   "frozen": "2026-12-04",
   "structures": [
     "材质记录",
@@ -44,7 +44,8 @@
     "F_CLOSURE_GRAPH",
     "VOLUME_",
     "CYCLES_VOLUME_",
-    "PATTERN_"
+    "PATTERN_",
+    "TOON_"
   ],
   "pinned": {
     "shaders/pathtrace.wgsl": {
@@ -107,7 +108,9 @@
         "F_CLOSURE_GRAPH": "u32 = 16u",
         "MATERIAL_FLAG_HAS_TRANSPARENT": "u32 = 1u << 14u",
         "MATERIAL_FLAG_HAS_EMISSION": "u32 = 1u << 15u",
-        "MATERIAL_CLASS_CLOSURE_GRAPH": "u32 = 8u"
+        "MATERIAL_CLASS_CLOSURE_GRAPH": "u32 = 8u",
+        "TOON_MATERIAL_VEC4": "u32 = 6u",
+        "TOON_NO_KEY": "u32 = 0xffffffffu"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
@@ -138,7 +141,8 @@
         "CLOSURE_BSDF_TRANSLUCENT": "u32 = 8u",
         "CLOSURE_BSSRDF_BURLEY": "u32 = 9u",
         "CLOSURE_BSSRDF_RANDOM_WALK": "u32 = 10u",
-        "CLOSURE_BSSRDF_RANDOM_WALK_SKIN": "u32 = 11u"
+        "CLOSURE_BSSRDF_RANDOM_WALK_SKIN": "u32 = 11u",
+        "CLOSURE_BSDF_TOON": "u32 = 12u"
       },
       "functions": {
         "shader_setup_from_hit": "(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit)",

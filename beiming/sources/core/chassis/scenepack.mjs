@@ -302,6 +302,77 @@ export function glowPack({ count = 1, rect: [x0, y0, x1, y1], object = () => IDE
   };
 }
 
+/**
+ * 卡通与写实同框的包（卡通闭包的对拍与同框测试用），一帧。相机在 TOON.camera、不转（看 -z、y 向上）、fovY 是 TOON.fovY。
+ * 实体 1 是卡通球（UV 球，每角法线是精确的径向，球心 TOON.sphere.c、半径 TOON.sphere.r）；实体 2 是写实的灰地面（y = 0，
+ * 20 m 见方）；实体 3 是写实的镜子（金属度 1、粗糙度 0 的白金属，TOON.mirror：中心、法线、半宽半高，竖直放、斜着把球反射给
+ * 相机）；实体 4 是写实的绿挡板（水平，TOON.plate：中心与半边长，在主光与球之间，把影子投在球的受光面上）。唯一一盏灯是平行光
+ * （指向光来的方向 TOON.sun），没标 toonRole：它就是卡通的主光。toon：卡通材质的参数（省了的取默认值）；surface 为真时球换成
+ * 底色等于代理反照率的写实材质（对照：辅助层与卡通的一样）。测试照这几个数自己求交。
+ */
+export const TOON = {
+  camera: [0, 0.7, 4.2], fovY: 0.6,
+  sphere: { c: [0, 0.6, 0], r: 0.6 },
+  mirror: { c: [1.05, 0.65, 0.9], angle: -1.29, half: [0.45, 0.55] },
+  plate: { c: [0.369, 1.703, 0.06], half: 0.15 },
+  sun: [0.3, 1, -0.4].map(x => x / Math.hypot(0.3, 1, -0.4)),
+};
+export function toonPack({ toon = {}, surface = false } = {}) {
+  const [nLon, nLat] = [64, 32];
+  const sphere = { name: 'ball', positions: [], normals: [], indices: [] };
+  for (let j = 0; j <= nLat; j++) {
+    for (let i = 0; i <= nLon; i++) {
+      const [th, ph] = [Math.PI * j / nLat, 2 * Math.PI * i / nLon];
+      const n = [Math.sin(th) * Math.cos(ph), Math.cos(th), -Math.sin(th) * Math.sin(ph)];
+      sphere.positions.push(...n.map(x => x * TOON.sphere.r));
+      sphere.normals.push(...n);
+    }
+  }
+  for (let j = 0; j < nLat; j++) {
+    for (let i = 0; i < nLon; i++) {
+      const [a, b] = [j * (nLon + 1) + i, (j + 1) * (nLon + 1) + i];
+      sphere.indices.push(a, b, b + 1, a, b + 1, a + 1);
+    }
+  }
+  const quad = (name, hx, hy) => ({ name, positions: [-hx, -hy, 0, hx, -hy, 0, hx, hy, 0, -hx, hy, 0], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] });
+  const meshes = [sphere, quad('floor', 10, 10), quad('mirror', ...TOON.mirror.half), quad('plate', TOON.plate.half, TOON.plate.half)];
+  const rows = [[0, 0, 1, 0], [1, 1, 2, 0], [2, 2, 3, 0], [3, 3, 4, 0]];
+  const ball = { baseColor: [0.95, 0.55, 0.25], shade1Color: [0.6, 0.3, 0.22], shade2Color: [0.32, 0.14, 0.2], step1: 0.6, feather1: 0.03, step2: 0.35, feather2: 0.12,
+    shadowDepth: 0.2, castShade: 0.5, rimColor: [0.85, 0.95, 1], rimAmt: 1, rimPower: 0.6, rimInside: 0.2, rimDirK: 0.4, ...toon };
+  const proxy = ball.proxyAlbedo ?? ball.baseColor.map(x => Math.min(x, 0.85));
+  const manifest = {
+    format: 'scene-pack/0.1',
+    id: 'pack:chassis-toon@1',
+    units: UNITS,
+    geometry: { file: 'geometry.glb', meshes: meshes.map(mesh) },
+    instances: { file: 'instances.u32', shape: [4, 4], names: ['ball', 'floor', 'mirror', 'plate'], class: ['part', 'part', 'part', 'part'] },
+    materials: [
+      surface ? { name: 'ball', closure: 'surface', params: { baseColor: proxy, metallic: 0, roughness: 1, specularIorLevel: 0 } } : { name: 'ball', closure: 'toon', params: ball },
+      { name: 'floor', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.8 } },
+      { name: 'mirror', closure: 'surface', params: { baseColor: [1, 1, 1], metallic: 1, roughness: 0 } },
+      { name: 'plate', closure: 'surface', params: { baseColor: [0.2, 0.7, 0.25], metallic: 0, roughness: 0.6 } },
+    ],
+    lights: [{ name: 'sun', type: 'sun', dir: TOON.sun, irradiance: 8, color: [1, 1, 1], visibleToCamera: false }],
+    world: { color: [0.05, 0.05, 0.06], visibleToCamera: true },
+    camera: { type: 'persp', near: 0.05, far: 50 },
+    frames: {
+      count: 1,
+      instances: { file: 'frames/instances.f32', shape: [1, 4, 16], fields: ['mat16'] },
+      camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+      lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+    },
+    source: SOURCE,
+  };
+  const [c, s] = [Math.cos(TOON.mirror.angle), Math.sin(TOON.mirror.angle)];
+  const mirror = [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, ...TOON.mirror.c, 1];
+  // 挡板与地面：网格的 +z 转到 +y（绕 x 轴转 -90°）
+  const flat = ([x, y, z]) => [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, x, y, z, 1];
+  return {
+    manifest, meshes, rows,
+    tables: { instances: [...translate(...TOON.sphere.c), ...flat([0, 0, 0]), ...mirror, ...flat(TOON.plate.c)], camera: [...translate(...TOON.camera), TOON.fovY], lights: IDENTITY },
+  };
+}
+
 // ------------------------------------------------------------------------------------------------ 必填字段
 
 const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);

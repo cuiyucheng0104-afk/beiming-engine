@@ -430,6 +430,12 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `../shaders/util.wgsl`（Apache-2.0）：补充 `svm_closure_emission_weight`、`svm_closure_transparent_weight`、`svm_mix_closure_weights`、`closure_transparent_pick_weight`（`kernel/svm/closure.h`、`kernel/closure/bsdf_transparent.h`、`kernel/integrator/surface_shader.h`），纳入 `../fncheck/` 函数级对拍与白炉能量守恒测试。
 - `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/light.wgsl`、`shaders/integrator.wgsl`、`src/{world,scene,desc,lib,gpu,pack,nodegraph,merged}.rs`：启用 `F_CLOSURE_GRAPH`（bit 4，进 `F_SOURCE` 复用 `n2_closures` 6 槽与按指针传递）、`MATERIAL_FLAG_HAS_TRANSPARENT`（bit 14）、`MATERIAL_FLAG_HAS_EMISSION`（bit 15）、`MATERIAL_CLASS_CLOSURE_GRAPH`（8）、`KernelN2Ext.has_transparent_shadow`（启用原 `reserved0`，`Material` 与 `Params` 字节长度不变）；`nodegraph.rs` 实现严格 `closure` 端口类型隔离、静态最坏闭包槽数预算（> 6 显式报 `contract.unsupported-input` 拒收）、确定性 CSE 多闭包代码生成、按需拼入闭包追加辅助函数与零二次光线精简透明阴影求值；`world.rs` / `scene.rs` / `pack.rs` 推广 `emission_sampling = NONE` 并新增 `World::keep_emissive_instanced` 保持发光网格实例矩阵不摊平；积分器与阴影射线严格对齐 Cycles `transparent_max_bounce`（`PATH_RAY_TERMINATE_ON_NEXT_SURFACE` 仅保全末次自发光、阴影剩余透明预算 `max(transparent_max_bounce - state.transparent_bounce, 0)`、透明穿透不消耗弹射深度且不污染光路通道分类、透明底穿透逃逸背景保留前景累加自发光并按平均透过率计单样本不透明度）。
 
+### 卡通闭包（1.2.17）
+
+Cycles 没有卡通闭包；这一块是北冥自己的，外观脸的式子照北冥 WebGL 三渲二那一路的 `engine/shade/toon.js`（三档分档与背光侧边缘光，MIT）改写，没有照搬上游或 Cycles 的代码：
+
+- `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/integrator.wgsl`、`src/{heap,scene,gpu,pack,merged}.rs`：卡通参数表 `Table::ToonMaterials`（`table_first_ext[1].z`，`ToonMaterial` / `scene::GpuToonMaterial`，常数 `TOON_MATERIAL_VEC4`、`TOON_NO_KEY`）、闭包种类 `CLOSURE_BSDF_TOON`（12）、场景特性位 `F_TOON`（第 5 位，进 `F_SOURCE`）与编译开关 `toon_closure`；外观脸 `toon_camera_face`，积分主循环里接间接光的 `toon_gather`。全部在编译开关之下，没有卡通材质的场景内核源码逐字不变。场景包读入器（`src/pack.rs`）登记 `toon` 闭包的参数与灯的 `toonRole`，材质记录建成代理脸，参数进卡通参数表。
+
 ## 沿用上游名字的地方
 
 - **环境变量**。内核读的开关仍叫上游的名字（`THREERT_` 开头），例如 `THREERT_SEED`（随机数种子）、`THREERT_HWRT`、`THREERT_MERGED`、`THREERT_LOOP_GUARD`、`THREERT_PIPELINE_CACHE`、`THREERT_INSTANCING` 等。这次不改：上游自带的 JavaScript 工具还在给它们赋值，改名要和场景入口一起换。

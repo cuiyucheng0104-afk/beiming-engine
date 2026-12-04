@@ -780,6 +780,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     @if(n2_subsurface) var sss_exit = false;
     @if(n2_subsurface) var sss_exit_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST);
     @if(n2_subsurface) var sss_exit_width = 0.0;
+    // 北冥：这一段射线是卡通外观脸接间接光采出来的（shader.wgsl 的 toon_camera_face）：它只收经别的表面反射过来的光，路上直接
+    // 打到的灯、天空与下一个命中的自发光都不收（外观脸的直接光已经由分档给了）
+    @if(toon_closure) var toon_gather = false;
     for (var depth = 0u; depth <= P.counts.z; depth++) {
         state.bounce = depth;
         var hit: Hit;
@@ -932,11 +935,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
                 let vol_ev = volume_integrate_homogeneous(&ray, hit.t, hit.tri == 0xffffffffu, depth, &first_t, &albedo, &normal, &e0);
+                // （卡通接间接光的射线在介质里散射了：散射之后找到的光都是间接的）
+                @if(toon_closure) if (vol_ev == VOL_EVENT_SCATTERED) { toon_gather = false; }
                 if (vol_ev == VOL_EVENT_SCATTERED) { continue; }
                 if (vol_ev == VOL_EVENT_TERMINATED) { break; }
             }
         }
         if (hit.tri == 0xffffffffu) {
+            @if(toon_closure) if (toon_gather) { break; }
             // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
             // （输出通道契约 5.2）：路上已经加进来的雾也不算（相机直视的矩形灯这时本来就没加进来，见上）
             if (depth == 0u && P.integrator.background_transparent != 0u) {
@@ -1055,6 +1061,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
             @if(light_passes && !n2_closures) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
             @if(light_passes && n2_closures) if (!has(F_CLOSURE_GRAPH) || (state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) == 0u) { film_lp_colors(state.throughput * surface_shader_diffuse_p(&sd), state.throughput * surface_shader_glossy_p(&sd), state.throughput * surface_shader_transmission_p(&sd)); }
+        }
+        // 北冥：卡通的外观脸（shader.wgsl 的 toon_camera_face）。降噪特征与光路通道的三类表面颜色在上面已经照代理脸取了
+        @if(toon_closure) let toon_face = toon_camera_face(&sd, inputs.flags, inputs.N);
+        @if(toon_closure) if (toon_gather) {
+            sd.emission = vec3<f32>(0.0);
+            toon_gather = false;
         }
         // Emission (one-sided for rect light cards)
         @if(!n2_closures) let le = surface_shader_emission(sd);
@@ -1330,6 +1342,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         path_state_next(bs.label);
         @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
+        // （卡通外观脸接间接光：材质采样的射线打到矩形纯光也不收，见 toon_gather）
+        @if(toon_closure) if (toon_face) {
+            toon_gather = true;
+            state.legacy.bm_surf = false;
+        }
         ray.cone_w = width;
         if (!has(F_TEX) && !has(F_FUNC) && sd.closure[0].kind != CLOSURE_LEGACY) {
             ray.cone_a = ray_bounce_widen_dD(ray.cone_a, bs_avg_r2, P.integrator.filter_glossy);

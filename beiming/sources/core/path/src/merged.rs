@@ -314,7 +314,7 @@ mod tests {
     /// 而这里没有的种类，这条测试会红。
     #[test]
     fn the_closure_kinds_keep_their_numbers() {
-        const KINDS: [(&str, u32); 12] = [
+        const KINDS: [(&str, u32); 13] = [
             ("CLOSURE_NONE", 0),
             ("CLOSURE_LEGACY", 1),
             ("CLOSURE_BSDF_MICROFACET_GGX", 2),
@@ -327,8 +327,10 @@ mod tests {
             ("CLOSURE_BSSRDF_BURLEY", 9),
             ("CLOSURE_BSSRDF_RANDOM_WALK", 10),
             ("CLOSURE_BSSRDF_RANDOM_WALK_SKIN", 11),
+            ("CLOSURE_BSDF_TOON", 12),
         ];
-        let (m, _) = parse(&variant(0, false));
+        // （卡通的种类号只编进有卡通材质的内核：在那种变体里数，各种类都在）
+        let (m, _) = parse(&variant(crate::gpu::F_TOON, false));
         for (name, value) in KINDS {
             assert_eq!(constant(&m, name), value, "{name}：已有的种类号不许变");
         }
@@ -516,7 +518,7 @@ mod tests {
             assert!(kernel_template().contains(&format!("const {constant}: u32 = {}u;", bytes / 16)), "{constant}");
             assert_eq!(layout(&m, name).1 as usize, bytes, "{name}");
         }
-        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::CyclesVolumes as usize + 1);
+        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::ToonMaterials as usize + 1);
         // The emitters' triangles.
         assert!(kernel_template().contains(&format!("const EMITTER_TRI_VEC4: u32 = {}u;", std::mem::size_of::<crate::GpuEmitterTri>() / 16)));
         assert!(kernel_template().contains("let b = P.table_first[2].w + i * EMITTER_TRI_VEC4;"));
@@ -548,6 +550,13 @@ mod tests {
         assert_eq!(crate::heap::EXT_SLOTS[Table::Patterns as usize - 12], 1, "`table_first_ext[0].y`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGlassTables as usize - 12], 4, "`table_first_ext[1].x`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::CyclesVolumes as usize - 12], 5, "`table_first_ext[1].y`");
+        assert_eq!(crate::heap::EXT_SLOTS[Table::ToonMaterials as usize - 12], 6, "`table_first_ext[1].z`");
+        assert!(kernel_template().contains("let b = P.table_first_ext[1].z + i * TOON_MATERIAL_VEC4;"));
+        assert!(kernel_template().contains(&format!("const TOON_MATERIAL_VEC4: u32 = {}u;", std::mem::size_of::<crate::scene::GpuToonMaterial>() / 16)));
+        assert!(kernel_template().contains(&format!("const TOON_NO_KEY: u32 = {:#x}u;", crate::scene::TOON_NO_KEY)));
+        assert_eq!(std::mem::size_of::<crate::scene::GpuToonMaterial>(), 6 * 16);
+        let (mt, _) = parse(&variant(crate::gpu::F_TOON, false));
+        assert_eq!(layout(&mt, "ToonMaterial").1 as usize, std::mem::size_of::<crate::scene::GpuToonMaterial>());
         assert!(kernel_template().contains("let b = P.table_first_ext[1].y + i * CYCLES_VOLUME_VEC4;"));
         assert!(kernel_template().contains(&format!("const CYCLES_VOLUME_VEC4: u32 = {}u;", std::mem::size_of::<crate::scene::GpuCyclesVolume>() / 16)));
         assert_eq!(std::mem::size_of::<crate::scene::GpuCyclesVolume>(), 3 * 16);

@@ -136,8 +136,8 @@
 | `closure` | 字符串 | 无 | 是 | `surface`、`toon`、`emission`、`transparent`、`glass`、`refraction`、`subsurface_scattering`、`translucent`、`volume_only`、`graph` | 闭包 |
 | `params` | 对象 | 无 | 是 | 键只能是下面参数登记表里的名字；`volume_only` 与 `graph` 必须为空对象 `{}` | 材质参数 |
 | `pattern` | 数组 | 无 | 否 | 至少 1 项；`out` 在同一个材质里不重复；仅用于 `surface` | 图案节点，按数组次序求值，每项见下面的节点登记表 |
-| `graph` | 对象 | 无 | `closure` 为 `graph` 时必填，其余可选 | 见下面「节点图」；不得与 `pattern` 同时出现；`volume_only` 不得出现 | 材质节点图：照 Blender 材质的节点连法写，算出参数登记表里的参数与法线，或在 `closure` 为 `graph` 时算出表面闭包树 |
-| `volume` | 对象 | 无 | `closure` 为 `volume_only` 时必填，其余可选 | 见下面「均质体积」 | 物体内部均质体积介质（与表面闭包配对时形成「表面 + 内部均质体积」材质） |
+| `graph` | 对象 | 无 | `closure` 为 `graph` 时必填，其余可选 | 见下面「节点图」；不得与 `pattern` 同时出现；`volume_only`、`toon` 不得出现 | 材质节点图：照 Blender 材质的节点连法写，算出参数登记表里的参数与法线，或在 `closure` 为 `graph` 时算出表面闭包树 |
+| `volume` | 对象 | 无 | `closure` 为 `volume_only` 时必填，`toon` 不得出现，其余可选 | 见下面「均质体积」 | 物体内部均质体积介质（与表面闭包配对时形成「表面 + 内部均质体积」材质） |
 
 参数登记表。名字照 Principled 着色器的输入，改成小驼峰：
 
@@ -164,8 +164,23 @@
 | `subsurfaceIor` | 双精度 | 无 | `(0, 1000]` | 次表面折射率（内核夹到 `[1.01, 3.8]`；`surface` 的 `random_walk_skin` 与独立 `subsurface_scattering` 读取）。可选，不写时是 `1.4` |
 | `subsurfaceAnisotropy` | 双精度 | 无 | `[-1, 1]` | 次表面散射相位各向异性（实体随机游走按方法夹到 `[-0.99, 0.99]` / `[-0.99, 0.9]`，薄壁模式分配前/背向比例）。可选，不写时是 `0` |
 | `subsurfaceMethod` | 字符串 | 无 | `random_walk`、`burley`、`random_walk_skin` | 次表面散射方法（`surface` 与 `subsurface_scattering` 可选，不写时是 `random_walk`）；不支持 `random_walk_legacy` 等模式 |
+| `shade1Color` | 数组 | 无 | `[r, g, b]`，每个在 `[0, 1]` | 卡通的一档暗面色（仅 `toon`，必填）；场景线性，Rec.709 原色。`toon` 闭包的 `baseColor` 是亮面色 |
+| `shade2Color` | 数组 | 无 | `[r, g, b]`，每个在 `[0, 1]` | 卡通的二档暗面色（仅 `toon`）。可选，不写时是 `baseColor` 逐个分量乘 `[0.36, 0.38, 0.58]` |
+| `step1` | 双精度 | 无 | `[0, 1]` | 卡通亮面与一档暗面的分界，作用在含投影的半兰伯特上（仅 `toon`）。可选，不写时是 0.55 |
+| `feather1` | 双精度 | 无 | `[0, 1]` | `step1` 处的羽化宽度（仅 `toon`），读入方按 0.015 下限取。可选，不写时是 0.02 |
+| `step2` | 双精度 | 无 | `[0, 1]` | 卡通一档与二档暗面的分界，作用在原始的半兰伯特上（仅 `toon`）。可选，不写时是 0.3 |
+| `feather2` | 双精度 | 无 | `[0, 1]` | `step2` 处的羽化宽度（仅 `toon`），读入方按 0.015 下限取。可选，不写时是 0.03 |
+| `shadowDepth` | 双精度 | 无 | `[0, 1]` | 主光被挡时半兰伯特压低的比例（仅 `toon`）。可选，不写时是 0.5 |
+| `castShade` | 双精度 | 无 | `[0, 1]` | 主光被挡时至少压进暗面的份额（仅 `toon`）。可选，不写时是 1 |
+| `rimColor` | 数组 | 无 | `[r, g, b]`，每个在 `[0, 1]` | 卡通背光侧边缘光的颜色（仅 `toon`）。可选，不写时是 `[1, 1, 1]` |
+| `rimAmt` | 双精度 | 无 | `[0, 1]` | 边缘光的强度（仅 `toon`），0 是没有边缘光。可选，不写时是 1 |
+| `rimPower` | 双精度 | 无 | `[0, 1]` | 边缘光随视线变斜收拢的快慢，指数是 2 的 3 × (1 − `rimPower`) 次方（仅 `toon`）。可选，不写时是 0.2 |
+| `rimInside` | 双精度 | 无 | `[0, 1]` | 边缘光的起始阈值（仅 `toon`）。可选，不写时是 0.42 |
+| `rimDirK` | 双精度 | 无 | `[0, 1]` | 阈值随主光的半兰伯特抬高的系数：越朝主光的一侧边缘光越窄（仅 `toon`）。可选，不写时是 0.3 |
+| `indirectGain` | 双精度 | 无 | `[0, 1]` | 卡通外观脸接收经别的表面反射过来的光的倍数（仅 `toon`，5.14）。可选，不写时是 0：只有分档的颜色 |
+| `proxyAlbedo` | 数组 | 无 | `[r, g, b]`，每个在 `[0, 1]` | 卡通代理脸的漫反射率（仅 `toon`，5.14）。可选，不写时是 `baseColor` 每个分量夹到 0.85 以内 |
 
-`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation`、`ior`、`transmissionWeight`、`thinWall`、`specularTint`、`subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。`closure` 是 `glass` 或 `refraction` 时 `color`、`roughness`、`ior` 必填，`distribution` 可选（`glass` 取 `multi_ggx` 或 `ggx`，`refraction` 仅取 `ggx`）。`closure` 是 `subsurface_scattering` 时 `color` 必填，`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`、`roughness` 可选（`roughness` 不写时 `1.0`）。`closure` 是 `translucent` 时仅 `color` 必填。`closure` 是 `emission` 时 `color`、`strength` 必填，`params` 不得带其它键，`graph.outputs` 仅允许 `color`、`strength`，且不得带 `pattern`（双面朗伯自发光，辐射亮度为 `max(color, 0) × max(strength, 0)`，不产生 BSDF 闭包）。`closure` 是 `transparent` 时仅 `color` 必填，`graph.outputs` 仅允许 `color`，且不得带 `pattern`（光线沿原方向穿透，不消耗漫反射/光泽/透射弹射计数，阴影射线按同色 RGB 权重衰减）。`closure` 是 `graph` 时 `params` 必须为空对象 `{}`、`graph` 必填、`graph.outputs` 必须且仅含 `surface`（指向 `closure` 类型输出口），不得带 `pattern`；支持在节点图内通过 `add_closure`、`mix_closure` 任意组合 `principled_bsdf`、`glass_bsdf`、`refraction_bsdf`、`emission` 与 `transparent_bsdf`，双输入口命名为 `shader1`、`shader2` 且悬空口省略该键，`closure` 端口类型严禁与值类型（`float`/`color`/`vector`）互转，静态最坏闭包槽数超过读入方上限时显式报 `contract.unsupported-input` 拒收。`closure` 是 `volume_only` 时 `params` 必须为空对象 `{}`、`volume` 必填、且不得带 `pattern` 或 `graph`（表示无表面着色、仅作为均质体积边界的纯体积材质）。实体次表面散射（`subsurface_scattering` 闭包，或 `surface` 上 `thinWall` 为 `false` 且 `subsurfaceWeight > 0` 或节点图接了 `subsurfaceWeight`）的同物体局部追踪按 `instances[]` 的单条实例对象编号匹配；Blender 导出器在遇到使用超过 1 个材质槽且任一槽含实体次表面散射的网格物体时（即使各槽绑同一材质），因按材质槽拆成多条实例会丢失跨槽出射，必须显式报 `contract.unsupported-input` 拒收（多槽非 SSS 与 `thinWall: true` 网格不受此限）。同样，凡挂载物体均质体积（`materials[].volume`）的网格必须为单一材质槽的闭合流形（每条无向边恰好属于 2 个非退化三角形），否则导出器显式报 `contract.unsupported-input` 拒收以防体积堆栈泄漏。仅剩 `toon` 闭包的参数：`待定：材质参数登记`。
+`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation`、`ior`、`transmissionWeight`、`thinWall`、`specularTint`、`subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。`closure` 是 `glass` 或 `refraction` 时 `color`、`roughness`、`ior` 必填，`distribution` 可选（`glass` 取 `multi_ggx` 或 `ggx`，`refraction` 仅取 `ggx`）。`closure` 是 `subsurface_scattering` 时 `color` 必填，`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`、`roughness` 可选（`roughness` 不写时 `1.0`）。`closure` 是 `translucent` 时仅 `color` 必填。`closure` 是 `emission` 时 `color`、`strength` 必填，`params` 不得带其它键，`graph.outputs` 仅允许 `color`、`strength`，且不得带 `pattern`（双面朗伯自发光，辐射亮度为 `max(color, 0) × max(strength, 0)`，不产生 BSDF 闭包）。`closure` 是 `transparent` 时仅 `color` 必填，`graph.outputs` 仅允许 `color`，且不得带 `pattern`（光线沿原方向穿透，不消耗漫反射/光泽/透射弹射计数，阴影射线按同色 RGB 权重衰减）。`closure` 是 `graph` 时 `params` 必须为空对象 `{}`、`graph` 必填、`graph.outputs` 必须且仅含 `surface`（指向 `closure` 类型输出口），不得带 `pattern`；支持在节点图内通过 `add_closure`、`mix_closure` 任意组合 `principled_bsdf`、`glass_bsdf`、`refraction_bsdf`、`emission` 与 `transparent_bsdf`，双输入口命名为 `shader1`、`shader2` 且悬空口省略该键，`closure` 端口类型严禁与值类型（`float`/`color`/`vector`）互转，静态最坏闭包槽数超过读入方上限时显式报 `contract.unsupported-input` 拒收。`closure` 是 `volume_only` 时 `params` 必须为空对象 `{}`、`volume` 必填、且不得带 `pattern` 或 `graph`（表示无表面着色、仅作为均质体积边界的纯体积材质）。实体次表面散射（`subsurface_scattering` 闭包，或 `surface` 上 `thinWall` 为 `false` 且 `subsurfaceWeight > 0` 或节点图接了 `subsurfaceWeight`）的同物体局部追踪按 `instances[]` 的单条实例对象编号匹配；Blender 导出器在遇到使用超过 1 个材质槽且任一槽含实体次表面散射的网格物体时（即使各槽绑同一材质），因按材质槽拆成多条实例会丢失跨槽出射，必须显式报 `contract.unsupported-input` 拒收（多槽非 SSS 与 `thinWall: true` 网格不受此限）。同样，凡挂载物体均质体积（`materials[].volume`）的网格必须为单一材质槽的闭合流形（每条无向边恰好属于 2 个非退化三角形），否则导出器显式报 `contract.unsupported-input` 拒收以防体积堆栈泄漏。`closure` 是 `toon` 时 `baseColor`（亮面色）与 `shade1Color` 必填，其余卡通参数（`shade2Color` 到 `proxyAlbedo`）与 `emissionColor`、`emissionStrength` 可选，不收别的参数，不得带 `pattern`、`graph`、`volume`；卡通参数只有 `toon` 闭包收，写在别的闭包上（含图案节点 `mix` 的 `set`）读入方报 `contract.unsupported-input`。卡通参数的名字与默认值照北冥 WebGL 三渲二的卡通着色（`engine/shade/toon.js` 的 `TOON_BASE`），求值见 5.14。
 
 均质体积 `volume`（可用于 `materials[].volume` 与 `world.volume`）：
 
@@ -252,6 +267,7 @@
 | `visibleToCamera` | 布尔 | 无 | 是 | | 相机能不能直接看见这盏灯的发光面 |
 | `link` | 数组 | 无 | 否 | 至少 1 项；每项是实体名，或带通配的实体名（写法见 F 契约 5.5）；写法由 SP19 管 | 灯光链接：这盏灯只照名单里的实体。不出现表示照全部实体。不带通配的一项只和同名的叶子实体相配；装配体必须写成 `前缀.*`，装配体的本名不匹配它下面的叶子实体 |
 | `group` | 字符串 | 无 | 否 | 小写字母、数字、连字符，以字母或数字开头 | 分灯组名，输出通道契约（PS）的 `lightgroup:<名>` 取它。不出现时组名就是灯名，这时 `name` 必须符合同一种写法 |
+| `toonRole` | 字符串 | 无 | 否 | `key`、`none` | 对卡通材质的角色（5.14）：`key` 是卡通的主光，整个包至多一盏；`none` 不当主光。没有卡通材质的包不读它 |
 
 `type` 是 `sun` 的灯在灯表里仍占一行，读入方不读这一行，方向只看 `dir`。这一行写什么：`待定：sun 在灯表里的那一行`。
 
@@ -545,13 +561,26 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 - 变形是导出时求好的值（SP1：几何文件里没有蒙皮、动画、变形目标）：骨骼、形状键、修改器这些由导出器在每一帧求成顶点，读入方不算。
 - 和 `dynamic[]` 不是一回事：`dynamic[]` 是每一帧都重建、拓扑会变的网格（例如粒子面片），写法还待定（第 6 节）；拓扑不变的变形写在网格的 `deform` 里。
 
+### 5.14 卡通闭包怎么求值
+
+- 卡通（`toon`）材质有两张脸。外观脸：相机射线，以及从相机出发、路上没有漫反射（光泽反射、透射、介质里的散射都不算漫反射）、不超过 3 次弹射的射线打到它时看到的样子，颜色按下面的式子由参数直接给，不随灯的亮度变。代理脸：别的射线（漫反射与经过漫反射之后的射线、阴影射线）打到它时，它是漫反射率为 `proxyAlbedo` 的朗伯表面，照常给别的物体投影、溢色、遮蔽，也照常被灯照亮。两张脸都挡阴影射线。
+- 主光：标了 `toonRole: "key"` 的那盏灯；没有就是第一盏没标 `none` 的平行光；再没有就是这一帧功率（`watts`）最大的没标 `none` 的本地灯，一样大取在 `lights[]` 里靠前的。主光只给方向与可见性：L 是着色点指向灯的单位向量（平行光取 `dir`，点光与矩形面光取灯的中心），可见性 `att` 是着色点到灯（平行光沿 `dir` 不设上限，别的到灯的中心为止）的阴影射线透过的份额，在 0 到 1 之间；矩形面光照不到它背面的点，灯光链接（`link`）不含这个实体时也算照不到（`att` 为 0）。包里没有能当主光的灯时，L 取世界坐标里 `(0.3, 0.8, 0.5)` 的单位向量、`att` 取 1。
+- 外观脸的颜色（N 是着色法线，V 指向来路，clamp、mix、smoothstep 照着色语言的定义，羽化取 `max(feather, 0.015)`）：
+  - `hl = 0.5 × (N · L) + 0.5`，`hlS = hl × mix(1 − shadowDepth, 1, att)`
+  - `m1 = max(clamp((step1 − hlS) ÷ feather1 + 0.5, 0, 1), castShade × (1 − att))`，`m2 = clamp((step2 − hl) ÷ feather2 + 0.5, 0, 1)`
+  - `c = mix(baseColor, mix(shade1Color, shade2Color, m2), m1)`
+  - 背光侧边缘光：`rp = (1 − clamp(N · V, 0, 1))` 的 `2^(3 × (1 − rimPower))` 次方，`t = rimInside + rimDirK × clamp(hl, 0, 1)`，`ap = smoothstep(t − 0.012, t + 0.012, rp) × rimAmt`，`c = mix(c, rimColor × mix(1, lr, 0.35), clamp(ap, 0, 1))`，其中 `lr = clamp(lum(baseColor) ÷ max(lum(baseColor), 1e-4), 0, 1.4)`，lum 取 Rec.709 的亮度系数
+  - 外观脸朝来路发出的辐亮度是 `c` 加上 `emissionColor × emissionStrength`。
+- 这组式子就是 `engine/shade/toon.js` 着色器里的三档分档与背光侧边缘光，少了它按屏幕导数（`fwidth`）加宽羽化的两项与边缘噪声：读入方每个样本各算一遍，像素里平均就是抗锯齿。toon.js 的受光侧边缘光、下方补光、天空冷光在这里没有（它们在 toon.js 里默认是 0）。
+- `indirectGain` 大于 0 时，外观脸另外收经别的表面反射过来的光：辐亮度加上 `proxyAlbedo × indirectGain` 乘余弦加权平均的入射辐亮度，入射辐亮度里不算直接从灯、天空与自发光表面来的那一部分（那一部分由分档的颜色代替），只算在别的表面上至少反射过一次的。0 时外观脸只有分档的颜色。
+- 写实与卡通在同一帧里的互动由此成立：写实的物体挡住主光时卡通的那一处落进暗面；卡通的代理脸给写实的物体投影、溢色、遮蔽；光滑的写实表面（镜面、清漆、玻璃）里映出的是卡通的外观脸。描边要的三层（`objectId`、`depth`、`normal`，输出通道契约）只看几何，卡通与写实材质写法相同。
+
 ## 6. 待定
 
 | 项 | 现在怎么写 | 等什么 |
 |---|---|---|
 | 每帧状态表的行和时间键的对应，`frames.count`，`reads[].frame`、`tables.frameInstances[].frame`、`normalProbes[].frame` | 第 k 行是 `{ frame: k, sub: 0 }` 的状态；`sub` 不是 0 的时刻怎么得到（在两行之间插值，还是另加行）不定 | 按倾向定，合作者不同意时再改 |
 | 功率换算之后两个帧源的亮度差 | 留空 | `待探针：同一盏矩形面光、同一个功率下核心帧源和 Cycles 的画面亮度比` |
-| `toon` 闭包用哪些参数 | 参数登记表已有 `surface`、`emission`、`transparent`、`glass`、`refraction`、`subsurface_scattering`、`translucent` 的全部参数；仅 `toon` 闭包的参数待定 | `待定：材质参数登记` |
 | `frames.materials` 的列 | 字段留着，列的词汇空着，形状也不定 | `待定：材质逐帧表的列` |
 | `dynamic[].files` 的写法，动态网格用哪个材质、属于哪个实体，带 `dynamic` 的包 SP1 的文件集合怎么数 | 字段留着，写法空着 | `待定：动态网格的文件命名` |
 | 场景包清单的文件名 | 【起草者补】`pack.json` | 集成负责人确认 |
@@ -611,3 +640,4 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 2026-12-03 | 3.5 补齐 `emission` 与 `transparent` 参数登记，新增 `closure: "graph"` 闭包组合树；参数登记表加 `strength`；`graph.outputs` 加 `strength`、`surface` 并放开 `surface` 的 `emissionColor`、`emissionStrength`；5.12 补齐自发光、透明穿透、加法/混合闭包与透明底穿透背景的求值口径；结构定义与例子（`emission.json`、`transparent.json`、`closure-graph.json`）同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐独立自发光与透明 BSDF、表面节点图自发光输出及 `add_closure`/`mix_closure` 任意闭包组合树；照契约写法约定第 6 节，新增可选字段与枚举值不算破坏，旧场景包读法不变 |
 | 2026-12-03 | 3.1、3.6 新增可选 `world.env` 等距柱状环境贴图（`file`、`size`、`strength` 及 Y 向上右手系投影口径）；SP1 `fileRefs` 与 SP8 字节数校验纳入 `world.env.file`；结构定义与例子（`world-env.json`、`check-world-env.json`）同步扩展。不变量数目与格式标识不变，版本不升 | 支持连线/程序化或 HDRI 世界光离线烘焙为等距柱状线性 `.f32` 环境贴图并复用背景重要性采样；照契约写法约定第 6 节，新增可选字段不算破坏，旧场景包与现有正反例完全兼容 |
 | 2026-12-04 | 2、3.1、3.3 新增网格的可选字段 `deform`（逐帧变形：每一帧每个顶点的位置与每角法线），3.8 列登记表加 `position`、`cornerNormal` 与「各张表的形状」一行，新增 5.13；SP1 的「怎么查」把 `deform.file` 算进引用，SP8 的条文与「怎么查」把 `deform` 的形状算进去，5.4 `raw` 的算法补一句变形的网格取这一帧的顶点；结构定义与例子（`deform.json`、`check-deform.json`）、反例 `SP8-deform-wrong-count.json` 同步。不变量数目与格式标识不变，版本不升 | 网格逐帧变形（骨骼、形状键）要进场景包，运动模糊与 motion 层要跟着三角形的顶点走；拓扑不变的变形与 `dynamic[]`（拓扑会变、写法待定）分开写。照契约写法约定第 6 节，加可选字段不算破坏，不带 `deform` 的包读法不变 |
+| 2026-12-04 | 3.5 参数登记表加 `toon` 闭包的 15 个参数（`shade1Color`、`shade2Color`、`step1`、`feather1`、`step2`、`feather2`、`shadowDepth`、`castShade`、`rimColor`、`rimAmt`、`rimPower`、`rimInside`、`rimDirK`、`indirectGain`、`proxyAlbedo`）与表后的写法，`graph`、`volume` 两行写明 `toon` 不得带；3.6 灯表加可选字段 `toonRole`；新加 5.14；第 6 节删掉「`toon` 闭包用哪些参数」一行；结构定义 `params` 加这 15 个键（`surface` 不收它们），`toon` 的条件分支，灯加 `toonRole`（至多一盏 `key`）；加例子 `toon.json`。不变量、判定函数、格式标识没动，版本不升 | 卡通材质与写实材质要在同一帧里互相投影、反射、溢色；`toon` 枚举早就收着，只差参数登记。照契约写法约定第 6 节，加可选字段不算破坏，不写这几项的包读法不变 |
