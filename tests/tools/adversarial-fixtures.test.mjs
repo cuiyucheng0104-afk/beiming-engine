@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import test from 'node:test';
-import { escapeSymlink } from './adversarial-fixtures.mjs';
+import { escapeSymlink } from '../helpers/adversarial-fixtures.mjs';
 
 test('escapeSymlink: 传入相对路径与切换 cwd 时指向真实已存在的外部目录而非悬空链接', (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-adv-fx-')));
