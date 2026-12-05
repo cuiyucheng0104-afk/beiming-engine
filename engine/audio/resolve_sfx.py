@@ -32,8 +32,17 @@ def _validate_rel_path(raw: Any) -> str:
     s = raw.replace('\\', '/').strip(); parts = [seg for seg in s.split('/') if seg]
     if not s or '\x00' in s or s.startswith('/') or _WIN_DRIVE_RE.match(s) or not parts or any(seg in ('.', '..') for seg in parts): raise AudioLockError(f'锁内缓存路径非法或含路径穿越：{raw!r}')
     return '/'.join(parts)
+def _strip_win_ext(p: Path) -> Path:
+    if os.name != 'nt': return p
+    s = str(p)
+    if len(s) > 8 and s[:8].upper() == '\\\\?\\UNC\\': return type(p)('\\\\' + s[8:])
+    if len(s) >= 7 and s.startswith('\\\\?\\') and s[4].isascii() and s[4].isalpha() and s[5:7] == ':\\': return type(p)(s[4:])
+    return p
+def _resolve_norm(p: Path) -> Path:
+    exp = p.expanduser(); res = exp.resolve()
+    return res if str(exp).startswith('\\\\?\\') else _strip_win_ext(res)
 def _safe_under(base_dir: Path, rel_path: str) -> Path:
-    rel, base_res = _validate_rel_path(rel_path), base_dir.expanduser().resolve(); cand = (base_res / rel).resolve()
+    rel, base_res = _validate_rel_path(rel_path), _resolve_norm(base_dir); cand = _resolve_norm(base_res / rel)
     try: cand.relative_to(base_res); return cand
     except ValueError: raise AudioLockError(f'锁内缓存路径越界：{rel_path!r}') from None
 def _sha256_file(path: Path) -> str:
@@ -109,9 +118,9 @@ class AudioLock:
         if actual != v['sha256']: raise AudioLockError(f'锁缓存 sha256 不匹配：{v["cache_path"]}（期望 {v["sha256"][:12]}，实际 {actual[:12]}）')
         return full
 def _default_cache_dir(lock_path: Any, cache_dir: Any, sfx_config: Any) -> Path:
-    if cache_dir is not None: return Path(cache_dir).expanduser().resolve()
-    if lock_path is not None: return (Path(lock_path).expanduser().resolve().parent / 'audio_cache').resolve()
-    from . import sfx_library; return sfx_library.default_cache_dir(config_path=sfx_config if isinstance(sfx_config, (str, os.PathLike)) else None).resolve()
+    if cache_dir is not None: return _resolve_norm(Path(cache_dir))
+    if lock_path is not None: return _resolve_norm(_resolve_norm(Path(lock_path)).parent / 'audio_cache')
+    from . import sfx_library; return _resolve_norm(sfx_library.default_cache_dir(config_path=sfx_config if isinstance(sfx_config, (str, os.PathLike)) else None))
 def _cue_key(query: str, cue_id: str | None, category: str | None, seed: int, duration_s: float, sr: int) -> str:
     _check_seed(seed)
     if cue_id is not None:
@@ -188,8 +197,10 @@ def _probe_audio_duration_s(path: Path) -> float:
         return 0.0 if aiff_frames and round(dur * info['sr']) < aiff_frames else dur
     return rd if math.isfinite(d) and (rd := round(d, 6)) > 0.0 else 0.0
 def _cache_child(cache_dir: Path, name: str) -> Path:
-    child = cache_dir / name
-    if child.is_symlink() or child.resolve() != child.absolute():
+    if not isinstance(name, str) or not name or name in ('.', '..') or any(c in name for c in ('/', '\\', '\x00')) or _WIN_DRIVE_RE.match(name):
+        raise AudioLockError('缓存子目录不能是符号链接')
+    child = cache_dir / name; chk = child.expanduser()
+    if chk.is_symlink() or getattr(chk, 'is_junction', lambda: False)() or _resolve_norm(child) != _resolve_norm(cache_dir) / name:
         raise AudioLockError('缓存子目录不能是符号链接')
     return child
 
