@@ -248,11 +248,21 @@ test('检查分派：双档门禁（changelog / py_compile / env.vars / --with-a
   assert.deepEqual(resolveAffectedDomains(['README.md', 'changelog.d/x.added.md']).domains, []);
   assert.deepEqual(resolveAffectedDomains(['tools/pre-push-check.mjs']).domains, []);
   assert.deepEqual(resolveAffectedDomains(['beiming/calib/x.mjs']).domains, []);
-  assert.deepEqual(resolveAffectedDomains(['audio/sample.py']).domains, ['audio']);
+  assert.deepEqual(resolveAffectedDomains(['audio/sample.py']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['tests/audio/demo.test.mjs']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['.claude/hooks/demo.mjs']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['.claude/skills/demo/SKILL.md']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['tests/agent-layer/demo.test.mjs']).domains, []);
   assert.deepEqual(resolveAffectedDomains(['tests/routes/a.test.mjs', 'tests/assets/b.test.mjs']).domains, ['assets', 'routes']);
-  assert.ok(LIGHT_NODE_DOMAINS.includes('routes') && !LIGHT_NODE_DOMAINS.includes('render') && !LIGHT_NODE_DOMAINS.includes('beiming'));
+  assert.deepEqual([...LIGHT_NODE_DOMAINS], ['assets', 'governance', 'lab', 'routes']);
+  assert.ok(!LIGHT_NODE_DOMAINS.includes('agent-layer') && !LIGHT_NODE_DOMAINS.includes('audio') && !LIGHT_NODE_DOMAINS.includes('render') && !LIGHT_NODE_DOMAINS.includes('beiming'));
   const affDoc = planChecks({ staged: ['README.md'], pushed: [], base: null, mjs: [], eslintOk: true, withAffected: true });
   assert.ok(affDoc.find(j => j.label.startsWith('受影响域快测')).skipped);
+  // agent-layer（如 .claude/hooks/...、.claude/skills/...、tests/agent-layer/...）与 audio（tests/audio/...）含可选运行时 skip，--with-affected 必须安全跳过
+  for (const optPath of ['.claude/hooks/demo.mjs', '.claude/skills/demo/SKILL.md', 'tests/agent-layer/demo.test.mjs', 'tests/audio/demo.test.mjs']) {
+    const affOpt = planChecks({ staged: [optPath], pushed: [], base: null, mjs: [], eslintOk: true, withAffected: true });
+    assert.ok(affOpt.find(j => j.label === '受影响域快测（--with-affected）')?.skipped, `${optPath} 在 --with-affected 中应安全跳过而非触发可选运行时 skip 失败`);
+  }
   const affRoutes = planChecks({ staged: ['tests/routes/a.test.mjs'], pushed: [], base: null, mjs: ['tests/routes/a.test.mjs'], eslintOk: true, withAffected: true });
   const affJob = affRoutes.find(j => j.label === '受影响域快测（routes）');
   assert.deepEqual(affJob.args, ['tools/run-tests.mjs', '--only', 'routes', '--kind', 'node', '--root', REPO]);
@@ -518,6 +528,90 @@ test('Python 快照语法检查（py_compile）：拦截 HEAD/暂存区语法错
   assert.deepEqual(afterTmp, [], `py_compile 临时目录必须清理干净，残留：${afterTmp.join(', ')}`);
 });
 
+test('findPython 与 normalizePython 返回绝对路径：相对路径 BEIMING_PYTHON / pythonBin 在 cwd 切到快照目录执行 py_compile 时不报 ENOENT', { timeout: 120000 }, async () => {
+  const realPy = findPython(REPO);
+  assert.ok(realPy && realPy.bin, '测试宿主机应有可用 Python 解释器');
+  assert.equal(path.isAbsolute(realPy.bin), true, `findPython 必须返回绝对路径，实际：${realPy.bin}`);
+
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'ok.py': 'x = 1\n',
+  }, { git: true });
+  const prevEnv = {
+    BEIMING_PYTHON: process.env.BEIMING_PYTHON,
+    BEIMING_PY: process.env.BEIMING_PY,
+    PYTHON: process.env.PYTHON,
+  };
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    fs.writeFileSync(path.join(root, 'valid.py'), 'def ok():\n    return 42\n');
+    git('add', '--', 'valid.py');
+
+    let relPy = null;
+    if (process.platform === 'win32') {
+      const rel = path.relative(process.cwd(), realPy.bin);
+      if (!path.isAbsolute(rel)) relPy = rel.startsWith('.') ? rel : `.\\${rel}`;
+    } else {
+      const wrapper = path.join(root, '.fake-py');
+      const quote = s => `'${s.replace(/'/g, "'\\''")}'`;
+      const cmdLine = [realPy.bin, ...realPy.prefixArgs].map(quote).join(' ');
+      fs.writeFileSync(wrapper, `#!/bin/sh\nexec ${cmdLine} "$@"\n`, { mode: 0o755 });
+      fs.chmodSync(wrapper, 0o755);
+      relPy = './.fake-py';
+    }
+
+    if (relPy) {
+      assert.equal(path.isAbsolute(relPy), false, `测试前置条件：${relPy} 必须是相对路径`);
+      // 1) BEIMING_PYTHON 传相对路径 → findPython 返回绝对路径，runChecks 在 cwd: snap.dir 下真实通过 py_compile（无 ENOENT）
+      process.env.BEIMING_PYTHON = relPy;
+      delete process.env.BEIMING_PY;
+      delete process.env.PYTHON;
+      const found = findPython(root);
+      assert.ok(found && found.bin, `findPython 应解析相对路径 ${relPy}`);
+      assert.equal(path.isAbsolute(found.bin), true, `findPython 须返回绝对路径，实际：${found.bin}`);
+
+      const l1 = [], t1 = Date.now();
+      const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
+      assert.equal(r1.exitCode, undefined, `相对路径 BEIMING_PYTHON=${relPy} 在快照目录跑 py_compile 应通过：\n${l1.join('\n')}`);
+      assert.equal(r1.data.results.find(x => x.label === 'Python 语法检查（待检 .py 1 个）').ok, true);
+
+      // 2) normalizePython 对调用方传入的含路径分隔符相对字符串 / 对象路径也转为绝对路径并在 cwd: snap.dir 下通过 py_compile
+      const plannedStr = planChecks({ staged: ['valid.py'], pushed: [], base: null, mjs: [], py: ['valid.py'], eslintOk: true, pythonBin: relPy, root });
+      assert.equal(path.isAbsolute(plannedStr.find(j => j.label === 'Python 语法检查（待检 .py 1 个）').bin), true);
+      const plannedObj = planChecks({ staged: ['valid.py'], pushed: [], base: null, mjs: [], py: ['valid.py'], eslintOk: true, pythonBin: { bin: relPy, prefixArgs: [] }, root });
+      assert.equal(path.isAbsolute(plannedObj.find(j => j.label === 'Python 语法检查（待检 .py 1 个）').bin), true);
+
+      const l2 = [], t2 = Date.now();
+      const r2 = await runChecks({ out: t => l2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root, pythonBin: relPy });
+      assert.equal(r2.exitCode, undefined, `相对路径 pythonBin=${relPy} 在快照目录跑 py_compile 应通过：\n${l2.join('\n')}`);
+      assert.equal(r2.data.results.find(x => x.label === 'Python 语法检查（待检 .py 1 个）').ok, true);
+
+      // 3) 相对于 process.cwd() 的路径同样解析为绝对路径并在 cwd: snap.dir 下通过 py_compile
+      if (process.platform !== 'win32') {
+        const relFromCwd = path.relative(process.cwd(), path.join(root, '.fake-py'));
+        assert.equal(path.isAbsolute(relFromCwd), false);
+        process.env.BEIMING_PYTHON = relFromCwd;
+        const fromCwd = findPython(root);
+        assert.ok(fromCwd && path.isAbsolute(fromCwd.bin), `相对于 cwd 的路径 ${relFromCwd} 应解析为绝对路径`);
+        const l3 = [], t3 = Date.now();
+        const r3 = await runChecks({ out: t => l3.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t3, deadline: t3 + 60000, root });
+        assert.equal(r3.exitCode, undefined, `相对于 cwd 的 BEIMING_PYTHON=${relFromCwd} 应通过 py_compile：\n${l3.join('\n')}`);
+      }
+    } else {
+      const plannedRel = planChecks({ staged: ['valid.py'], pushed: [], base: null, mjs: [], py: ['valid.py'], eslintOk: true, pythonBin: './.fake-py', root });
+      assert.equal(path.isAbsolute(plannedRel.find(j => j.label === 'Python 语法检查（待检 .py 1 个）').bin), true);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    cleanup();
+  }
+});
+
 test('变更日志与环境变量登记检查：changelog 快照忽略未跟踪垃圾且拦截坏片段；env.vars 拦截未登记环境变量', { timeout: 120000 }, async () => {
   const validLog = '# 更新日志\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- 初始版本。\n\n[Unreleased]: https://example.com/u\n[1.0.0]: https://example.com/1\n';
   const { root, cleanup } = makeRepo({
@@ -544,7 +638,29 @@ test('变更日志与环境变量登记检查：changelog 快照忽略未跟踪�
     const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
     assert.equal(r1.exitCode, 4, `暂存区非法变更日志片段应拦截：\n${l1.join('\n')}`);
     assert.equal(r1.data.results.find(x => x.label === '变更日志检查').ok, false);
+
+    // 仅在工作区删除 CHANGELOG.md 与 changelog.d/（不暂存删除）：必须按 Git index/HEAD 快照继续校验并拦截退出 4，绝不能跳过
+    fs.rmSync(path.join(root, 'CHANGELOG.md'));
+    fs.rmSync(path.join(root, 'changelog.d'), { recursive: true, force: true });
+    assert.equal(fs.existsSync(path.join(root, 'CHANGELOG.md')), false);
+    assert.equal(fs.existsSync(path.join(root, 'changelog.d')), false);
+    const plannedDel = planChecks({ staged: ['changelog.d/bad.added.md'], pushed: [], base: null, mjs: [], eslintOk: true, root });
+    const logJobDel = plannedDel.find(j => j.label === '变更日志检查');
+    assert.equal(logJobDel.skipped, undefined, '工作区未暂存删除 CHANGELOG.md / changelog.d 不得跳过变更日志检查');
+    assert.equal(typeof logJobDel.prepare, 'function');
+    const l1b = [], t1b = Date.now();
+    const r1b = await runChecks({ out: t => l1b.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1b, deadline: t1b + 60000, root });
+    assert.equal(r1b.exitCode, 4, `工作区删除 CHANGELOG.md 与 changelog.d/ 后仍须拦截暂存区坏片段：\n${l1b.join('\n')}`);
+    assert.equal(r1b.data.results.find(x => x.label === '变更日志检查').ok, false);
   } finally { cleanup(); }
+
+  // 损坏的 .git 目录不得将 git 报错吞成跳过，必须 Fail-Closed
+  const badGit = makeRepo({ '.git': 'gitdir: ./nonexistent-bm-pre-push-gitdir\n' });
+  try {
+    const badJobs = planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: true, root: badGit.root });
+    const badLog = badJobs.find(j => j.label === '变更日志检查');
+    assert.ok(badLog && badLog.fail && !badLog.skipped, `损坏的 Git 仓库不得跳过变更日志检查：${JSON.stringify(badLog)}`);
+  } finally { badGit.cleanup(); }
 
   // env.vars：临时仓含登记表与未登记 process.env 读取 → 拦截退出 4
   const envRepo = makeRepo({
@@ -709,8 +825,8 @@ test('纯删除提交 --with-affected 回归：deleted 路径命中受影响轻�
     });
     const affJob = jobs.find(j => j.label.startsWith('受影响域快测'));
     assert.equal(affJob.skipped, undefined, '纯删除提交不应被「没有待检文件」跳过');
-    assert.equal(affJob.label, '受影响域快测（assets, audio, governance, routes）');
-    assert.deepEqual(affJob.args, ['tools/run-tests.mjs', '--only', 'assets,audio,governance,routes', '--kind', 'node', '--root', REPO]);
+    assert.equal(affJob.label, '受影响域快测（assets, governance, routes）');
+    assert.deepEqual(affJob.args, ['tools/run-tests.mjs', '--only', 'assets,governance,routes', '--kind', 'node', '--root', REPO]);
     const envJob = jobs.find(j => j.label === '环境变量登记检查（env.vars）');
     assert.equal(envJob.skipped, undefined, '删除代码路径应触发 env.vars');
     assert.equal(typeof envJob.run, 'function');

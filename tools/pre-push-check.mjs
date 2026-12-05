@@ -37,8 +37,8 @@ const ENV_CODE_EXT_RE = /\.(mjs|cjs|js|ts|tsx|py|sh|rs)$/;
 const ENV_TEST_FILE_RE = /\.test\.(mjs|cjs|js|ts|tsx)$|(?:^|\/)test_[^/]+\.py$|\/tests\//;
 const RUN_TESTS = 'tools/run-tests.mjs';
 const ENV_VARS_TRIGGER_RE = /\.(?:mjs|cjs|js|ts|tsx|py|sh|rs|json|ya?ml|toml)$|^docs\/ENVIRONMENT\.md$/i;
-/** 无浏览器、无 FFmpeg、无外部运行时且 0 skip 的纯 Node 轻量测试域（--with-affected 白名单）。 */
-export const LIGHT_NODE_DOMAINS = Object.freeze(['agent-layer', 'assets', 'audio', 'governance', 'lab', 'routes']);
+/** 无浏览器、无 FFmpeg、无可选外部运行时且 0 skip 的纯 Node 轻量测试域（--with-affected 白名单）。 */
+export const LIGHT_NODE_DOMAINS = Object.freeze(['assets', 'governance', 'lab', 'routes']);
 const LIGHT_NODE_SET = new Set(LIGHT_NODE_DOMAINS);
 const KINDS = ['command-exit', 'test-count', 'diff-stat', 'log-excerpt'];
 /** Track 1 的上限（docs/dev-pre-push-and-gpu-smoke.md）：策略里的值只能等于或低于它，调高即视为放宽轨道。 */
@@ -277,10 +277,27 @@ export function materializeGitFiles(root, specs) {
   }
 }
 
-/** 同步探测宿主可用 Python（按仓库统一查找顺序，并跑 -c pass 避开空壳占位程序）。 */
+const hasPathSep = cmd => cmd.includes('/') || cmd.includes('\\');
+
+function probeExistingPath(p) {
+  if (fs.existsSync(p)) return p;
+  if (process.platform === 'win32') {
+    const found = which(p);
+    if (found) return path.resolve(found);
+  }
+  return null;
+}
+
+function resolveExplicitPath(cmd, root = REPO) {
+  if (path.isAbsolute(cmd)) return probeExistingPath(cmd);
+  return probeExistingPath(path.resolve(cmd)) ?? probeExistingPath(path.resolve(root, cmd));
+}
+
+/** 同步探测宿主可用 Python（按仓库统一查找顺序，并跑 -c pass 避开空壳占位程序；一律返回绝对路径，防 cwd 切到快照目录后 ENOENT）。 */
 export function findPython(root = REPO) {
   for (const c of pyCandidates({ root })) {
-    const resolved = (c.cmd.includes('/') || c.cmd.includes('\\')) ? (fs.existsSync(c.cmd) ? c.cmd : null) : which(c.cmd);
+    const found = hasPathSep(c.cmd) ? resolveExplicitPath(c.cmd, root) : which(c.cmd);
+    const resolved = found ? path.resolve(found) : null;
     if (resolved) {
       const probe = spawnSync(resolved, [...c.args, '-c', 'pass'], { timeout: 5000, stdio: 'ignore', windowsHide: true });
       if (!probe.error && probe.status === 0) return { bin: resolved, prefixArgs: c.args };
@@ -293,9 +310,10 @@ export function findPython(root = REPO) {
 function normalizePython(pythonBin, root) {
   if (pythonBin === undefined) return findPython(root);
   if (!pythonBin) return null;
-  if (typeof pythonBin === 'string') return { bin: pythonBin, prefixArgs: [] };
+  const resolveBin = b => (!hasPathSep(b) || path.isAbsolute(b) ? b : (resolveExplicitPath(b, root) ?? path.resolve(b)));
+  if (typeof pythonBin === 'string') return { bin: resolveBin(pythonBin), prefixArgs: [] };
   if (typeof pythonBin === 'object' && typeof pythonBin.bin === 'string' && pythonBin.bin) {
-    return { bin: pythonBin.bin, prefixArgs: Array.isArray(pythonBin.prefixArgs) ? pythonBin.prefixArgs : [] };
+    return { bin: resolveBin(pythonBin.bin), prefixArgs: Array.isArray(pythonBin.prefixArgs) ? pythonBin.prefixArgs : [] };
   }
   return null;
 }
@@ -312,16 +330,33 @@ function buildSnapshots(stagedList, pushedList, fallbackList) {
   return [fallbackList.map(file => ({ file, spec: `HEAD:${file}` }))];
 }
 
+function headChangelogFiles(root) {
+  const hasHead = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, timeout: GIT_TIMEOUT_MS, windowsHide: true });
+  if (hasHead.error) throw new Error(`校验 HEAD 失败：${hasHead.error.message}`);
+  if (hasHead.status !== 0) {
+    if (hasHead.status === 1) return [];
+    throw new Error(`校验 HEAD 失败（退出码 ${hasHead.status}）：${(hasHead.stderr?.toString() ?? '').trim()}`);
+  }
+  const r = gitFiles(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', 'CHANGELOG.md', 'changelog.d'], { cwd: root });
+  if (!r.ok) throw new Error(`读不到 HEAD 变更日志清单：${r.error}`);
+  return r.files;
+}
+
+function inspectTrackedChangelog(root) {
+  const idx = gitFiles(['ls-files', '-z', '--cached', '--', 'CHANGELOG.md', 'changelog.d'], { cwd: root });
+  if (!idx.ok) return { ok: false, has: false, error: `读不到暂存区变更日志清单：${idx.error}` };
+  if (idx.files.length) return { ok: true, has: true, error: null };
+  try {
+    const hf = headChangelogFiles(root);
+    return { ok: true, has: hf.length > 0, error: null };
+  } catch (e) {
+    return { ok: false, has: false, error: e.message };
+  }
+}
+
 /** 变更日志快照物化：只读 git index（及与 index 有差异时的 HEAD），不受工作区未暂存/未跟踪垃圾影响。 */
 function changelogPrepares(root, base) {
   const isGit = fs.existsSync(path.join(root, '.git'));
-  const headFilesOf = () => {
-    const hasHead = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, timeout: GIT_TIMEOUT_MS, windowsHide: true });
-    if (hasHead.error || hasHead.status !== 0) return [];
-    const r = gitFiles(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', 'CHANGELOG.md', 'changelog.d'], { cwd: root });
-    if (!r.ok) throw new Error(`读不到 HEAD 变更日志清单：${r.error}`);
-    return r.files;
-  };
   const snapRun = specs => {
     const snap = materializeGitFiles(root, specs);
     return { args: [CHANGELOG, 'check', '--file', path.join(snap.dir, 'CHANGELOG.md')], cleanup: snap.cleanup };
@@ -331,7 +366,7 @@ function changelogPrepares(root, base) {
     const idx = gitFiles(['ls-files', '-z', '--cached', '--', 'CHANGELOG.md', 'changelog.d'], { cwd: root });
     if (!idx.ok) throw new Error(`读不到暂存区变更日志清单：${idx.error}`);
     if (!idx.files.length) {
-      if (!headFilesOf().length) return { skip: true, reason: '暂存区与 HEAD 均未跟踪变更日志，跳过工作区未跟踪文件' };
+      if (!headChangelogFiles(root).length) return { skip: true, reason: '暂存区与 HEAD 均未跟踪变更日志，跳过工作区未跟踪文件' };
       const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-pre-push-lint-'));
       return { args: [CHANGELOG, 'check', '--file', path.join(emptyDir, 'CHANGELOG.md')], cleanup: () => fs.rmSync(emptyDir, { recursive: true, force: true }) };
     }
@@ -343,7 +378,7 @@ function changelogPrepares(root, base) {
       const diff = spawnSync('git', ['diff', '--cached', '--quiet', '--', 'CHANGELOG.md', 'changelog.d'], { cwd: root, timeout: GIT_TIMEOUT_MS, windowsHide: true });
       if (!diff.error && diff.status === 0) return { skip: true };
       if (diff.error || diff.status !== 1) throw new Error(`比较暂存区与 HEAD 变更日志失败：${(diff.stderr?.toString() ?? diff.error?.message ?? '').trim()}`);
-      const hf = headFilesOf();
+      const hf = headChangelogFiles(root);
       return hf.length ? snapRun(hf.map(file => ({ file, spec: `HEAD:${file}` }))) : { skip: true };
     });
   }
@@ -596,10 +631,21 @@ export function planChecks({ staged, pushed, deleted = [], stagedBlobs = null, p
   const jobs = [{ label: '架构守卫', args: ['beiming/kernel/guard.mjs'] },
     { label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed }];
   if (error) jobs.push({ label: '待检文件', fail: error });
-  // 变更日志检查：仓库有 changelog 校验器且目标目录含 CHANGELOG.md / changelog.d 时物化 git 快照校验
-  const hasChangelog = fs.existsSync(path.join(REPO, CHANGELOG))
-    && (fs.existsSync(path.join(root, 'CHANGELOG.md')) || fs.existsSync(path.join(root, 'changelog.d')));
-  if (hasChangelog) {
+  const isGit = fs.existsSync(path.join(root, '.git'));
+  // 变更日志检查：Git 仓库按 index / HEAD 快照判定是否存在被跟踪变更日志（不读工作区），非 Git 目录才看工作区
+  if (!fs.existsSync(path.join(REPO, CHANGELOG))) {
+    jobs.push({ label: '变更日志检查', skipped: `当前仓库没有 ${CHANGELOG}，跳过变更日志检查` });
+  } else if (isGit) {
+    const trackedLog = inspectTrackedChangelog(root);
+    if (!trackedLog.ok) {
+      jobs.push({ label: '变更日志检查', fail: trackedLog.error });
+    } else if (trackedLog.has) {
+      const prepares = changelogPrepares(root, base);
+      jobs.push({ label: '变更日志检查', args: [CHANGELOG, 'check', '--file', path.join(root, 'CHANGELOG.md')], prepare: prepares[0], prepares });
+    } else {
+      jobs.push({ label: '变更日志检查', skipped: '暂存区与 HEAD 均未跟踪变更日志，跳过变更日志检查' });
+    }
+  } else if (fs.existsSync(path.join(root, 'CHANGELOG.md')) || fs.existsSync(path.join(root, 'changelog.d'))) {
     const prepares = changelogPrepares(root, base);
     jobs.push({ label: '变更日志检查', args: [CHANGELOG, 'check', '--file', path.join(root, 'CHANGELOG.md')], prepare: prepares[0], prepares });
   } else {
@@ -655,7 +701,6 @@ export function planChecks({ staged, pushed, deleted = [], stagedBlobs = null, p
   }
   // 环境变量登记检查（env.vars）：Git 仓库检查 index / HEAD 快照（不读工作区），非 Git 目录回退 repo-check；触发判定含已删除路径
   const allTouched = [...new Set([...staged, ...pushed, ...deleted])];
-  const isGit = fs.existsSync(path.join(root, '.git'));
   const hasEnvDisk = fs.existsSync(path.join(root, REPO_CHECK)) && fs.existsSync(path.join(root, ENV_SPEC)) && fs.existsSync(path.join(root, ENV_DOC));
   if (!isGit && !hasEnvDisk) jobs.push({ label: '环境变量登记检查（env.vars）', skipped: '当前目录缺少 tools/repo-check.mjs 或环境登记表，跳过环境变量登记检查' });
   else if (!allTouched.some(f => ENV_VARS_TRIGGER_RE.test(f))) jobs.push({ label: '环境变量登记检查（env.vars）', skipped: '待检文件无代码或环境配置变更，不需要检查环境变量登记' });
