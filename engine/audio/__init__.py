@@ -54,6 +54,7 @@ from .resolve_sfx import (  # noqa: F401
     POLICY_GPU_BNE_FIRST,
     POLICY_REAL_FIRST,
     ResolvedSfx,
+    load_template_cue,
     prepare_audio_lock,
     resolve_from_lock_only,
     resolve_sfx,

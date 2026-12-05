@@ -131,6 +131,7 @@ const hasDialogueSpec = ctx => ctx.audio.mode === 'script' && ctx.film.raw?.audi
 const shouldRunAudioQa = ctx => ctx.kind === 'build' && !ctx.opts.noQa && !ctx.sizeWork && ctx.film.raw?.audio?.qa !== false;
 const hasFile = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isFile());
 const hasDir = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
+const isTruthyEnv = v => ['1', 'true', 'yes', 'on'].includes(String(v ?? '').trim().toLowerCase());
 const isWithinDir = (target, dir) => {
   const r = path.relative(path.resolve(dir), path.resolve(target));
   return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
@@ -416,10 +417,18 @@ export const mix = {
     const dlgFile = dialoguePathOf(ctx);
     const useDlg = hasDialogueSpec(ctx);
     const lockFile = audioLockPathOf(ctx);
+    const hasLock = hasFile(lockFile);
+    const env = ctx.env || process.env;
+    const sfxConfig = String(env.BEIMING_SFX_CONFIG ?? '').trim() || null;
+    const sfxRoot = String(env.BEIMING_SFX_ROOT ?? '').trim() || null;
+    const sfxOffline = isTruthyEnv(env.BEIMING_SFX_OFFLINE);
     const audioSubDir = path.join(ctx.film.dir, 'audio');
     const cuesRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.cues, 'audio-cues-outside', 'audio.cues ');
     const fgRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.foregroundEvents, 'audio-foreground-events-outside', 'audio.foregroundEvents ');
     const stemsRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.stems, 'audio-stems-outside', 'audio.stems ');
+    const dialogueRecordings = useDlg ? dialogueRecordingHashes(ctx, dlgFile) : null;
+    // 无 audio.lock.json 且启用 BYO 环境变量（非离线）时跳过 mix 缓存读/写，防止复用陈旧程序化或外部录制
+    if (ctx.audio.mode === 'script' && !hasLock && (sfxConfig || sfxRoot) && !sfxOffline) return null;
     const eventsFile = effectiveJsonFile(ctx, ctx.art?.events, 'events.json');
     const timelineFile = effectiveJsonFile(ctx, ctx.art?.timeline, 'timeline.json');
     const kinematicsFile = effectiveJsonFile(ctx, ctx.art?.kinematics, 'kinematics.json');
@@ -434,7 +443,8 @@ export const mix = {
       mode: ctx.audio.mode,
       path: ctx.audio.path ? ctx.rel(ctx.audio.path) : null,
       audio: ctx.audio.path ? ctx.fileHash(ctx.audio.path) : null,
-      audioLock: hasFile(lockFile) ? ctx.fileHash(lockFile) : null,
+      audioLock: hasLock ? ctx.fileHash(lockFile) : null,
+      sfxEnv: ctx.audio.mode === 'script' && !hasLock ? { config: sfxConfig, root: sfxRoot, offline: sfxOffline } : null,
       audioSubtree: hasDir(audioSubDir) ? ctx.hashTree(audioSubDir, { exclude: ['out', 'stems', 'samples'] }) : null,
       filmPySources: ctx.audio.mode === 'script' ? filmPySources(ctx) : null,
       filmJsAudioDeps: filmJsAudioDeps(ctx),
@@ -450,7 +460,7 @@ export const mix = {
       timeline: timelineFile ? ctx.fileHash(timelineFile) : null,
       kinematics: kinematicsFile ? ctx.fileHash(kinematicsFile) : null,
       dialogue: useDlg ? ctx.fileHash(dlgFile) : null,
-      dialogueRecordings: useDlg ? dialogueRecordingHashes(ctx, dlgFile) : null,
+      dialogueRecordings,
       dialogueProvider: useDlg && ctx.kind === 'animatic' ? 'synthetic' : null,
       dialogueSize: dlgSize,
       python: ctx.tools?.python || null,

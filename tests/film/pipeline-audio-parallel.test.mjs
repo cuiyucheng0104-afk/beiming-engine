@@ -19,12 +19,13 @@ const defer = () => { let resolve; const promise = new Promise(r => { resolve = 
 const yieldTick = () => new Promise(r => setImmediate(r));
 const cleanEnv = (extra = {}) => {
   const env = { ...process.env, ...extra };
-  if (!Object.hasOwn(extra, 'BEIMING_PIPELINE_SERIAL')) delete env.BEIMING_PIPELINE_SERIAL;
-  if (!Object.hasOwn(extra, 'BEIMING_OFFSCREEN_DAEMON')) delete env.BEIMING_OFFSCREEN_DAEMON;
+  for (const k of ['BEIMING_PIPELINE_SERIAL', 'BEIMING_OFFSCREEN_DAEMON', 'BEIMING_SFX_CONFIG', 'BEIMING_SFX_ROOT', 'BEIMING_SFX_OFFLINE']) {
+    if (!Object.hasOwn(extra, k)) delete env[k];
+  }
   return env;
 };
 async function withCleanEnv(overrides, fn) {
-  const keys = ['BEIMING_PIPELINE_SERIAL', 'BEIMING_OFFSCREEN_DAEMON', 'BEIMING_AUDIO_LOCK', ...Object.keys(overrides)];
+  const keys = ['BEIMING_PIPELINE_SERIAL', 'BEIMING_OFFSCREEN_DAEMON', 'BEIMING_AUDIO_LOCK', 'BEIMING_SFX_CONFIG', 'BEIMING_SFX_ROOT', 'BEIMING_SFX_OFFLINE', ...Object.keys(overrides)];
   const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
   for (const k of keys) delete process.env[k];
   for (const [k, v] of Object.entries(overrides)) if (v !== undefined) process.env[k] = v;
@@ -387,5 +388,78 @@ test('7. JS 声音脚本本地相对依赖追踪（mix@3 追踪传递依赖且�
     assert.notEqual(kCfg, k1);
     fs.writeFileSync(path.join(filmDir, 'audio-scale.json'), JSON.stringify({ scale: [0, 3, 5, 7] }) + '\n');
     assert.notEqual(buildMix.key(makeCtx(root, filmDir, outRoot, 'r-js-scale', rawFilm, { audio: jsAudio })), kCfg);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}));
+
+test('8. 无锁 BYO 环境变量禁复用陈旧 mix 缓存，切换/关闭 BYO 与离线模式准确失效，有锁保持缓存命中', async () => withCleanEnv({}, async () => {
+  const root = mkTmp();
+  try {
+    const filmDir = path.join(root, 'films', 'demo'), outRoot = path.join(root, 'out');
+    fs.mkdirSync(filmDir, { recursive: true });
+    fs.writeFileSync(path.join(filmDir, 'mix.py'), 'pass\n');
+    const rawFilm = { schemaVersion: 2, id: 'demo', dur: 2, fps: 24, size: [1920, 1080], output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 48 }, audio: { mode: 'script', script: 'mix.py' } };
+    let mixRuns = 0;
+    const mixStep = {
+      ...buildMix,
+      async run(ctx) {
+        mixRuns++;
+        const audioDir = path.join(ctx.run.dir, 'audio'); fs.mkdirSync(audioDir, { recursive: true });
+        fs.writeFileSync(path.join(audioDir, 'mix.wav'), `WAV-${mixRuns}`);
+        return { runs: mixRuns };
+      },
+    };
+    const runWith = async (runId, envExtra = {}, oRoot = outRoot) => {
+      const ctx = makeCtx(root, filmDir, oRoot, runId, rawFilm, { env: cleanEnv(envExtra) });
+      const key = buildMix.key(ctx);
+      await runSteps(ctx, [mixStep]);
+      return { key, status: ctx.steps[0].status, wav: fs.readFileSync(path.join(ctx.run.dir, 'audio', 'mix.wav'), 'utf8') };
+    };
+
+    // 1) 无 BYO / 无锁：生成程序化缓存且二次命中
+    const rProc1 = await runWith('r-proc1');
+    assert.equal(typeof rProc1.key, 'string');
+    assert.deepEqual([rProc1.status, mixRuns, rProc1.wav], ['done', 1, 'WAV-1']);
+    const rProc2 = await runWith('r-proc2');
+    assert.deepEqual([rProc2.status, mixRuns, rProc2.wav], ['cached', 1, 'WAV-1']);
+
+    // 2) 开启 BEIMING_SFX_ROOT（无锁）：不得命中旧程序化缓存，同路径重跑亦不复用陈旧外部录制
+    const rByoA1 = await runWith('r-byo-a1', { BEIMING_SFX_ROOT: '/byo/lib-a' });
+    assert.equal(rByoA1.key, null);
+    assert.deepEqual([rByoA1.status, mixRuns, rByoA1.wav], ['done', 2, 'WAV-2']);
+    const rByoA2 = await runWith('r-byo-a2', { BEIMING_SFX_ROOT: '/byo/lib-a' });
+    assert.equal(rByoA2.key, null);
+    assert.deepEqual([rByoA2.status, mixRuns, rByoA2.wav], ['done', 3, 'WAV-3']);
+
+    // 3) 切换 BYO 库 / BEIMING_SFX_CONFIG：均不复用旧缓存
+    const rByoB = await runWith('r-byo-b', { BEIMING_SFX_ROOT: '/byo/lib-b' });
+    assert.equal(rByoB.key, null);
+    assert.deepEqual([rByoB.status, mixRuns], ['done', 4]);
+    const rByoCfg = await runWith('r-byo-cfg', { BEIMING_SFX_CONFIG: '/byo/sfx.json' });
+    assert.equal(rByoCfg.key, null);
+    assert.deepEqual([rByoCfg.status, mixRuns], ['done', 5]);
+
+    // 4) 开启 BEIMING_SFX_OFFLINE=1：不复用旧程序化或 BYO 结果，准确失效重跑
+    const rOff = await runWith('r-off', { BEIMING_SFX_ROOT: '/byo/lib-b', BEIMING_SFX_OFFLINE: '1' });
+    assert.equal(typeof rOff.key, 'string');
+    assert.notEqual(rOff.key, rProc1.key);
+    assert.deepEqual([rOff.status, mixRuns], ['done', 6]);
+
+    // 5) 关闭 BYO：新运行目录中从 BYO 切回无 BYO 准确重跑（不残留 BYO 产物）；原目录切回恢复程序化缓存而非 BYO 产物
+    const freshOut = path.join(root, 'out-fresh');
+    const rFreshByo = await runWith('r-fb1', { BEIMING_SFX_ROOT: '/byo/lib-a' }, freshOut);
+    assert.deepEqual([rFreshByo.status, mixRuns], ['done', 7]);
+    const rFreshOff = await runWith('r-fb2', {}, freshOut);
+    assert.deepEqual([rFreshOff.status, mixRuns], ['done', 8]);
+    const rBackProc = await runWith('r-back-proc');
+    assert.deepEqual([rBackProc.status, rBackProc.wav], ['cached', 'WAV-1']);
+
+    // 6) 有 audio.lock.json 时忽略 BYO 环境变量，100% 命中 mix@3 缓存
+    fs.writeFileSync(path.join(filmDir, 'audio.lock.json'), JSON.stringify({ schema: 'beiming.audio-lock/1', policy: 'real_first', entries: {} }) + '\n');
+    const rLock1 = await runWith('r-lock1', { BEIMING_SFX_ROOT: '/byo/lib-a' });
+    assert.equal(typeof rLock1.key, 'string');
+    assert.deepEqual([rLock1.status, mixRuns], ['done', 9]);
+    const rLock2 = await runWith('r-lock2', { BEIMING_SFX_ROOT: '/byo/lib-b' });
+    assert.equal(rLock2.key, rLock1.key);
+    assert.deepEqual([rLock2.status, mixRuns], ['cached', 9]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }));

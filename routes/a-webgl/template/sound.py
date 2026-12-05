@@ -65,6 +65,7 @@ def build(film_dir):
         from engine.audio.procedural import modal_impact
         from engine.audio.editorial import volume_curve, sculpt_stem_eq
         from engine.audio.mixing import match_level, master_chain
+        from engine.audio.resolve_sfx import load_template_cue
     except ImportError as e:
         die(3, f'缺 Python 依赖：{e}', '在仓库根目录运行 npm run setup，再用 node tools/env/py.mjs 启动（或设 BEIMING_PYTHON 指向装好依赖的解释器）')
 
@@ -113,30 +114,42 @@ def build(film_dir):
     swell = svf(src, 300 + 1500 * ramp(t_cut, t_sun, t), 0.9, 'bp') * (swell_on ** 1.5)[:, None]
     swell, _, _ = match_level(swell, -26.5, 'mom', t_cut, t_sun)
 
+    local_lock = os.path.join(film_dir, 'audio.lock.json')
+    cue_lock = None if (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip() else (local_lock if (os.path.isfile(local_lock) or os.path.islink(local_lock)) else None)
     bell_dur = max(0.4, D - t_sun)
-    bell_mono, _ = modal_impact(
-        'bronze_bell',
-        dur=bell_dur,
-        hardness=0.64,
-        size_scale=2.98,
-        damp_scale=0.28,
-        key='F',
-        seed=31,
-    )
     bells = np.zeros((n, 2))
-    place(bells, bell_mono, t_sun, 1.0, 0.28)
+    real_bell = load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, max_dur_s=bell_dur, mono=True, lock_path=cue_lock)
+    if real_bell is not None:
+        bell_w, bell_anc = real_bell
+        place(bells, bell_w, t_sun - bell_anc, 1.0, 0.28)
+    else:
+        bell_mono, _ = modal_impact(
+            'bronze_bell',
+            dur=bell_dur,
+            hardness=0.64,
+            size_scale=2.98,
+            damp_scale=0.28,
+            key='F',
+            seed=31,
+        )
+        place(bells, bell_mono, t_sun, 1.0, 0.28)
     bells = reverb(bells, make_ir(rt=3.4, pre=0.028, seed=5, length=min(4.2, D)), wet=0.50, dry=1.0, cross=0.35)
     bells, _, _ = match_level(bells, -14.8, 'mom', t_sun, min(D, t_sun + 1.5))
     fx = swell + bells
 
-    # ── 3. 拟音干线 foley：modal_impact 硬木笔杆微叩 + 笔锋触纸高频脆擦（t_title 准帧起音）+ 宣纸墨洇沙沙 ──
+    # ── 3. 拟音干线 foley：优先实录（audio.lock / BYO），否则回落 modal_impact 硬木笔杆微叩 + 笔锋触纸脆擦 + 宣纸墨洇 ──
     rk = rng(41)
-    td = max(0.05, min(0.14, D - t_title))
-    tt = T(td)
-    wood_tap, _ = modal_impact('wood_hollow', dur=td, hardness=0.76, size_scale=0.82, damp_scale=1.35, seed=42)
-    tick = bp(white(N(td), rk), 2800, 9600, 2) * smoothstep(0, 0.0012, tt) * np.exp(-tt / 0.022)
     touch = np.zeros((n, 2))
-    place(touch, tick + wood_tap * 0.55, t_title, 1.0, -0.32)
+    real_touch = load_template_cue('title-in', 'brush stroke paper wood tap', sr=SR, max_dur_s=min(0.6, max(0.14, D - t_title)), mono=True, lock_path=cue_lock)
+    if real_touch is not None:
+        touch_w, touch_anc = real_touch
+        place(touch, touch_w, t_title - touch_anc, 1.0, -0.32)
+    else:
+        td = max(0.05, min(0.14, D - t_title))
+        tt = T(td)
+        wood_tap, _ = modal_impact('wood_hollow', dur=td, hardness=0.76, size_scale=0.82, damp_scale=1.35, seed=42)
+        tick = bp(white(N(td), rk), 2800, 9600, 2) * smoothstep(0, 0.0012, tt) * np.exp(-tt / 0.022)
+        place(touch, tick + wood_tap * 0.55, t_title, 1.0, -0.32)
     touch, _, _ = match_level(touch, -20.5, 'mom', t_title, min(D, t_title + 0.4))
 
     ink_d = max(0.08, min(1.4, D - t_title))

@@ -9,8 +9,10 @@
 //   各音色听感重心离起音点多远是本模块暂定的数（待探针：听感重心相对起音的提前量），写在 VOICES 里。
 //   ebur128 复量四倍过采样限幅后的 48 kHz 母带。短瞬态受限时逐步调整输入增益和峰值余量。
 //   最终集成响度落在目标 ±1 LU，真峰值 ≤ truePeak。全零静音保留原始样本。
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadContracts } from '../kernel/contracts/validate.mjs';
 import { audioMuxArgs, PRESETS } from './encode.mjs';
 import { FOLEY_VOICES, noise, SAMPLE_RATE } from './foley.mjs';
@@ -165,24 +167,129 @@ function addInto(mix, src, at, gain = 1) {
   return { from, to, clippedHead: from, clippedTail: src.left.length - Math.max(from, to) };
 }
 
+const LOCK_SCHEMA = 'beiming.audio-lock/1';
+const LOCK_TIERS = new Set(['tier0_lock', 'tier1_byo', 'tier1_bne', 'tier2_freesound', 'tier3_procedural']);
+const LOADED_LOCK = Symbol('loadedAudioLock');
+const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const outsideRoot = (rootReal, target) => {
+  const rel = relative(rootReal, target);
+  return !rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+};
+
+function checkLockRelPath(raw, key) {
+  if (typeof raw !== 'string') throw bad(`audioLock 条目 ${key} 缺少合法相对路径`);
+  const norm = raw.replace(/\\/g, '/').trim(), parts = norm.split('/').filter(Boolean);
+  if (!norm || norm.includes('\0') || norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || !parts.length || parts.some((p) => p === '.' || p === '..')) {
+    throw bad(`audioLock 条目 ${key} 路径非法或含路径穿越：${raw}`);
+  }
+  return parts.join('/');
+}
+
+/** 加载并严格校验 beiming.audio-lock/1 资产锁（Fail-Closed）；忽略磁盘/普通对象 raw.cacheDir，消费端契约仅收 48 kHz 1/2 声道 RIFF WAV。 */
+export function loadAudioLock(lockInput, { cacheDir } = {}) {
+  let raw = lockInput, defaultDir = null;
+  if (typeof lockInput === 'string') {
+    if (!lockInput.trim() || lockInput.includes('\0')) throw bad('audioLock 路径非法');
+    const p = resolve(lockInput);
+    defaultDir = join(dirname(p), 'audio_cache');
+    try { raw = JSON.parse(readFileSync(p, 'utf8')); } catch (err) { throw bad(`无法读取 audioLock ${lockInput}：${err.message}`); }
+  }
+  if (!isPlainObj(raw) || raw.schema !== LOCK_SCHEMA) throw bad(`audioLock schema 不匹配（期望 ${LOCK_SCHEMA}）`);
+  if (raw.policy !== undefined && raw.policy !== 'real_first' && raw.policy !== 'gpu_bne_first') throw bad(`audioLock policy 非法：${raw.policy}`);
+  if (!isPlainObj(raw.entries)) throw bad('audioLock entries 必须是对象');
+  const entries = Object.create(null);
+  for (const [k, ent] of Object.entries(raw.entries)) {
+    if (!isPlainObj(ent) || typeof ent.tier !== 'string' || !LOCK_TIERS.has(ent.tier)) throw bad(`audioLock 条目 ${k} 非法或 tier 不受支持`);
+    if (ent.cache_path !== undefined && ent.rel_path !== undefined && ent.cache_path !== ent.rel_path) throw bad(`audioLock 条目 ${k} cache_path 与 rel_path 冲突`);
+    const rel = checkLockRelPath(ent.cache_path ?? ent.rel_path, k);
+    if (typeof ent.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(ent.sha256)) throw bad(`audioLock 条目 ${k} sha256 非法`);
+    entries[k] = { ...ent, rel_path: rel, cache_path: rel, sha256: ent.sha256.toLowerCase() };
+  }
+  const dirRaw = cacheDir ?? (typeof lockInput !== 'string' && Object.hasOwn(raw, LOADED_LOCK) && raw[LOADED_LOCK] === true ? raw.cacheDir : defaultDir);
+  if (dirRaw != null && (typeof dirRaw !== 'string' || !dirRaw.trim() || dirRaw.includes('\0'))) throw bad('audioLockCacheDir 非法');
+  return Object.freeze(Object.defineProperty({ schema: LOCK_SCHEMA, policy: raw.policy ?? 'real_first', entries, cacheDir: dirRaw ? resolve(dirRaw) : null }, LOADED_LOCK, { value: true }));
+}
+
+function cueAnchor(samples, sync) {
+  const { left, right } = samples, n = left.length;
+  let peak = 0, maxAmp = 0;
+  for (let i = 0; i < n; i++) { const a = Math.max(Math.abs(left[i]), Math.abs(right[i])); if (a > maxAmp) { maxAmp = a; peak = i; } }
+  if (sync === 'peak') return peak;
+  if (maxAmp <= 1e-9) return 0;
+  if (sync === 'onset') {
+    for (let i = 0; i < Math.min(48, n); i++) if (Math.max(Math.abs(left[i]), Math.abs(right[i])) >= 0.01 * maxAmp) return 0;
+    for (let i = 0; i < n; i++) if (Math.max(Math.abs(left[i]), Math.abs(right[i])) >= 0.05 * maxAmp) return i;
+    return 0;
+  }
+  const win = Math.max(8, Math.round(SAMPLE_RATE * 0.0025)), hop = Math.max(1, Math.round(SAMPLE_RATE * 0.0005));
+  if (n <= win) return peak;
+  const hf = SAMPLE_RATE / (2 * Math.PI * 1200), cs = new Float64Array(n + 1);
+  let prev = 0.5 * (left[0] + right[0]);
+  for (let i = 0; i < n; i++) { const m = 0.5 * (left[i] + right[i]), d = (m - prev) * hf; prev = m; cs[i + 1] = cs[i] + 0.35 * m * m + 0.65 * d * d; }
+  const kCnt = Math.floor((n - win) / hop) + 1, env = new Float64Array(kCnt);
+  let emax = 0, kPk = 0;
+  for (let k = 0; k < kCnt; k++) { const v = Math.sqrt(Math.max(0, cs[k * hop + win] - cs[k * hop]) / win); env[k] = v; if (v > emax) { emax = v; kPk = k; } }
+  if (emax <= 1e-15) return peak;
+  const nb = Math.max(1, Math.round(0.008 * SAMPLE_RATE / hop));
+  for (let k = 0; k < kCnt; k++) if (env[k] >= 0.72 * emax) {
+    let hi = env[k]; for (let j = k + 1; j <= Math.min(kCnt - 1, k + nb); j++) if (env[j] > hi) hi = env[j];
+    if (env[k] >= hi - 1e-12) { kPk = k; break; }
+  }
+  let kMs = 0, maxSl = 0;
+  for (let k = 0; k <= kPk; k++) { const sl = env[k] - (k > 0 ? env[k - 1] : 0); if (sl > maxSl) { maxSl = sl; kMs = k; } }
+  if (maxSl <= 1e-15) return Math.min(n - 1, Math.round(kPk * hop + 0.5 * win));
+  const rad = Math.max(2, Math.round(0.01 * SAMPLE_RATE / hop));
+  let wSum = 0, wk = 0;
+  for (let k = Math.max(0, kMs - rad); k <= Math.min(kPk, kMs + rad); k++) {
+    const sl = Math.max(0, env[k] - (k > 0 ? env[k - 1] : 0)), w = sl * sl; wSum += w; wk += k * w;
+  }
+  return Math.max(0, Math.min(n - 1, Math.round((wSum > 0 ? wk / wSum : kMs) * hop + 0.85 * win)));
+}
+
+/** 校验并读取单条锁定实录（Fail-Closed）；beiming/comp/audio.mjs 消费端契约仅收 48 kHz 1/2 声道 RIFF WAV（不做在线重采样）。 */
+function readLockedCue(entry, cacheDir, cache) {
+  const key = `${entry.sha256}:${entry.rel_path}`;
+  if (cache.has(key)) return cache.get(key);
+  if (!cacheDir) throw bad('audioLock 命中实录条目但未提供 audioLockCacheDir');
+  let rootReal, fileReal, buf;
+  try { rootReal = realpathSync(cacheDir); } catch { throw bad(`audioLock 缓存根目录不可用：${cacheDir}`); }
+  const cand = resolve(rootReal, entry.rel_path);
+  if (outsideRoot(rootReal, cand)) throw bad(`audioLock 缓存路径越界：${entry.rel_path}`);
+  try { fileReal = realpathSync(cand); } catch { throw bad(`audioLock 缓存文件缺失：${entry.rel_path}`); }
+  if (outsideRoot(rootReal, fileReal) || !statSync(fileReal).isFile()) throw bad(`audioLock 缓存文件越界或不是普通文件：${entry.rel_path}`);
+  try { buf = readFileSync(fileReal); } catch (err) { throw bad(`无法读取 audioLock 缓存文件 ${entry.rel_path}：${err.message}`); }
+  if (createHash('sha256').update(buf).digest('hex') !== entry.sha256) throw bad(`audioLock 缓存 sha256 不匹配：${entry.rel_path}`);
+  let samples;
+  try { samples = readWav(buf); } catch (err) { throw bad(`audioLock 条目 ${entry.rel_path} 不满足 beiming/comp/audio.mjs 48 kHz 1/2 声道 RIFF WAV 消费契约：${err.message}`); }
+  if (samples.left.length === 0) throw bad(`audioLock 缓存 WAV 为空：${entry.rel_path}`);
+  cache.set(key, samples);
+  return samples;
+}
+
 /**
- * 按事件表混音。只读 events/0.1 里带 audio 的条目。
- * input 接受文件路径或展开表对象。mode=track 只放给定 tracks。
- * 混音选项 sync='peak' 以实际峰值对齐；事件文件仍使用冻结的 onset/pcenter 枚举。
- * 片种子 seed 决定各拟音材质的轮换次序与噪声。
- * 返回 { left, right, placements: [{ id, audio, sync, frame, sample, start }], length }
+ * 按事件表混音。只读 events/0.1 里带 audio 的条目；显式传入 audioLock 时实录优先（Fail-Closed），未命中或未传回落 VOICES。
  */
-export function mixEvents(input, { bed: bedKind = 'silence', tracks = [], mode = 'script', sync: alignment, seed = 0 } = {}) {
+export function mixEvents(input, { bed: bedKind = 'silence', tracks = [], mode = 'script', sync: alignment, seed = 0, audioLock, audioLockCacheDir } = {}) {
   const events = readEvents(input);
   if (!['script', 'track'].includes(mode)) throw bad(`未知混音模式 ${mode}`);
   if (alignment !== undefined && alignment !== 'peak') throw bad('显式峰值对齐只收 peak');
+  const lock = audioLock != null ? loadAudioLock(audioLock, { cacheDir: audioLockCacheDir }) : null;
+  const lockedTakes = lock ? new Map() : null;
   const length = filmSamples(events.frames, events.fps);
   const mix = bed(mode === 'track' ? 'silence' : bedKind, length);
-  const placements = [];
-  const fixedTakes = new Map();
-  const calls = new Map();
+  const placements = [], fixedTakes = new Map(), calls = new Map();
   for (const e of mode === 'track' ? [] : events.events) {
     if (!e.audio) continue;
+    const sync = alignment ?? e.sync;
+    const sample = eventSample(e.frame, e.sub, events.fps);
+    const lockEnt = lock && (Object.hasOwn(lock.entries, e.id) ? lock.entries[e.id] : (Object.hasOwn(lock.entries, e.audio) ? lock.entries[e.audio] : null));
+    if (lockEnt && lockEnt.tier !== 'tier3_procedural' && lockEnt.meta?.origin_tier !== 'tier3_procedural') {
+      const samples = readLockedCue(lockEnt, lock.cacheDir, lockedTakes);
+      const start = sample - cueAnchor(samples, sync);
+      const r = addInto(mix, samples, start);
+      placements.push({ id: e.id, audio: e.audio, sync, frame: e.frame, sample, start, clippedHead: r.clippedHead, clippedTail: r.clippedTail, source: 'audio_lock', tier: lockEnt.tier, sha256: lockEnt.sha256 });
+      continue;
+    }
     if (!Object.hasOwn(VOICES, e.audio)) throw bad(`事件 ${e.id} 要的音色 ${e.audio} 不在音色库里：只有 ${Object.keys(VOICES).join('、')}`);
     const voice = VOICES[e.audio];
     let take = fixedTakes.get(e.audio);
@@ -199,8 +306,6 @@ export function mixEvents(input, { bed: bedKind = 'silence', tracks = [], mode =
       else fixedTakes.set(e.audio, take);
     }
     const { samples, peak } = take;
-    const sync = alignment ?? e.sync;
-    const sample = eventSample(e.frame, e.sub, events.fps);
     const start = sample - (sync === 'peak' ? peak : voice[sync]);
     const r = addInto(mix, samples, start);
     placements.push({ id: e.id, audio: e.audio, sync, frame: e.frame, sample, start, clippedHead: r.clippedHead, clippedTail: r.clippedTail });
@@ -229,19 +334,10 @@ export function writeWav({ left, right }) {
     data.writeFloatLE(right[i], i * 8 + 4);
   }
   const head = Buffer.alloc(44);
-  head.write('RIFF', 0, 'latin1');
-  head.writeUInt32LE(36 + data.length, 4);
-  head.write('WAVE', 8, 'latin1');
-  head.write('fmt ', 12, 'latin1');
-  head.writeUInt32LE(16, 16);
-  head.writeUInt16LE(3, 20);
-  head.writeUInt16LE(CHANNELS, 22);
-  head.writeUInt32LE(SAMPLE_RATE, 24);
-  head.writeUInt32LE(SAMPLE_RATE * CHANNELS * 4, 28);
-  head.writeUInt16LE(CHANNELS * 4, 32);
-  head.writeUInt16LE(32, 34);
-  head.write('data', 36, 'latin1');
-  head.writeUInt32LE(data.length, 40);
+  head.write('RIFF', 0, 'latin1'); head.writeUInt32LE(36 + data.length, 4); head.write('WAVE', 8, 'latin1');
+  head.write('fmt ', 12, 'latin1'); head.writeUInt32LE(16, 16); head.writeUInt16LE(3, 20); head.writeUInt16LE(CHANNELS, 22);
+  head.writeUInt32LE(SAMPLE_RATE, 24); head.writeUInt32LE(SAMPLE_RATE * CHANNELS * 4, 28); head.writeUInt16LE(CHANNELS * 4, 32); head.writeUInt16LE(32, 34);
+  head.write('data', 36, 'latin1'); head.writeUInt32LE(data.length, 40);
   return Buffer.concat([head, data]);
 }
 
@@ -292,7 +388,7 @@ export function parseWavHeader(buf, { errorCode = 'usage.bad-argument', checkBlo
   }
   if (!fmt || !data) throw fail('WAV 缺 fmt 或 data 段');
   if (fmt.sampleRate !== SAMPLE_RATE) {
-    throw fail(`WAV 的采样率是 ${fmt.sampleRate} Hz，只收 ${SAMPLE_RATE} Hz`);
+    throw fail(`WAV 的采样率是 ${fmt.sampleRate} Hz，beiming/comp/audio.mjs 消费端契约仅收 ${SAMPLE_RATE} Hz（48 kHz）1/2 声道 RIFF WAV`);
   }
   if (fmt.channels !== 1 && fmt.channels !== 2) {
     throw fail(`WAV 只收单声道或两声道，给的是 ${fmt.channels} 声道`);

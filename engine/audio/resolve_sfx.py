@@ -572,3 +572,80 @@ def resolve_from_lock_only(lock_path: str | os.PathLike, cue_id: str, cache_dir:
     lock_obj, key = AudioLock.load_lock(lock_path), _cue_key('', cue_id, None, 0, 0, 0)
     if key not in lock_obj.entries: raise AudioLockError(f'audio.lock.json 缺少 cue_id：{key!r}')
     entry = lock_obj.entries[key]; return _locked_result(entry, AudioLock.verify_entry(entry, _default_cache_dir(lock_path, cache_dir, None)), lock_obj.policy)
+
+
+def _decode_template_audio(path: Path, *, sr: int, max_dur_s: float | None, mono: bool, strict: bool) -> tuple[Any, float] | None:
+    import numpy as np, soundfile as sf, soxr  # noqa: E401
+    from . import library, sfx_library
+    try:
+        sr_i = int(sr)
+        try: x, rate = sf.read(str(path), dtype='float64', always_2d=True)
+        except Exception: x, rate = sfx_library._decode_via_ffmpeg(str(path), sr_i)
+        if len(x) == 0 or not np.all(np.isfinite(x)):
+            raise AudioLockError(f'模板音频为空或含非有限样本：{path.name}')
+        x = sfx_library._to_stereo(np.asarray(x, dtype=np.float64))
+        if int(rate) != sr_i: x = np.asarray(soxr.resample(x, float(rate), float(sr_i), quality='HQ'), dtype=np.float64)
+        if len(x) == 0 or not np.all(np.isfinite(x)):
+            raise AudioLockError(f'模板音频重采样后无效：{path.name}')
+        orig_len = len(x)
+        orig_anchor = float(min(max(0.0, float(library.sync_anchor(x, sr=sr_i))), max(0, orig_len - 1) / float(sr_i)))
+        anchor_s = orig_anchor
+        if max_dur_s is not None:
+            max_n = max(1, int(round(float(max_dur_s) * sr_i)))
+            if orig_len > max_n:
+                anchor_idx = int(round(orig_anchor * sr_i))
+                lead_n = min(anchor_idx, int(round(min(0.08, float(max_dur_s) * 0.25) * sr_i)))
+                start = max(0, min(anchor_idx - lead_n, orig_len - max_n))
+                end = start + max_n
+                x = x[start:end].copy()
+                if start > 0:
+                    fi = min(max_n // 8, max(0, anchor_idx - start) // 2, int(round(0.003 * sr_i)))
+                    if fi > 1: x[:fi] *= (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fi))))[:, None]
+                if end < orig_len:
+                    fn = min(max_n // 4, int(round(min(0.03, float(max_dur_s) * 0.25) * sr_i)))
+                    if fn > 1: x[-fn:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fn))))[:, None]
+                anchor_s = float(min(max(0.0, orig_anchor - start / float(sr_i)), max(0, len(x) - 1) / float(sr_i)))
+        return (x.mean(axis=1) if mono else x), anchor_s
+    except AudioLockError:
+        if strict: raise
+        return None
+    except Exception as exc:
+        if strict: raise AudioLockError(f'模板锁定音频解码失败（{path.name}）：{exc}') from None
+        return None
+
+
+def load_template_cue(cue_id: str, query: str, *, sr: int = 48000, max_dur_s: float | None = None, mono: bool = False,
+                      lock_path: str | os.PathLike | None = None, cache_dir: str | os.PathLike | None = None,
+                      policy: str | None = None, bne_bank_dir: str | os.PathLike | None = None, bne_license: str | None = None) -> tuple[Any, float] | None:
+    """模板实录优先加载（三态：渲染期锁 Fail-Closed > 本地离线 BYO/BNE > CI/离线程序化兜底）。"""
+    if not isinstance(cue_id, str) or not cue_id.strip(): raise ValueError(f'cue_id 须为非空字符串：{cue_id!r}')
+    if not isinstance(query, str) or not query.strip(): raise ValueError(f'query 须为非空字符串：{query!r}')
+    if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0: raise ValueError(f'sr 须为正整数：{sr!r}')
+    if max_dur_s is not None and (isinstance(max_dur_s, bool) or not isinstance(max_dur_s, (int, float)) or not math.isfinite(max_dur_s) or max_dur_s <= 0):
+        raise ValueError(f'max_dur_s 须为正有限数：{max_dur_s!r}')
+    env_lock = (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip()
+    if lock_path is not None or env_lock:
+        raw_lp = lock_path if lock_path is not None else env_lock
+        if isinstance(raw_lp, str) and not raw_lp.strip(): raise AudioLockError('lock_path 不能为空')
+        lp = Path(raw_lp).expanduser()
+        lock_obj, key = AudioLock.load_lock(lp), _cue_key('', cue_id, None, 0, 0, 0)
+        if key not in lock_obj.entries: return None
+        res = resolve_from_lock_only(lp, cue_id, cache_dir=cache_dir)
+        origin_tier = res.meta.get('origin_tier') or res.tier
+        if res.tier == 'tier3_procedural' or origin_tier == 'tier3_procedural': return None
+        return _decode_template_audio(Path(res.path), sr=sr, max_dur_s=max_dur_s, mono=mono, strict=True)
+    env_offline = str(os.environ.get(ENV_OFFLINE, '')).strip().lower() in ('1', 'true', 'yes', 'on')
+    has_byo = bool((os.environ.get('BEIMING_SFX_CONFIG') or '').strip() or (os.environ.get('BEIMING_SFX_ROOT') or '').strip())
+    if (has_byo or bne_bank_dir) and not env_offline:
+        eff_policy = _resolve_policy(policy)
+        eff_cache = _default_cache_dir(None, cache_dir, None)
+        picked = (
+            _try_tier1_bne(query, cue_id, None, bne_bank_dir, eff_cache, 0, sr, None, bne_license=bne_license)
+            if eff_policy == POLICY_GPU_BNE_FIRST else None
+        ) or (
+            _try_tier1_byo(query, None, eff_cache, None, None, index_base=eff_cache if cache_dir is not None else None)
+            if has_byo else None
+        )
+        if picked is not None:
+            return _decode_template_audio(Path(picked['full_path']), sr=sr, max_dur_s=max_dur_s, mono=mono, strict=False)
+    return None
