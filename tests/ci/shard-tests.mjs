@@ -84,15 +84,30 @@ ok = r.wasSuccessful() and not broken
 sys.exit(0 if ok and r.testsRun else (5 if ok else 1))
 `;
 
-// 同一组的并发部分与串行阶段的结果合成一份（同 run-tests 的 mergeResults）：计数、失败相加；任一超时算超时；退出码取第一个失败的那份
+// 同一组的并发部分与串行阶段的结果合成一份（同 run-tests 的 mergeResults）：计数、失败相加；任一超时算超时；
+// 已过滤的空批（noTests: true 且 exit 5）不记为失败，但整片 0 测试时仍保留退出码 5 与 noTests 标记供主流程拒收
 function mergeResults(list) {
   const counts = { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 };
   for (const r of list) for (const k in counts) counts[k] += r.counts[k] || 0;
-  const bad = list.find(r => r.code !== 0);
+  const timedOut = list.some(r => r.timedOut);
+  const spawnError = list.find(r => r.spawnError)?.spawnError;
+  const noTests = !timedOut && !spawnError && list.length > 0 && counts.tests === 0 && list.every(r => r.noTests);
+  const bad = list.find(r => r.code !== 0 && !r.noTests);
   return {
-    code: list.some(r => r.timedOut) ? null : bad ? bad.code : 0, timedOut: list.some(r => r.timedOut),
-    durationMs: list.reduce((a, r) => a + r.durationMs, 0), failures: list.flatMap(r => r.failures), spawnError: list.find(r => r.spawnError)?.spawnError, counts,
+    code: timedOut || spawnError ? null : bad ? (bad.code ?? 1) : noTests ? 5 : 0,
+    timedOut,
+    durationMs: list.reduce((a, r) => a + r.durationMs, 0),
+    failures: list.flatMap(r => r.failures),
+    spawnError,
+    noTests,
+    counts,
   };
+}
+
+function resolveShardPython(root) {
+  const py = resolvePython(root);
+  if (!py) return null;
+  return (py.cmd.includes('/') || py.cmd.includes('\\')) ? { ...py, cmd: path.resolve(py.cmd) } : py;
 }
 
 async function runPythonBatch(files, py, { root, skipGrep, timeoutMs, stderrMode, sharded, label }) {
@@ -115,7 +130,7 @@ async function runPythonBatch(files, py, { root, skipGrep, timeoutMs, stderrMode
     failCount = Math.max(1, failCount);
     if (code === 0 || code === null) code = 1;
   }
-  return { code, timedOut: r.timedOut, durationMs: r.durationMs, failures, spawnError: r.error, stderr: r.stderr, pre, counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failCount, skipped, todo: 0 } };
+  return { code, timedOut: r.timedOut, durationMs: r.durationMs, failures, spawnError: r.error, noTests, stderr: r.stderr, pre, counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failCount, skipped, todo: 0 } };
 }
 
 async function runPythonPhase(files, py, suite, { root, skipGrep, timeoutMs, alone, parallel, pyWorkers, isInterrupted }) {
@@ -143,8 +158,12 @@ async function runPythonPhase(files, py, suite, { root, skipGrep, timeoutMs, alo
   await Promise.all(Array.from({ length: workers }, () => worker()));
   const completed = results.filter(Boolean);
   for (const r of completed) { if (r.stderr) process.stderr.write(r.stderr); if (r.pre?.trim()) process.stderr.write(r.pre); }
+  const allTimedOut = timedOut || completed.some(r => r.timedOut);
   const merged = mergeResults(completed);
-  return { ...merged, timedOut: timedOut || merged.timedOut, durationMs: Date.now() - t0 };
+  const coveredAll = completed.length === files.length;
+  const noTests = !allTimedOut && !merged.spawnError && coveredAll && merged.noTests;
+  const code = allTimedOut || merged.spawnError ? null : merged.code === 5 && !noTests ? 1 : merged.code;
+  return { ...merged, code, timedOut: allTimedOut, noTests, durationMs: Date.now() - t0 };
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -170,12 +189,14 @@ export async function main(argv = process.argv.slice(2)) {
   const suite = domainSuites.find(s => s.id === suiteId);
   const mine = suite && (isBeimingNode ? splitBeiming(suite.files) : splitAudioPy(suite.files))[opts.part];
   if (!mine?.length) return bail(EXIT.CONTRACT, 'shard.no-tests', `${suiteId} 套件的 ${opts.part} 片没有测试文件`);
-  const ctx = { root, python: () => resolvePython(root) };
+  let pyMemo;
+  const getPy = () => (pyMemo === undefined ? (pyMemo = resolveShardPython(root)) : pyMemo);
+  const ctx = { root, python: getPy };
   for (const cap of opts.require) {
     const r = probeCapability(cap, ctx);
     if (!r.ok) return bail(r.unknown ? EXIT.USAGE : EXIT.ENV, r.unknown ? 'usage.bad-value' : 'env.missing', r.unknown ? r.detail : `要求的能力「${cap}」不具备：${r.detail}`);
   }
-  const py = isAudioPy ? resolvePython(root) : null;
+  const py = isAudioPy ? getPy() : null;
   if (isAudioPy && !py) return bail(EXIT.ENV, 'env.missing', resolvePython.lastHint || '找不到可用的 Python 解释器');
 
   let interrupted = false;

@@ -112,7 +112,7 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), [
     'tests-beiming tests-audio tests-media tests-rest',
     'golden smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio tests-beiming-api tests-beiming-bench tests-beiming-a',
-    'core tests-rest tests-audio-py-a tests-audio-py-b tests-beiming tests-core-media tests-api-prod tests-bench tests-offscreen tests-audio-node',
+    'core tests-beiming tests-rest tests-core-media tests-audio-py-a tests-bench tests-audio-py-b tests-offscreen tests-api-prod tests-audio-node',
   ]);
   // 命中 windows_blocking 但不在 blocking 内的路径（如 site/dev/stage/check.mjs）混入可分流路径时，windows 矩阵强制回退全量兜底
   const winFallback = classifyCiPaths(['beiming/infer/x.mjs', 'site/dev/stage/check.mjs']);
@@ -130,19 +130,19 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
 test('精确命中：可分流区域（含 golden pixelPaths 门控）与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
   const x = area => `${area}x.mjs`;
   for (const [p, want] of [
-    [x('audio/'), 'tests-audio tests-media tests-rest | golden smoke tests-render-env tests-rest tests-audio | core tests-audio-py-a tests-audio-py-b tests-core-media tests-api-prod tests-audio-node'],
-    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-a | core tests-rest tests-beiming tests-core-media tests-api-prod'],
-    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-rest tests-beiming tests-core-media tests-api-prod tests-bench tests-offscreen'],
-    [x('beiming/calib/'), 'tests-beiming tests-rest | smoke tests-beiming-b tests-beiming-a | core tests-rest tests-beiming'],
+    [x('audio/'), 'tests-audio tests-media tests-rest | golden smoke tests-render-env tests-rest tests-audio | core tests-core-media tests-audio-py-a tests-audio-py-b tests-api-prod tests-audio-node'],
+    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-a | core tests-beiming tests-rest tests-core-media tests-api-prod'],
+    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-rest tests-core-media tests-bench tests-offscreen tests-api-prod'],
+    [x('beiming/calib/'), 'tests-beiming tests-rest | smoke tests-beiming-b tests-beiming-a | core tests-beiming tests-rest'],
     [x('beiming/infer/'), 'tests-beiming | smoke tests-beiming-b | core tests-beiming'],
     [x('tools/offscreen/'), 'tests-rest | smoke tests-rest | core tests-rest tests-offscreen'],
-    [x('beiming/bench/'), 'tests-beiming tests-media tests-rest | smoke tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-rest tests-beiming tests-api-prod tests-bench tests-offscreen'],
-    [x('beiming/cards/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-rest tests-beiming tests-core-media tests-api-prod tests-bench tests-offscreen'],
-    [x('routes/a-webgl/'), 'tests-beiming tests-audio tests-media tests-rest | golden smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-rest tests-audio-py-a tests-audio-py-b tests-beiming tests-core-media tests-api-prod tests-offscreen tests-audio-node'],
-    [x('routes/b-native/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-rest tests-audio-py-a tests-audio-py-b tests-beiming tests-core-media tests-api-prod tests-offscreen tests-audio-node'],
-    [x('routes/d-pathtrace/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-rest tests-audio-py-a tests-audio-py-b tests-beiming tests-core-media tests-api-prod tests-offscreen tests-audio-node'],
+    [x('beiming/bench/'), 'tests-beiming tests-media tests-rest | smoke tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-rest tests-core-media tests-bench tests-offscreen tests-api-prod'],
+    [x('beiming/cards/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-rest tests-core-media tests-bench tests-offscreen tests-api-prod'],
+    [x('routes/a-webgl/'), 'tests-beiming tests-audio tests-media tests-rest | golden smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-beiming tests-rest tests-core-media tests-audio-py-a tests-audio-py-b tests-offscreen tests-api-prod tests-audio-node'],
+    [x('routes/b-native/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-beiming tests-rest tests-core-media tests-audio-py-a tests-audio-py-b tests-offscreen tests-api-prod tests-audio-node'],
+    [x('routes/d-pathtrace/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-beiming tests-rest tests-core-media tests-audio-py-a tests-audio-py-b tests-offscreen tests-api-prod tests-audio-node'],
     ['.claude/skills/demo/SKILL.md', 'tests-rest | smoke | core tests-bench'],
-    ['tools/repo-check/rules/agent/x.mjs', 'tests-media tests-rest | smoke tests-render-env tests-rest | core tests-rest tests-core-media tests-api-prod tests-bench'],
+    ['tools/repo-check/rules/agent/x.mjs', 'tests-media tests-rest | smoke tests-render-env tests-rest | core tests-rest tests-core-media tests-bench tests-api-prod'],
     [x('beiming/api/') + ' docs/a.md', textOf(planCi({ ...ROUTABLE['beiming/api/'], needGolden: false }))],
     ['beiming/jobs/x.test.mjs', 'tests-beiming | tests-beiming-b | core tests-beiming'],
     ['beiming/cards/x.test.mjs', 'tests-beiming | tests-beiming-a | core tests-beiming'],

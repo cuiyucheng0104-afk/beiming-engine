@@ -48,19 +48,19 @@ export const RENDER_LEGS = [
 // windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余 9 路测试按 LPT 耗时降序置顶并合起来 = npm test。
 // 按 windows-2025 实测耗时配平：
 //   1) 原 tests-audio（约 487s）拆为 tests-audio-py-a / b（audio:python 按稳定 POSIX 路径奇偶交替二分，经 shard-tests.mjs 执行，装 FFmpeg）+ tests-audio-node（--only audio --kind node，不装 FFmpeg/字体，仍保留 Python 供 audio:qa/texts 调 engine.audio.qa）；
-//   2) 原 tests-rest（约 497s）拆出零 Python 依赖的胖纯 Node 域 beiming-api/production/qa 为 tests-api-prod（needs_python: false、浅克隆 fetch-depth: 1），tests-rest 保留 --skip 兜底与 fetch-depth: 0（含需完整历史的 tools 与 golden）；
+//   2) 将原 tests-rest 中零历史依赖的纯 Node 域（governance/native/lab/assets/pathtrace/routes）并入零 Python 分片 tests-api-prod（needs_python: false、浅克隆 fetch-depth: 1），并将需 Python 或演示字体的无历史域（cli/c-style/comp/style/site）迁入 tests-core-media（needs_python: true、已配字体子集与浅克隆），使 tests-rest（保留 --skip 兜底与 fetch-depth: 0 覆盖 ci/tools/golden）与 tests-core-media 均压进约 4–5 分钟；
 //   3) 零 Python 依赖的纯 Node 分片（tests-api-prod、tests-offscreen）显式标 needs_python: false 跳过 setup-python 与 pip；其余分片显式 defaults 为 needs_python: true（Fail-Closed，避免 GHA 中 null == false 误跳 Python）。
 const winLeg = (part, opts = {}) => leg(part, { needs_python: true, ...opts });
 export const WINDOWS_LEGS = [
   winLeg('core', { always: true }),
-  winLeg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer', 'engine', 'film', 'render', 'env', 'beiming-api', 'production', 'qa'] }),
-  winLeg('tests-audio-py-a', { only: ['audio'], extra_args: '--kind python', shard: 'a' }),
-  winLeg('tests-audio-py-b', { only: ['audio'], extra_args: '--kind python', shard: 'b' }),
   winLeg('tests-beiming', { only: ['beiming'] }),
-  winLeg('tests-core-media', { only: ['engine', 'film', 'render', 'env'] }),
-  winLeg('tests-api-prod', { only: ['beiming-api', 'production', 'qa'], needs_python: false }),
+  winLeg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer', 'engine', 'film', 'render', 'env', 'cli', 'c-style', 'comp', 'style', 'site', 'beiming-api', 'production', 'qa', 'governance', 'native', 'lab', 'assets', 'pathtrace', 'routes'] }),
+  winLeg('tests-core-media', { only: ['engine', 'film', 'render', 'env', 'cli', 'c-style', 'comp', 'style', 'site'] }),
+  winLeg('tests-audio-py-a', { only: ['audio'], extra_args: '--kind python', shard: 'a' }),
   winLeg('tests-bench', { only: ['beiming-bench', 'agent-layer'] }),
+  winLeg('tests-audio-py-b', { only: ['audio'], extra_args: '--kind python', shard: 'b' }),
   winLeg('tests-offscreen', { only: ['offscreen'], needs_python: false }),
+  winLeg('tests-api-prod', { only: ['beiming-api', 'production', 'qa', 'governance', 'native', 'lab', 'assets', 'pathtrace', 'routes'], needs_python: false }),
   winLeg('tests-audio-node', { only: ['audio'], extra_args: '--kind node' }),
 ];
 

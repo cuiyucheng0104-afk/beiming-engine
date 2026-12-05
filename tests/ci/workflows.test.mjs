@@ -203,9 +203,9 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
       'env-smoke (ubuntu-24.04)', 'env-smoke (macos-26)', 'env-smoke (windows-2025)',
     ], null],
     ['windows-paths', 'WINDOWS_RESULT', 'RUN_WINDOWS', 'windows-paths', [
-      'windows-paths (core)', 'windows-paths (tests-rest)', 'windows-paths (tests-audio-py-a)', 'windows-paths (tests-audio-py-b)',
-      'windows-paths (tests-beiming)', 'windows-paths (tests-core-media)', 'windows-paths (tests-api-prod)',
-      'windows-paths (tests-bench)', 'windows-paths (tests-offscreen)', 'windows-paths (tests-audio-node)',
+      'windows-paths (core)', 'windows-paths (tests-beiming)', 'windows-paths (tests-rest)', 'windows-paths (tests-core-media)',
+      'windows-paths (tests-audio-py-a)', 'windows-paths (tests-bench)', 'windows-paths (tests-audio-py-b)',
+      'windows-paths (tests-offscreen)', 'windows-paths (tests-api-prod)', 'windows-paths (tests-audio-node)',
     ], null],
   ];
   let sharedCheckLegsTail = null;
@@ -2117,4 +2117,14 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   assert.doesNotMatch(pyInstall.run, /--no-verify-hashes/, '严禁放宽哈希校验');
 
   assert.ok(fontCacheIdx > checkoutIdx && fontCacheIdx < fontFetchIdx, '字体缓存须位于 checkout 之后、tools/fonts/fetch.mjs 之前');
+
+  const winFfmpegStep = steps.find(s => s.name === '为真实音频回归安装锁定的 FFmpeg');
+  assert.ok(winFfmpegStep, 'windows-paths-matrix 缺少 FFmpeg 安装步骤');
+  assert.equal(winFfmpegStep.if, "matrix.part == 'tests-audio-py-a' || matrix.part == 'tests-audio-py-b'");
+  assert.match(winFfmpegStep.run, /\$env:CI_PREBAKED_FFMPEG_DIR/, '须检测 $env:CI_PREBAKED_FFMPEG_DIR 预装目录');
+  assert.match(winFfmpegStep.run, /\.sha256/, '存在 .sha256 时须核对 FFMPEG_WIN_SHA256');
+  assert.match(winFfmpegStep.run, /ffmpeg\.exe/, '须校验 ffmpeg.exe');
+  assert.match(winFfmpegStep.run, /ffprobe\.exe/, '须校验 ffprobe.exe');
+  assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
+  assert.match(winFfmpegStep.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, '未命中预装目录时须保留下载与 sha256 校验回退链');
 });
