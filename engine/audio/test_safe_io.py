@@ -78,6 +78,9 @@ class TestSafeIo(unittest.TestCase):
                 with self.assertRaises(ValueError): sio.safe_child_path(base, 'jdir', 'clip.wav')
             (base / 'plain.txt').write_text('x', encoding='utf-8')
             with self.assertRaises(ValueError): sio.safe_child_path(base, 'plain.txt', 'child.wav')
+            with fx.dangling_symlink(root, 'dangling') as dbase:
+                with self.assertRaises(ValueError): sio.safe_child_path(dbase.path, 'a.wav')
+                with self.assertRaises(ValueError): sio.safe_child_path(dbase.path / 'sub', 'a.wav')
 
     def test_atomic_write_bytes_guards_and_zero_tmp_residue(self):
         with tempfile.TemporaryDirectory() as td:
@@ -129,7 +132,56 @@ class TestSafeIo(unittest.TestCase):
                     self.assertEqual(sio.resolve_norm(elink.path), outside)
                     self.assertEqual((elink.path / 'probe.txt').read_text(encoding='utf-8'), 'ok')
                 self.assertFalse(os.path.islink(base / 'escape-link'))
+                with fx.dangling_symlink('base') as dlink:
+                    self.assertEqual(dlink.target.parent, Path(os.path.abspath('base')))
+                    self.assertEqual(os.readlink(dlink.path), str(dlink.target))
+                    self.assertTrue(os.path.islink(dlink.path) and not dlink.path.exists())
+                self.assertFalse(os.path.islink(base / 'dangling-link'))
             finally: os.chdir(prev_cwd)
+
+    def test_raw_tempdir_atomic_write_and_stop_at_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            raw_root = Path(td)
+            raw_dest = raw_root / 'direct.bin'
+            self.assertEqual(sio.atomic_write_bytes(raw_dest, b'raw-ok'), Path(os.path.abspath(raw_dest)))
+            self.assertEqual(raw_dest.read_bytes(), b'raw-ok')
+            real_ws, outside = raw_root / 'real-ws', raw_root / 'outside'
+            (real_ws / 'sub').mkdir(parents=True); outside.mkdir()
+            with fx.escape_symlink(raw_root, real_ws, 'ws-link') as ws_link:
+                with self.assertRaises(ValueError): sio.atomic_write_bytes(ws_link.path / 'blocked.bin', b'x')
+                sio.atomic_write_bytes(ws_link.path / 'root.bin', b'ws-root', stop_at=ws_link.path)
+                sio.atomic_write_bytes(ws_link.path / 'sub' / 'child.bin', b'ws-sub', stop_at=ws_link.path)
+                self.assertEqual((real_ws / 'root.bin').read_bytes(), b'ws-root')
+                self.assertEqual((real_ws / 'sub' / 'child.bin').read_bytes(), b'ws-sub')
+                self.assertEqual(sio.safe_child_path(ws_link.path, 'a.wav', stop_at=ws_link.path), sio.resolve_norm(real_ws) / 'a.wav')
+                self.assertEqual(sio.safe_child_path(ws_link.path / 'sub', 'a.wav', stop_at=ws_link.path), sio.resolve_norm(real_ws) / 'sub' / 'a.wav')
+                with fx.escape_symlink(ws_link.path, outside, 'nested') as nested:
+                    with self.assertRaises(ValueError): sio.atomic_write_bytes(nested.path / 'pwn.bin', b'evil', stop_at=ws_link.path)
+                with fx.dangling_symlink(ws_link.path, 'sym-leaf') as sym_leaf:
+                    with self.assertRaises(ValueError): sio.atomic_write_bytes(sym_leaf.path, b'evil', stop_at=ws_link.path)
+                    with self.assertRaises(ValueError): sio.safe_child_path(sym_leaf.path / 'sub', 'a.wav', stop_at=ws_link.path)
+                with self.assertRaises(ValueError): sio.atomic_write_bytes(ws_link.path, b'evil', stop_at=ws_link.path)
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_darwin_canonical_alias_whitelist(self):
+        def canonical(p: str) -> str:
+            return {'/var': '/private/var', '/tmp': '/private/tmp', '/etc': '/private/etc'}.get(p, p)
+
+        self.assertTrue(sio._is_darwin_canonical_alias('/var', platform='darwin', realpath_fn=canonical))
+        self.assertTrue(sio._is_darwin_canonical_alias('/tmp', platform='darwin', realpath_fn=canonical))
+        self.assertTrue(sio._is_darwin_canonical_alias('/etc', platform='darwin', realpath_fn=canonical))
+        self.assertFalse(sio._is_darwin_canonical_alias('/var', platform='darwin', realpath_fn=lambda _p: '/evil'))
+        self.assertFalse(sio._is_darwin_canonical_alias('/var/folders/x/user-link', platform='darwin', realpath_fn=lambda _p: '/private/var/folders/x/real'))
+        self.assertFalse(sio._is_darwin_canonical_alias('/var', platform='linux', realpath_fn=canonical))
+        self.assertFalse(sio._is_darwin_canonical_alias('/var', platform='win32', realpath_fn=canonical))
+        self.assertFalse(sio._is_darwin_canonical_alias('/var', platform='darwin', realpath_fn=mock.Mock(side_effect=OSError('enoent'))))
+        if os.name != 'nt':
+            with mock.patch.object(sio, 'is_reparse_or_symlink', side_effect=lambda p: str(p) == '/var'):
+                self.assertFalse(sio._has_reparse_or_symlink_ancestor('/var/folders/x/out.wav', platform='darwin', realpath_fn=canonical))
+                self.assertTrue(sio._has_reparse_or_symlink_ancestor('/var/folders/x/out.wav', platform='darwin', realpath_fn=lambda _p: '/evil'))
+                self.assertTrue(sio._has_reparse_or_symlink_ancestor('/var/folders/x/out.wav', platform='linux', realpath_fn=canonical))
+            with mock.patch.object(sio, 'is_reparse_or_symlink', side_effect=lambda p: str(p) in {'/var', '/var/folders/x/user-link'}):
+                self.assertTrue(sio._has_reparse_or_symlink_ancestor('/var/folders/x/user-link/out.wav', platform='darwin', realpath_fn=canonical))
 
     def test_ndjson_and_unicode_confusable_fixture_vectors(self):
         for sample in fx.truncated_or_corrupt_ndjson():

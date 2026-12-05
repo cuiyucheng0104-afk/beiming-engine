@@ -18,7 +18,7 @@ class SymlinkFixture:
 
 def dangling_symlink(directory: str | os.PathLike[str], name: str = 'dangling-link') -> SymlinkFixture:
     """1. 悬空符号链接自清理夹具。"""
-    base = Path(directory)
+    base = Path(os.path.abspath(os.fspath(directory)))
     link_path, target = base / name, base / f'__missing_{secrets.token_hex(6)}__'
     link_path.parent.mkdir(parents=True, exist_ok=True)
     os.symlink(target, link_path)

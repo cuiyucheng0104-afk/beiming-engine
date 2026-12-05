@@ -11,9 +11,10 @@ const makeSymlinkHandle = (linkPath, target) => {
 
 /** 1. 悬空符号链接自清理夹具。 */
 export function danglingSymlink(dir, name = 'dangling-link') {
-  const linkPath = path.join(dir, name);
+  const absDir = path.resolve(dir);
+  const linkPath = path.join(absDir, name);
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-  const target = path.join(dir, `__missing_${randomBytes(6).toString('hex')}__`);
+  const target = path.join(absDir, `__missing_${randomBytes(6).toString('hex')}__`);
   fs.symlinkSync(target, linkPath);
   return makeSymlinkHandle(linkPath, target);
 }

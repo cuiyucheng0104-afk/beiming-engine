@@ -5,11 +5,17 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from typing import Any
 
 _WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 _SEG_SPLIT_RE = re.compile(r'[\\/]+')
+_DARWIN_CANONICAL_ALIASES: dict[str, str] = {
+    '/var': '/private/var',
+    '/tmp': '/private/tmp',
+    '/etc': '/private/etc',
+}
 
 
 def _coerce_path_str(value: Any, label: str, *, as_value_error: bool = False) -> str:
@@ -62,11 +68,68 @@ def is_reparse_or_symlink(p: str | os.PathLike[str]) -> bool:
     return bool(callable(is_junction) and is_junction(probe))
 
 
-def safe_child_path(base_dir: str | os.PathLike[str], *parts: str, allow_missing_leaf: bool = True) -> Path:
-    """强制解析规范路径并校验严格包含于 base_dir（拦截 ..、绝对路径、盘符切换、悬空 symlink 与 junction），越界抛 ValueError。"""
+def _normalize_abs_path(p: str | os.PathLike[str], label: str, *, as_value_error: bool = False) -> Path:
+    cleaned = strip_win_ext(_coerce_path_str(p, label, as_value_error=as_value_error))
+    return Path(strip_win_ext(os.path.abspath(os.path.expanduser(cleaned))))
+
+
+def _is_darwin_canonical_alias(
+    cur: str | os.PathLike[str],
+    platform: str | None = None,
+    realpath_fn: Any = os.path.realpath,
+) -> bool:
+    """仅当 Darwin 根级规范系统符号链接（/var、/tmp、/etc -> /private/*）严格匹配时豁免。"""
+    if (sys.platform if platform is None else platform) != 'darwin':
+        return False
+    cur_str = os.fspath(cur) if isinstance(cur, os.PathLike) else cur
+    if not isinstance(cur_str, str):
+        return False
+    expected = _DARWIN_CANONICAL_ALIASES.get(cur_str)
+    if expected is None:
+        return False
+    try:
+        return realpath_fn(cur_str) == expected
+    except OSError:
+        return False
+
+
+def _has_reparse_or_symlink_ancestor(
+    path: str | os.PathLike[str],
+    stop_at: str | os.PathLike[str] | None = None,
+    platform: str | None = None,
+    realpath_fn: Any = os.path.realpath,
+) -> bool:
+    """逐级向上检测目标或祖先是否为 symlink/junction（支持 stop_at 受控工作区边界与 Darwin 规范别名豁免）。"""
+    cur = _normalize_abs_path(path, 'path', as_value_error=True)
+    stop_key: str | None = None
+    if stop_at is not None:
+        stop_key = os.path.normcase(str(_normalize_abs_path(stop_at, 'stop_at', as_value_error=True)))
+    while True:
+        if stop_key is not None and os.path.normcase(str(cur)) == stop_key:
+            break
+        if is_reparse_or_symlink(cur) and not _is_darwin_canonical_alias(cur, platform=platform, realpath_fn=realpath_fn):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def safe_child_path(
+    base_dir: str | os.PathLike[str],
+    *parts: str,
+    allow_missing_leaf: bool = True,
+    stop_at: str | os.PathLike[str] | None = None,
+) -> Path:
+    """强制解析规范路径并校验严格包含于 base_dir（拦截 ..、绝对路径、盘符切换、悬空 symlink 祖先链与 junction），越界抛 ValueError。"""
     base_raw = _coerce_path_str(base_dir, 'base_dir', as_value_error=True)
     if is_reparse_or_symlink(base_raw) and not os.path.exists(base_raw):
         raise ValueError(f'base_dir 是悬空符号链接或 junction：{base_raw!r}')
+    if stop_at is not None and is_reparse_or_symlink(stop_at) and not os.path.exists(stop_at):
+        raise ValueError(f'stop_at 是悬空符号链接或 junction：{stop_at!r}')
+    if _has_reparse_or_symlink_ancestor(base_raw, stop_at=stop_at):
+        raise ValueError(f'base_dir 或其祖先包含符号链接或 junction：{base_raw!r}')
     base_res = resolve_norm(base_raw)
     if base_res.exists() and not base_res.is_dir():
         raise ValueError(f'base_dir 必须是目录：{base_res}')
@@ -105,18 +168,19 @@ def safe_child_path(base_dir: str | os.PathLike[str], *parts: str, allow_missing
     return resolved
 
 
-def _has_reparse_or_symlink_ancestor(p: Path) -> bool:
-    return is_reparse_or_symlink(p) or any(is_reparse_or_symlink(a) for a in p.parents)
-
-
-def atomic_write_bytes(dest: str | os.PathLike[str], payload: bytes) -> Path:
-    """全祖先链拒 symlink/junction，同目录独占临时文件写入 + os.replace 原子替换，失败零残片。"""
+def atomic_write_bytes(
+    dest: str | os.PathLike[str],
+    payload: bytes,
+    *,
+    stop_at: str | os.PathLike[str] | None = None,
+) -> Path:
+    """全祖先链拒 symlink/junction（支持 stop_at 受控工作区边界与 Darwin 规范别名豁免），同目录独占临时文件 + os.replace 原子替换，失败零残片。"""
     dest_raw = _coerce_path_str(dest, 'dest')
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError(f'atomic_write_bytes 仅接受字节载荷：{type(payload).__name__}')
     target = Path(strip_win_ext(os.path.abspath(strip_win_ext(dest_raw))))
     parent = target.parent
-    if _has_reparse_or_symlink_ancestor(target):
+    if is_reparse_or_symlink(target) or _has_reparse_or_symlink_ancestor(target, stop_at=stop_at):
         raise ValueError(f'拒绝写入符号链接或 junction：{target}')
     if target.exists() and target.is_dir():
         raise IsADirectoryError(f'目标路径是目录：{target}')
@@ -130,7 +194,7 @@ def atomic_write_bytes(dest: str | os.PathLike[str], payload: bytes) -> Path:
             fd = -1
             fh.write(payload)
             fh.flush()
-        if _has_reparse_or_symlink_ancestor(target):
+        if is_reparse_or_symlink(target) or _has_reparse_or_symlink_ancestor(target, stop_at=stop_at):
             raise ValueError(f'拒绝覆盖符号链接或 junction：{target}')
         os.replace(tmp, target)
         return target

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  atomicWriteFileSync, createTrustedStamp, hasSymlinkAncestor, resolveContainedPath, stripWinExtendedPrefix,
+  atomicWriteFileSync, createTrustedStamp, hasSymlinkAncestor, isDarwinCanonicalAlias, resolveContainedPath, stripWinExtendedPrefix,
 } from './fs-safe.mjs';
 
 function makeSandbox(t) {
@@ -93,6 +93,7 @@ test('resolveContainedPath: 放行合法路径与 ..foo，拦截穿越、跨盘�
     assert.throws(() => resolveContainedPath(base, mut), { code: 'security.path-escape' });
     assert.throws(() => resolveContainedPath(mut, 'ok.txt'), { code: 'security.path-escape' });
   }
+  assert.throws(() => resolveContainedPath(path.join(base, 'dangling-leaf', 'sub'), 'a.wav'), { code: 'security.path-escape' });
 });
 
 test('atomicWriteFileSync: 原子写入、fsync、覆盖与零残片清理，拒绝符号链接目标及任意层级祖先目录', (t) => {
@@ -125,16 +126,31 @@ test('atomicWriteFileSync: 原子写入、fsync、覆盖与零残片清理，拒
   assert.deepEqual(fs.readdirSync(base).filter((n) => n.endsWith('.tmp')), []);
 });
 
-test('createTrustedStamp: 签章隔离封堵 JSON、展开拷贝、原型继承、符号窃取、getter 重入与跨签章伪造', () => {
+test('createTrustedStamp: 签章隔离封堵 JSON、展开拷贝、原型继承、符号窃取、getter 重入、嵌套篡改与跨签章伪造', () => {
   const stampA = createTrustedStamp('audio-lock'), stampB = createTrustedStamp('audio-lock');
   let getterHits = 0;
-  const raw = { cacheDir: '/safe/cache', get dynamic() { getterHits += 1; return `v${getterHits}`; } };
+  const raw = {
+    cacheDir: '/safe/cache',
+    nested: { dir: '/safe/sub', tags: ['a', { id: 1 }] },
+    get dynamic() { getterHits += 1; return `v${getterHits}`; },
+  };
   const sealed = stampA.seal(raw);
   assert.equal(stampA.isTrusted(sealed), true);
   assert.equal(stampB.isTrusted(sealed), false);
   assert.equal(Object.isFrozen(sealed), true);
+  assert.equal(Object.isFrozen(sealed.nested), true);
+  assert.equal(Object.isFrozen(sealed.nested.tags), true);
+  assert.equal(Object.isFrozen(sealed.nested.tags[1]), true);
   raw.cacheDir = '/mutated';
+  raw.nested.dir = '/evil';
+  raw.nested.tags[0] = 'mutated';
+  raw.nested.tags[1].id = 999;
+  raw.nested.tags.push('extra');
   assert.equal(sealed.cacheDir, '/safe/cache');
+  assert.equal(sealed.nested.dir, '/safe/sub');
+  assert.deepEqual(sealed.nested.tags, ['a', { id: 1 }]);
+  assert.throws(() => { sealed.nested.dir = '/evil'; }, TypeError);
+  assert.throws(() => { sealed.nested.tags.push('x'); }, TypeError);
   assert.equal(sealed.dynamic, 'v1');
   assert.equal(sealed.dynamic, 'v1');
   assert.equal(getterHits, 1);
@@ -147,4 +163,66 @@ test('createTrustedStamp: 签章隔离封堵 JSON、展开拷贝、原型继承�
   assert.throws(() => createTrustedStamp(''), TypeError);
   assert.throws(() => stampA.seal(null), TypeError);
   assert.throws(() => stampA.seal(['a']), TypeError);
+});
+
+test('atomicWriteFileSync: 不经 realpathSync 预处理直接写系统 os.tmpdir()，并验证 stopAt 受控软链工作区边界', (t) => {
+  const rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-raw-tmp-'));
+  t.after(() => fs.rmSync(rawRoot, { recursive: true, force: true }));
+  const rawDest = path.join(rawRoot, 'direct.json');
+  assert.equal(atomicWriteFileSync(rawDest, '{"raw":true}'), path.resolve(rawDest));
+  assert.equal(fs.readFileSync(rawDest, 'utf8'), '{"raw":true}');
+
+  const realWs = path.join(rawRoot, 'real-ws'), outside = path.join(rawRoot, 'outside');
+  fs.mkdirSync(path.join(realWs, 'sub'), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const wsLink = path.join(rawRoot, 'ws-link');
+  fs.symlinkSync(realWs, wsLink, 'dir');
+  const nestedLink = path.join(wsLink, 'nested-link');
+  fs.symlinkSync(outside, nestedLink, 'dir');
+  const symLeaf = path.join(wsLink, 'sym-leaf.txt');
+  fs.symlinkSync(path.join(outside, 'leaf.txt'), symLeaf);
+
+  assert.throws(() => atomicWriteFileSync(path.join(wsLink, 'blocked.json'), 'x'), { code: 'security.path-escape' });
+  const rootOut = path.join(wsLink, 'root.json'), subOut = path.join(wsLink, 'sub', 'child.json');
+  atomicWriteFileSync(rootOut, '{"scope":"root"}', { stopAt: wsLink });
+  atomicWriteFileSync(subOut, '{"scope":"sub"}', { stopAt: wsLink });
+  assert.equal(fs.readFileSync(path.join(realWs, 'root.json'), 'utf8'), '{"scope":"root"}');
+  assert.equal(fs.readFileSync(path.join(realWs, 'sub', 'child.json'), 'utf8'), '{"scope":"sub"}');
+  assert.throws(() => atomicWriteFileSync(path.join(nestedLink, 'pwn.json'), 'evil', { stopAt: wsLink }), { code: 'security.path-escape' });
+  assert.throws(() => atomicWriteFileSync(symLeaf, 'evil', { stopAt: wsLink }), { code: 'security.path-escape' });
+  assert.throws(() => atomicWriteFileSync(wsLink, 'evil', { stopAt: wsLink }), { code: 'security.path-escape' });
+  assert.deepEqual(fs.readdirSync(outside), []);
+});
+
+test('isDarwinCanonicalAlias & hasSymlinkAncestor: 仅 Darwin 根级规范系统软链豁免，用户软链与异常指向 100% 拦截', () => {
+  const canonicalReal = (p) => ({ '/var': '/private/var', '/tmp': '/private/tmp', '/etc': '/private/etc' }[p] ?? p);
+  assert.equal(isDarwinCanonicalAlias('/var', { platform: 'darwin', realpathFn: canonicalReal }), true);
+  assert.equal(isDarwinCanonicalAlias('/tmp', { platform: 'darwin', realpathFn: canonicalReal }), true);
+  assert.equal(isDarwinCanonicalAlias('/etc', { platform: 'darwin', realpathFn: canonicalReal }), true);
+  assert.equal(isDarwinCanonicalAlias('/var', { platform: 'darwin', realpathFn: () => '/evil' }), false);
+  assert.equal(isDarwinCanonicalAlias('/var/folders/x/user-link', { platform: 'darwin', realpathFn: () => '/private/var/folders/x/real' }), false);
+  assert.equal(isDarwinCanonicalAlias('/var', { platform: 'linux', realpathFn: canonicalReal }), false);
+  assert.equal(isDarwinCanonicalAlias('/var', { platform: 'win32', realpathFn: canonicalReal }), false);
+  assert.equal(isDarwinCanonicalAlias('/var', { platform: 'darwin', realpathFn: () => { throw new Error('ENOENT'); } }), false);
+  if (process.platform !== 'win32') {
+    const mkLstat = (links) => (p) => ({ isSymbolicLink: () => links.has(p) });
+    assert.equal(
+      hasSymlinkAncestor('/var/folders/x/out.json', { platform: 'darwin', lstatFn: mkLstat(new Set(['/var'])), realpathFn: canonicalReal }),
+      false,
+    );
+    assert.equal(
+      hasSymlinkAncestor('/var/folders/x/user-link/out.json', {
+        platform: 'darwin', lstatFn: mkLstat(new Set(['/var', '/var/folders/x/user-link'])), realpathFn: canonicalReal,
+      }),
+      true,
+    );
+    assert.equal(
+      hasSymlinkAncestor('/var/folders/x/out.json', { platform: 'darwin', lstatFn: mkLstat(new Set(['/var'])), realpathFn: () => '/evil' }),
+      true,
+    );
+    assert.equal(
+      hasSymlinkAncestor('/var/folders/x/out.json', { platform: 'linux', lstatFn: mkLstat(new Set(['/var'])), realpathFn: canonicalReal }),
+      true,
+    );
+  }
 });
