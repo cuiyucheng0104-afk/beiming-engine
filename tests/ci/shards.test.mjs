@@ -203,3 +203,95 @@ test('shard-tests.mjs（audio:python）：--parallel --skip-grep 仅全过滤部
   assert.equal(repEmpty.suites[0].counts.tests, 0);
   assert.match(repEmpty.suites[0].skipReason, /一个测试也没加载到/);
 });
+
+test('shard-tests.mjs（audio:python）：缺声明依赖返回 EXIT.ENV(3) 与 DEPS_MISSING，未声明模块失败不误标空测试', async t => {
+  const { root, cleanup } = makeRepo({
+    'requirements.txt': 'nonexistent_bm_pkg_496>=1.0\n',
+    'tests/audio/test_a1.py': 'import unittest\nimport nonexistent_bm_pkg_496\nclass T(unittest.TestCase):\n    def test_a1(self): self.assertTrue(True)\n',
+    'tests/audio/test_b1.py': 'import unittest\nimport undeclared_bm_pkg_496\nclass T(unittest.TestCase):\n    def test_b1(self): self.assertTrue(True)\n',
+  });
+  t.after(cleanup);
+  const pyEnv = fixturePyEnv();
+  const report = name => path.join(root, 'out', `${name}.json`);
+
+  const a = await runNode(
+    path.join(REPO, 'tests/ci/shard-tests.mjs'),
+    ['--root', root, '--domain', 'audio', '--kind', 'python', '--part', 'a', '--report', report('env')],
+    { env: pyEnv },
+  );
+  assert.equal(a.code, 3, a.stderr);
+  const repA = JSON.parse(fs.readFileSync(report('env'), 'utf8'));
+  assert.equal(repA.exitCode, 3);
+  assert.equal(repA.error?.code, 'DEPS_MISSING');
+  assert.equal(repA.suites[0].status, 'env');
+  assert.equal(repA.suites[0].counts.tests, 0);
+  assert.ok(repA.suites[0].missingDeps.includes('nonexistent_bm_pkg_496'));
+  assert.doesNotMatch(repA.suites[0].skipReason || '', /一个测试也没加载到/);
+
+  const b = await runNode(
+    path.join(REPO, 'tests/ci/shard-tests.mjs'),
+    ['--root', root, '--domain', 'audio', '--kind', 'python', '--part', 'b', '--report', report('fail')],
+    { env: pyEnv },
+  );
+  assert.equal(b.code, 1, b.stderr);
+  const repB = JSON.parse(fs.readFileSync(report('fail'), 'utf8'));
+  assert.equal(repB.error?.code, 'TESTS_FAILED');
+  assert.equal(repB.suites[0].status, 'fail');
+  assert.equal(repB.suites[0].skipReason, null);
+});
+
+test('shard-tests.mjs：suite.configError、suite.config.requires 与 resolvePython.lastError 语义对齐 run-tests', async t => {
+  const pyOk = name => `import unittest\nclass T(unittest.TestCase):\n    def test_${name}(self): self.assertTrue(True)\n`;
+  const pyEnv = fixturePyEnv();
+  const report = (root, name) => path.join(root, 'out', `${name}.json`);
+
+  const badCfg = makeRepo({
+    'tests/audio/suite.json': '{"timeoutSec": -1}',
+    'tests/audio/test_a1.py': pyOk('a1'),
+    'tests/audio/test_b1.py': pyOk('b1'),
+  });
+  t.after(badCfg.cleanup);
+  const errRes = await runNode(
+    path.join(REPO, 'tests/ci/shard-tests.mjs'),
+    ['--root', badCfg.root, '--domain', 'audio', '--kind', 'python', '--part', 'a', '--report', report(badCfg.root, 'cfg-err')],
+    { env: pyEnv },
+  );
+  assert.equal(errRes.code, 1, errRes.stderr);
+  const repErr = JSON.parse(fs.readFileSync(report(badCfg.root, 'cfg-err'), 'utf8'));
+  assert.equal(repErr.suites[0].status, 'fail');
+  assert.match(repErr.suites[0].skipReason || '', /suite\.json 不合法/);
+
+  const reqCfg = makeRepo({
+    'tests/audio/suite.json': '{"requires": ["gpu"]}',
+    'tests/audio/test_a1.py': pyOk('a1'),
+    'tests/audio/test_b1.py': pyOk('b1'),
+  });
+  t.after(reqCfg.cleanup);
+  const skipRes = await runNode(
+    path.join(REPO, 'tests/ci/shard-tests.mjs'),
+    ['--root', reqCfg.root, '--domain', 'audio', '--kind', 'python', '--part', 'a', '--report', report(reqCfg.root, 'req-skip')],
+    { env: { ...pyEnv, BEIMING_TEST_GPU: '' } },
+  );
+  assert.equal(skipRes.code, 0, skipRes.stderr);
+  const repSkip = JSON.parse(fs.readFileSync(report(reqCfg.root, 'req-skip'), 'utf8'));
+  assert.equal(repSkip.suites[0].status, 'skip');
+  assert.deepEqual(repSkip.suites[0].requires, ['gpu']);
+  assert.ok(repSkip.warnings.length > 0);
+
+  const missingPyRepo = makeRepo({
+    'tests/audio/test_a1.py': pyOk('a1'),
+    'tests/audio/test_b1.py': pyOk('b1'),
+  });
+  t.after(missingPyRepo.cleanup);
+  const missingPyBin = path.join(missingPyRepo.root, 'no-such-python-496');
+  const pyRes = await runNode(
+    path.join(REPO, 'tests/ci/shard-tests.mjs'),
+    ['--root', missingPyRepo.root, '--domain', 'audio', '--kind', 'python', '--part', 'a', '--report', report(missingPyRepo.root, 'py-missing')],
+    { env: { ...pyEnv, BEIMING_PYTHON: missingPyBin } },
+  );
+  assert.equal(pyRes.code, 3, pyRes.stderr);
+  const repPy = JSON.parse(fs.readFileSync(report(missingPyRepo.root, 'py-missing'), 'utf8'));
+  assert.equal(repPy.error?.code, 'PYTHON_MISSING');
+  assert.match(pyRes.stderr, /no-such-python-496/);
+  assert.match(repPy.error?.message || '', /no-such-python-496/);
+});

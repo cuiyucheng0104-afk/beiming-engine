@@ -16,7 +16,7 @@
 #                  仓库 Actions 设置启用 Require approval for all outside collaborators；维护者审批外部 PR 前核验 .github/workflows/ 未改；
 #                  自托管容器一次性即焚（--ephemeral）、非特权只读、零凭据，并在宿主机级做网络隔离。
 #   unit-matrix    固定托管 ubuntu-24.04，Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：
-#                  tests-beiming（--only beiming）、tests-audio（--only audio --kind node，37 个 Python 3.12 音频文件由 render 与 windows-paths 双平台 100% 覆盖）、
+#                  tests-beiming（--only beiming）、tests-audio（--only audio --kind node，38 个 Python 3.12 音频文件由 render 与 windows-paths 双平台 100% 覆盖）、
 #                  tests-media（--only env,beiming-bench,film）、其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；
 #                  仅 tests-media 与 tests-rest 生成演示字体子集；各片上传自己的报告 unit-node22-<part>。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。
@@ -33,14 +33,14 @@
 #                  smoke  tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming --parallel 2：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，《北冥》与 lab 静帧；
 #                  其余八路只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
 #                  tests-engine（engine + qa）、tests-render-env（render + env）、tests-beiming-b / tests-beiming-a（beiming 域按一级子目录分两片，由 tests/ci/shard-tests.mjs 执行）、
-#                  tests-rest（--skip 前面各片与 unit-node24 纯单测域并集，新增的域自动落进此片）、tests-audio（浏览器 + FFmpeg + 完整 37 个 Python 音频套件）、beiming-api、beiming-bench（仅 FFmpeg）。
+#                  tests-rest（--skip 前面各片与 unit-node24 纯单测域并集，新增的域自动落进此片）、tests-audio（浏览器 + FFmpeg + 完整 38 个 Python 音频套件）、beiming-api、beiming-bench（仅 FFmpeg）。
 #                  运行器由 filter.outputs.use_isolated_render 决定：默认 GitHub 托管 ubuntu-24.04（apt 缓存 + --with-deps 装浏览器系统依赖），
 #                  路由到自托管隔离容器时无 sudo、不写 /etc/apt：系统共享库由不可变镜像预装，只用 playwright-core 装 headless shell。
 #   smoke-render   汇总 unit-node24 与 render 各路：都通过才绿。检查名与产物名（smoke-render，release.yml 取接触印与静帧）沿用拆分前，
 #                  分支保护只需要选它，不会漏掉任何一路。
 #   env-smoke      Linux、macOS、Windows 三平台：按锁文件一键装环境（tools/env/setup.mjs）并跑环境自检（tools/env/doctor.mjs）。
 #   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，各路并行（matrix.part）：由 filter.outputs.run_windows 门控，
-#                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按 LPT 耗时降序分九片（audio:python 二分、beiming-api/production/qa 拆出、纯 Node 分片跳过 pip/字体），core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
+#                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按 LPT 耗时降序分九片（tests-audio-py-a/b 二分 38 个 audio:python 文件、tests-audio-node 跑 audio:node、tests-api-prod 承接 beiming-api/production/qa/governance/native/lab/assets/pathtrace/routes、tests-core-media 承接 engine/film/render/env/cli/c-style/comp/style/site、tests-offscreen 与 tests-api-prod 显式 needs_python: false 跳过 pip/字体），core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
 #                  矩阵取自 filter.outputs.plan，直接 PR 至少跑 core 与命中改动域的测试片，其余情况十路全跑。
 #   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
 # 四个汇总门（unit、smoke-render、env-smoke、windows-paths）共用 tests/ci/gate-legs.mjs 逐路核对各路结果（按最新一次尝试判定；接口 5xx、429、网络错误有上限地重试，4xx 不重试）。
@@ -905,14 +905,26 @@ jobs:
           if ($sh) { Write-Output "::warning title=sh 仍在 PATH 里::$($sh.Source)" } else { Write-Output 'sh 不在 PATH 里（与只有 PowerShell 的工作站一致）' }
       - name: 为真实音频回归安装锁定的 FFmpeg
         if: matrix.part == 'tests-audio-py-a' || matrix.part == 'tests-audio-py-b'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = $null
           $probe = $null
           $prebaked = if ($env:CI_PREBAKED_FFMPEG_DIR) { $env:CI_PREBAKED_FFMPEG_DIR.Trim() } else { '' }
-          if ($prebaked -and (Test-Path -LiteralPath $prebaked -PathType Container)) {
+          if (($env:RUNNER_ENVIRONMENT -eq 'self-hosted') -and $prebaked -and (Test-Path -LiteralPath $prebaked -PathType Container)) {
             $shaFile = Join-Path $prebaked '.sha256'
-            $shaOk = (-not (Test-Path -LiteralPath $shaFile -PathType Leaf)) -or (((Get-Content -LiteralPath $shaFile -Raw).Trim()) -ieq $env:FFMPEG_WIN_SHA256)
+            $shaOk = $false
+            if (Test-Path -LiteralPath $shaFile -PathType Leaf) {
+              try {
+                $raw = Get-Content -LiteralPath $shaFile -Raw
+                if ($null -ne $raw -and ([string]$raw).Trim() -ne '' -and ([string]$raw).Trim() -ieq $env:FFMPEG_WIN_SHA256) {
+                  $shaOk = $true
+                }
+              } catch {
+                $shaOk = $false
+              }
+            }
             if ($shaOk) {
               $directExe = Join-Path $prebaked 'ffmpeg.exe'
               $candExe = if (Test-Path -LiteralPath $directExe -PathType Leaf) {
@@ -942,9 +954,11 @@ jobs:
                 } else {
                   Write-Output "::warning::Prebaked FFmpeg verification failed under $prebaked; falling back to download"
                 }
+              } else {
+                Write-Output "::warning::Prebaked FFmpeg binaries missing under $prebaked; falling back to download"
               }
             } else {
-              Write-Output "::warning::Prebaked FFmpeg .sha256 mismatch under $prebaked; falling back to download"
+              Write-Output "::warning::Prebaked FFmpeg .sha256 missing or mismatch under $prebaked; falling back to download"
             }
           }
           if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {

@@ -90,12 +90,14 @@ function mergeResults(list) {
   const counts = { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 };
   for (const r of list) for (const k in counts) counts[k] += r.counts[k] || 0;
   const timedOut = list.some(r => r.timedOut);
+  const leaked = list.some(r => r.leaked);
   const spawnError = list.find(r => r.spawnError)?.spawnError;
   const noTests = !timedOut && !spawnError && list.length > 0 && counts.tests === 0 && list.every(r => r.noTests);
   const bad = list.find(r => r.code !== 0 && !r.noTests);
   return {
     code: timedOut || spawnError ? null : bad ? (bad.code ?? 1) : noTests ? 5 : 0,
     timedOut,
+    leaked,
     durationMs: list.reduce((a, r) => a + r.durationMs, 0),
     failures: list.flatMap(r => r.failures),
     spawnError,
@@ -130,13 +132,14 @@ async function runPythonBatch(files, py, { root, skipGrep, timeoutMs, stderrMode
     failCount = Math.max(1, failCount);
     if (code === 0 || code === null) code = 1;
   }
-  return { code, timedOut: r.timedOut, durationMs: r.durationMs, failures, spawnError: r.error, noTests, stderr: r.stderr, pre, counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failCount, skipped, todo: 0 } };
+  return { code, timedOut: r.timedOut, leaked: r.leaked, durationMs: r.durationMs, failures, spawnError: r.error, noTests, stderr: r.stderr, pre, counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failCount, skipped, todo: 0 } };
 }
 
 async function runPythonPhase(files, py, suite, { root, skipGrep, timeoutMs, alone, parallel, pyWorkers, isInterrupted }) {
   const workers = alone ? 1 : pyWorkersFor({ ...suite, files }, { parallel, pyWorkers });
   if (workers <= 1) {
     const r = await runPythonBatch(files, py, { root, skipGrep, timeoutMs, stderrMode: 'inherit', sharded: false, label: suite.id });
+    if (isInterrupted()) return r;
     if (r.pre.trim()) process.stderr.write(r.pre);
     return r;
   }
@@ -156,6 +159,9 @@ async function runPythonPhase(files, py, suite, { root, skipGrep, timeoutMs, alo
     }
   };
   await Promise.all(Array.from({ length: workers }, () => worker()));
+  if (isInterrupted()) {
+    return { code: null, timedOut: false, leaked: false, durationMs: Date.now() - t0, failures: [], spawnError: null, noTests: false, counts: { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 } };
+  }
   const completed = results.filter(Boolean);
   for (const r of completed) { if (r.stderr) process.stderr.write(r.stderr); if (r.pre?.trim()) process.stderr.write(r.pre); }
   const allTimedOut = timedOut || completed.some(r => r.timedOut);
@@ -169,7 +175,8 @@ async function runPythonPhase(files, py, suite, { root, skipGrep, timeoutMs, alo
 export async function main(argv = process.argv.slice(2)) {
   let opts;
   const started = Date.now();
-  const finish = (exitCode, extra = {}, error = null) => { writeReport(opts?.report, envelope({ exitCode, command: 'test', error, warnings: [], ...extra })); return exitCode; };
+  const warnings = [];
+  const finish = (exitCode, extra = {}, error = null) => { writeReport(opts?.report, envelope({ exitCode, command: 'test', error, warnings, ...extra })); return exitCode; };
   try { opts = parseArgs(argv, SPEC); } catch (e) { process.stderr.write(`${e.message}\n${e.hint}\n`); return finish(e.exitCode, {}, e); }
   if (opts.help) { process.stdout.write(`${HELP}\n`); return EXIT.OK; }
   const bail = (exitCode, code, message) => { const e = new CliError(exitCode, code, message, ''); process.stderr.write(`${e.message}\n`); return finish(e.exitCode, {}, e); };
@@ -196,14 +203,46 @@ export async function main(argv = process.argv.slice(2)) {
     const r = probeCapability(cap, ctx);
     if (!r.ok) return bail(r.unknown ? EXIT.USAGE : EXIT.ENV, r.unknown ? 'usage.bad-value' : 'env.missing', r.unknown ? r.detail : `要求的能力「${cap}」不具备：${r.detail}`);
   }
+  const suiteRequires = [...(suite.config.requires || [])];
+  if (suite.configError) {
+    const view = { id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: suiteRequires, status: 'fail', skipReason: suite.configError, exitCode: null, durationMs: 0, counts: null, failures: [], missingDeps: [] };
+    const e = new CliError(EXIT.FAIL, 'TESTS_FAILED', `${opts.domain} ${opts.part} 片：${suite.configError}`, `修正 tests/${opts.domain}/suite.json 后重跑`);
+    process.stderr.write(`${e.message}\n`);
+    return finish(EXIT.FAIL, { summary: { suites: 1, ran: 0, skippedSuites: 0, tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0, durationMs: Date.now() - started }, suites: [view] }, e);
+  }
+  const needs = [...suiteRequires];
+  if (kind === 'python' && !needs.includes('python')) needs.unshift('python');
+  const missingCaps = [];
+  for (const cap of needs) {
+    const r = probeCapability(cap, ctx);
+    if (r.unknown) warnings.push(`tests/${suite.domain}/suite.json：${r.detail}`);
+    if (!r.ok) missingCaps.push(`${cap}（${r.detail}）`);
+  }
+  if (isAudioPy && !getPy()) {
+    const detail = resolvePython.lastError ? `：${resolvePython.lastError}` : `（试过：${(resolvePython.tried || []).join('、')}）`;
+    const e = new CliError(EXIT.ENV, 'PYTHON_MISSING', `找不到可用的 Python 解释器${detail}`,
+      resolvePython.lastHint || '装 Python 3.12，或用 BEIMING_PYTHON / BEIMING_PY / PYTHON 指向解释器');
+    process.stderr.write(`${e.message}\n${e.hint}\n`);
+    const view = { id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: suiteRequires, status: 'skip', skipReason: `缺少 ${missingCaps.join('；')}`, exitCode: null, durationMs: 0, counts: null, failures: [], missingDeps: [] };
+    return finish(e.exitCode, { summary: { suites: 1, ran: 0, skippedSuites: 1, tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0, durationMs: Date.now() - started }, suites: [view] }, e);
+  }
+  if (missingCaps.length) {
+    const skipReason = `缺少 ${missingCaps.join('；')}`;
+    warnings.push(`${suiteId}[${opts.part}] 已跳过：${skipReason}`);
+    process.stderr.write(`↷ ${suiteId}[${opts.part}] 已跳过：${skipReason}\n`);
+    const view = { id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: suiteRequires, status: 'skip', skipReason, exitCode: null, durationMs: 0, counts: null, failures: [], missingDeps: [] };
+    return finish(EXIT.OK, { summary: { suites: 1, ran: 0, skippedSuites: 1, tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0, durationMs: Date.now() - started }, suites: [view] });
+  }
   const py = isAudioPy ? getPy() : null;
-  if (isAudioPy && !py) return bail(EXIT.ENV, 'env.missing', resolvePython.lastHint || '找不到可用的 Python 解释器');
 
   let interrupted = false;
+  let interruptCode = EXIT.SIGINT;
+  const isInterrupted = () => interrupted;
   onSignals(code => {
     interrupted = true;
+    interruptCode = code;
     process.stderr.write(`\n收到 ${code === EXIT.SIGINT ? 'SIGINT' : 'SIGTERM'}，已结束全部测试进程\n`);
-    finish(code, { suites: [{ id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, status: 'not-run' }] }, new CliError(code, 'signal.interrupted', '收到信号，已结束全部测试进程', ''));
+    finish(code, { suites: [{ id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: suiteRequires, status: 'not-run' }] }, new CliError(code, 'signal.interrupted', '收到信号，已结束全部测试进程', ''));
   });
   const timeoutMs = 1000 * (opts.timeout || suite.config.timeoutSec || 600);
   const config = suite.config;
@@ -212,10 +251,13 @@ export async function main(argv = process.argv.slice(2)) {
   delete env.NODE_TEST_CONTEXT;
   const results = [];
   for (const [files, alone] of [[mine.filter(f => !serial.includes(f)), false], [serial, true]].filter(([files]) => files.length)) {
+    if (isInterrupted()) break;
     const kindLabel = kind === 'python' ? 'Python' : 'Node';
     process.stderr.write(`\n▶ ${opts.domain} ${opts.part} 片${alone ? ' 串行阶段' : ''}（${kindLabel}，${files.length} 个文件${alone ? '，不与其他测试同时跑' : ''}）\n`);
     if (isAudioPy) {
-      results.push(await runPythonPhase(files, py, suite, { root, skipGrep: opts['skip-grep'], timeoutMs, alone, parallel: Boolean(opts.parallel), pyWorkers: opts['py-workers'] || null, isInterrupted: () => interrupted }));
+      const res = await runPythonPhase(files, py, suite, { root, skipGrep: opts['skip-grep'], timeoutMs, alone, parallel: Boolean(opts.parallel), pyWorkers: opts['py-workers'] || null, isInterrupted });
+      if (isInterrupted()) break;
+      results.push(res);
     } else {
       const args = [
         '--test', '--test-reporter=spec', '--test-reporter-destination=stderr', '--test-reporter=tap', '--test-reporter-destination=stdout',
@@ -225,25 +267,62 @@ export async function main(argv = process.argv.slice(2)) {
         ...files.map(f => f.split('/').join(path.sep)),
       ].filter(Boolean);
       const r = await run(process.execPath, args, { cwd: root, env, timeoutMs, stdout: 'capture', stderr: 'inherit' });
+      if (isInterrupted()) break;
       const { counts, failures } = parseTap(r.stdout);
-      results.push({ code: r.code, timedOut: r.timedOut, durationMs: r.durationMs, spawnError: r.error, failures,
+      results.push({ code: r.code, timedOut: r.timedOut, leaked: r.leaked, durationMs: r.durationMs, spawnError: r.error, failures,
         counts: { tests: counts.tests ?? 0, pass: counts.pass ?? 0, fail: (counts.fail ?? 0) + (counts.cancelled ?? 0), skipped: counts.skipped ?? 0, todo: counts.todo ?? 0 } });
     }
   }
+  if (isInterrupted()) return interruptCode;
   const r = mergeResults(results);
+  if (r.leaked) {
+    const msg = `${suiteId}[${opts.part}] 结束后进程组里还有残留进程（已强制结束）：检查测试里启动的浏览器、服务器、子进程有没有关闭`;
+    warnings.push(msg);
+    process.stderr.write(`⚠ ${msg}\n`);
+  }
   const deps = declaredDeps(root);
-  const missing = r.code !== 0 && !r.timedOut && !r.spawnError ? [...new Set(r.failures.map(f => missingDependency(f, kind, deps)).filter(Boolean))] : [];
-  const status = r.timedOut ? 'timeout' : r.spawnError ? 'fail' : !r.counts.tests ? 'fail' : r.code === 0 ? 'pass' : missing.length && r.failures.every(f => missingDependency(f, kind, deps)) ? 'env' : 'fail';
-  const skipReason = status === 'timeout' ? `超过 ${timeoutMs / 1000} 秒没有结束，已结束整棵进程树（可能有没关闭的服务器、子进程或定时器）`
-    : status === 'fail' && r.spawnError ? `启动失败：${r.spawnError.message}` : status === 'fail' && !r.counts.tests ? '有测试文件，但一个测试也没加载到' : null;
+  let status;
+  let skipReason = null;
+  if (r.timedOut) {
+    status = 'timeout';
+    skipReason = `超过 ${timeoutMs / 1000} 秒没有结束，已结束整棵进程树（可能有没关闭的服务器、子进程或定时器）`;
+  } else if (r.spawnError) {
+    status = 'fail';
+    skipReason = `启动失败：${r.spawnError.message}`;
+  } else if (r.noTests) {
+    status = 'fail';
+    skipReason = '有测试文件，但一个测试也没加载到';
+  } else if (r.code !== 0) {
+    status = 'fail';
+    if (!r.counts.tests && r.failures.length === 0) skipReason = '有测试文件，但一个测试也没加载到';
+  } else if (!r.counts.tests) {
+    status = 'fail';
+    skipReason = '有测试文件，但一个测试也没加载到';
+  } else {
+    status = 'pass';
+  }
+  const missing = status === 'fail' && !r.spawnError && !r.noTests
+    ? [...new Set(r.failures.map(f => missingDependency(f, kind, deps)).filter(Boolean))]
+    : [];
+  if (status === 'fail' && missing.length && r.failures.every(f => missingDependency(f, kind, deps))) {
+    status = 'env';
+    skipReason = kind === 'node'
+      ? `缺 npm 依赖 ${missing.join('、')}：在仓库根目录运行 npm ci（按 package-lock.json 安装）`
+      : `Python 解释器 ${py?.label}（${py?.version}）缺 ${missing.join('、')}：运行 npm run setup，或 <python> -m pip install -r requirements.txt；也可以用 BEIMING_PYTHON / BEIMING_PY / PYTHON 指向已经装好 requirements 的解释器`;
+  }
   const exitCode = { pass: EXIT.OK, fail: EXIT.FAIL, env: EXIT.ENV, timeout: EXIT.TIMEOUT }[status];
   for (const f of r.failures) process.stderr.write(`✖ ${f.name}\n`);
   const kindLabel = kind === 'python' ? 'Python' : 'Node';
   process.stdout.write(`${table(['域', '类型', '文件', '测试', '通过', '失败', '跳过', '耗时'], [[opts.domain, `${kindLabel}（${opts.part} 片）`, String(mine.length), r.counts.tests, r.counts.pass, r.counts.fail, r.counts.skipped, `${(r.durationMs / 1000).toFixed(1)}s`]])}\n`);
   const rerun = isAudioPy ? `node tests/ci/shard-tests.mjs --domain audio --kind python --part ${opts.part}` : `node tests/ci/shard-tests.mjs --domain beiming --part ${opts.part}`;
-  const error = exitCode === EXIT.OK ? null : new CliError(exitCode, status === 'env' ? 'deps.missing' : status === 'timeout' ? 'timeout' : 'tests.failed',
-    `${opts.domain} ${opts.part} 片：${skipReason || `${r.counts.fail} 项失败`}`, `看上面 stderr 里 ✖ 开头的测试；单独重跑：${rerun}`);
-  const view = { id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: [], status, skipReason, exitCode: r.code, durationMs: r.durationMs, counts: r.counts, failures: r.failures, missingDeps: missing };
+  const error = exitCode === EXIT.OK ? null : new CliError(
+    exitCode,
+    status === 'env' ? 'DEPS_MISSING' : status === 'timeout' ? 'TIMEOUT' : 'TESTS_FAILED',
+    status === 'env' ? `${opts.domain} ${opts.part} 片缺依赖 ${missing.join('、')}` : `${opts.domain} ${opts.part} 片：${skipReason || `${r.counts.fail} 项失败`}`,
+    status === 'env' ? skipReason : `看上面 stderr 里 ✖ 开头的测试；单独重跑：${rerun}`,
+  );
+  const view = { id: `${suiteId}[${opts.part}]`, domain: opts.domain, kind, files: mine, requires: suiteRequires, status, skipReason, exitCode: r.code, durationMs: r.durationMs, counts: r.counts, failures: r.failures, missingDeps: missing };
+  if (isInterrupted()) return interruptCode;
   return finish(exitCode, { summary: { suites: 1, ran: 1, skippedSuites: 0, ...r.counts, durationMs: Date.now() - started }, suites: [view] }, error);
 }
 

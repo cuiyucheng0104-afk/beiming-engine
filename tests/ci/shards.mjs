@@ -7,8 +7,9 @@ import { PIXEL_PATHS } from '../../tools/baseline/lib/git.mjs';
 import { loadSets } from '../../tools/baseline/lib/sets.mjs';
 
 // 一路分片：only = 显式认领的测试域（--only）；skip = 兜底片的 --skip 清单（没被任何一片认领的域自动落进来，不会漏）。
-// setup_browser / require_caps / shard 只有 render 用。shard 的两片（beiming 域 a / b）的 tests_args 只说明认领的域，ci.yml 不展开它：
-// 这两片由 tests/ci/shard-tests.mjs 按文件再分。windows 的 core 一路不跑测试（always：任何计划里都跑）。
+// setup_browser / require_caps 只有 render 用；shard 用于 render（beiming 域 a / b）与 windows-paths-matrix（audio:python 域 a / b），
+// 带 shard 的分片的 tests_args 只说明认领的域与类型，ci.yml 不直接展开它，而是由 tests/ci/shard-tests.mjs 按文件再分。
+// windows 的 core 一路不跑测试（always：任何计划里都跑），needs_python 仅 windows-paths-matrix 使用。
 function leg(part, { only, skip, extra_args, ...extra } = {}) {
   const base = only ? `--only ${only.join(',')}` : skip ? `--skip ${skip.join(',')}` : '';
   const tests_args = [base, extra_args].filter(Boolean).join(' ');
@@ -20,7 +21,7 @@ function leg(part, { only, skip, extra_args, ...extra } = {}) {
 }
 
 // unit-matrix（托管 ubuntu-24.04，Node 22，不装浏览器与 FFmpeg）：tests-audio 加 --kind node 仅跑 Node 22 音频单测，
-// 37 个 Python 3.12 音频文件由 render (tests-audio) 与 windows-paths (tests-audio) 双平台 100% 覆盖（消除 247s 双跑与重复下 FFmpeg）
+// 38 个 Python 3.12 音频文件由 render (tests-audio) 与 windows-paths (tests-audio-py-a / b) 双平台 100% 覆盖（消除 247s 双跑与重复下 FFmpeg）
 export const UNIT_LEGS = [
   leg('tests-beiming', { only: ['beiming'] }),
   leg('tests-audio', { only: ['audio'], extra_args: '--kind node' }),

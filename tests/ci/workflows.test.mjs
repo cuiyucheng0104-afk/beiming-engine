@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse as parseYaml } from 'yaml';
 import { REPO } from './helpers.mjs';
+import { discover } from '../../tools/run-tests.mjs';
 import { planCi, splitBeiming, splitAudioPy, WINDOWS_LEGS } from './shards.mjs';
 import { PHASES as SMOKE_PHASES } from './smoke-render.mjs';
 
@@ -865,7 +866,7 @@ test('ci.yml：三个动态矩阵（unit-matrix、render、windows-paths-matrix�
   }
 });
 
-test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测试、Node 22 四片、Node 24（unit-node24 + render 八片，beiming 按文件分两片）各自并起来等于全集，纯单测域不进重型渲染镜像、需浏览器/FFmpeg 域留在对应渲染分片；三个矩阵与汇总门都取 filter 的分片计划', () => {
+test('分片不重不漏且按真实媒体依赖划分：windows-paths 九片测试（audio:python 按文件分两片，纯 Node 分片显式 needs_python: false）、Node 22 四片、Node 24（unit-node24 + render 八片，beiming 按文件分两片）各自并起来等于全集，纯单测域不进重型渲染镜像、需浏览器/FFmpeg 域留在对应渲染分片；三个矩阵与汇总门都取 filter 的分片计划', () => {
   const jobs = jobsOf(read('.github/workflows/ci.yml'));
   const allSuites = listSuites([]);
   const all = allSuites.flatMap(s => s.files.map(f => `${s.domain}:${f}`)).sort();
@@ -920,22 +921,30 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
     assert.deepEqual(winSkipLegs[0].tests_args.split(/\s+/)[1].split(',').sort(), winOnlyDomains, 'windows-paths-matrix 兜底片的 --skip 必须恰好等于其余各片 --only 的并集');
     const winRestDomains = new Set(listSuites(winSkipLegs[0].tests_args.split(/\s+/)).map(s => s.domain));
     assert.ok(winRestDomains.has('tools') && winRestDomains.has('golden'), 'windows-paths-matrix 的 tests-rest 必须继续覆盖需完整历史的 tools 与 golden 域');
-    // Fail-Closed Python 覆盖守卫：扫描全仓所有 test_*.py 套件与直接调用 Python 的 Node 测试，严禁任何 needs_python: false 分片认领
-    const pyDomains = new Set(allSuites.filter(s => s.kind === 'python').map(s => s.domain));
-    const directPyRe = /(?:resolvePython|pythonEnv|tools\/env\/py\.mjs|beiming\/jobs\/python\/py\.mjs|beiming\/comp\/script-audio\.mjs|tools\/audio\/qa\.mjs|tools\/fonts\/subset\.mjs|spawnSync\s*\(\s*['"]python)/;
+    // Fail-Closed Python 覆盖守卫：扫描全仓所有 test_*.py 套件、suite.json 的 python 能力声明与直接调用 Python 的 Node 测试，严禁任何 needs_python: false 分片认领
+    const discoveredSuites = discover(REPO);
+    for (const s of discoveredSuites) {
+      assert.equal(s.configError, null, `Fail-Closed：tests/${s.domain}/suite.json 必须合法，否则无法验证 requires：${s.configError}`);
+    }
+    const hasPyReq = reqs => (reqs ?? []).some(r => /^python(?::|$)/i.test(r));
+    const pyDomains = new Set([
+      ...allSuites.filter(s => s.kind === 'python' || hasPyReq(s.requires)).map(s => s.domain),
+      ...discoveredSuites.filter(s => s.kind === 'python' || hasPyReq(s.config?.requires)).map(s => s.domain),
+    ]);
+    const directPyRe = /(?:resolvePython|pythonEnv|tools\/env\/py\.mjs|beiming\/jobs\/python\/py\.mjs|beiming\/comp\/script-audio\.mjs|tools\/audio\/qa\.mjs|tools\/fonts\/subset\.mjs|(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*['"`](?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?['"`]|\bBEIMING_PY(?:THON)?\b)/;
     for (const leg of winTestLegs.filter(l => l.needs_python === false)) {
       const claimed = winLegFiles.get(leg.part) ?? [];
       assert.ok(claimed.length > 0, `needs_python: false 分片 ${leg.part} 不得为空`);
       for (const { domain, kind, file } of claimed) {
         assert.notEqual(kind, 'python', `Fail-Closed：needs_python: false 分片 ${leg.part} 认领了 Python 测试 ${file}`);
-        assert.ok(!pyDomains.has(domain), `Fail-Closed：needs_python: false 分片 ${leg.part} 认领了含 test_*.py 的域 ${domain}`);
+        assert.ok(!pyDomains.has(domain), `Fail-Closed：needs_python: false 分片 ${leg.part} 认领了含 test_*.py 或声明 python 能力的域 ${domain}`);
         assert.doesNotMatch(read(file), directPyRe, `Fail-Closed：needs_python: false 分片 ${leg.part} 里的 Node 测试 ${file} 直接依赖 Python`);
       }
     }
   }
 
   // 1b) Node 22 的 unit-matrix 各片不重不漏：覆盖全部 Node 22 *.test.mjs（含 audio 域全部 .test.mjs）与非 audio 的 Python 套件；
-  //     tests-audio 用 --kind node 消除 37 个 Python 3.12 音频文件双跑，且不装 FFmpeg、仅 tests-media / tests-rest 生成演示字体
+  //     tests-audio 用 --kind node 消除 38 个 Python 3.12 音频文件双跑，且不装 FFmpeg、仅 tests-media / tests-rest 生成演示字体
   const audioPyFiles = allSuites.filter(s => s.domain === 'audio' && s.kind === 'python').flatMap(s => s.files.map(f => `${s.domain}:${f}`)).sort();
   const audioNodeFiles = allSuites.filter(s => s.domain === 'audio' && s.kind === 'node').flatMap(s => s.files.map(f => `${s.domain}:${f}`)).sort();
   assert.ok(audioPyFiles.length > 0 && audioNodeFiles.length > 0, 'audio 域应同时存在 Node 与 Python 测试套件');
@@ -2121,8 +2130,13 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   const winFfmpegStep = steps.find(s => s.name === '为真实音频回归安装锁定的 FFmpeg');
   assert.ok(winFfmpegStep, 'windows-paths-matrix 缺少 FFmpeg 安装步骤');
   assert.equal(winFfmpegStep.if, "matrix.part == 'tests-audio-py-a' || matrix.part == 'tests-audio-py-b'");
+  assert.equal(winFfmpegStep.env?.RUNNER_ENVIRONMENT, '${{ runner.environment }}', 'Windows FFmpeg 步骤须经 env 传入 RUNNER_ENVIRONMENT');
   assert.match(winFfmpegStep.run, /\$env:CI_PREBAKED_FFMPEG_DIR/, '须检测 $env:CI_PREBAKED_FFMPEG_DIR 预装目录');
-  assert.match(winFfmpegStep.run, /\.sha256/, '存在 .sha256 时须核对 FFMPEG_WIN_SHA256');
+  assert.match(winFfmpegStep.run, /if\s*\(\(\$env:RUNNER_ENVIRONMENT\s+-eq\s+'self-hosted'\)\s+-and\s+\$prebaked\s+-and\s+\(Test-Path\s+-LiteralPath\s+\$prebaked\s+-PathType\s+Container\)\)/, '预装 FFmpeg 仅允许在 self-hosted 运行器且目录存在时启用');
+  assert.match(winFfmpegStep.run, /\$shaOk\s*=\s*\$false/, '预装 .sha256 校验须默认 Fail-Closed（$shaOk = $false）');
+  assert.match(winFfmpegStep.run, /if\s*\(Test-Path\s+-LiteralPath\s+\$shaFile\s+-PathType\s+Leaf\)/, '须校验 .sha256 为常规文件');
+  assert.match(winFfmpegStep.run, /try\s*\{[\s\S]*?\$raw\s*=\s*Get-Content\s+-LiteralPath\s+\$shaFile\s+-Raw[\s\S]*?\$null\s+-ne\s+\$raw[\s\S]*?-ne\s+''[\s\S]*?-ieq\s+\$env:FFMPEG_WIN_SHA256[\s\S]*?\}\s*catch\s*\{[\s\S]*?\$shaOk\s*=\s*\$false[\s\S]*?\}/, '预装 .sha256 读取须包裹 try/catch 且对 0 字节/空白做空值安全校验');
+  assert.doesNotMatch(winFfmpegStep.run, /-not\s*\(\s*Test-Path[^\n]*\$shaFile[^\n]*\)\s*-or/, '严禁 .sha256 缺失时 Fail-Open 放行');
   assert.match(winFfmpegStep.run, /ffmpeg\.exe/, '须校验 ffmpeg.exe');
   assert.match(winFfmpegStep.run, /ffprobe\.exe/, '须校验 ffprobe.exe');
   assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
