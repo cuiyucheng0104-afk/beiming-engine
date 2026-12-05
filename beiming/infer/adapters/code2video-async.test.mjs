@@ -5,10 +5,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { openInferCas } from '../cache.mjs';
-import { createCode2VideoAsyncAdapter, createInferClient, validateCode2VideoManifest } from '../index.mjs';
-import { computeInferKey, validateInferLock } from '../protocol.mjs';
+import { createCode2VideoAsyncAdapter, createInferClient, probeEndpoint, reattachJob, toLedgerUsage, validateCode2VideoManifest } from '../index.mjs';
+import { computeInferKey, INFER_USAGE_UNITS, validateInferLock } from '../protocol.mjs';
 import { closedPort, digest, listen, makeJob, sendJson, sendRaw } from '../test-support.mjs';
-import { assertCode2VideoManifest } from './code2video-async.mjs';
+import { assertCode2VideoManifest, CODE2VIDEO_LEDGER_FORMAT, CODE2VIDEO_USAGE_POOL } from './code2video-async.mjs';
 
 const badValue = (re) => (e) => e.code === 'contract.bad-value' && re.test(e.message);
 const unreachable = (re) => (e) => e.code === 'env.infer-backend-unreachable' && re.test(e.message);
@@ -213,4 +213,280 @@ test('回归：8 MiB 内联 base64 校验与物化不爆栈，非法 base64 仍�
   const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl });
   assert.equal((await adapter.run(videoJob({}), {})).outputs[1].bytes.length, bigBuf.length);
   await assert.rejects(adapter.run(videoJob({ bad: true }), {}), unreachable(/base64/));
+});
+
+const validDigest = 'a'.repeat(64);
+const digestMismatch = (re) => (e) => e.code === 'contract.infer-digest-mismatch' && re.test(e.message);
+
+test('reattach / reattachJob：断点续接跳过 POST 提交直入 Poll→Materialize，幂等重接且输出 job-ledger/0.2 用量回执', async (t) => {
+  const videoBytes = Buffer.from('reattached-mp4-bytes');
+  const manifest = validManifest();
+  let polls = 0;
+  const server = await listen((req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/code2video/jobs/c2v-re.01') {
+      polls += 1;
+      if (polls === 1) return sendJson(res, 200, { jobId: 'c2v-re.01', status: 'queued' });
+      if (polls === 2) return sendJson(res, 200, { jobId: 'c2v-re.01', status: 'running' });
+      return sendJson(res, 200, succeededRecord({
+        jobId: 'c2v-re.01', idempotencyKey: 'idem-re-01', requestDigest: validDigest, manifest,
+        outputs: [{ role: 'video', url: '/v1/code2video/jobs/c2v-re.01/files/0', bytes: videoBytes.length }],
+        usage: { unit: 'video-sec', quantity: 12 },
+      }));
+    }
+    if (req.method === 'GET' && req.url === '/v1/code2video/jobs/c2v-re.01/files/0') {
+      assert.equal(req.headers.authorization, 'Bearer tok-re');
+      return sendRaw(res, 200, videoBytes, { 'content-type': 'video/mp4' });
+    }
+    return sendJson(res, 404, {});
+  });
+  t.after(server.close);
+
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, apiKey: 'tok-re', pollIntervalMs: 5 });
+  const ctx = { remoteJobId: 'c2v-re.01', idempotencyKey: 'idem-re-01', requestDigest: validDigest };
+  const r1 = await adapter.reattach(ctx);
+  const r2 = await reattachJob(adapter, ctx);
+  const r3 = await reattachJob({ baseUrl: server.baseUrl, apiKey: 'tok-re', pollIntervalMs: 5, ...ctx });
+
+  assert.equal(server.requests.filter((r) => r.method === 'POST').length, 0, '断点续接严禁重复提交 POST /v1/code2video/jobs');
+  assert.equal(polls, 5);
+  for (const res of [r1, r2, r3]) {
+    assert.deepEqual(res.outputs[1].bytes, videoBytes);
+    assert.equal(res.outputs[1].mime, 'video/mp4');
+    assert.deepEqual(res.detail, { jobId: 'c2v-re.01', idempotencyKey: 'idem-re-01', requestDigest: validDigest, filmSchema: 'film/3.0', shotCount: 2, reattached: true });
+    assert.deepEqual(
+      { format: res.usageReceipt.format, pool: res.usageReceipt.pool, unit: res.usageReceipt.unit, amount: res.usageReceipt.amount, quantity: res.usageReceipt.quantity, remoteJobId: res.usageReceipt.remoteJobId, reattached: res.usageReceipt.reattached },
+      { format: CODE2VIDEO_LEDGER_FORMAT, pool: CODE2VIDEO_USAGE_POOL, unit: 'video-sec', amount: 12, quantity: 12, remoteJobId: 'c2v-re.01', reattached: true },
+    );
+    assert.equal(typeof res.usageReceipt.wallMs === 'number' && Number.isFinite(res.usageReceipt.wallMs) && res.usageReceipt.wallMs >= 0, true);
+    assert.equal(Object.isFrozen(res.usageReceipt), true);
+  }
+});
+
+test('reattach 对抗：remoteJobId 路径穿越/编码斜杠/控制符与非法 idempotencyKey/requestDigest 零请求 Fail-Closed', async (t) => {
+  const server = await listen((_, res) => sendJson(res, 200, succeededRecord()));
+  t.after(server.close);
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl });
+  const base = { remoteJobId: 'c2v-ok', idempotencyKey: 'idem-1', requestDigest: validDigest };
+
+  for (const remoteJobId of ['', '.', '..', '../x', 'a/../b', 'a..b', 'job/1', 'job\\1', 'job%2f1', 'job%2F1', 'job%5c1', 'job\n1', 'job\r1', 'job\x001', 'job 1', '-bad', 'a'.repeat(65), 42, null]) {
+    await assert.rejects(adapter.reattach({ ...base, remoteJobId }), badValue(/remoteJobId/));
+  }
+  for (const idempotencyKey of ['', 'bad\nkey', 'a'.repeat(257), ' leading', 123, null]) {
+    await assert.rejects(adapter.reattach({ ...base, idempotencyKey }), badValue(/idempotencyKey/));
+  }
+  for (const requestDigest of ['', 'A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), `sha256:${validDigest}`, 'g'.repeat(64), 123, null]) {
+    await assert.rejects(adapter.reattach({ ...base, requestDigest }), badValue(/requestDigest/));
+  }
+  for (const timeoutMs of [0, -1, 1.5, Number.NaN, '100']) {
+    await assert.rejects(adapter.reattach({ ...base, timeoutMs }), badValue(/timeoutMs/));
+  }
+  await assert.rejects(adapter.reattach({ ...base, signal: 'bad-signal' }), badValue(/signal/));
+  await assert.rejects(adapter.reattach(null), badValue(/普通对象/));
+  await assert.rejects(reattachJob(null), badValue(/适配器实例或配置对象/));
+  assert.equal(server.requests.length, 0);
+});
+
+test('reattach 对抗：终态 requestDigest/idempotencyKey 不一致与非法 film/3.0 manifest 立即拒收，零输出拉取且不发 /cancel', async (t) => {
+  let assetFetches = 0;
+  const responses = {
+    'c2v-bad-digest': succeededRecord({ jobId: 'c2v-bad-digest', requestDigest: 'b'.repeat(64), idempotencyKey: 'idem-1', outputs: [{ role: 'video', url: '/files/0' }] }),
+    'c2v-pending-digest': { jobId: 'c2v-pending-digest', status: 'running', requestDigest: 'd'.repeat(64) },
+    'c2v-null-digest': succeededRecord({ jobId: 'c2v-null-digest', requestDigest: null, outputs: [{ role: 'video', url: '/files/0' }] }),
+    'c2v-bad-idem': succeededRecord({ jobId: 'c2v-bad-idem', requestDigest: validDigest, idempotencyKey: 'other-key', outputs: [{ role: 'video', url: '/files/0' }] }),
+    'c2v-fail-digest': { jobId: 'c2v-fail-digest', status: 'failed', requestDigest: 'c'.repeat(64), error: 'oom' },
+    'c2v-failed': { jobId: 'c2v-failed', status: 'failed', requestDigest: validDigest, error: 'backend-err' },
+    'c2v-bad-uri': succeededRecord({ jobId: 'c2v-bad-uri', requestDigest: validDigest, manifest: validManifest({ shots: [{ ...validManifest().shots[0], asset: { role: 'video', uri: 'shots/%2e%2e/secret.mp4', mime: 'video/mp4' } }] }), outputs: [{ role: 'video', url: '/files/0' }] }),
+    'c2v-file-uri': succeededRecord({ jobId: 'c2v-file-uri', requestDigest: validDigest, manifest: validManifest({ shots: [{ ...validManifest().shots[0], asset: { role: 'video', uri: 'file:///etc/passwd', mime: 'video/mp4' } }] }), outputs: [{ role: 'video', url: '/files/0' }] }),
+  };
+  const server = await listen((req, res) => {
+    if (req.url.startsWith('/files/')) { assetFetches += 1; return sendRaw(res, 200, Buffer.from('dirty')); }
+    const id = req.url.split('/').pop();
+    if (responses[id]) return sendJson(res, 200, responses[id]);
+    return sendJson(res, 404, {});
+  });
+  t.after(server.close);
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl });
+
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-bad-digest', idempotencyKey: 'idem-1', requestDigest: validDigest }), digestMismatch(/requestDigest/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-pending-digest', idempotencyKey: 'idem-1', requestDigest: validDigest }), digestMismatch(/requestDigest/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-null-digest', idempotencyKey: 'idem-1', requestDigest: validDigest }), digestMismatch(/requestDigest/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-bad-idem', idempotencyKey: 'idem-1', requestDigest: validDigest }), digestMismatch(/idempotencyKey/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-fail-digest', idempotencyKey: 'idem-1', requestDigest: validDigest }), digestMismatch(/requestDigest/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-failed', idempotencyKey: 'idem-1', requestDigest: validDigest }), (e) => e.code === 'failure.infer-backend' && /backend-err/.test(e.message));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-bad-uri', idempotencyKey: 'idem-1', requestDigest: validDigest }), badValue(/穿越|路径/));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-file-uri', idempotencyKey: 'idem-1', requestDigest: validDigest }), badValue(/file:\/\//));
+  assert.deepEqual([assetFetches, server.requests.some((r) => r.url.endsWith('/cancel')), server.requests.some((r) => r.method === 'POST')], [0, false, false]);
+});
+
+test('reattach 因果握手取消：外部中止与预算超时零墙钟盲等精确发 /cancel，预中止零请求且独立 cancelTimeoutMs 不覆盖原错', async (t) => {
+  // 1) 外部中止分支：真实 HTTP 端点，收到首次 GET 轮询后经因果握手立即中止，消除固定毫秒竞态
+  let markFirstPoll;
+  const firstPollSeen = new Promise((resolve) => { markFirstPoll = resolve; });
+  const server = await listen((req, res) => {
+    if (req.method === 'POST' && req.url === '/v1/code2video/jobs/c2v-re-ab/cancel') return sendJson(res, 202, { jobId: 'c2v-re-ab', status: 'canceled' });
+    if (req.method === 'GET' && req.url === '/v1/code2video/jobs/c2v-re-ab') {
+      sendJson(res, 200, { jobId: 'c2v-re-ab', status: 'running' });
+      markFirstPoll();
+      return;
+    }
+    return sendJson(res, 404, {});
+  });
+  t.after(server.close);
+
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 5 });
+  const preAborted = new AbortController(); preAborted.abort(new Error('pre-stop'));
+  await assert.rejects(adapter.reattach({ remoteJobId: 'c2v-re-ab', idempotencyKey: 'idem-ab', requestDigest: validDigest, signal: preAborted.signal }), (e) => e.name === 'AbortError' && e.code === 'infer.canceled');
+  assert.equal(server.requests.length, 0);
+
+  const controller = new AbortController();
+  const pending = adapter.reattach({ remoteJobId: 'c2v-re-ab', idempotencyKey: 'idem-ab', requestDigest: validDigest, signal: controller.signal });
+  const abortWhenPolled = firstPollSeen.then(() => controller.abort(new Error('caller-reattach-stop')));
+  await assert.rejects(pending, (e) => e.name === 'AbortError' && e.code === 'infer.canceled' && e.cause?.message === 'caller-reattach-stop' && e.cancel?.ok === true && e.cancel.status === 202);
+  await abortWhenPolled;
+  assert.equal(server.requests.filter((r) => r.method === 'POST' && r.url === '/v1/code2video/jobs').length, 0);
+  assert.equal(server.requests.filter((r) => r.method === 'POST' && r.url === '/v1/code2video/jobs/c2v-re-ab/cancel').length, 1);
+  assert.ok(server.requests.filter((r) => r.method === 'GET' && r.url === '/v1/code2video/jobs/c2v-re-ab').length >= 1);
+
+  // 2) 预算耗尽分支（含 cancel 202 / 500 / cancelTimeoutMs 超时）：确定性内存 fetchImpl 零 loopback 抖动
+  const jsonResp = (status, value) => {
+    const body = Buffer.from(JSON.stringify(value));
+    const headers = new Map([['content-type', 'application/json'], ['content-length', String(body.length)]]);
+    return { ok: status >= 200 && status < 300, status, headers: { get: (k) => headers.get(k.toLowerCase()) ?? null }, body: [body] };
+  };
+  const makeDeterministicFetch = (jobId, cancelMode) => {
+    const requests = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const { pathname } = new URL(url);
+      if (init.signal?.aborted) throw init.signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' });
+      requests.push({ method, url: pathname });
+      if (method === 'GET' && pathname === `/v1/code2video/jobs/${jobId}`) return jsonResp(200, { jobId, status: 'running' });
+      if (method === 'POST' && pathname === `/v1/code2video/jobs/${jobId}/cancel`) {
+        if (cancelMode === 'hang') {
+          return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('cancel-timeout')), { once: true }));
+        }
+        return jsonResp(cancelMode, cancelMode === 202 ? { jobId, status: 'canceled' } : { error: 'cancel-fail' });
+      }
+      return jsonResp(404, {});
+    };
+    return { fetchImpl, requests };
+  };
+
+  const okCase = makeDeterministicFetch('c2v-t1', 202);
+  await assert.rejects(
+    createCode2VideoAsyncAdapter({ baseUrl: 'http://code2video.test', pollIntervalMs: 5, fetchImpl: okCase.fetchImpl }).reattach({ remoteJobId: 'c2v-t1', idempotencyKey: 'idem-t1', requestDigest: validDigest, timeoutMs: 25 }),
+    (e) => e.code === 'timeout.budget' && e.cancel?.ok === true && e.cancel.status === 202,
+  );
+  assert.deepEqual([okCase.requests.filter((r) => r.method === 'POST' && r.url === '/v1/code2video/jobs').length, okCase.requests.filter((r) => r.url === '/v1/code2video/jobs/c2v-t1/cancel').length], [0, 1]);
+  assert.ok(okCase.requests.filter((r) => r.method === 'GET' && r.url === '/v1/code2video/jobs/c2v-t1').length >= 1);
+
+  const errCase = makeDeterministicFetch('c2v-t2', 500);
+  await assert.rejects(
+    createCode2VideoAsyncAdapter({ baseUrl: 'http://code2video.test', pollIntervalMs: 5, maxPollMs: 25, fetchImpl: errCase.fetchImpl }).reattach({ remoteJobId: 'c2v-t2', idempotencyKey: 'idem-t2', requestDigest: validDigest, timeoutMs: 60000 }),
+    (e) => e.code === 'timeout.budget' && e.cancel?.ok === false && /HTTP 500/.test(e.cancel.message),
+  );
+  assert.equal(errCase.requests.filter((r) => r.url === '/v1/code2video/jobs/c2v-t2/cancel').length, 1);
+
+  const hangCase = makeDeterministicFetch('c2v-t3', 'hang');
+  await assert.rejects(
+    createCode2VideoAsyncAdapter({ baseUrl: 'http://code2video.test', pollIntervalMs: 5, cancelTimeoutMs: 20, fetchImpl: hangCase.fetchImpl }).reattach({ remoteJobId: 'c2v-t3', idempotencyKey: 'idem-t3', requestDigest: validDigest, timeoutMs: 20 }),
+    (e) => e.code === 'timeout.budget' && e.cancel?.ok === false,
+  );
+  assert.equal(hangCase.requests.filter((r) => r.url === '/v1/code2video/jobs/c2v-t3/cancel').length, 1);
+});
+
+test('probeEndpoint：只读 GET /v1/code2video/health 核查能力与延迟；断网/非2xx/重定向/超限体/非JSON 一律拒收', async (t) => {
+  let mode = 'ok';
+  const server = await listen((req, res) => {
+    assert.equal(req.method, 'GET');
+    assert.equal(req.url, '/v1/code2video/health');
+    if (mode === 'ok') {
+      assert.equal(req.headers.authorization, 'Bearer probe-tok');
+      return sendJson(res, 200, { ok: true, capabilities: { tasks: ['video-gen'], reattach: true, filmSchema: 'film/3.0' } });
+    }
+    if (mode === 'arr-cap') return sendJson(res, 200, { ok: false, capabilities: ['video-gen', 'reattach'] });
+    if (mode === 'minimal') return sendJson(res, 200, {});
+    if (mode === 'non-json') return sendRaw(res, 200, Buffer.from('<html>ok</html>'), { 'content-type': 'text/html' });
+    if (mode === 'json-arr') return sendJson(res, 200, ['not-object']);
+    if (mode === 'bad-ok') return sendJson(res, 200, { ok: 'yes' });
+    if (mode === 'bad-cap') return sendJson(res, 200, { ok: true, capabilities: 123 });
+    if (mode === 'big') return sendRaw(res, 200, Buffer.from(JSON.stringify({ ok: true, pad: 'x'.repeat(600) })), { 'content-type': 'application/json' });
+    if (mode === 'http503') return sendJson(res, 503, { error: 'draining' });
+    if (mode === 'redirect') { res.writeHead(302, { location: 'https://other.example/health' }); res.end(); return; }
+    return sendJson(res, 404, {});
+  });
+  t.after(server.close);
+
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, apiKey: 'probe-tok', maxResponseBytes: 256 });
+  const p1 = await adapter.probeEndpoint({ timeoutMs: 2000 });
+  assert.deepEqual({ ok: p1.ok, status: p1.status, capabilities: p1.capabilities }, { ok: true, status: 200, capabilities: { tasks: ['video-gen'], reattach: true, filmSchema: 'film/3.0' } });
+  assert.equal(typeof p1.latencyMs === 'number' && Number.isFinite(p1.latencyMs) && p1.latencyMs >= 0, true);
+  assert.equal(Object.isFrozen(p1) && Object.isFrozen(p1.capabilities), true);
+
+  mode = 'arr-cap';
+  const p2 = await probeEndpoint(adapter);
+  assert.deepEqual({ ok: p2.ok, status: p2.status, capabilities: p2.capabilities }, { ok: false, status: 200, capabilities: ['video-gen', 'reattach'] });
+
+  mode = 'minimal';
+  const p3 = await probeEndpoint({ baseUrl: server.baseUrl, apiKey: 'probe-tok', timeoutMs: 2000 });
+  assert.deepEqual({ ok: p3.ok, status: p3.status, capabilities: p3.capabilities }, { ok: true, status: 200, capabilities: {} });
+
+  for (const badMode of ['non-json', 'json-arr', 'bad-ok', 'bad-cap', 'big', 'http503', 'redirect']) {
+    mode = badMode;
+    await assert.rejects(adapter.probeEndpoint({ timeoutMs: 2000 }), unreachable(/.+/), `probeEndpoint(${badMode}) 应报 env.infer-backend-unreachable`);
+  }
+
+  const closed = await closedPort();
+  await assert.rejects(probeEndpoint({ baseUrl: closed, timeoutMs: 2000 }), unreachable(/连不上/));
+
+  const preAborted = new AbortController(); preAborted.abort(new Error('probe-cancel'));
+  const beforeCount = server.requests.length;
+  await assert.rejects(adapter.probeEndpoint({ signal: preAborted.signal }), (e) => e.name === 'AbortError' && e.code === 'infer.canceled');
+  assert.equal(server.requests.length, beforeCount);
+
+  const hangingFetch = (_, init = {}) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true }));
+  await assert.rejects(probeEndpoint({ baseUrl: 'http://code2video.test', fetchImpl: hangingFetch, timeoutMs: 20 }), (e) => e.code === 'timeout.budget');
+
+  const runRes = await createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, fetchImpl: async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, body: [Buffer.from(JSON.stringify(succeededRecord({ jobId: 'c2v-run-r' })))] }) }).run(videoJob(), {});
+  assert.deepEqual(
+    { format: runRes.usageReceipt.format, pool: runRes.usageReceipt.pool, unit: runRes.usageReceipt.unit, amount: runRes.usageReceipt.amount, remoteJobId: runRes.usageReceipt.remoteJobId, reattached: runRes.usageReceipt.reattached },
+    { format: 'job-ledger/0.2', pool: 'external-infer', unit: 'video-sec', amount: 6, remoteJobId: 'c2v-run-r', reattached: false },
+  );
+
+  await assert.rejects(adapter.probeEndpoint({ timeoutMs: 0 }), badValue(/timeoutMs/));
+  await assert.rejects(adapter.probeEndpoint({ signal: 'bad' }), badValue(/signal/));
+  await assert.rejects(adapter.probeEndpoint(null), badValue(/普通对象/));
+  await assert.rejects(probeEndpoint(null), badValue(/适配器实例或配置对象/));
+});
+
+test('toLedgerUsage：输出 job-ledger/0.2 兼容 usageReceipt，负值/NaN/Infinity/非法 unit/坏 jobId 一律拒收', () => {
+  for (const unit of INFER_USAGE_UNITS) {
+    const receipt = toLedgerUsage({ unit, amount: 0, remoteJobId: 'c2v-u1', reattached: false });
+    assert.deepEqual(receipt, { format: 'job-ledger/0.2', pool: 'external-infer', unit, amount: 0, quantity: 0, remoteJobId: 'c2v-u1', reattached: false });
+    assert.equal(Object.isFrozen(receipt), true);
+  }
+  const normZero = toLedgerUsage({ unit: 'video-sec', amount: -0, remoteJobId: 'c2v-z', reattached: true, wallMs: -0 });
+  assert.equal(Object.is(normZero.amount, 0) && Object.is(normZero.wallMs, 0), true);
+  assert.equal(toLedgerUsage({ unit: 'video-sec', quantity: 18.5, remoteJobId: 'c2v-q', reattached: true }).amount, 18.5);
+
+  const badInputs = [
+    [null, /普通对象/], [[], /普通对象/],
+    [{ unit: 'video-sec', amount: -0.001, remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: -10, remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: Number.NaN, remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: Number.POSITIVE_INFINITY, remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: Number.NEGATIVE_INFINITY, remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: '6', remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', remoteJobId: 'c2v-1', reattached: false }, /amount/],
+    [{ unit: 'video-sec', amount: 5, quantity: 6, remoteJobId: 'c2v-1', reattached: false }, /不一致/],
+    [{ unit: 'credits', amount: 5, remoteJobId: 'c2v-1', reattached: false }, /unit/],
+    [{ unit: '', amount: 5, remoteJobId: 'c2v-1', reattached: false }, /unit/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: '../evil', reattached: false }, /remoteJobId/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: 'job%2f1', reattached: false }, /remoteJobId/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: 'yes' }, /reattached/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, pool: 'infer' }, /pool/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, wallMs: -1 }, /wallMs/],
+    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, wallMs: Number.NaN }, /wallMs/],
+  ];
+  for (const [sample, re] of badInputs) assert.throws(() => toLedgerUsage(sample), badValue(re));
 });
