@@ -1843,7 +1843,7 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
       const staleFile = path.join(fakeHome, '.cache', 'beiming-ffmpeg', 'stale.tmp');
       fs.writeFileSync(staleFile, 'stale');
       fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\nout=""; while [ "$#" -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; printf "mock-tar" > "$out"\n', { mode: 0o755 });
-      fs.writeFileSync(path.join(mockTools, 'sha256sum'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.writeFileSync(path.join(mockTools, 'sha256sum'), '#!/bin/sh\ncat >/dev/null\nexit 0\n', { mode: 0o755 });
       fs.writeFileSync(path.join(mockTools, 'tar'), '#!/bin/sh\ndst=""; while [ "$#" -gt 0 ]; do [ "$1" = "-C" ] && dst="$2" && shift; shift; done; mkdir -p "$dst/bin"; printf "#!/bin/sh\\necho ffmpeg version 8.1-fresh\\n" > "$dst/bin/ffmpeg"; printf "#!/bin/sh\\necho ffprobe\\n" > "$dst/bin/ffprobe"; chmod +x "$dst/bin/ffmpeg" "$dst/bin/ffprobe"\n', { mode: 0o755 });
       const rPartial = spawnSync('bash', ['-c', renderInstall.run], {
         cwd: tmp,
