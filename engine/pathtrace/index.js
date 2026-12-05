@@ -33,6 +33,16 @@ export {
   enforceWaferThickness,
 } from './hud.js';
 
+export {
+  LAYER_BRIDGE_FORMAT,
+  REQUIRED_LAYER_CHANNELS,
+  buildSyntheticLayerFixture,
+  encodeLayerPng,
+  loadPathtraceLayersForTsl,
+  validateLayeredManifest,
+  writeLayeredFrameBundle,
+} from './layers-bridge.mjs';
+
 function assertSupportedPathtraceOverlay(film) {
   const overlay = film?.pathtrace?.overlay;
   if (overlay === undefined || overlay === null || overlay === '' || overlay === 'none') return;
