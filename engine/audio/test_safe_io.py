@@ -134,7 +134,7 @@ class TestSafeIo(unittest.TestCase):
                 self.assertFalse(os.path.islink(base / 'escape-link'))
                 with fx.dangling_symlink('base') as dlink:
                     self.assertEqual(dlink.target.parent, Path(os.path.abspath('base')))
-                    self.assertEqual(os.readlink(dlink.path), str(dlink.target))
+                    self.assertEqual(sio.strip_win_ext(os.readlink(dlink.path)), str(dlink.target))
                     self.assertTrue(os.path.islink(dlink.path) and not dlink.path.exists())
                 self.assertFalse(os.path.islink(base / 'dangling-link'))
             finally: os.chdir(prev_cwd)
