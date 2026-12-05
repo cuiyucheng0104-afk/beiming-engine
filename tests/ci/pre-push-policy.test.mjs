@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_BUDGET_MS, REPO, WARN_MS, ciPassed, collectFiles, collectPushBlobs, command, materializeGitFiles, partitionBlobs, planChecks, pushRangeGitdir, runChecks, runWithDeadline, testCounts, validateTrackPolicy } from '../../tools/pre-push-check.mjs';
+import { DEFAULT_AFFECTED_BUDGET_MS, DEFAULT_BUDGET_MS, LIGHT_NODE_DOMAINS, REPO, WARN_MS, ciPassed, collectFiles, collectPushBlobs, command, findPython, materializeGitFiles, partitionBlobs, planChecks, pushRangeGitdir, resolveAffectedDomains, runChecks, runWithDeadline, testCounts, validateTrackPolicy } from '../../tools/pre-push-check.mjs';
 import { alive, makeRepo, runNode, waitFor } from './helpers.mjs';
 
 const policy = JSON.parse(fs.readFileSync(path.join(REPO, '.orca/track-policy.json'), 'utf8'));
@@ -83,7 +83,7 @@ test('非法策略逐条报错：缺文件、坏 JSON、错类型、坏正则、
   }
 });
 
-test('CI 分流单测：退出码 0 但 skipped 或 fail 大于 0、或一条都没跑，都不算通过', () => {
+test('CI 分流单测：退出码 0 但 skipped 或 fail 大于 0、或一条都没跑，都不算通过；多组输出累加计数不互相覆盖', () => {
   const counts = testCounts('ℹ tests 3\nℹ pass 2\nℹ fail 0\nℹ skipped 1\n');
   assert.deepEqual(counts, { pass: 2, fail: 0, skipped: 1 });
   assert.equal(ciPassed(counts), false, 'skipped 1 不能过门');
@@ -91,6 +91,10 @@ test('CI 分流单测：退出码 0 但 skipped 或 fail 大于 0、或一条都
   assert.equal(ciPassed({ pass: 0, fail: 0, skipped: 0 }), false);
   assert.deepEqual(testCounts('ℹ pass 1\nℹ fail 0\nℹ skipped 0\n'), { pass: 1, fail: 0, skipped: 0 });
   assert.equal(ciPassed({ pass: 3, fail: 0, skipped: 0 }), true);
+  // 多组汇总（run-tests 跑多域或并发+串行两阶段）：前一组 fail/skipped 不得被后一组 0 覆盖
+  const multi = testCounts('ℹ pass 3\nℹ fail 1\nℹ skipped 1\nℹ pass 5\nℹ fail 0\nℹ skipped 0\n');
+  assert.deepEqual(multi, { pass: 8, fail: 1, skipped: 1 });
+  assert.equal(ciPassed(multi), false);
 });
 
 test('待检文件按 \\0 分隔：中文与空格文件名不被拆开或转义；没有上游也没有 origin/main 时只看暂存区', () => {
@@ -212,21 +216,84 @@ test('提交之后推送之前：真合规扫描对着待推送提交跑，提�
   } finally { cleanup(); }
 });
 
-test('检查分派：提交之后推送之前扫的是待推送提交；缺 eslint 时有待检 .mjs 就 Fail-Closed；都没有待检文件时照实说', () => {
+test('检查分派：双档门禁（changelog / py_compile / env.vars / --with-affected）、缺 eslint 或缺 Python 均 Fail-Closed', () => {
   const base = { ref: '@{u}', sha: '0'.repeat(40) };
   const afterCommit = planChecks({ staged: [], pushed: ['tools/x.mjs'], base, mjs: ['tools/x.mjs'], eslintOk: true });
   assert.ok(afterCommit.some(j => j.label === '合规扫描（待推送提交 1 个文件）' && j.args?.[0] === 'tools/compliance/scan.mjs' && j.args[1] === '--staged' && j.args[2] === '--root' && j.args[3] === REPO && typeof j.prepare === 'function'));
   assert.ok(afterCommit.some(j => j.label === 'ESLint（待检 .mjs 1 个）' && j.args?.[0].endsWith('eslint.js') && j.args.includes('--no-config-lookup') && j.args.includes('tools/x.mjs') && typeof j.prepare === 'function'));
+  assert.ok(afterCommit.some(j => j.label === '变更日志检查' && j.args?.[0] === 'tests/ci/changelog.mjs' && typeof j.prepare === 'function'));
+  assert.ok(afterCommit.some(j => j.label === '环境变量登记检查（env.vars）' && j.args?.[0] === 'tools/repo-check.mjs' && j.args.includes('env.vars')));
   const both = planChecks({ staged: ['a.mjs'], pushed: ['b.mjs'], base, mjs: ['a.mjs', 'b.mjs'], eslintOk: true });
   assert.deepEqual(both.filter(j => j.label.startsWith('合规扫描')).map(j => j.label), ['合规扫描（暂存区 1 个文件）', '合规扫描（待推送提交 1 个文件）']);
   const noEslint = planChecks({ staged: ['a.mjs'], pushed: [], base: null, mjs: ['a.mjs'], eslintOk: false });
   const lint = noEslint.find(j => j.label.startsWith('ESLint'));
   assert.equal(lint.args, undefined);
   assert.match(lint.fail, /找不到.*eslint/);
-  const nothing = planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: false });
-  assert.ok(nothing.filter(j => j.skipped).length === 2 && nothing.every(j => !j.fail && !j.args?.[0]?.includes('eslint')), '没有待检 .mjs 时不要求 eslint');
-  assert.equal(nothing.length, 4, '架构守卫、CI 分流单测之外，合规扫描与 ESLint 各一行');
+  // 待检 .py：缺 Python 时 Fail-Closed；提供 pythonBin 时生成 -m py_compile 与 prepare
+  const noPy = planChecks({ staged: ['a.py'], pushed: [], base: null, mjs: [], eslintOk: true, pythonBin: null });
+  assert.match(noPy.find(j => j.label.startsWith('Python 语法检查')).fail, /找不到可用 Python/);
+  const withPy = planChecks({ staged: ['a.py'], pushed: [], base: null, mjs: [], eslintOk: true, pythonBin: '/fake/python3' });
+  const pyJob = withPy.find(j => j.label === 'Python 语法检查（待检 .py 1 个）');
+  assert.equal(pyJob.bin, '/fake/python3');
+  assert.deepEqual(pyJob.args, ['-m', 'py_compile', 'a.py']);
+  assert.equal(typeof pyJob.prepare, 'function');
+  // 纯文档变更不触发 env.vars，也不要求 eslint / python
+  const nothing = planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: false, pythonBin: null });
+  assert.equal(nothing.length, 7, '架构守卫、CI 分流单测、变更日志之外，合规扫描、ESLint、Python 语法与 env.vars 各一行');
+  assert.equal(nothing.filter(j => j.skipped).length, 4, '无待检文件时合规扫描、ESLint、Python 语法与 env.vars 均跳过');
+  assert.ok(nothing.every(j => !j.fail && !j.args?.[0]?.includes('eslint')), '没有待检 .mjs/.py 时不要求 eslint/python');
   assert.match(planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: true, error: '读不到暂存区：x' }).find(j => j.label === '待检文件').fail, /读不到暂存区/);
+  // --with-affected 纯函数计划生成：纯文档 / 不可分流 / 重域跳过，轻量纯 Node 域精确路由并带零跳测门禁
+  assert.deepEqual(resolveAffectedDomains([]).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['README.md', 'changelog.d/x.added.md']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['tools/pre-push-check.mjs']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['beiming/calib/x.mjs']).domains, []);
+  assert.deepEqual(resolveAffectedDomains(['audio/sample.py']).domains, ['audio']);
+  assert.deepEqual(resolveAffectedDomains(['tests/routes/a.test.mjs', 'tests/assets/b.test.mjs']).domains, ['assets', 'routes']);
+  assert.ok(LIGHT_NODE_DOMAINS.includes('routes') && !LIGHT_NODE_DOMAINS.includes('render') && !LIGHT_NODE_DOMAINS.includes('beiming'));
+  const affDoc = planChecks({ staged: ['README.md'], pushed: [], base: null, mjs: [], eslintOk: true, withAffected: true });
+  assert.ok(affDoc.find(j => j.label.startsWith('受影响域快测')).skipped);
+  const affRoutes = planChecks({ staged: ['tests/routes/a.test.mjs'], pushed: [], base: null, mjs: ['tests/routes/a.test.mjs'], eslintOk: true, withAffected: true });
+  const affJob = affRoutes.find(j => j.label === '受影响域快测（routes）');
+  assert.deepEqual(affJob.args, ['tools/run-tests.mjs', '--only', 'routes', '--kind', 'node', '--root', REPO]);
+  assert.equal(affJob.gate({ pass: 5, fail: 0, skipped: 0 }, ''), true);
+  assert.equal(affJob.gate({ pass: 5, fail: 0, skipped: 1 }, ''), false);
+  assert.equal(affJob.gate({ pass: 5, fail: 0, skipped: 0 }, '1 组因环境跳过'), false);
+});
+
+test('多提交快照去重优化：与暂存区完全相同 (file, blobSha) 的冗余层不重复扫描，但中间提交违规仍 100% 拦截', () => {
+  const s1 = '1'.repeat(40), s2 = '2'.repeat(40), s3 = '3'.repeat(40);
+  const pushedBlobs = [
+    { file: 'a.mjs', mode: '100644', sha: s1 },
+    { file: 'a.mjs', mode: '100644', sha: s2 },
+    { file: 'a.mjs', mode: '100644', sha: s1 },
+    { file: 'b.mjs', mode: '100644', sha: s3 },
+  ];
+  // 暂存区恰好包含 (a.mjs, s2) 与 (b.mjs, s3)：待推快照只剩未在暂存区扫过的 (a.mjs, s1) 一层
+  const stagedBlobs = [
+    { file: 'a.mjs', mode: '100644', sha: s2 },
+    { file: 'b.mjs', mode: '100644', sha: s3 },
+  ];
+  const layers = partitionBlobs(pushedBlobs, stagedBlobs);
+  assert.deepEqual(layers, [[{ file: 'a.mjs', mode: '100644', sha: s1 }]]);
+  // 全部待推快照均与暂存区重合时，不再起冗余的待推送合规扫描任务
+  const allCovered = planChecks({
+    staged: ['b.mjs'], stagedBlobs: [{ file: 'b.mjs', mode: '100644', sha: s3 }],
+    pushed: ['b.mjs'], pushedBlobs: [{ file: 'b.mjs', mode: '100644', sha: s3 }],
+    base: { ref: '@{u}', sha: '0'.repeat(40) }, mjs: ['b.mjs'], eslintOk: true,
+  });
+  assert.deepEqual(allCovered.filter(j => j.label.startsWith('合规扫描')).map(j => j.label), ['合规扫描（暂存区 1 个文件）']);
+});
+
+test('runWithDeadline 支持非 Node 可执行文件（如宿主 Python）并复用同一套超时与错误处理', { timeout: 20000 }, async () => {
+  const py = findPython(REPO);
+  assert.ok(py && py.bin, '测试宿主机应有可用 Python 解释器');
+  const ok = await runWithDeadline([...py.prefixArgs, '-c', 'print("PY_BIN_OK")'], Date.now() + 10000, { bin: py.bin });
+  assert.equal(ok.code, 0);
+  assert.match(ok.out, /PY_BIN_OK/);
+  const miss = await runWithDeadline(['-c', 'pass'], Date.now() + 5000, { bin: path.join(os.tmpdir(), 'nonexistent-bin-bm-pre-push') });
+  assert.equal(miss.code, null);
+  assert.match(miss.out, /启动失败/);
 });
 
 test('子进程到预算还没结束：连同孙进程一起终止，按失败（code = null）返回', { timeout: 20000 }, async () => {
@@ -412,9 +479,123 @@ test('ESLint 物化暂存区与 HEAD 快照：HEAD 或暂存区含 lint 错误�
   assert.deepEqual(afterTmp, [], `ESLint 临时目录必须在 finally 中清理干净，残留：${afterTmp.join(', ')}`);
 });
 
-test('主命令端到端：node tools/pre-push-check.mjs --json 退出 0，信封合法，各步都 pass 且带耗时', { timeout: 240000 }, async () => {
+test('Python 快照语法检查（py_compile）：拦截 HEAD/暂存区语法错、放行正常 .py 且不向工作区写 __pycache__；缺 Python Fail-Closed', { timeout: 120000 }, async () => {
+  const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('bm-pre-push-lint-')));
+  const { root, cleanup } = makeRepo({ '.orca/track-policy.json': JSON.stringify(policy), 'ok.py': 'x = 1\n' }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // 1) HEAD 提交语法错 .py，工作区改干净未提交：物化 HEAD 快照仍拦截
+    fs.writeFileSync(path.join(root, 'bad.py'), 'def broken(:\n    pass\n');
+    git('add', '--', 'bad.py');
+    git('commit', '-q', '-m', 'c2-bad-py');
+    fs.writeFileSync(path.join(root, 'bad.py'), 'def fixed():\n    return 1\n');
+    const l1 = [], t1 = Date.now();
+    const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
+    assert.equal(r1.exitCode, 4, `HEAD 含 .py 语法错但工作区改干净应拦截：\n${l1.join('\n')}`);
+    assert.equal(r1.data.results.find(x => x.label.startsWith('Python 语法检查')).ok, false);
+    assert.match(l1.join('\n'), /SyntaxError/);
+    // 2) 暂存修复后仍未提交：双快照照拦 HEAD 错误
+    git('add', '--', 'bad.py');
+    const l2 = [], t2 = Date.now();
+    const r2 = await runChecks({ out: t => l2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root });
+    assert.equal(r2.exitCode, 4, `仅暂存修复未提交仍应拦截 HEAD 语法错：\n${l2.join('\n')}`);
+    // 3) 提交修复后正常 .py 放行，且真实工作区无 __pycache__
+    git('commit', '-q', '-m', 'c3-fix-py');
+    const l3 = [], t3 = Date.now();
+    const r3 = await runChecks({ out: t => l3.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t3, deadline: t3 + 60000, root });
+    assert.equal(r3.exitCode, undefined, `正常 .py 应放行：\n${l3.join('\n')}`);
+    assert.equal(r3.data.results.find(x => x.label === 'Python 语法检查（待检 .py 1 个）').ok, true);
+    assert.equal(fs.existsSync(path.join(root, '__pycache__')), false, '真实工作区不得写入 __pycache__');
+    // 4) 注入 pythonBin: null 时存在待检 .py → Fail-Closed
+    const l4 = [], t4 = Date.now();
+    const r4 = await runChecks({ out: t => l4.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t4, deadline: t4 + 60000, root, pythonBin: null });
+    assert.equal(r4.exitCode, 4);
+    assert.match(r4.data.results.find(x => x.label.startsWith('Python 语法检查')).summary, /找不到可用 Python/);
+  } finally { cleanup(); }
+  const afterTmp = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('bm-pre-push-lint-') && !beforeTmp.has(n));
+  assert.deepEqual(afterTmp, [], `py_compile 临时目录必须清理干净，残留：${afterTmp.join(', ')}`);
+});
+
+test('变更日志与环境变量登记检查：changelog 快照忽略未跟踪垃圾且拦截坏片段；env.vars 拦截未登记环境变量', { timeout: 120000 }, async () => {
+  const validLog = '# 更新日志\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- 初始版本。\n\n[Unreleased]: https://example.com/u\n[1.0.0]: https://example.com/1\n';
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'CHANGELOG.md': validLog,
+    'changelog.d/ok.added.md': '- 合法条目。\n',
+  }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // 工作区放一个未跟踪垃圾文件：快照校验不受影响，应通过
+    fs.writeFileSync(path.join(root, 'changelog.d/untracked-trash.txt'), 'not a fragment\n');
+    const l0 = [], t0 = Date.now();
+    const r0 = await runChecks({ out: t => l0.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0, deadline: t0 + 60000, root });
+    assert.equal(r0.exitCode, undefined, `未跟踪垃圾不应误伤变更日志检查：\n${l0.join('\n')}`);
+    assert.equal(r0.data.results.find(x => x.label === '变更日志检查').ok, true);
+    fs.rmSync(path.join(root, 'changelog.d/untracked-trash.txt'));
+    // 暂存非法片段（即使工作区改好未重新暂存）→ 拦截退出 4
+    fs.writeFileSync(path.join(root, 'changelog.d/bad.added.md'), '没有破折号前缀\n');
+    git('add', '--', 'changelog.d/bad.added.md');
+    fs.writeFileSync(path.join(root, 'changelog.d/bad.added.md'), '- 工作区改好了但没暂存。\n');
+    const l1 = [], t1 = Date.now();
+    const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
+    assert.equal(r1.exitCode, 4, `暂存区非法变更日志片段应拦截：\n${l1.join('\n')}`);
+    assert.equal(r1.data.results.find(x => x.label === '变更日志检查').ok, false);
+  } finally { cleanup(); }
+
+  // env.vars：临时仓含登记表与未登记 process.env 读取 → 拦截退出 4
+  const envRepo = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'tools/repo-check.mjs': '// placeholder\n',
+    'tools/env/spec.json': JSON.stringify({ envVars: [], systemVars: [] }),
+    'docs/ENVIRONMENT.md': '# 环境\n\n## 环境变量\n\n| 变量 | 说明 |\n|---|---|\n',
+    'tools/probe.mjs': 'export const v = process.env.UNREGISTERED_PREPUSH_DEMO;\n',
+  }, { git: true });
+  try {
+    const l2 = [], t2 = Date.now();
+    const r2 = await runChecks({ out: t => l2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root: envRepo.root });
+    assert.equal(r2.exitCode, 4, `未登记环境变量应被 env.vars 拦截：\n${l2.join('\n')}`);
+    const ev = r2.data.results.find(x => x.label === '环境变量登记检查（env.vars）');
+    assert.equal(ev.ok, false);
+    assert.match(l2.join('\n'), /UNREGISTERED_PREPUSH_DEMO/);
+  } finally { envRepo.cleanup(); }
+});
+
+test('--with-affected 端到端：命中纯 Node 轻量测试域时真跑 run-tests --only <domains> --kind node，且 skipped > 0 时 Fail-Closed 拦截', { timeout: 120000 }, async () => {
+  const { root, cleanup } = makeRepo({ '.orca/track-policy.json': JSON.stringify(policy) }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    fs.mkdirSync(path.join(root, 'tests/routes'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tests/routes/smoke.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1 + 1, 2));\n");
+    git('add', '--', 'tests/routes/smoke.test.mjs');
+    const l1 = [], t1 = Date.now();
+    const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root, withAffected: true });
+    assert.equal(r1.exitCode, undefined, `受影响域 routes 应通过：\n${l1.join('\n')}`);
+    assert.equal(r1.data.withAffected, true);
+    const aff1 = r1.data.results.find(x => x.label === '受影响域快测（routes）');
+    assert.ok(aff1, `缺少受影响域快测项：${JSON.stringify(r1.data.results)}`);
+    assert.equal(aff1.ok, true);
+    assert.match(aff1.summary, /^pass 1 \/ fail 0 \/ skipped 0$/);
+    // 改成 test.skip：即使 run-tests 退出 0，ciPassed 零跳测守卫必须 Fail-Closed 拦截（exitCode 4）
+    fs.writeFileSync(path.join(root, 'tests/routes/smoke.test.mjs'), "import test from 'node:test';\ntest('ok', () => {});\ntest('sk', { skip: 'sim' }, () => {});\n");
+    git('add', '--', 'tests/routes/smoke.test.mjs');
+    const l2 = [], t2 = Date.now();
+    const r2 = await runChecks({ out: t => l2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root, withAffected: true });
+    assert.equal(r2.exitCode, 4, `skipped > 0 必须被零跳测守卫拦截：\n${l2.join('\n')}`);
+    const aff2 = r2.data.results.find(x => x.label === '受影响域快测（routes）');
+    assert.equal(aff2.ok, false);
+    assert.match(aff2.summary, /skipped 1/);
+  } finally { cleanup(); }
+});
+
+test('主命令端到端：默认快档与 --with-affected 双档信封、预算自动提升与 --help 均合规', { timeout: 240000 }, async () => {
   // 跑的是真仓库（架构守卫、轨道策略、合规扫描都要读它）；预算放宽到不因 CI 机器慢而误杀，默认预算与快轨线是常量，另行断言
   assert.equal(DEFAULT_BUDGET_MS, 15000);
+  assert.equal(DEFAULT_AFFECTED_BUDGET_MS, 60000);
   assert.equal(WARN_MS, 3000);
   const script = path.join(REPO, 'tools/pre-push-check.mjs');
   const r = await runNode(script, ['--json', '--budget-ms', '120000'], { timeoutMs: 230000 });
@@ -429,20 +610,33 @@ test('主命令端到端：node tools/pre-push-check.mjs --json 退出 0，信�
   assert.equal(d.warnMs, 3000);
   assert.equal(d.slowWarning, d.ms > 3000);
   assert.equal(d.overBudget, false);
+  assert.equal(d.withAffected, false);
   assert.equal(d.passed, d.total);
   assert.equal(d.results.length, d.total);
   const labels = d.results.map(x => x.label);
-  for (const name of ['架构守卫', 'CI 分流单测', '轨道策略']) assert.ok(labels.includes(name), `缺「${name}」：${labels.join('、')}`);
+  for (const name of ['架构守卫', 'CI 分流单测', '变更日志检查', '轨道策略']) assert.ok(labels.includes(name), `缺「${name}」：${labels.join('、')}`);
   assert.ok(labels.some(l => l.startsWith('合规扫描')), labels.join('、'));
   assert.ok(labels.some(l => l.startsWith('ESLint')), labels.join('、'));
+  assert.ok(labels.some(l => l.startsWith('Python 语法检查')), labels.join('、'));
+  assert.ok(labels.some(l => l.startsWith('环境变量登记检查')), labels.join('、'));
   for (const x of d.results) { assert.equal(x.ok, true, `${x.label}：${x.summary}`); assert.equal(x.code, 0); assert.ok(Number.isInteger(x.ms) && x.ms >= 0, `${x.label} 的耗时`); }
   assert.match(d.results.find(x => x.label === '架构守卫').summary, /发现 0 个问题/);
   assert.match(d.results.find(x => x.label === 'CI 分流单测').summary, /^pass [1-9]\d* \/ fail 0 \/ skipped 0$/);
-  // 用法：--help 列出 --budget-ms 与默认值；--budget-ms 不是整数退出 2
+  // --with-affected 默认自动将预算提升到 DEFAULT_AFFECTED_BUDGET_MS（60000），显式传 --budget-ms 时以用户指定为准
+  const aff = await runNode(script, ['--with-affected', '--json'], { timeoutMs: 230000 });
+  assert.equal(aff.code, 0, `stdout：${aff.stdout.slice(-2000)}\nstderr：${aff.stderr.slice(-2000)}`);
+  assert.equal(aff.json.data.withAffected, true);
+  assert.equal(aff.json.data.budgetMs, DEFAULT_AFFECTED_BUDGET_MS);
+  assert.ok(aff.json.data.results.some(x => x.label.startsWith('受影响域快测')));
+  const affCustom = await command.run({ opts: { 'with-affected': true, 'budget-ms': 1 }, out: () => {}, warn: () => {}, onCleanup: () => () => {} });
+  assert.equal(affCustom.data.budgetMs, 1, '显式传 --budget-ms 时不得被 DEFAULT_AFFECTED_BUDGET_MS 覆盖');
+  // 用法：--help 列出 --budget-ms、--with-affected 与默认值；--budget-ms 不是整数退出 2
   const help = await runNode(script, ['--help']);
   assert.equal(help.code, 0);
   assert.match(help.stdout, /--budget-ms <毫秒>/);
+  assert.match(help.stdout, /--with-affected/);
   assert.match(help.stdout, /默认 15000/);
+  assert.match(help.stdout, /60000/);
   assert.match(help.stdout, /3000/);
   const bad = await runNode(script, ['--budget-ms', 'abc', '--json']);
   assert.equal(bad.code, 2);
