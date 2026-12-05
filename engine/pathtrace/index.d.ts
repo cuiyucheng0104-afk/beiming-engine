@@ -195,3 +195,150 @@ export interface DefinedPathtraceFilm {
 }
 
 export declare function definePathtraceFilm(factory: PathtraceFilmFactory): DefinedPathtraceFilm;
+
+export type LayerChannelName = 'color' | 'depth' | 'object_index' | 'view_normal';
+
+export declare const LAYER_BRIDGE_FORMAT: 'pathtrace-layers/0.1';
+export declare const REQUIRED_LAYER_CHANNELS: readonly ['color', 'depth', 'object_index', 'view_normal'];
+
+export interface LayerImageData<TData extends Uint8Array | Uint8ClampedArray | Uint16Array = Uint8Array | Uint16Array> {
+  width: number;
+  height: number;
+  channels: 1 | 2 | 3 | 4;
+  depth: 8 | 16;
+  data: TData;
+}
+
+export interface EncodeLayerPngInput {
+  width: number;
+  height: number;
+  channels: 1 | 3 | 4;
+  depth?: 8 | 16;
+  data: Uint8Array | Uint8ClampedArray | Uint16Array;
+}
+
+export interface LayerChannelDescriptor<TData extends Uint8Array | Uint8ClampedArray | Uint16Array = Uint8Array | Uint8ClampedArray | Uint16Array> {
+  width?: number;
+  height?: number;
+  channels?: 1 | 3 | 4;
+  depth?: 8 | 16;
+  data: TData;
+}
+
+export type LayerChannelInput<TData extends Uint8Array | Uint8ClampedArray | Uint16Array = Uint8Array | Uint8ClampedArray | Uint16Array> =
+  | TData
+  | LayerChannelDescriptor<TData>;
+
+export interface LayeredFrameSha256 {
+  readonly color: string;
+  readonly depth: string;
+  readonly object_index: string;
+  readonly view_normal: string;
+}
+
+export interface LayeredFrameManifestEntry {
+  readonly index: number;
+  readonly depth_unit_m: number;
+  readonly sha256?: LayeredFrameSha256;
+}
+
+export interface LayeredManifest {
+  readonly format: 'pathtrace-layers/0.1';
+  readonly width: number;
+  readonly height: number;
+  readonly frames: readonly LayeredFrameManifestEntry[];
+}
+
+export interface WriteLayeredFrameInput {
+  frame?: number;
+  width: number;
+  height: number;
+  depthUnitM: number;
+  color: LayerChannelInput<Uint8Array | Uint8ClampedArray | Uint16Array>;
+  depth: LayerChannelInput<Uint16Array>;
+  ids: LayerChannelInput<Uint16Array>;
+  normal: LayerChannelInput<Uint8Array | Uint8ClampedArray | Uint16Array>;
+  rootDir?: string;
+}
+
+export interface ValidateLayeredManifestOptions {
+  requireSha256?: boolean;
+}
+
+export interface LoadPathtraceLayersOptions {
+  rootDir?: string;
+  requireSha256?: boolean;
+}
+
+export interface TslLayerLookDefaults {
+  readonly view: 'final' | 'color' | 'ids' | 'edge' | 'toon';
+  readonly split: number;
+  readonly outline: {
+    readonly width: number;
+    readonly color: string;
+    readonly tint: number;
+    readonly wobble: number;
+    readonly warp: number;
+    readonly boilFps: number;
+    readonly pressure: number;
+    readonly inner: number;
+    readonly depthThreshold: number;
+    readonly normalThreshold: number;
+    readonly opacity: number;
+  };
+  readonly toon: {
+    readonly bands: number;
+    readonly soft: number;
+    readonly lo: number;
+    readonly hi: number;
+    readonly sky: number;
+  };
+  readonly kuwahara: {
+    readonly radius: number;
+    readonly strength: number;
+    readonly q: number;
+  };
+  readonly paper: {
+    readonly strength: number;
+    readonly scale: number;
+  };
+}
+
+export interface LoadedPathtraceLayers {
+  format: 'pathtrace-layers/0.1';
+  frame: number;
+  width: number;
+  height: number;
+  depthUnit: number;
+  color: LayerImageData<Uint8Array | Uint16Array>;
+  depth: LayerImageData<Uint16Array>;
+  ids: LayerImageData<Uint16Array>;
+  normal: LayerImageData<Uint8Array | Uint16Array>;
+  tslLookDefaults: TslLayerLookDefaults;
+}
+
+export interface SyntheticLayerFixtureOptions {
+  width?: number;
+  height?: number;
+  frame?: number;
+  depthUnitM?: number;
+}
+
+export interface SyntheticLayerFixture {
+  format: 'pathtrace-layers/0.1';
+  frame: number;
+  width: number;
+  height: number;
+  depthUnitM: number;
+  depthUnit: number;
+  color: LayerImageData<Uint8Array>;
+  depth: LayerImageData<Uint16Array>;
+  ids: LayerImageData<Uint16Array>;
+  normal: LayerImageData<Uint8Array>;
+}
+
+export declare function encodeLayerPng(spec: EncodeLayerPngInput): Uint8Array;
+export declare function writeLayeredFrameBundle(outDir: string, spec: WriteLayeredFrameInput): LayeredManifest;
+export declare function validateLayeredManifest(manifest: unknown, options?: ValidateLayeredManifestOptions): LayeredManifest;
+export declare function loadPathtraceLayersForTsl(dir: string, frame?: number, options?: LoadPathtraceLayersOptions): LoadedPathtraceLayers;
+export declare function buildSyntheticLayerFixture(options?: SyntheticLayerFixtureOptions): SyntheticLayerFixture;
