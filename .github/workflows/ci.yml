@@ -5,7 +5,7 @@
 #                  另按改动给出三个矩阵的分片计划 plan（分片表与分流规则只在 tests/ci/shards.mjs）：直接 PR 只改测试文件、或只改可分流区域里的代码
 #                  （audio/、beiming/api|jobs|calib|infer/）时只跑受影响的分片；其余路径（根配置、工作流、共享脚本、未知目录、engine/……）、
 #                  空变更、读不到目标树一律全量（fail-closed）。仓库变量 CI_FULL_ONLY 设为字符串 "true" 时一律全量（回滚开关，不用回滚代码）。
-#                  另给出运行器路由 use_isolated_render / use_isolated_unit / windows_runs_on（默认关闭，render 与 unit-matrix 留在托管 ubuntu-24.04，
+#                  另给出运行器路由 use_isolated_render / use_isolated_unit（兼容保留，unit-matrix 已固定使用免费零排队的托管 ubuntu-24.04）/ windows_runs_on（默认关闭，render 留在托管 ubuntu-24.04，
 #                  windows-paths-matrix 留在托管 ["windows-2025"]）：仓库变量 ENABLE_ISOLATED_CI_RUNNERS / ENABLE_ISOLATED_WIN_CI_RUNNERS 分别设为字符串 "true" 时，
 #                  仅直接触发（inputs.from_call 为空）且来源可信时分别路由到隔离自托管运行器 [self-hosted, linux, x64, ci-isolated-cpu] 与
 #                  [self-hosted, windows, x64, ci-isolated-win]：同仓维护者 PR（head 与本仓完全同名、作者是 User 且关联为
@@ -14,9 +14,10 @@
 #                  而非独立安全边界：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定。打开开关前必须三项并存：
 #                  仓库 Actions 设置启用 Require approval for all outside collaborators；维护者审批外部 PR 前核验 .github/workflows/ 未改；
 #                  自托管容器一次性即焚（--ephemeral）、非特权只读、零凭据，并在宿主机级做网络隔离。
-#   unit-matrix    Node 22、Python 3.12，不装浏览器，音频片安装 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
-#                  tests-beiming（--only beiming）、tests-audio（--only audio）、tests-media（--only env,beiming-bench,film）、
-#                  其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；各片上传自己的报告 unit-node22-<part>。
+#   unit-matrix    固定托管 ubuntu-24.04，Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：
+#                  tests-beiming（--only beiming）、tests-audio（--only audio --kind node，37 个 Python 3.12 音频文件由 render 与 windows-paths 双平台 100% 覆盖）、
+#                  tests-media（--only env,beiming-bench,film）、其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；
+#                  仅 tests-media 与 tests-rest 生成演示字体子集；各片上传自己的报告 unit-node22-<part>。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。
 #   unit           汇总 unit-matrix 各片：都通过才绿，任一片失败、超时或被取消都失败；检查名沿用拆分前的 unit (Node 22)，分支保护只需要选它。
 #                  始终运行：文档类 PR 也跑这一项（plan 为全量）。
@@ -25,13 +26,13 @@
 #                  与 render (tests-*) 各片合起来不重不漏覆盖 Node 24 全部测试域（由 tests/ci/workflows.test.mjs 程序化扫描守卫）。
 #   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit-matrix、unit-node24 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
 #                  导演规范、语法、更新日志；eslint 与 ruff 只报告告警数、不阻塞。
-#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8 + 按需锁定版本的 headless shell，各路并行（matrix.part，只装本路需要的环境），
-#                  矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。各路只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
-#                  tests-beiming-a / tests-beiming-b  beiming 域按一级子目录分两片（由 tests/ci/shard-tests.mjs 执行；整个域交给一个进程要近 10 分钟），
-#                         tests-audio 一片（浏览器 + FFmpeg），beiming-api 一片（浏览器 + FFmpeg），beiming-bench 一片（仅 FFmpeg，免装浏览器与字体），
-#                         engine + qa 一片、render + env 一片（浏览器 + FFmpeg），其余媒体域（--skip 前面各片与 unit-node24 纯单测域并集）一片（新增的域自动落进此片，不会漏）；
-#                  smoke  tests/ci/smoke-render.mjs：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，
-#                         《北冥》与 lab 静帧，与 linux-swiftshader 金标准比对（还没有清单时首次采集并上传工件）。
+#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8（自托管优先复用预装 /opt/ci-cache/beiming-ffmpeg）+ 按需锁定版本的 headless shell，十路按 LPT 耗时降序置顶并行（matrix.part，只装本路需要的环境），
+#                  矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。最慢两路 golden 与 smoke 独立并行置顶：
+#                  golden tests/ci/smoke-render.mjs --only golden --golden-jobs 4：与 linux-swiftshader 金标准比对（独立 4 路截帧）；
+#                  smoke  tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming --parallel 2：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，《北冥》与 lab 静帧；
+#                  其余八路只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
+#                  tests-engine（engine + qa）、tests-render-env（render + env）、tests-beiming-b / tests-beiming-a（beiming 域按一级子目录分两片，由 tests/ci/shard-tests.mjs 执行）、
+#                  tests-rest（--skip 前面各片与 unit-node24 纯单测域并集，新增的域自动落进此片）、tests-audio（浏览器 + FFmpeg + 完整 37 个 Python 音频套件）、beiming-api、beiming-bench（仅 FFmpeg）。
 #                  运行器由 filter.outputs.use_isolated_render 决定：默认 GitHub 托管 ubuntu-24.04（apt 缓存 + --with-deps 装浏览器系统依赖），
 #                  路由到自托管隔离容器时无 sudo、不写 /etc/apt：系统共享库由不可变镜像预装，只用 playwright-core 装 headless shell。
 #   smoke-render   汇总 unit-node24 与 render 各路：都通过才绿。检查名与产物名（smoke-render，release.yml 取接触印与静帧）沿用拆分前，
@@ -154,9 +155,9 @@ jobs:
           echo "use_isolated_unit=$use" >> "$GITHUB_OUTPUT"
           echo "windows_runs_on=$windows_runs_on" >> "$GITHUB_OUTPUT"
           if [ "$use" = true ]; then
-            echo "render 与 unit-shard → 隔离自托管运行器（self-hosted,linux,x64,ci-isolated-cpu）"
+            echo "render → 隔离自托管运行器（self-hosted,linux,x64,ci-isolated-cpu）；unit-shard 固定托管 ubuntu-24.04"
           else
-            echo "render 与 unit-shard → GitHub 托管 ubuntu-24.04（开关未开、workflow_call 复用或触发来源不在白名单）"
+            echo "render → GitHub 托管 ubuntu-24.04（开关未开、workflow_call 复用或触发来源不在白名单）；unit-shard 固定托管 ubuntu-24.04"
           fi
           if [ "$windows_runs_on" = '["self-hosted","windows","x64","ci-isolated-win"]' ]; then
             echo "windows-paths → 隔离自托管运行器（self-hosted,windows,x64,ci-isolated-win）"
@@ -189,8 +190,8 @@ jobs:
   unit-matrix:
     name: unit-shard (${{ matrix.part }})
     needs: filter
-    # 与 render 同一条判定（filter 第一步给出 use_isolated_unit）：开关未开、workflow_call 复用、fork PR 一律留在托管 ubuntu-24.04
-    runs-on: ${{ needs.filter.outputs.use_isolated_unit == 'true' && fromJSON('["self-hosted","linux","x64","ci-isolated-cpu"]') || 'ubuntu-24.04' }}
+    # 固定使用免费零排队的 GitHub 托管 ubuntu-24.04，释放自托管 ci-isolated-cpu 槽位给 render
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false   # 一片红了其他片照样跑完，各片的结果都要看到
@@ -208,14 +209,13 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
-          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
-          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
+          cache: npm
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: ${{ runner.environment != 'self-hosted' && 'pip' || '' }}
-          cache-dependency-path: ${{ runner.environment != 'self-hosted' && 'requirements*' || '' }}
+          cache: pip
+          cache-dependency-path: requirements*
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 安装 Python 依赖（有 requirements.lock 时按哈希装）
@@ -223,22 +223,14 @@ jobs:
           if [ -f requirements.lock ]; then python -m pip install --require-hashes -r requirements.lock
           else python -m pip install -r requirements.txt; fi
       - name: 生成测试所需的演示字体
+        if: matrix.part == 'tests-media' || matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
           node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
-      - name: 为真实音频回归安装锁定的 FFmpeg
-        if: matrix.part == 'tests-audio'
-        run: |
-          dir=$(mktemp -d "$RUNNER_TEMP/audio-ffmpeg.XXXXXXXX")
-          curl -fsSL -o "$dir/package.tar.xz" "$FFMPEG_URL"
-          echo "$FFMPEG_SHA256  $dir/package.tar.xz" | sha256sum -c -
-          tar -xJf "$dir/package.tar.xz" -C "$dir" --strip-components=1
-          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-      - name: 测试（四片合起来 = npm test）
+      - name: 测试（Node 22 全量单测；tests-audio 仅跑 --kind node）
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           TESTS_ARGS: ${{ matrix.tests_args }}
@@ -408,11 +400,11 @@ jobs:
       # 渲染器 v2 默认拒绝软件渲染，这里显式放行（旧渲染器不认这个变量）
       BEIMING_GPU: software-ok
     steps:
-      # smoke 与 tests-rest 需完整历史（golden / work-plan 核对历史提交），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
+      # golden 与 tests-rest 需完整历史（golden / work-plan 核对历史提交），其余分片（含 smoke）仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: ${{ matrix.part != 'smoke' && matrix.part != 'tests-rest' && 1 || 0 }}
+          fetch-depth: ${{ matrix.part != 'golden' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -438,16 +430,23 @@ jobs:
           path: ~/.cache/beiming-ffmpeg
           key: ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}
       - name: 安装 FFmpeg（静态构建，校验 sha256）
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          dir="$HOME/.cache/beiming-ffmpeg"
-          if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
-            echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
-            rm -rf "$dir"
-            mkdir -p "$dir"
-            tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
-            rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+          prebaked="${CI_PREBAKED_FFMPEG_DIR:-/opt/ci-cache/beiming-ffmpeg}"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -f "$prebaked/bin/ffmpeg" ] && [ -x "$prebaked/bin/ffmpeg" ] && [ -f "$prebaked/bin/ffprobe" ] && [ -x "$prebaked/bin/ffprobe" ]; then
+            dir="$prebaked"
+          else
+            dir="$HOME/.cache/beiming-ffmpeg"
+            if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
+              echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+              rm -rf "$dir"
+              mkdir -p "$dir"
+              tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
+              rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+            fi
           fi
           test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
           echo "$dir/bin" >> "$GITHUB_PATH"
@@ -559,12 +558,12 @@ jobs:
           path: out/ci/
           if-no-files-found: ignore
           retention-days: 14
-      - name: 冒烟出片与金标准（tests/ci/smoke-render.mjs）
+      - name: 冒烟出片（tests/ci/smoke-render.mjs）
         if: matrix.part == 'smoke'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           STILLS_SIZE: ${{ inputs.stills-size || '384x208' }}
-        run: node tests/ci/smoke-render.mjs --parallel 2 --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
+        run: node tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming --parallel 2 --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
       - name: 上传冒烟产物（成片、静帧、接触印、报告）
         if: always() && matrix.part == 'smoke'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -575,15 +574,28 @@ jobs:
             !out/ci/smoke/golden-capture/
           if-no-files-found: ignore
           retention-days: 14
+      - name: 金标准比对（tests/ci/smoke-render.mjs --only golden）
+        if: matrix.part == 'golden'
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
+        run: node tests/ci/smoke-render.mjs --only golden --golden-jobs 4 --out out/ci/golden --timeout 1200 --report out/ci/golden/report.json
+      - name: 上传金标准报告
+        if: always() && matrix.part == 'golden'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: render-golden
+          path: out/ci/golden/report.json
+          if-no-files-found: ignore
+          retention-days: 14
       # 只在 tests/golden/linux-swiftshader/manifest.json 还不存在时产生：在仓库根目录用
       #   gh run download <run-id> -n golden-capture-linux-swiftshader -D .
       # 取回，按 tests/ci/README.md「金标准首次采集」只提交清单
       - name: 上传金标准首次采集结果
-        if: always() && matrix.part == 'smoke'
+        if: always() && matrix.part == 'golden'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: golden-capture-linux-swiftshader
-          path: out/ci/smoke/golden-capture/
+          path: out/ci/golden/golden-capture/
           if-no-files-found: ignore
           retention-days: 30
 

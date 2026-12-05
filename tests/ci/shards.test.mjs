@@ -35,25 +35,30 @@ test('两片耗时均衡：每个一级子目录都登记了 main 实跑的耗�
   assert.ok(Math.abs(a - b) < 0.15 * Math.max(a, b), `a 片 ${a.toFixed(0)} 秒、b 片 ${b.toFixed(0)} 秒，相差超过 15%：挪目录或更新耗时后再定 BEIMING_SPLIT`);
 });
 
-test('planCi：全量 = 三张分片表；分流是全量的子集、未认领的域由兜底片接住、beiming 按 halves 收窄、只改测试不跑冒烟、空矩阵退回全量', () => {
+test('planCi：全量 = 三张分片表（render 按 LPT 耗时降序置顶 golden 与 smoke）；分流是全量的子集、未认领的域由兜底片接住、beiming 按 halves 收窄、只改测试同时跳过 smoke 与 golden、空矩阵退回全量', () => {
   const full = planCi({ full: true });
   for (const [m, legs] of [['unit', UNIT_LEGS], ['render', RENDER_LEGS], ['windows', WINDOWS_LEGS]]) assert.deepEqual(parts(full, m), legs.map(l => l.part), `${m} 全量就是分片表`);
+  assert.deepEqual(parts(full, 'render'), [
+    'golden', 'smoke', 'tests-engine', 'tests-render-env', 'tests-beiming-b',
+    'tests-rest', 'tests-audio', 'tests-beiming-api', 'tests-beiming-bench', 'tests-beiming-a',
+  ], 'RENDER_LEGS 须按实测耗时 LPT 降序置顶');
+  assert.equal(full.unit.find(l => l.part === 'tests-audio').tests_args, '--only audio --kind node', 'unit tests-audio 仅跑 Node 音频测试');
   assert.equal(full.full, true);
   const shape = p => [parts(p, 'unit'), parts(p, 'render'), parts(p, 'windows')];
   assert.deepEqual([planCi({ domains: ['beiming'], halves: ['b'], testOnly: true }), planCi({ domains: ['audio'] }), planCi({ domains: ['offscreen'], testOnly: true }), planCi({ domains: ['engine', 'film'], testOnly: true })].map(shape), [
     [['tests-beiming'], ['tests-beiming-b'], ['core', 'tests-beiming']],
-    [['tests-audio'], ['tests-audio', 'smoke'], ['core', 'tests-audio']],
+    [['tests-audio'], ['golden', 'smoke', 'tests-audio'], ['core', 'tests-audio']],
     [['tests-rest'], ['tests-rest'], ['core', 'tests-offscreen']],
     [['tests-media', 'tests-rest'], ['tests-engine', 'tests-rest'], ['core', 'tests-core-media']],
   ]);
   // 不属于任何分片的域：unit 与 windows 由兜底片接住，render 没有可跑的路就退回全量
-  assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['tests-rest', 'smoke'], ['core', 'tests-rest']], '改了代码就照跑冒烟');
+  assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['golden', 'smoke', 'tests-rest'], ['core', 'tests-rest']], '改了代码就照跑金标准与冒烟');
   assert.equal(planCi({ domains: ['ci'], testOnly: true }).full, true, 'render 矩阵为空（只改了纯单测域的测试）时退回全量');
   assert.deepEqual(planCi({ domains: ['ci'], testOnly: true }), full);
   for (const p of [planCi({ domains: ['beiming', 'audio', 'tools'], testOnly: true }), planCi({ domains: ['render', 'env'] })]) {
     assert.deepEqual(p.windows.map(l => l.part), ['core', ...p.windows.map(l => l.part).slice(1)], 'core 始终排在 windows 计划里');
     for (const m of ['unit', 'render', 'windows']) assert.ok(parts(p, m).every(part => parts(full, m).includes(part)), `${m} 的分流计划必须是全量的子集`);
-    assert.ok(!p.render.some(l => l.part === 'smoke') || !p.test_only);
+    assert.ok(!p.render.some(l => l.part === 'smoke' || l.part === 'golden') || !p.test_only);
   }
 });
 

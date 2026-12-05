@@ -23,8 +23,11 @@ const SUITES = discover(REPO).filter(s => !OPT_IN_DOMAINS.has(s.domain));
 const DEFAULT = new Set(SUITES.flatMap(s => s.files));
 const filesOf = ({ tests_args: args, shard }) => {
   if (!args) return new Set();
-  const [flag, list] = args.split(' ');
-  return new Set(SUITES.filter(s => (flag === '--only') === list.split(',').includes(s.domain)).flatMap(s => (shard ? splitBeiming(s.files)[shard] : s.files)));
+  const tokens = args.split(/\s+/);
+  const [flag, list] = tokens;
+  const kindIdx = tokens.indexOf('--kind');
+  const kind = kindIdx >= 0 ? tokens[kindIdx + 1] : null;
+  return new Set(SUITES.filter(s => ((flag === '--only') === list.split(',').includes(s.domain)) && (!kind || s.kind === kind)).flatMap(s => (shard ? splitBeiming(s.files)[shard] : s.files)));
 };
 const FILES = Object.fromEntries(MATRICES.map(m => [m, FULL[m].map(l => [l.part, filesOf(l)])]));
 
@@ -93,11 +96,15 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   // 可分流的路径混进一条不可分流的、空输入、读不到目标树、大小写冲突（仓库里已有 audio/X.mjs，这次又提交 audio/x.mjs）：同样全量。
   // push main / workflow_call / CI_FULL_ONLY=true 走 --full（workflows.test.mjs 守卫）
   for (const r of [classifyCiPaths(['audio/x.mjs', 'newdir/y.mjs']), classifyCiPaths([]), classifyCiPaths(['audio/x.mjs'], { treeError: true }), classifyCiPaths(['audio/x.mjs'], { gitNull: true, treePaths: ['audio/X.mjs', 'audio/x.mjs'] })]) assert.deepEqual(r.plan, FULL);
-  assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), ['tests-beiming tests-audio tests-media tests-rest', 'tests-beiming-a tests-beiming-b tests-audio tests-beiming-api tests-beiming-bench tests-engine tests-render-env tests-rest smoke', 'core tests-audio tests-beiming tests-offscreen tests-bench tests-core-media tests-rest']);
+  assert.deepEqual(MATRICES.map(m => partsOf(FULL, m)), [
+    'tests-beiming tests-audio tests-media tests-rest',
+    'golden smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio tests-beiming-api tests-beiming-bench tests-beiming-a',
+    'core tests-audio tests-beiming tests-offscreen tests-bench tests-core-media tests-rest',
+  ]);
   // 命中 windows_blocking 但不在 blocking 内的路径（如 site/dev/stage/check.mjs）混入可分流路径时，windows 矩阵强制回退全量兜底
   const winFallback = classifyCiPaths(['beiming/infer/x.mjs', 'site/dev/stage/check.mjs']);
   assert.equal(partsOf(winFallback.plan, 'unit'), 'tests-beiming');
-  assert.equal(partsOf(winFallback.plan, 'render'), 'tests-beiming-b smoke');
+  assert.equal(partsOf(winFallback.plan, 'render'), 'golden smoke tests-beiming-b');
   assert.deepEqual(winFallback.plan.windows, FULL.windows, '存在仅命中 windows_blocking 的路径时 windows 矩阵必须全量兜底');
   assert.equal(winFallback.plan.windows_gate, FULL.windows_gate, 'windows_gate 同步回退全量');
   const winFallbackTestOnly = classifyCiPaths(['beiming/infer/x.test.mjs', 'site/dev/stage/check.mjs']);
@@ -110,11 +117,11 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
 test('精确命中：五个可分流区域与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
   const x = area => `${area}x.mjs`;
   for (const [p, want] of [
-    [x('audio/'), 'tests-audio tests-media tests-rest | tests-audio tests-render-env tests-rest smoke | core tests-audio tests-core-media tests-rest'],
-    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-render-env tests-rest smoke | core tests-beiming tests-core-media tests-rest'],
-    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | tests-beiming-a tests-beiming-b tests-beiming-api tests-beiming-bench tests-render-env tests-rest smoke | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
-    [x('beiming/calib/'), 'tests-beiming tests-rest | tests-beiming-a tests-beiming-b smoke | core tests-beiming tests-rest'],   // ci 域在 render 的每片里都被跳过
-    [x('beiming/infer/'), 'tests-beiming | tests-beiming-b smoke | core tests-beiming'],
+    [x('audio/'), 'tests-audio tests-media tests-rest | golden smoke tests-render-env tests-rest tests-audio | core tests-audio tests-core-media tests-rest'],
+    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | golden smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-a | core tests-beiming tests-core-media tests-rest'],
+    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | golden smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
+    [x('beiming/calib/'), 'tests-beiming tests-rest | golden smoke tests-beiming-b tests-beiming-a | core tests-beiming tests-rest'],   // ci 域在 render 的每片里都被跳过
+    [x('beiming/infer/'), 'tests-beiming | golden smoke tests-beiming-b | core tests-beiming'],
     [x('beiming/api/') + ' docs/a.md', textOf(planCi(ROUTABLE['beiming/api/']))],   // 纯文档不参与分流
     ['beiming/jobs/x.test.mjs', 'tests-beiming | tests-beiming-b | core tests-beiming'],
     ['beiming/cards/x.test.mjs', 'tests-beiming | tests-beiming-a | core tests-beiming'],
@@ -197,7 +204,14 @@ function checkCase({ tainted, paths }) {
   const live = [...hit].filter(f => DEFAULT.has(f));
   for (const [m, legs] of Object.entries(FILES)) {
     for (const [leg, files] of legs) if (live.some(f => files.has(f)) && !plan[m].some(l => l.part === leg)) { STATS.missed++; assert.fail(`${m}：${leg} 会跑受影响的测试，计划 ${partsOf(plan, m)} 却没有它`); }
-    if (route.testOnly) for (const l of plan[m]) if (l.part !== 'smoke' && l.part !== 'core' && !live.some(f => legs.find(([leg]) => leg === l.part)[1].has(f))) { STATS.downgraded++; assert.fail(`${m}：${l.part} 不跑任何受影响的测试`); }
+    if (route.testOnly) {
+      for (const l of plan[m]) {
+        if (l.part === 'smoke' || l.part === 'golden' || l.part === 'core') continue;
+        const legFiles = legs.find(([leg]) => leg === l.part)[1];
+        const audioNodeShardHit = m === 'unit' && l.part === 'tests-audio' && live.some(f => domainOf(f) === 'audio');
+        if (!live.some(f => legFiles.has(f)) && !audioNodeShardHit) { STATS.downgraded++; assert.fail(`${m}：${l.part} 不跑任何受影响的测试`); }
+      }
+    }
   }
   if (route.testOnly) STATS.testOnly++;
   assert.deepEqual(classifyCiPaths([...[...paths].reverse(), ...paths]).plan, plan);
