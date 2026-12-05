@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { checkPoolUsage, POOL_USAGE_UNITS } from '../../jobs/ledger.mjs';
@@ -514,4 +515,68 @@ test('toLedgerUsage：输出 job-ledger/0.2 严格六键 poolUsage 条目并过 
     [{ unit: 'video-sec', quantity: 5, cacheHit: 0 }, /cacheHit/],
   ];
   for (const [sample, re] of badInputs) assert.throws(() => toLedgerUsage(sample), badValue(re));
+});
+
+test('usageReceipt.poolUsage[0].wallMs：在 URL 产物全部下载物化后计时，run 与 reattach 均计入下载耗时', async (t) => {
+  let nowMs = 1000;
+  const nowMock = t.mock.method(performance, 'now', () => nowMs);
+  const jsonResp = (value) => {
+    const body = Buffer.from(JSON.stringify(value));
+    const headers = new Map([['content-type', 'application/json'], ['content-length', String(body.length)]]);
+    return { ok: true, status: 200, headers: { get: (k) => headers.get(k.toLowerCase()) ?? null }, body: [body] };
+  };
+  const streamResp = (chunks, delayOnHeadersMs, delayOnChunkMs) => {
+    nowMs += delayOnHeadersMs;
+    const total = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const headers = new Map([['content-type', 'video/mp4'], ['content-length', String(total)]]);
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => headers.get(k.toLowerCase()) ?? null },
+      body: (async function* () {
+        for (const chunk of chunks) {
+          nowMs += delayOnChunkMs;
+          yield chunk;
+        }
+      }()),
+    };
+  };
+  const videoBytes = Buffer.from('mp4-materialized');
+  const fetchImpl = async (url, init = {}) => {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const { pathname } = new URL(url);
+    if (method === 'POST' && pathname === '/v1/code2video/jobs') {
+      nowMs += 15;
+      return jsonResp(succeededRecord({ jobId: 'c2v-wall-run', outputs: [{ role: 'video', url: '/files/run.mp4', mime: 'video/mp4', bytes: videoBytes.length }] }));
+    }
+    if (method === 'GET' && pathname === '/v1/code2video/jobs/c2v-wall-reattach') {
+      nowMs += 20;
+      return jsonResp(succeededRecord({ jobId: 'c2v-wall-reattach', idempotencyKey: 'idem-wall', requestDigest: validDigest, outputs: [{ role: 'video', url: '/files/reattach.mp4', mime: 'video/mp4', bytes: videoBytes.length }] }));
+    }
+    if (method === 'GET' && pathname === '/files/run.mp4') {
+      return streamResp([videoBytes.subarray(0, 4), videoBytes.subarray(4)], 100, 25);
+    }
+    if (method === 'GET' && pathname === '/files/reattach.mp4') {
+      return streamResp([videoBytes.subarray(0, 4), videoBytes.subarray(4)], 120, 30);
+    }
+    throw new Error(`unexpected request: ${method} ${pathname}`);
+  };
+
+  let runRes;
+  let reattachRes;
+  try {
+    const adapter = createCode2VideoAsyncAdapter({ baseUrl: 'http://code2video.test', fetchImpl });
+    runRes = await adapter.run(videoJob(), {});
+    reattachRes = await adapter.reattach({ remoteJobId: 'c2v-wall-reattach', idempotencyKey: 'idem-wall', requestDigest: validDigest });
+  } finally {
+    nowMock.mock.restore();
+  }
+
+  assert.deepEqual(runRes.outputs[1].bytes, videoBytes);
+  assert.deepEqual(checkPoolUsage(runRes.usageReceipt.poolUsage), runRes.usageReceipt.poolUsage);
+  assert.equal(runRes.usageReceipt.poolUsage[0].wallMs, 165);
+
+  assert.deepEqual(reattachRes.outputs[1].bytes, videoBytes);
+  assert.deepEqual(checkPoolUsage(reattachRes.usageReceipt.poolUsage), reattachRes.usageReceipt.poolUsage);
+  assert.equal(reattachRes.usageReceipt.poolUsage[0].wallMs, 200);
 });

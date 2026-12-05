@@ -171,7 +171,7 @@ function explicitIdempotencyKey(job) {
   return key;
 }
 
-async function materialize(adapter, record, idempotencyKey, signal, { reattached = false, requestDigest, wallMs } = {}) {
+async function materialize(adapter, record, idempotencyKey, signal, { reattached = false, requestDigest, started } = {}) {
   const manifest = assertCode2VideoManifest(record.manifest);
   const usage = record.usage;
   proto(isPlain(usage) && INFER_USAGE_UNITS.includes(usage.unit) && isAmount(usage.quantity), `succeeded 的作业记录缺 usage（unit 须是 ${INFER_USAGE_UNITS.join('、')} 之一，quantity 须是非负数）。`);
@@ -212,7 +212,7 @@ async function materialize(adapter, record, idempotencyKey, signal, { reattached
     accelClass: adapter.accelClass,
     unit: usage.unit,
     quantity: usage.quantity,
-    wallMs: wallMs ?? 0,
+    wallMs: started === undefined ? 0 : elapsedMsSince(started),
     cacheHit: false,
   });
   const usageReceipt = Object.freeze({
@@ -265,7 +265,7 @@ async function execute(adapter, job, explicitKey, baseKey, state, context, start
   const record = PENDING.has(submitted.status) ? await poll(adapter, submitted.jobId, context.signal) : submitted;
   state.terminal = true;
   if (record.status === 'failed' || record.status === 'canceled') throw new InferError('failure.infer-backend', `后端把作业判为 ${record.status}${safeErrorSummary(record.error)}。`, { hint: '检查后端日志与请求参数后重试。' });
-  return materialize(adapter, record, idempotencyKey, context.signal, { reattached: false, wallMs: elapsedMsSince(started) });
+  return materialize(adapter, record, idempotencyKey, context.signal, { reattached: false, started });
 }
 
 async function executeReattach(adapter, opts, state, signal, started) {
@@ -280,7 +280,7 @@ async function executeReattach(adapter, opts, state, signal, started) {
   state.terminal = true;
   verifyReattachIdentity(record, opts);
   if (record.status === 'failed' || record.status === 'canceled') throw new InferError('failure.infer-backend', `后端把作业判为 ${record.status}${safeErrorSummary(record.error)}。`, { hint: '检查后端日志与请求参数后重试。' });
-  return materialize(adapter, record, opts.idempotencyKey, signal, { reattached: true, requestDigest: opts.requestDigest, wallMs: elapsedMsSince(started) });
+  return materialize(adapter, record, opts.idempotencyKey, signal, { reattached: true, requestDigest: opts.requestDigest, started });
 }
 
 async function executeProbe(adapter, { timeoutMs = CODE2VIDEO_PROBE_TIMEOUT_MS, signal } = {}) {
