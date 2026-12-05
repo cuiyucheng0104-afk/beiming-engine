@@ -39,6 +39,7 @@ import {
 
 export const PHASES = ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden'];
 export const DEFAULT_PARALLEL = 2;
+export const DEFAULT_GOLDEN_JOBS = 2;
 const PHASE_WEIGHT = { golden: 6, a: 5, c: 4, beiming: 3, b: 2, 'b-render': 2, 'd-render': 1 };
 const NEEDS = {   // 每段要的能力（预检；缺了 exit 3）
   a: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
@@ -53,7 +54,7 @@ const TILE = [384, 208];   // 接触印每格的尺寸（与静帧尺寸无关�
 const SPEC = {
   only: { type: 'list' }, skip: { type: 'list' }, out: { type: 'string' }, python: { type: 'string' }, root: { type: 'string' },
   'size-a': { type: 'string' }, 'size-c': { type: 'string' }, 'size-d': { type: 'string' }, 'size-beiming': { type: 'string' },
-  golden: { type: 'string' }, platform: { type: 'string' }, 'golden-set': { type: 'list' },
+  golden: { type: 'string' }, platform: { type: 'string' }, 'golden-set': { type: 'list' }, 'golden-jobs': { type: 'int' },
   keep: { type: 'bool' }, plan: { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' },
   parallel: { type: 'int', short: 'j' }, help: { type: 'bool', short: 'h' },
 };
@@ -71,6 +72,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
   --golden <模式>         auto（默认：有清单就比对，缺失时跳过采集）、compare、capture、off
   --platform <平台键>     金标准平台键（默认 <系统>-swiftshader，CI 上是 linux-swiftshader；不是软件渲染时没有默认值）
   --golden-set <名,…>     金标准集合（默认：软件渲染 ci，见 docs/style-baselines/POLICY.md 第 8 节；用 --platform 指明 GPU 平台时 beiming-core,lab）
+  --golden-jobs <n>       金标准截帧并发页面数（正整数，默认 ${DEFAULT_GOLDEN_JOBS}；透传给 tools/baseline/golden.mjs --jobs）
   --python <解释器>       Python（默认依次找 BEIMING_PYTHON、BEIMING_PY、PYTHON、.venv、python3、python、py -3.12、py -3）
   --timeout <秒>          每一步的时限（默认 600）
   --keep                  保留 films/ 下的临时作品（排查用）
@@ -260,6 +262,7 @@ export async function main(argv = process.argv.slice(2)) {
       sizeD: sizeOf(opts['size-d'] || '384x216', 'size-d'),
       sizeB: sizeOf(opts['size-beiming'] || '384x208', 'size-beiming'),
       platform: opts.platform || (software ? `${osKey}-swiftshader` : null), sets: opts['golden-set'].length ? opts['golden-set'] : software ? ['ci'] : ['beiming-core', 'lab'],
+      goldenJobs: opts['golden-jobs'] ?? DEFAULT_GOLDEN_JOBS,
       timeoutMs: 1000 * (opts.timeout || 600), parallel: opts.parallel ?? DEFAULT_PARALLEL, tag: crypto.randomBytes(3).toString('hex'),
       // 渲染器 v2（P04）默认拒绝软件渲染；CI 本来就只有软件渲染，显式放行（旧渲染器不认这个变量，没有影响）
       childEnv: software && !process.env.BEIMING_GPU ? { BEIMING_GPU: 'software-ok' } : {},
@@ -274,7 +277,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (opts.plan) {
     const o = opts.json ? process.stderr : process.stdout;
     for (const id of ids) o.write(`[${id}]\n${planOf(id, ctx).map(l => `  ${l}`).join('\n')}\n`);
-    return finish(EXIT.OK, { parallel: ctx.parallel, phases: ids.map(id => ({ id, status: 'planned', commands: planOf(id, ctx) })) });
+    return finish(EXIT.OK, { parallel: ctx.parallel, goldenJobs: ctx.goldenJobs, phases: ids.map(id => ({ id, status: 'planned', commands: planOf(id, ctx) })) });
   }
 
   // 预检：缺能力直接 exit 3，列出哪一段要什么
@@ -348,7 +351,7 @@ export async function main(argv = process.argv.slice(2)) {
   const outputs = phases.flatMap(p => p.outputs);
   printHuman(phases);
   reportActions(phases);
-  return finish(exitCode, { parallel: ctx.parallel, outputs, phases }, error);
+  return finish(exitCode, { parallel: ctx.parallel, goldenJobs: ctx.goldenJobs, outputs, phases }, error);
 }
 
 const TITLES = { a: 'A 模版出片', c: 'C 模版出片', b: 'B 模版素材准备（资产桥）', 'b-render': 'B 模版出片（需原生运行时）', 'd-render': 'D 模版出片（需光追运行时与 GPU）', beiming: '《北冥》与 lab 静帧', golden: '金标准（P08）', contact: '接触印' };
@@ -383,14 +386,15 @@ function planOf(id, ctx) {
       }
       const manifestRel = `tests/golden/${ctx.platform}/manifest.json`;
       const setsArg = ctx.sets.map(s => `--set ${s}`).join(' ');
+      const jobsArg = `--jobs ${ctx.goldenJobs}`;
       if (ctx.golden === 'capture') {
-        return [`node tools/baseline/golden.mjs capture ${setsArg} --platform ${ctx.platform} → 复制到 ${r(path.join(ctx.out, 'golden-capture'))}`];
+        return [`node tools/baseline/golden.mjs capture ${setsArg} --platform ${ctx.platform} ${jobsArg} → 复制到 ${r(path.join(ctx.out, 'golden-capture'))}`];
       }
       if (ctx.golden === 'compare') {
-        return [`node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform}（要求存在 ${manifestRel}）`];
+        return [`node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform} ${jobsArg}（要求存在 ${manifestRel}）`];
       }
       return pathPresent(path.join(ctx.root, manifestRel))
-        ? [`${manifestRel} 存在：node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform}`]
+        ? [`${manifestRel} 存在：node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform} ${jobsArg}`]
         : [`跳过：缺少 ${manifestRel}（不再自动采集；首次采集请显式传 --golden capture）`];
     }
     default: return [];
@@ -685,6 +689,8 @@ const RUNNERS = {
     const platformArgs = /--platform\b/.test(help.stdout || '') ? ['--platform', ctx.platform] : [];
     // 软件渲染的单帧上限放宽：GitHub 的 2 核机器上 lab:kun 一类自测页截一帧要 30 秒以上（金标准工具默认 60 秒）
     if (ctx.platform.endsWith('-swiftshader') && /--frame-timeout\b/.test(help.stdout || '')) platformArgs.push('--frame-timeout', '180');
+    if (/--jobs\b/.test(help.stdout || '')) platformArgs.push('--jobs', String(ctx.goldenJobs));
+    else if (ctx.opts['golden-jobs'] != null) throw new CliError(EXIT.CONTRACT, 'GOLDEN_NO_JOBS', 'tools/baseline/golden.mjs 不支持 --jobs，无法应用 --golden-jobs');
     const sets = ctx.sets.flatMap(s => ['--set', s]);
     const mode = ctx.golden === 'auto' ? 'compare' : ctx.golden;
     ph.details.mode = mode; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;

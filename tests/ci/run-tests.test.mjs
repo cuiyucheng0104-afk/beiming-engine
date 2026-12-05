@@ -965,3 +965,51 @@ export async function resolve(specifier, context, next) {
   assert.equal(noFfmpeg.json.error.code, 'ENV_MISSING');
   assert.match(noFfmpeg.json.error.message, /PATH 里没有 ffmpeg/);
 });
+
+test('--kind <node|python>：按类型过滤测试组，非法值 Fail-Closed 退出 2', async t => {
+  const { root, cleanup } = passRepo();
+  t.after(cleanup);
+
+  const help = await runNode(RUN_TESTS, ['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--kind <node\|python>/);
+
+  // 正向：--kind node 只列、只跑 Node 测试组，不要求 Python 解释器存在
+  const listNode = await runNode(RUN_TESTS, ['--root', root, '--kind', 'node', '--list', '--json']);
+  assert.equal(listNode.code, 0, listNode.stderr);
+  assert.deepEqual(listNode.json.suites.map(s => s.id), ['alpha:node', 'gamma:node', 'tools:node']);
+  assert.ok(listNode.json.suites.every(s => s.kind === 'node'));
+
+  const runNodeOnly = await runNode(RUN_TESTS, ['--root', root, '--only', 'tools', '--kind', 'node', '--python', path.join(root, 'no-python-here'), '--json']);
+  assert.equal(runNodeOnly.code, 0, runNodeOnly.stderr);
+  assert.deepEqual(runNodeOnly.json.suites.map(s => s.id), ['tools:node']);
+  assert.equal(runNodeOnly.json.suites[0].counts.pass, 4);
+
+  // 正向：--kind python 只列 Python 测试组
+  const listPy = await runNode(RUN_TESTS, ['--root', root, '--kind', 'python', '--list', '--json']);
+  assert.equal(listPy.code, 0, listPy.stderr);
+  assert.deepEqual(listPy.json.suites.map(s => s.id), ['beta:python', 'tools:python']);
+  assert.ok(listPy.json.suites.every(s => s.kind === 'python'));
+
+  if (python()) {
+    const runPyOnly = await runNode(RUN_TESTS, ['--root', root, '--only', 'tools', '--kind', 'python', '--json']);
+    assert.equal(runPyOnly.code, 0, runPyOnly.stderr);
+    assert.deepEqual(runPyOnly.json.suites.map(s => s.id), ['tools:python']);
+    assert.equal(runPyOnly.json.suites[0].counts.pass, 1);
+  }
+
+  // 交集为空：默认 exit 4（NO_TESTS），加 --if-present 退出 0 并写提示
+  const emptyStrict = await runNode(RUN_TESTS, ['--root', root, '--only', 'beta', '--kind', 'node', '--json']);
+  assert.equal(emptyStrict.code, 4);
+  assert.equal(emptyStrict.json.error.code, 'NO_TESTS');
+  const emptySoft = await runNode(RUN_TESTS, ['--root', root, '--only', 'beta', '--kind', 'node', '--if-present', '--json']);
+  assert.equal(emptySoft.code, 0, emptySoft.stderr);
+  assert.deepEqual(emptySoft.json.suites, []);
+
+  // 负向 Fail-Closed：非法值、大小写变体、空串与缺值均立刻退出 2
+  for (const args of [['--kind', 'invalid'], ['--kind', 'NODE'], ['--kind', 'py'], ['--kind='], ['--kind']]) {
+    const bad = await runNode(RUN_TESTS, ['--root', root, ...args, '--json']);
+    assert.equal(bad.code, 2, `${args.join(' ')} 应退出 2：${bad.stderr}`);
+    assert.match(bad.json.error.code, /^usage\./);
+  }
+});

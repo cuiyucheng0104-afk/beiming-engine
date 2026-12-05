@@ -6,37 +6,40 @@ import { domainOf } from '../../tools/run-tests.mjs';
 // 一路分片：only = 显式认领的测试域（--only）；skip = 兜底片的 --skip 清单（没被任何一片认领的域自动落进来，不会漏）。
 // setup_browser / require_caps / shard 只有 render 用。shard 的两片（beiming 域 a / b）的 tests_args 只说明认领的域，ci.yml 不展开它：
 // 这两片由 tests/ci/shard-tests.mjs 按文件再分。windows 的 core 一路不跑测试（always：任何计划里都跑）。
-function leg(part, { only, skip, ...extra } = {}) {
+function leg(part, { only, skip, extra_args, ...extra } = {}) {
+  const base = only ? `--only ${only.join(',')}` : skip ? `--skip ${skip.join(',')}` : '';
+  const tests_args = [base, extra_args].filter(Boolean).join(' ');
   return {
     part, skip: skip ?? [], domains: only ?? [], catchAll: Array.isArray(skip),
-    tests_args: only ? `--only ${only.join(',')}` : skip ? `--skip ${skip.join(',')}` : '',
+    tests_args,
     ...extra,
   };
 }
 
-// unit-matrix（Node 22，不装浏览器与 FFmpeg）：四片合起来 = node tools/run-tests.mjs --parallel。
-// 按报告里各域的实际耗时配平：beiming 216 秒；audio 的 Python 组约 245 秒；env 89 + beiming-bench 89 + film 43；其余各域合计约 180 秒
+// unit-matrix（托管 ubuntu-24.04，Node 22，不装浏览器与 FFmpeg）：tests-audio 加 --kind node 仅跑 Node 22 音频单测，
+// 37 个 Python 3.12 音频文件由 render (tests-audio) 与 windows-paths (tests-audio) 双平台 100% 覆盖（消除 247s 双跑与重复下 FFmpeg）
 export const UNIT_LEGS = [
   leg('tests-beiming', { only: ['beiming'] }),
-  leg('tests-audio', { only: ['audio'] }),
+  leg('tests-audio', { only: ['audio'], extra_args: '--kind node' }),
   leg('tests-media', { only: ['env', 'beiming-bench', 'film'] }),
   leg('tests-rest', { skip: ['beiming', 'audio', 'env', 'beiming-bench', 'film'] }),
 ];
 
 const HEAVY = { setup_browser: true, require_caps: 'browser,ffmpeg,python' };
-// render（Node 24，软件渲染）：只跑依赖浏览器或 FFmpeg 的媒体/渲染域，其余域在 unit-node24。
-//   beiming 域近 280 个文件交给一个 node --test 进程要 590 秒、按域拆不开，改按一级子目录分 a / b 两片（BEIMING_SPLIT）；
-//   audio（Python 组约 346 秒）从原 tests-beiming 里拆出来单独一片；原 tests-rest（约 630 秒）拆成 render + env（约 325 秒）与其余（约 305 秒）
+// render（Node 24，软件渲染）：按实测耗时降序排列（LPT scheduling 置顶最慢分片，消灭尾部排队）；
+// 原 smoke 拆为独立并行的 golden（--only golden --golden-jobs 4）与 smoke（--only a,c,b,b-render,d-render,beiming --parallel 2），
+// 其余 8 路只跑依赖浏览器或 FFmpeg 的媒体/渲染测试域，纯单测域在 unit-node24。
 export const RENDER_LEGS = [
-  leg('tests-beiming-a', { only: ['beiming'], shard: 'a', ...HEAVY }),
+  leg('golden', { always: true, setup_browser: true }),   // tests/ci/smoke-render.mjs --only golden --golden-jobs 4（只改测试文件时不跑）
+  leg('smoke', { always: true, setup_browser: true }),    // tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming（只改测试文件时不跑）
+  leg('tests-engine', { only: ['engine', 'qa'], ...HEAVY }),
+  leg('tests-render-env', { only: ['render', 'env'], ...HEAVY }),
   leg('tests-beiming-b', { only: ['beiming'], shard: 'b', ...HEAVY }),
+  leg('tests-rest', { skip: ['beiming', 'beiming-api', 'beiming-bench', 'audio', 'engine', 'qa', 'render', 'env', 'agent-layer', 'assets', 'ci', 'cli', 'governance', 'lab', 'pathtrace', 'routes'], ...HEAVY }),
   leg('tests-audio', { only: ['audio'], ...HEAVY }),
   leg('tests-beiming-api', { only: ['beiming-api'], ...HEAVY }),
   leg('tests-beiming-bench', { only: ['beiming-bench'], setup_browser: false, require_caps: 'ffmpeg,python' }),
-  leg('tests-engine', { only: ['engine', 'qa'], ...HEAVY }),
-  leg('tests-render-env', { only: ['render', 'env'], ...HEAVY }),
-  leg('tests-rest', { skip: ['beiming', 'beiming-api', 'beiming-bench', 'audio', 'engine', 'qa', 'render', 'env', 'agent-layer', 'assets', 'ci', 'cli', 'governance', 'lab', 'pathtrace', 'routes'], ...HEAVY }),
-  leg('smoke', { always: true, setup_browser: true }),   // tests/ci/smoke-render.mjs：冒烟出片与金标准，不是测试域（只改测试文件时不跑）
+  leg('tests-beiming-a', { only: ['beiming'], shard: 'a', ...HEAVY }),
 ];
 
 // windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余六路测试合起来 = npm test。
@@ -96,11 +99,13 @@ const MATRIX_KEYS = ['part', 'tests_args', 'setup_browser', 'require_caps', 'sha
 const matrixOf = legs => legs.map(l => Object.fromEntries(MATRIX_KEYS.filter(k => l[k]).map(k => [k, l[k]])));   // 空值（core 的 tests_args）不进矩阵
 const gateOf = (prefix, legs) => legs.map(l => `${prefix} (${l.part})`).join('\n');
 
+const SMOKE_PARTS = new Set(['smoke', 'golden']);
+
 // 改动 → 三个矩阵的完整计划。full = 全量（push main、workflow_call、不可分流的改动、仓库变量 CI_FULL_ONLY）；
-// testOnly = 只改了测试文件：冒烟出片与它无关，不跑。分流出空矩阵说明表配错了，退回全量
+// testOnly = 只改了测试文件：冒烟出片与金标准与它无关，同时跳过 smoke 与 golden。分流出空矩阵说明表配错了，退回全量
 export function planCi({ full = false, domains = [], halves = null, testOnly = false } = {}) {
   const pick = legs => (full ? legs : legsFor(legs, domains, halves));
-  const unit = pick(UNIT_LEGS), windows = pick(WINDOWS_LEGS), render = pick(RENDER_LEGS).filter(l => !(testOnly && l.part === 'smoke'));
+  const unit = pick(UNIT_LEGS), windows = pick(WINDOWS_LEGS), render = pick(RENDER_LEGS).filter(l => !(testOnly && SMOKE_PARTS.has(l.part)));
   if (!(unit.length && render.length && windows.length)) return planCi({ full: true });
   return {
     full, test_only: testOnly,

@@ -925,7 +925,7 @@ export function missingDependency(failure, kind, deps) {
 // ───────────────────────── 主流程 ─────────────────────────
 
 const SPEC = {
-  only: { type: 'list' }, skip: { type: 'list' }, require: { type: 'list' }, 'if-present': { type: 'bool' },
+  only: { type: 'list' }, skip: { type: 'list' }, kind: { type: 'string' }, require: { type: 'list' }, 'if-present': { type: 'bool' },
   list: { type: 'bool' }, parallel: { type: 'bool' }, 'py-workers': { type: 'int' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' }, bail: { type: 'bool' },
   grep: { type: 'string' }, 'skip-grep': { type: 'multi' }, python: { type: 'string' }, root: { type: 'string' }, help: { type: 'bool', short: 'h' },
 };
@@ -938,6 +938,7 @@ export const HELP = `北冥仓库 · 测试总入口（npm test）
   --only <域,…>        只跑这些域（可重复）。域见下文「发现」；--list 列出现有的域
                        eval（评测）是按需运行的域：默认不跑，写 --only eval 才跑
   --skip <域,…>        不跑这些域
+  --kind <node|python> 只跑指定类型的测试组（node 或 python）；其余非法值直接报用法错误退出 2
   --if-present         --only / --skip 里不存在的域只提示、不报错（CI 里给尚未合入的域用）
   --require <能力,…>   这些能力必须具备，缺了直接 exit 3：python、python:<模块>、browser、ffmpeg、sh、gpu、network
   --list               只列出发现的测试组和是否会跑，不执行
@@ -992,6 +993,11 @@ export async function main(argv = process.argv.slice(2)) {
     return finish(e.exitCode, {}, e);
   }
   if (opts.help) { process.stdout.write(HELP + '\n'); return EXIT.OK; }
+  if (opts.kind !== null && opts.kind !== 'node' && opts.kind !== 'python') {
+    const e = usageError(`--kind 只能是 node 或 python，现在是「${opts.kind}」`);
+    process.stderr.write(`${e.message}\n${e.hint}\n`);
+    return finish(e.exitCode, {}, e);
+  }
 
   const major = +process.versions.node.split('.')[0];
   if (major < 22) {
@@ -1034,6 +1040,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (opts.only.length) suites = suites.filter(s => opts.only.includes(s.domain));
   if (opts.skip.length) suites = suites.filter(s => !opts.skip.includes(s.domain));
+  if (opts.kind) suites = suites.filter(s => s.kind === opts.kind);
   const optedOut = [...new Set(suites.map(s => s.domain))].filter(d => OPT_IN_DOMAINS.has(d) && !opts.only.includes(d));
   if (optedOut.length) {
     suites = suites.filter(s => !optedOut.includes(s.domain));
@@ -1083,7 +1090,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (!suites.length) {
-    if ((opts.only.length || opts.skip.length) && opts['if-present']) {
+    if ((opts.only.length || opts.skip.length || opts.kind) && opts['if-present']) {
       warnings.push('没有匹配的测试组，什么也没跑');
       process.stderr.write('没有匹配的测试组（--if-present），什么也没跑\n');
       return finish(EXIT.OK, { summary: summarize([], started), suites: [] });
