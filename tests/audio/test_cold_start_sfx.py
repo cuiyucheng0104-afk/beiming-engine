@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """Step 0 洁净室冷启动端到端音频测试：resolve_sfx + audio.lock.json + 混音母带 + QA 门禁 + 配置强校验回归。"""
 from __future__ import annotations
-import contextlib, importlib, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+import contextlib, importlib, json, multiprocessing, os, sqlite3, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from pathlib import Path
 from unittest import mock
 import numpy as np, soundfile as sf  # noqa: E401
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
 from engine.audio import AudioLock, AudioLockError, POLICY_GPU_BNE_FIRST, POLICY_REAL_FIRST, ResolvedSfx, bne, dsp, mixing, prepare_audio_lock, qa, resolve_from_lock_only, resolve_sfx, sfx_library  # noqa: E402
 rmod = importlib.import_module('engine.audio.resolve_sfx')
+from engine.audio import _env  # noqa: E402
 from engine.audio.bne.codec import pack_bne  # noqa: E402
 from tools.verify_provenance import _scan_text_for_private_leaks  # noqa: E402
 def _clean_env(tmp_cache: Path, *, offline: bool = True) -> dict[str, str]:
@@ -31,6 +32,24 @@ def _write_minimal_bne(path: Path, n: int = 14400, seed: int = 7, extra: dict | 
 def _write_dual_bne(bank: Path, stem: str, *, c_n: int = 14400, ext: str = '.bne') -> tuple[Path, Path]:
     ev = {'c_n': np.int32(c_n), 'ev_off': np.array([0] if c_n > 0 else [], np.int32), 'ev_len': np.array([min(1024, c_n)] if c_n > 0 else [], np.int32), 'ev_cpos': np.array([0] if c_n > 0 else [], np.int32)}
     return _write_minimal_bne(bank / f'{stem}_tex{ext}', n=14400, seed=5, extra=ev), _write_minimal_bne(bank / f'{stem}_evt{ext}', n=14400, seed=6)
+def _start_byo_worker(barrier):
+    global _cold_barrier
+    _cold_barrier = barrier
+
+
+def _resolve_cold_byo(args):
+    cache, config, lock_path, cue = args
+    _cold_barrier.wait(timeout=30)
+    result = resolve_sfx('iron latch', cue_id=cue, cache_dir=cache, sfx_config=config, lock_path=lock_path)
+    return os.getpid(), result.tier, result.sha256
+
+
+def _resolve_after_signal(pipe, cache, config):
+    pipe.send(True)
+    pipe.close()
+    return resolve_sfx('iron latch', cache_dir=cache, sfx_config=config).tier
+
+
 class ColdStartSfxTest(unittest.TestCase):
     def test_clean_room_cold_start_three_micro_scenes_qa_and_wallclock(self):
         scenes = [
@@ -353,7 +372,7 @@ class ColdStartSfxTest(unittest.TestCase):
             fs_m4a = root / 'fs_chime.m4a'; fs_m4a.write_bytes(fake_m4a_bytes)
             ra = {'name': 'lib_m4a', 'path': str(lib_m4a), 'license': 'cc0', 'weight': 1.0}
             fake_pcm = (np.zeros((24000, 2), dtype=np.float64), 48000)
-            with mock.patch.object(sfx_library, '_decode_via_ffmpeg', return_value=fake_pcm) as spy:
+            with mock.patch.object(sfx_library, '_iter_ffmpeg_pcm', return_value=[fake_pcm]) as spy:
                 self.assertEqual(rmod._probe_audio_duration_s(fs_m4a), 0.5); self.assertEqual(spy.call_count, 1)
                 lp_byo, cd_byo = root / 'byo_m4a.lock.json', root / 'cd_byo_m4a'
                 r_byo = resolve_sfx('brass chime', cue_id='byo_m4a', lock_path=lp_byo, cache_dir=cd_byo, sfx_config={'roots': [ra]})
@@ -363,8 +382,9 @@ class ColdStartSfxTest(unittest.TestCase):
                 r_fs = resolve_sfx('unmatched_m4a', cue_id='fs_m4a', lock_path=lp_fs, cache_dir=cd_fs, offline=False, freesound_fetcher=lambda query, **_k: {'path': str(fs_m4a), 'source_id': 'fs_m4a_1', 'license': 'cc0'})
                 self.assertEqual((r_fs.tier, r_fs.license, r_fs.duration_s, Path(r_fs.path).suffix), ('tier2_freesound', 'cc0', 0.5, '.m4a'))
                 self.assertEqual(resolve_from_lock_only(lp_fs, 'fs_m4a', cache_dir=cd_fs).sha256, r_fs.sha256)
-            # (a2) Real ffmpeg end-to-end .m4a verification when ffmpeg is available
-            if (ff := shutil.which('ffmpeg')):
+            ff = shutil.which(_env.ffmpeg())
+            self.assertIsNotNone(ff, '真实 AAC/M4A 回归需要 FFMPEG 或 PATH 中的 ffmpeg')
+            with mock.patch.dict(os.environ, {'PATH': '', 'FFMPEG': ff}):
                 src_wav, real_m4a = _write_wav(root / 'real_src.wav', dur_s=0.4, freq_hz=520.0), root / 'real_clip.m4a'
                 subprocess.run([ff, '-v', 'error', '-y', '-i', str(src_wav), '-c:a', 'aac', str(real_m4a)], check=True, capture_output=True)
                 real_lib = root / 'real_lib'; (real_lib / 'Mechanical').mkdir(parents=True, exist_ok=True)
@@ -382,19 +402,202 @@ class ColdStartSfxTest(unittest.TestCase):
                 self.assertTrue(0.35 <= r_rf.duration_s <= 0.55)
                 self.assertEqual(resolve_from_lock_only(lp_rf, 'real_fs', cache_dir=cd_rf).sha256, r_rf.sha256)
             # (b) Negative guards: ffmpeg error, empty array, NaN/Inf, invalid rate, and truncated WAV/FLAC never bypass via ffmpeg
-            with mock.patch.object(sfx_library, '_decode_via_ffmpeg', side_effect=sfx_library.SfxFetchError('no ffmpeg')):
+            with mock.patch.object(sfx_library, '_iter_ffmpeg_pcm', side_effect=sfx_library.SfxFetchError('no ffmpeg')):
                 self.assertEqual(rmod._probe_audio_duration_s(fs_m4a), 0.0)
                 self.assertEqual(resolve_sfx('unmatched_err', cache_dir=root / 'cd_err', offline=False, freesound_fetcher=lambda query, **_k: {'path': str(fs_m4a), 'source_id': 'fs_err', 'license': 'cc0'}).tier, 'tier3_procedural')
             for bad_ret in ((np.empty((0, 2), dtype=np.float64), 48000), (np.array([[0.1, np.nan], [0.0, 0.0]], dtype=np.float64), 48000), (np.array([[np.inf, 0.0]], dtype=np.float64), 48000), (np.ones((100, 2), dtype=np.float64), 0), (np.ones((100, 2), dtype=np.float64), -48000), (np.ones((100, 2), dtype=np.float64), True), (np.ones((100, 2), dtype=np.float64), float('nan'))):
-                with mock.patch.object(sfx_library, '_decode_via_ffmpeg', return_value=bad_ret):
+                with mock.patch.object(sfx_library, '_iter_ffmpeg_pcm', return_value=[bad_ret]):
                     self.assertEqual(rmod._probe_audio_duration_s(fs_m4a), 0.0)
-            with mock.patch.object(sfx_library, '_decode_via_ffmpeg', return_value=(np.empty((0, 2), dtype=np.float64), 48000)):
+            with mock.patch.object(sfx_library, '_iter_ffmpeg_pcm', return_value=[(np.empty((0, 2), dtype=np.float64), 48000)]):
                 self.assertEqual(resolve_sfx('unmatched_empty', cache_dir=root / 'cd_empty', offline=False, freesound_fetcher=lambda query, **_k: {'path': str(fs_m4a), 'source_id': 'fs_empty', 'license': 'cc0'}).tier, 'tier3_procedural')
             t = np.arange(48000) / 48000.0; sig = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
             for ext in ('.wav', '.flac'):
                 full_p, trunc_p = root / f'full_neg{ext}', root / f'trunc_neg{ext}'; sf.write(str(full_p), sig, 48000)
                 raw_b = full_p.read_bytes(); trunc_p.write_bytes(raw_b[:len(raw_b) // 2])
-                with mock.patch.object(sfx_library, '_decode_via_ffmpeg', return_value=fake_pcm) as spy_trunc:
+                with mock.patch.object(sfx_library, '_iter_ffmpeg_pcm', return_value=[fake_pcm]) as spy_trunc:
                     self.assertEqual(rmod._probe_audio_duration_s(trunc_p), 0.0); self.assertEqual(spy_trunc.call_count, 0)
+
+    def test_real_truncated_containers_never_enter_lock(self):
+        with _isolated(offline=False) as root:
+            source = _write_wav(root / 'tone.wav', dur_s=1.0)
+            ff = shutil.which(_env.ffmpeg())
+            self.assertIsNotNone(ff, '真实编解码测试需要 ffmpeg')
+            complete = root / 'complete.m4a'
+            subprocess.run([ff, '-v', 'error', '-i', str(source), '-c:a', 'aac', '-movflags', '+faststart', str(complete)], check=True)
+            self.assertAlmostEqual(rmod._probe_audio_duration_s(complete), 1.0, delta=0.03)
+            mp3 = root / 'complete.mp3'
+            subprocess.run([ff, '-v', 'error', '-i', str(source), '-c:a', 'libmp3lame', str(mp3)], check=True)
+            self.assertAlmostEqual(rmod._probe_audio_duration_s(mp3), 1.0, delta=0.03)
+            full_aiff = _write_wav(root / 'complete.aiff', dur_s=1.0)
+            self.assertEqual(rmod._probe_audio_duration_s(full_aiff), 1.0)
+            for full, percent in [(complete, 50), (complete, 85), (complete, 95), (mp3, 95), (full_aiff, 75)]:
+                with self.subTest(ext=full.suffix, percent=percent):
+                    raw = full.read_bytes()
+                    candidate = root / ('partial' + full.suffix)
+                    candidate.write_bytes(raw[:len(raw) * percent // 100])
+                    self.assertEqual(rmod._probe_audio_duration_s(candidate), 0)
+                    cue = f'{full.suffix[1:]}_{percent}'
+                    result = resolve_sfx('tone', cue_id=cue, lock_path=root / 'audio.lock.json', offline=False,
+                                         freesound_fetcher=lambda **kw: {'path': candidate, 'license': 'cc0'})
+                    locked = resolve_from_lock_only(root / 'audio.lock.json', cue)
+                    self.assertEqual((result.tier, locked.meta['origin_tier']), ('tier3_procedural', 'tier3_procedural'))
+                    self.assertNotEqual(locked.sha256, rmod._sha256_file(candidate))
+            # 保留所有 MP4 块长度，仅破坏 AAC 包，须由解码器识别。
+            damaged = bytearray(complete.read_bytes())
+            pos = damaged.index(b'mdat') + 4
+            damaged[pos:pos + 256] = bytes(256)
+            complete.write_bytes(damaged)
+            self.assertEqual(rmod._probe_audio_duration_s(complete), 0)
+            # FORM 长度完好、COMM 声明比实际解码多一帧。
+            raw = bytearray(full_aiff.read_bytes())
+            pos = raw.index(b'COMM') + 10
+            raw[pos:pos + 4] = (48001).to_bytes(4, 'big')
+            full_aiff.write_bytes(raw)
+            self.assertEqual(rmod._probe_audio_duration_s(full_aiff), 0)
+
+    def test_default_index_outside_film_and_revocable(self):
+        sample = 'films/demo/audio_cache/byo_index_deadbeef/index.sqlite'
+        ignored = subprocess.run(['git', 'check-ignore', '-v', sample, 'films/demo/audio.lock.json.lock'], cwd=REPO_ROOT,
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(len(ignored.stdout.splitlines()), 2)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = Path.cwd()
+            cfg = sfx_library.write_config([{'name': 'demo', 'path': str(root / 'library'), 'license': 'cc0'}], config_path=root / 'sfx.json')
+            _write_wav(root / 'library' / 'iron_latch.wav')
+            cache = root / 'private_cache'
+            with mock.patch.dict(os.environ, {**_clean_env(cache), 'BEIMING_SFX_CONFIG': str(cfg)}, clear=True):
+                lock = Path('films/demo/audio.lock.json')
+                self.assertEqual(resolve_sfx('iron latch', lock_path=lock).tier, 'tier1_byo')
+                self.assertEqual(list(lock.parent.rglob('index.sqlite')), [])
+                self.assertEqual(len(list(cache.rglob('index.sqlite'))), 1)
+                sfx_library.scan_roots(config_path=cfg, cache_dir=cache)
+                cfg.write_text(json.dumps({'roots': []}), encoding='utf-8')
+                self.assertEqual(resolve_sfx('iron latch', cue_id='revoked', lock_path=lock).tier, 'tier3_procedural')
+                cfg.write_text('{}', encoding='utf-8')
+                self.assertEqual(resolve_sfx('iron latch', cue_id='indexed', lock_path=lock).tier, 'tier1_byo')
+
+    def test_four_processes_share_cold_byo_index(self):
+        with _isolated() as root:
+            lib, cache, lock = root / 'library', root / 'shared', root / 'audio.lock.json'
+            _write_wav(lib / 'iron_latch.wav')
+            cfg = {'roots': [{'name': 'demo', 'path': str(lib), 'license': 'cc0'}]}
+            ctx = multiprocessing.get_context('spawn')
+            with ctx.Pool(4, initializer=_start_byo_worker, initargs=(ctx.Barrier(4),)) as pool:
+                results = pool.map_async(_resolve_cold_byo, [(cache, cfg, lock, str(i)) for i in range(4)]).get(timeout=60)
+            self.assertEqual(len({pid for pid, _, _ in results}), 4)
+            self.assertEqual([tier for _, tier, _ in results], ['tier1_byo'] * 4)
+            self.assertEqual(len({sha for _, _, sha in results}), 1)
+            self.assertEqual(len(AudioLock.load_lock(lock).entries), 4)
+            db, = cache.rglob('index.sqlite')
+            self.assertTrue(db.with_name('index.sqlite.lock').is_file())
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+
+            # 已建成的索引也要等占用方释放，避免一致性读取与重建并行。
+            with ctx.Pool(1) as pool, contextlib.ExitStack() as stack:
+                receive, send = ctx.Pipe(duplex=False)
+                stack.callback(receive.close)
+                stack.callback(send.close)
+                with rmod._lock_file(db):
+                    pending = pool.apply_async(_resolve_after_signal, (send, cache, cfg))
+                    self.assertTrue(receive.poll(30))
+                    self.assertTrue(receive.recv())
+                    with self.assertRaises(multiprocessing.TimeoutError): pending.get(timeout=0.25)
+                self.assertEqual(pending.get(timeout=30), 'tier1_byo')
+
+    def test_memory_lock_concurrent_first_writer(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with _isolated(offline=False) as root:
+            memory, barrier = AudioLock(), threading.Barrier(2)
+            sources = [_write_wav(root / f'{n}.wav', freq_hz=n) for n in (440, 880)]
+            def run(src):
+                def fetch(**kwargs):
+                    barrier.wait(timeout=10)
+                    return {'path': src, 'license': 'cc0', 'source_id': src.stem}
+                return resolve_sfx('tone', cue_id='shared', lock=memory, cache_dir=root / 'cache',
+                                   sfx_config={'roots': []}, freesound_fetcher=fetch, offline=False)
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(run, sources))
+            self.assertEqual(sum(r.cache_hit for r in results), 1)
+            self.assertEqual({r.sha256 for r in results}, {memory.entries['shared']['sha256']})
+
+    def test_bne_manifest_and_package_rate(self):
+        with _isolated() as root:
+            bank = root / 'bank'
+            package = _write_minimal_bne(bank / 'bolt.bne', n=12000, extra={'sr': np.int32(24000)})
+            def render():
+                return resolve_sfx('bolt', policy=POLICY_GPU_BNE_FIRST, sfx_config={'roots': []},
+                                   cache_dir=root / 'cache', bne_bank_dir=bank, bne_license='cc0')
+            manifest = bank / 'manifest.json'
+            good = {'path': 'bolt.bne', 'license': 'mit'}
+            for invalid in (None, 123, [good, {'name': 'bolt.bne'}], [good, {**good, 'license': 'cc0'}]):
+                with self.subTest(manifest=invalid):
+                    manifest.write_text(json.dumps(invalid), encoding='utf-8')
+                    self.assertEqual(render().tier, 'tier3_procedural')
+            manifest.write_text(json.dumps([good, good]), encoding='utf-8')
+            result = render()
+            self.assertEqual((result.tier, result.license, result.duration_s), ('tier1_bne', 'mit', 0.5))
+            pcm, sr = sf.read(result.path, always_2d=True)
+            native = bne.ms_to_lr(*bne.render_layer(bne.load_bne(package), seed=0))
+            self.assertEqual((sr, len(pcm)), (48000, 2 * len(native)))
+            self.assertGreater(np.corrcoef(pcm[::2, 0], native[:, 0])[0, 1], 0.99)
+            for rate in (np.float32(24000.5), np.int32(0)):
+                _write_minimal_bne(package, extra={'sr': rate})
+                self.assertEqual(render().tier, 'tier3_procedural')
+            package.unlink()
+            _, event = _write_dual_bne(bank, 'bolt')
+            _write_minimal_bne(event, extra={'sr': np.int32(44100)})
+            self.assertEqual(render().tier, 'tier3_procedural')
+
+    def test_tilde_disk_winner_and_validated_memory_lock(self):
+        with _isolated() as root, contextlib.chdir(root):
+            home, cache = root / 'home', root / 'assets'
+            path = '~/project/audio.lock.json'
+            with mock.patch.dict(os.environ, {'HOME': str(home), 'USERPROFILE': str(home)}):
+                first = prepare_audio_lock({'shared': {'cue_id': 'shared', 'query': 'latch'}}, path, cache_dir=cache)['shared']
+                self.assertTrue(Path(path).expanduser().is_file())
+                self.assertTrue((home / 'project' / 'audio.lock.json.lock').is_file())
+                mem = AudioLock()
+                stale = resolve_sfx('bell', cue_id='shared', lock=mem, cache_dir=cache)
+                self.assertNotEqual(first.sha256, stale.sha256)
+                winner = resolve_sfx('bell', cue_id='shared', lock=mem, lock_path=path, cache_dir=cache)
+                self.assertEqual(winner, resolve_from_lock_only(path, 'shared', cache_dir=cache))
+                self.assertEqual(mem.entries['shared']['sha256'], first.sha256)
+                mem.entries['shared']['meta']['unknown'] = 'unpublished'
+                self.assertNotIn('unknown', resolve_sfx('bell', cue_id='shared', lock=mem, cache_dir=cache).meta)
+                self.assertNotIn('unknown', mem.entries['shared']['meta'])
+                AudioLock.save_lock(path, mem)
+                self.assertEqual(AudioLock.load_lock(path).entries, mem.entries)
+                mem.entries['shared']['license'] = 'invalid'
+                with self.assertRaises(AudioLockError): resolve_sfx('bell', cue_id='shared', lock=mem, cache_dir=cache)
+                self.assertFalse((root / '~').exists())
+
+    def test_stage_snapshot_sensitive_ids_and_cache_links(self):
+        with _isolated(offline=False) as root:
+            src = _write_wav(root / 'library' / 'iron_latch.wav')
+            for byo in (True, False):
+                _write_wav(src, dur_s=0.4)
+                initial = src.read_bytes()
+                def judge(path):
+                    self.assertNotEqual(Path(path), src)
+                    _write_wav(src, dur_s=0.25)
+                    return True
+                result = resolve_sfx('iron latch', judge_fn=judge, cache_dir=root / 'cache', offline=False,
+                                     sfx_config={'roots': [{'name': 'demo', 'license': 'cc0', 'path': str(src.parent)}] if byo else []},
+                                     freesound_fetcher=lambda **kw: {'license': 'cc0', 'path': src})
+                self.assertEqual((result.duration_s, Path(result.path).read_bytes()), (0.4, initial))
+            sensitive = ['/' + 'tmp' + '/clip', chr(92) * 2 + 'example.invalid' + chr(92) + 'demo', 'fd' + '00::1', 'fe' + '80::1']
+            self.assertEqual(rmod._sanitize_meta({'tags': sensitive + ['ok']}), {'tags': ['ok']})
+            lp = root / 'sensitive.lock.json'
+            for cue in sensitive:
+                result = resolve_sfx('tone', cue_id=cue, lock_path=lp)
+                self.assertEqual(resolve_from_lock_only(lp, cue).sha256, result.sha256)
+                self.assertNotIn(cue, AudioLock.load_lock(lp).entries)
+            self.assertNotEqual(rmod._cue_key('a|b', None, 'c', 0, 1, 48000), rmod._cue_key('a', None, 'b|c', 0, 1, 48000))
+            cache, outside = root / 'linked_cache', root / 'outside'
+            cache.mkdir(); outside.mkdir()
+            (cache / 'tier3_procedural').symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(AudioLockError): resolve_sfx('tone', cache_dir=cache, sfx_config={'roots': []})
+            self.assertEqual(list(outside.iterdir()), [])
 
 if __name__ == '__main__': unittest.main()

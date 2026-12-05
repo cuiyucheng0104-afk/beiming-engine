@@ -23,11 +23,15 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import tempfile
+import threading
 import time
 import warnings
 from functools import lru_cache
 from pathlib import Path
 
+from . import _env
+from ._file_lock import _lock_file
 from .sfx_vocab import CJK_RE, load_ucs, search_ucs, tokenize_query
 
 INDEX_PATH = Path(__file__).resolve().parent / 'sfx_library_index.jsonl'
@@ -459,6 +463,7 @@ def load_config(config_path=None, *, env_override: bool = True) -> dict:
         'schema': 'beiming.sfx-config/1',
         'config_path': str(cfg_p),
         'config_exists': config_exists,
+        'roots_disabled': config_exists and raw.get('roots') == [],
         'cache_dir': eff_cache,
         'roots': roots,
     }
@@ -563,20 +568,23 @@ def _parse_aiff_header(f, file_size: int) -> dict | None:
     head = f.read(12)
     if len(head) < 12:
         return None
-    form, _form_size, ftype = struct.unpack('>4sI4s', head)
-    if form != b'FORM' or ftype not in (b'AIFF', b'AIFC'):
+    form, form_size, ftype = struct.unpack('>4sI4s', head)
+    end = form_size + 8
+    if form != b'FORM' or ftype not in (b'AIFF', b'AIFC') or end > file_size:
         return None
 
     ch = sr = bits = num_frames = 0
     pos = 12
     for _ in range(128):
-        if pos + 8 > file_size:
+        if pos + 8 > end:
             break
         f.seek(pos)
         hdr = f.read(8)
         if len(hdr) < 8:
             break
         cid, csize = struct.unpack('>4sI', hdr)
+        if pos + 8 + csize > end:
+            return None
         if cid == b'COMM':
             comm = f.read(min(csize, 26))
             if len(comm) < 18:
@@ -595,7 +603,7 @@ def _parse_aiff_header(f, file_size: int) -> dict | None:
     if ch <= 0 or sr <= 0:
         return None
     dur = round(float(num_frames) / float(sr), 4) if num_frames > 0 else 0.0
-    return {'dur': dur, 'sr': int(sr), 'bits': int(bits), 'ch': int(ch), 'format': 'aiff'}
+    return {'dur': dur, 'frames': num_frames, 'sr': int(sr), 'bits': int(bits), 'ch': int(ch), 'format': 'aiff'}
 
 
 def _parse_flac_header(f, file_size: int) -> dict | None:
@@ -622,7 +630,7 @@ def _parse_flac_header(f, file_size: int) -> dict | None:
 
 
 def _probe_via_ffprobe(path: str) -> dict | None:
-    ffp = shutil.which('ffprobe')
+    ffp = shutil.which(_env.ffprobe())
     if not ffp:
         return None
     try:
@@ -1251,15 +1259,25 @@ def scan_roots(
     target_db = Path(db_path).expanduser() if db_path is not None else _fts_db_path(cache_dir, config_path)
     target_db.parent.mkdir(parents=True, exist_ok=True)
 
-    rebuild = (not incremental) or (not _fts_db_has_v3_schema(target_db))
-    if rebuild and target_db.exists():
-        target_db.unlink()
+    with _lock_file(target_db):
+        rebuild = (not incremental) or (not _fts_db_has_v3_schema(target_db))
+        if not rebuild:
+            return _scan_db(target_db, root_list, False, use_ffprobe, prune_missing)
+        # 完整重建在同卷的临时数据库完成，关闭连接后再发布。
+        with tempfile.TemporaryDirectory(dir=target_db.parent) as work:
+            fresh = Path(work) / target_db.name
+            stats = _scan_db(fresh, root_list, True, use_ffprobe, prune_missing)
+            os.replace(fresh, target_db)
+            stats['db_path'] = str(target_db)
+            return stats
 
-    con = sqlite3.connect(str(target_db))
+
+def _scan_db(target_db, root_list, rebuild, use_ffprobe, prune_missing):
+    con = sqlite3.connect(str(target_db), timeout=30)
     stats = {
         'db_path': str(target_db),
         'mode': 'byo-scan',
-        'incremental': bool(incremental and not rebuild),
+        'incremental': not rebuild,
         'roots': [],
         'unreachable_roots': [],
         'total': 0,
@@ -1273,7 +1291,7 @@ def scan_roots(
     }
 
     try:
-        con.execute('PRAGMA journal_mode=WAL')
+        con.execute('PRAGMA journal_mode=DELETE')
         con.execute('PRAGMA synchronous=NORMAL')
         _init_fts_schema(con)
 
@@ -1430,7 +1448,7 @@ def scan_roots(
                     )
 
                     if (
-                        incremental
+                        not rebuild
                         and prev is not None
                         and not needs_ffprobe_reprobe
                         and prev['mtime_ns'] == st.st_mtime_ns
@@ -2369,20 +2387,87 @@ def fetch(
 
 
 # ———— 确定性音频加载与混音工具（48 kHz float64 立体声） ————
+def _check_compressed_size(path):
+    """即使最后一个完整音包恰好能解码，也不能忽略容器声明的剩余字节。"""
+    with open(path, 'rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        header = stream.read(10)
+        if header[4:8] == b'ftyp':
+            pos = 0
+            while pos < size:
+                stream.seek(pos)
+                box = stream.read(8)
+                if len(box) < 8: raise SfxFetchError('MP4 块头不完整')
+                length = int.from_bytes(box[:4], 'big')
+                if length == 0: break  # 延伸到 EOF 的块由解码器验证。
+                minimum = 8
+                if length == 1:
+                    minimum = 16
+                    length = int.from_bytes(stream.read(8), 'big')
+                if length < minimum or length > size - pos: raise SfxFetchError('MP4 块长度越界')
+                pos += length
+        elif Path(path).suffix.lower() == '.mp3':
+            start = 0
+            if header.startswith(b'ID3') and len(header) == 10:
+                for octet in header[6:10]: start = (start << 7) | (octet & 127)
+                start += 10
+            stream.seek(start)
+            frame = stream.read(64)
+            if len(frame) < 48 or frame[0] != 255 or frame[1] & 0xe6 != 0xe2: return
+            mpeg1, mono = frame[1] & 0x18 == 0x18, frame[3] >> 6 == 3
+            side_bytes = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+            tag = 4 + side_bytes
+            if frame[tag:tag + 4] not in (b'Xing', b'Info'): return
+            flags = int.from_bytes(frame[tag + 4:tag + 8], 'big')
+            if flags & 2:
+                pos = tag + 8 + (4 if flags & 1 else 0)
+                if int.from_bytes(frame[pos:pos + 4], 'big') > size - start:
+                    raise SfxFetchError('MP3 数据短于首帧声明的字节数')
+
+
+def _iter_ffmpeg_pcm(path: str, target_sr: int):
+    """按块解码同一音轨，输出帧数与容器声明时长交叉核对。"""
+    import numpy as np
+
+    cmd = [_env.ffmpeg(), '-nostdin', '-v', 'error', '-xerror', '-i', path, '-map', '0:a:0',
+           '-f', 'f64le', '-ar', str(target_sr), '-ac', '2', 'pipe:1']
+    frames = 0
+    try:
+        _check_compressed_size(path)
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors) as proc:
+            timer = threading.Timer(120, proc.kill)
+            timer.start()
+            try:
+                while block := proc.stdout.read(65536 * 16):
+                    if len(block) % 16:
+                        raise SfxFetchError('ffmpeg 返回了不完整的 PCM 帧')
+                    pcm = np.frombuffer(block, dtype='<f8').reshape(-1, 2)
+                    if not np.isfinite(pcm).all():
+                        raise SfxFetchError('ffmpeg 返回了非有限采样')
+                    frames += len(pcm)
+                    yield pcm, target_sr
+                code = proc.wait()
+                errors.seek(0)
+                detail = errors.read(512).strip()
+                if code or detail or not frames:
+                    raise SfxFetchError(f'ffmpeg 解码失败：{detail.decode("utf-8", "replace")}')
+            finally:
+                timer.cancel()
+                proc.kill()
+                timer.join()
+    except OSError as exc:
+        raise SfxFetchError(f'无法运行 ffmpeg：{exc}') from exc
+    meta = _probe_via_ffprobe(path)
+    if meta and meta['sr'] > 0:
+        # 有损编码的起止填充可占两个音频包。
+        if frames / target_sr + 2304 / meta['sr'] < meta['dur']:
+            raise SfxFetchError('解码时长短于容器声明')
+
+
 def _decode_via_ffmpeg(path: str, target_sr: int):
     import numpy as np
 
-    ff = shutil.which('ffmpeg')
-    if not ff:
-        raise SfxFetchError(f'soundfile 无法解码 {path}，且系统未找到 ffmpeg 兜底')
-    r = subprocess.run(
-        [ff, '-v', 'error', '-i', path, '-f', 'f64le', '-acodec', 'pcm_f64le', '-ar', str(target_sr), '-ac', '2', 'pipe:1'],
-        capture_output=True,
-    )
-    if r.returncode != 0 or not r.stdout:
-        raise SfxFetchError(f'ffmpeg 解码失败（{path}）：{r.stderr.decode("utf-8", "replace")[:200]}')
-    data = np.frombuffer(r.stdout, dtype=np.float64)
-    return data.reshape(-1, 2).copy(), target_sr
+    return np.concatenate([pcm for pcm, _ in _iter_ffmpeg_pcm(path, target_sr)]), target_sr
 
 
 def _to_stereo(x):

@@ -13,7 +13,7 @@
 #                  而非独立安全边界：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定。打开开关前必须三项并存：
 #                  仓库 Actions 设置启用 Require approval for all outside collaborators；维护者审批外部 PR 前核验 .github/workflows/ 未改；
 #                  自托管容器一次性即焚（--ephemeral）、非特权只读、零凭据，并在宿主机级做网络隔离。
-#   unit-matrix    Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
+#   unit-matrix    Node 22、Python 3.12，不装浏览器，音频片安装 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
 #                  tests-beiming（--only beiming）、tests-audio（--only audio）、tests-media（--only env,beiming-bench,film）、
 #                  其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；各片上传自己的报告 unit-node22-<part>。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。
@@ -210,6 +210,15 @@ jobs:
           node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
+      - name: 为真实音频回归安装锁定的 FFmpeg
+        if: matrix.part == 'tests-audio'
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/audio-ffmpeg.XXXXXXXX")
+          curl -fsSL -o "$dir/package.tar.xz" "$FFMPEG_URL"
+          echo "$FFMPEG_SHA256  $dir/package.tar.xz" | sha256sum -c -
+          tar -xJf "$dir/package.tar.xz" -C "$dir" --strip-components=1
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: 测试（四片合起来 = npm test）
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
@@ -760,6 +769,18 @@ jobs:
         run: |
           $sh = Get-Command sh -ErrorAction SilentlyContinue
           if ($sh) { Write-Output "::warning title=sh 仍在 PATH 里::$($sh.Source)" } else { Write-Output 'sh 不在 PATH 里（与只有 PowerShell 的工作站一致）' }
+      - name: 为真实音频回归安装锁定的 FFmpeg
+        if: matrix.part == 'tests-audio'
+        run: |
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid()))
+          $zip = Join-Path $dir.FullName 'package.zip'
+          curl.exe -fsSL -o $zip $env:FFMPEG_WIN_URL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包校验失败' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir.FullName
+          $exe = Get-ChildItem -LiteralPath $dir.FullName -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $exe -or -not (Test-Path (Join-Path $exe.DirectoryName 'ffprobe.exe'))) { throw '缺少 ffmpeg 或 ffprobe' }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       # PowerShell 调 npm.ps1 时会吞掉单独的 --，参数传不到脚本里，所以直接用 node 调入口（与 npm test / npm run check 等价）
       - name: 测试（= npm test 的这一路，分片见 tests/ci/shards.mjs；core 一路不跑测试）
         if: matrix.part != 'core'
