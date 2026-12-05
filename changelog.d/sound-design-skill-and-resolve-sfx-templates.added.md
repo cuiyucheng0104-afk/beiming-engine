@@ -1,0 +1,2 @@
+- 新增内置 `skills/sound-design/`（`SKILL.md` 与 `references/resolve-sfx.md`）：把「作品里任何非当场合成的音频一律经 `engine.audio.resolve_sfx` 取」写成硬规则，并区分真实出片（`policy` 默认 `real_first`、选材原子写入 `audio.lock.json`、渲染期 `resolve_from_lock_only` 读锁）与 CI 离线（`BEIMING_SFX_OFFLINE=1` 时零网络、跳过 `tier2_freesound`、回退本地源或 `tier3_procedural`）两种口径。
+- 四条路线的模版音频脚本（`routes/{a-webgl,b-native}/template/sound.py`、`routes/{c-style,d-pathtrace}/template/mix.py`）与模版 `README.md` 同步声明取声口径，并各备 `sfx()`（选材落锁）与 `locked_sfx()`（渲染期读锁）两个薄封装；默认行为不变，仍全部程序化合成。

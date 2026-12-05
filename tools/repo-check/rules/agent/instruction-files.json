@@ -8,6 +8,7 @@
     { "path": ".claude/skills/beiming-film/SKILL.md", "role": "仓库 skill：做片入口流程" },
     { "path": ".claude/skills/beiming-review/SKILL.md", "role": "仓库 skill：审片、验收与交付记录" },
     { "path": "skills/beiming-tsl/SKILL.md", "role": "仓库 skill：TSL / WebGPU 离屏管线的模块路由、调参与调试手册" },
+    { "path": "skills/sound-design/SKILL.md", "role": "仓库 skill：声音设计的取声口径（resolve_sfx、audio.lock.json、真实出片与 CI 离线）" },
     { "path": "cases/vendor/lemo-opuscar/.claude-plugin/marketplace.json", "role": "上游资料（风格库甲的插件市场清单），只读快照" },
     { "path": "cases/vendor/lemo-opuscar/AGENTS.md", "role": "上游资料，只读快照，不是本仓库指令" },
     { "path": "cases/vendor/lemo-opuscar/CLAUDE.md", "role": "上游资料（@AGENTS.md 桥接），已由 claudeMdExcludes 屏蔽自动加载" },

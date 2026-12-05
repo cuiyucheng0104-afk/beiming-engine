@@ -7,3 +7,12 @@
 - `film.tsx` 只能 import 作品目录之外的 `engine/native/index.ts`；作品目录里的辅助模块（`layout.js`、`motion.js`）不能再 import 作品目录之外的文件（原生运行时打包的限制），也不能 import three。
 - 成片含 AI 生成的底板（天空、云海）：`film.json` 的 `aigc` 已写好，渲染入口会在 mp4 的 comment 与 `player.html` 里标「含 AI 生成画面」；换成自己的素材后改这一段。
 - 加一段别的作品当贴图：在 `film.json` 的 `sequences` 里写 `{ "to": "screen.png", "page": "../..", "from": 0, "until": 2, "fps": 12, "size": [960, 520], "cell": [480, 260] }`，在 `film.tsx` 里用 `<SequencePlane>`，见 `routes/b-native/README.md`。
+
+## 声音从哪里来（真实出片 vs CI 离线）
+
+本模版的声音全部程序化合成，不取任何外部采样。作品要取外部音效或音色包时，**唯一入口是 `engine.audio.resolve_sfx`**（`sound.py` 里已备好 `sfx()` 选材落锁、`locked_sfx()` 渲染期读锁两个薄封装；不要自己下载、扫盘或直接读缓存文件）：
+
+- 真实出片：`policy` 默认 `real_first`（`BEIMING_SFX_POLICY` 可设 `gpu_bne_first`），选材结果原子写入 `films/{{NAME}}/audio.lock.json`（sha256 Fail-Closed）；锁随作品提交，出片以锁为准。
+- CI / 离线：设 `BEIMING_SFX_OFFLINE=1`，`resolve_sfx` 跳过 `tier2_freesound` 等在线源、**零网络**，回退到本地源或 `tier3_procedural`；离线与在线只差「选材」，不差混音、响度与声画对位。
+- 许可只认白名单（`cc0` / `byo-commercial` / `owner-confirmed` / `procedural-generated` / `mit` / `apache-2.0`）；取到 AI 生成或第三方素材按 `docs/rights/aigc.md`、`docs/rights/licensing.md` 做标识与署名。
+- 细则见仓库根的 `skills/sound-design/SKILL.md`。

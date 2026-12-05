@@ -9,6 +9,9 @@
 
 运行：统一出片自动调用（写至 BEIMING_AUDIO_OUT）；单独运行在仓库根目录执行：
   node tools/env/py.mjs films/{{NAME}}/mix.py [films/{{NAME}}] [--out <wav>]
+
+取声口径：本模版全部程序化合成，不取外部采样；要取外部音效/音色包时唯一入口是 engine.audio.resolve_sfx（sfx() 落锁、locked_sfx() 读锁），
+  真实出片 policy 默认 real_first 并写 films/{{NAME}}/audio.lock.json，CI 离线设 BEIMING_SFX_OFFLINE=1 时零网络。
 """
 import argparse
 import json
@@ -18,6 +21,23 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 sys.path.insert(0, ROOT)
+
+
+# ── 声源路由：本模版默认全部程序化合成，不取任何外部采样。要取外部音效/音色包时，唯一入口是 resolve_sfx ──
+# 真实出片：policy 默认 real_first（BEIMING_SFX_POLICY 可改 gpu_bne_first），选材结果原子写入 <作品目录>/audio.lock.json。
+# CI / 离线：设 BEIMING_SFX_OFFLINE=1，resolve_sfx 跳过 tier2_freesound 等在线源、零网络，回退到本地源或 tier3_procedural。
+# 离线与在线只差「选材」，不差混音、响度与声画对位；锁随作品提交，出片以锁为准（渲染期用 locked_sfx 读锁）。
+def sfx(query, cue_id, *, duration_s=0.6, seed=0, category=None, **kw):
+    """取一个音效并落锁：不要自己下载、扫盘或直接读 audio_cache 里的文件。"""
+    from engine.audio.resolve_sfx import resolve_sfx
+    return resolve_sfx(query, cue_id=cue_id, category=category, seed=seed, duration_s=duration_s,
+                       lock_path=os.path.join(HERE, 'audio.lock.json'), **kw)
+
+
+def locked_sfx(cue_id):
+    """渲染期严格读锁：零网络、零扫盘、零重合成；缺锁、缺条目或哈希不匹配一律 Fail-Closed。"""
+    from engine.audio.resolve_sfx import resolve_from_lock_only
+    return resolve_from_lock_only(os.path.join(HERE, 'audio.lock.json'), cue_id)
 
 
 def die(code, msg, hint=''):
