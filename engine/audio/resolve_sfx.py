@@ -604,8 +604,9 @@ def _decode_template_audio(path: Path, *, sr: int, max_dur_s: float | None, mono
 
 
 def load_template_cue(cue_id: str, query: str, *, sr: int = 48000, max_dur_s: float | None = None, mono: bool = False,
-                      lock_path: str | os.PathLike | None = None, cache_dir: str | os.PathLike | None = None) -> tuple[Any, float] | None:
-    """模板实录优先加载（三态：渲染期锁 Fail-Closed > 本地离线 BYO > CI/离线程序化兜底）。"""
+                      lock_path: str | os.PathLike | None = None, cache_dir: str | os.PathLike | None = None,
+                      policy: str | None = None, bne_bank_dir: str | os.PathLike | None = None, bne_license: str | None = None) -> tuple[Any, float] | None:
+    """模板实录优先加载（三态：渲染期锁 Fail-Closed > 本地离线 BYO/BNE > CI/离线程序化兜底）。"""
     if not isinstance(cue_id, str) or not cue_id.strip(): raise ValueError(f'cue_id 须为非空字符串：{cue_id!r}')
     if not isinstance(query, str) or not query.strip(): raise ValueError(f'query 须为非空字符串：{query!r}')
     if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0: raise ValueError(f'sr 须为正整数：{sr!r}')
@@ -624,8 +625,16 @@ def load_template_cue(cue_id: str, query: str, *, sr: int = 48000, max_dur_s: fl
         return _decode_template_audio(Path(res.path), sr=sr, max_dur_s=max_dur_s, mono=mono, strict=True)
     env_offline = str(os.environ.get(ENV_OFFLINE, '')).strip().lower() in ('1', 'true', 'yes', 'on')
     has_byo = bool((os.environ.get('BEIMING_SFX_CONFIG') or '').strip() or (os.environ.get('BEIMING_SFX_ROOT') or '').strip())
-    if has_byo and not env_offline:
-        res = resolve_sfx(query, cue_id=cue_id, policy=POLICY_REAL_FIRST, cache_dir=cache_dir, offline=True, sr=sr)
-        if res.tier in ('tier1_byo', 'tier1_bne'):
-            return _decode_template_audio(Path(res.path), sr=sr, max_dur_s=max_dur_s, mono=mono, strict=False)
+    if (has_byo or bne_bank_dir) and not env_offline:
+        eff_policy = _resolve_policy(policy)
+        eff_cache = _default_cache_dir(None, cache_dir, None)
+        picked = (
+            _try_tier1_bne(query, cue_id, None, bne_bank_dir, eff_cache, 0, sr, None, bne_license=bne_license)
+            if eff_policy == POLICY_GPU_BNE_FIRST else None
+        ) or (
+            _try_tier1_byo(query, None, eff_cache, None, None, index_base=eff_cache if cache_dir is not None else None)
+            if has_byo else None
+        )
+        if picked is not None:
+            return _decode_template_audio(Path(picked['full_path']), sr=sr, max_dur_s=max_dur_s, mono=mono, strict=False)
     return None

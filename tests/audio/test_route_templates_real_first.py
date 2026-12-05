@@ -105,9 +105,11 @@ class RouteTemplatesRealFirstTest(unittest.TestCase):
     def test_load_template_cue_three_states_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 态 3：无锁无 BYO -> 立即返回 None，零扫盘/零 resolve_sfx 调用
+            # 态 3：无锁无 BYO -> 立即返回 None，零扫盘/零 resolve_sfx 与 BYO/BNE 调用
             with mock.patch.dict(os.environ, _clean_env(), clear=True), \
-                    mock.patch.object(rmod, 'resolve_sfx', side_effect=AssertionError('CI 兜底态不得调用 resolve_sfx')):
+                    mock.patch.object(rmod, 'resolve_sfx', side_effect=AssertionError('CI 兜底态不得调用 resolve_sfx')), \
+                    mock.patch.object(rmod, '_try_tier1_byo', side_effect=AssertionError('CI 兜底态不得调用 _try_tier1_byo')), \
+                    mock.patch.object(rmod, '_try_tier1_bne', side_effect=AssertionError('CI 兜底态不得调用 _try_tier1_bne')):
                 self.assertIsNone(load_template_cue('sun-break', 'bronze bell'))
 
             # 态 1：锁文件命中 tier1_byo、截尾淡出、未声明/tier3 回落且篡改必 Fail-Closed
@@ -253,6 +255,28 @@ class RouteTemplatesRealFirstTest(unittest.TestCase):
                     lock_p.write_text('{corrupt-local-lock', encoding='utf-8')
                     r_c = _run_route_script(route, film_dir, script_path, film_dir / 'out_t2' / 'mix.wav')
                     self.assertNotEqual(r_c.returncode, 0); self.assertIn('AudioLockError', r_c.stderr)
+
+    def test_load_template_cue_byo_miss_writes_zero_procedural_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_byo, other_byo = root / 'empty_byo', root / 'other_byo'
+            empty_byo.mkdir(parents=True, exist_ok=True)
+            _make_signature_wav(other_byo / 'Ambience' / 'ocean_waves_gentle.wav', 520.0, dur_s=0.3)
+            cache_dir = root / 'isolated_cache'
+            no_cfg = root / 'no_cfg.json'
+            for byo_root, pol, explicit_cache in (
+                (empty_byo, 'real_first', cache_dir),
+                (other_byo, 'real_first', cache_dir),
+                (other_byo, 'gpu_bne_first', None),
+            ):
+                env = _clean_env({'BEIMING_SFX_ROOT': str(byo_root), 'BEIMING_SFX_CACHE': str(cache_dir), 'BEIMING_SFX_POLICY': pol})
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(sfx_library, 'default_config_path', return_value=no_cfg), \
+                        mock.patch.object(rmod, '_synthesize_procedural', side_effect=AssertionError('无锁 BYO 未命中不得触发 _synthesize_procedural')):
+                    res = load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, mono=True, cache_dir=explicit_cache)
+                    self.assertIsNone(res)
+            proc_dir = cache_dir / 'tier3_procedural'
+            self.assertEqual(list(proc_dir.rglob('*.wav')) if proc_dir.exists() else [], [])
 
 
 if __name__ == '__main__':

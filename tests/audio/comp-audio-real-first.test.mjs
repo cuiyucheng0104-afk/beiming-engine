@@ -1,14 +1,17 @@
 // beiming/comp/audio.mjs（audioLock 实录优先 + VOICES 兜底）与 script-audio.mjs（锁透传/自动发现）端到端单测。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { loadAudioLock, mixEvents, SAMPLE_RATE, writeWav } from '../../beiming/comp/audio.mjs';
 import { runAudioScript } from '../../beiming/comp/script-audio.mjs';
 import { CompError } from '../../beiming/comp/stitch.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 const isBad = (err) => err instanceof CompError && err.code === 'usage.bad-argument';
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -134,13 +137,88 @@ describe('beiming/comp/audio.mjs：audioLock 实录优先 + 确定性 VOICES 兜
 
     const wav44 = makeMonoPcm16Wav(880, 0.1, 44100);
     writeFileSync(join(cacheDir, 'tier1_byo/r44.wav'), wav44);
-    assert.throws(() => mixEvents(ev, { audioLock: mk({ tier: 'tier1_byo', rel_path: 'tier1_byo/r44.wav', sha256: sha256(wav44) }), audioLockCacheDir: cacheDir }), isBad);
+    assert.throws(
+      () => mixEvents(ev, { audioLock: mk({ tier: 'tier1_byo', rel_path: 'tier1_byo/r44.wav', sha256: sha256(wav44) }), audioLockCacheDir: cacheDir }),
+      (err) => isBad(err) && /beiming\/comp\/audio\.mjs/.test(err.message) && /48000|48 kHz/.test(err.message),
+    );
 
     if (process.platform !== 'win32') {
       const outside = join(dir, 'outside.wav'); writeFileSync(outside, wavBuf);
       symlinkSync(outside, join(cacheDir, 'tier1_byo/link_escape.wav'));
       assert.throws(() => mixEvents(ev, { audioLock: mk({ tier: 'tier1_byo', rel_path: 'tier1_byo/link_escape.wav', sha256: wavSha }), audioLockCacheDir: cacheDir }), isBad);
     }
+  });
+
+  test('P1-1 回归：磁盘锁与外部普通对象伪造 raw.cacheDir 一律忽略，仅 loadAudioLock 返回对象幂等继承 cacheDir', (t) => {
+    const dir = makeTempDir(t), lockDir = join(dir, 'film'), outsideDir = join(dir, 'outside');
+    const expectedCache = join(lockDir, 'audio_cache');
+    mkdirSync(join(expectedCache, 'tier1_byo'), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const outWav = join(outsideDir, 'secret.wav'), outBuf = writeWav(makeTone(1550, 0.12)), outSha = sha256(outBuf);
+    writeFileSync(outWav, outBuf);
+    const inBuf = writeWav(makeTone(1950, 0.12)), inSha = sha256(inBuf);
+    writeFileSync(join(expectedCache, 'tier1_byo/legit.wav'), inBuf);
+    const ev = makeEvents([{ id: 'e1', frame: 5, sub: 0, kind: 'named', from: 'film', audio: 'hit.low', sync: 'onset' }]);
+
+    // (a) 磁盘锁伪造 cacheDir=outsideDir 与 cacheDir="/" + 去前导斜杠 rel_path：必须约束在 <lockDir>/audio_cache 内拒单
+    const lockOutsidePath = join(lockDir, 'escape-dir.lock.json');
+    const lockOutsideJson = {
+      schema: 'beiming.audio-lock/1', policy: 'real_first', cacheDir: outsideDir,
+      entries: { e1: { tier: 'tier1_byo', rel_path: 'secret.wav', sha256: outSha } },
+    };
+    writeFileSync(lockOutsidePath, JSON.stringify(lockOutsideJson, null, 2));
+    assert.equal(loadAudioLock(lockOutsidePath).cacheDir, expectedCache);
+    assert.throws(() => mixEvents(ev, { audioLock: lockOutsidePath }), isBad);
+
+    // (b) 经 JSON.parse() 得到的普通对象（无 audioLockCacheDir）：必须忽略伪造 cacheDir 并以缺少 audioLockCacheDir 拒单
+    const parsedOutside = JSON.parse(readFileSync(lockOutsidePath, 'utf8'));
+    assert.equal(loadAudioLock(parsedOutside).cacheDir, null);
+    assert.throws(
+      () => mixEvents(ev, { audioLock: parsedOutside }),
+      (err) => isBad(err) && /audioLockCacheDir/.test(err.message),
+    );
+
+    if (process.platform !== 'win32') {
+      const rootRel = resolve(outWav).replace(/^\/+/, '');
+      const lockRootPath = join(lockDir, 'escape-root.lock.json');
+      writeFileSync(lockRootPath, JSON.stringify({
+        schema: 'beiming.audio-lock/1', policy: 'real_first', cacheDir: '/',
+        entries: { e1: { tier: 'tier1_byo', rel_path: rootRel, sha256: outSha } },
+      }, null, 2));
+      assert.equal(loadAudioLock(lockRootPath).cacheDir, expectedCache);
+      assert.throws(() => mixEvents(ev, { audioLock: lockRootPath }), isBad);
+
+      const parsedRoot = JSON.parse(readFileSync(lockRootPath, 'utf8'));
+      assert.equal(loadAudioLock(parsedRoot).cacheDir, null);
+      assert.throws(
+        () => mixEvents(ev, { audioLock: parsedRoot }),
+        (err) => isBad(err) && /audioLockCacheDir/.test(err.message),
+      );
+    }
+
+    // (c) 合法 loadAudioLock(lockPath) 返回对象再次传入 mixEvents / loadAudioLock 仍幂等工作；浅拷贝或原型继承篡改 cacheDir 均失效
+    const legitLockPath = join(lockDir, 'audio.lock.json');
+    writeFileSync(legitLockPath, JSON.stringify({
+      schema: 'beiming.audio-lock/1', policy: 'real_first',
+      entries: { e1: { tier: 'tier1_byo', cache_path: 'tier1_byo/legit.wav', sha256: inSha } },
+    }, null, 2));
+    const loaded = loadAudioLock(legitLockPath);
+    assert.equal(loaded.cacheDir, expectedCache);
+    const mixFromPath = mixEvents(ev, { audioLock: legitLockPath, seed: 3 });
+    const mixFromLoaded = mixEvents(ev, { audioLock: loaded, seed: 3 });
+    const mixFromReloaded = mixEvents(ev, { audioLock: loadAudioLock(loaded), seed: 3 });
+    assert.ok(floatBytes(mixFromPath.left).equals(floatBytes(mixFromLoaded.left)));
+    assert.ok(floatBytes(mixFromPath.left).equals(floatBytes(mixFromReloaded.left)));
+    assert.equal(mixFromLoaded.placements[0].source, 'audio_lock');
+
+    const spoofedSpread = { ...loaded, cacheDir: outsideDir, entries: { e1: { tier: 'tier1_byo', rel_path: 'secret.wav', sha256: outSha } } };
+    assert.equal(loadAudioLock(spoofedSpread).cacheDir, null);
+    assert.throws(() => mixEvents(ev, { audioLock: spoofedSpread }), (err) => isBad(err) && /audioLockCacheDir/.test(err.message));
+
+    assert.throws(() => { loaded.cacheDir = outsideDir; }, TypeError);
+    const spoofedProto = Object.create(loaded, { cacheDir: { value: outsideDir, enumerable: true } });
+    assert.equal(loadAudioLock(spoofedProto).cacheDir, null);
   });
 });
 
@@ -180,5 +258,46 @@ describe('beiming/comp/script-audio.mjs：audioLock 透传、同目录自动发�
     for (const badLock of ['', '   ', 123, 'bad\0lock.json']) {
       assert.throws(() => runAudioScript({ script: scriptPath, events, outPath: join(dir, 'o4', 'a.wav'), audioLock: badLock }), isBad);
     }
+  });
+
+  test('P2-2 回归：同目录悬空符号链接 audio.lock.json 必须注入 BEIMING_AUDIO_LOCK 并由下游 Fail-Closed 拒单', (t) => {
+    if (process.platform === 'win32') return;
+    const dir = makeTempDir(t);
+    const probeScript = join(dir, 'probe_dangling.py');
+    writeFileSync(probeScript, [
+      'import json, os, pathlib, struct, wave',
+      'with wave.open(os.environ["BEIMING_AUDIO_OUT"], "wb") as w:',
+      '    w.setparams((2, 2, 48000, 1600, "NONE", "")); w.writeframes(struct.pack("<3200h", *([256, -256] * 1600)))',
+      'pathlib.Path("report.json").write_text(json.dumps({"lock": os.environ.get("BEIMING_AUDIO_LOCK")}), encoding="utf-8")',
+    ].join('\n'));
+    const cueScript = join(dir, 'cue_dangling.py');
+    writeFileSync(cueScript, [
+      'import os, struct, wave',
+      'from engine.audio.resolve_sfx import load_template_cue',
+      'load_template_cue("sun-break", "bronze bell")',
+      'with wave.open(os.environ["BEIMING_AUDIO_OUT"], "wb") as w:',
+      '    w.setparams((2, 2, 48000, 1600, "NONE", "")); w.writeframes(struct.pack("<3200h", *([256, -256] * 1600)))',
+    ].join('\n'));
+
+    const danglingLock = join(dir, 'audio.lock.json');
+    symlinkSync(join(dir, 'missing-target.lock.json'), danglingLock);
+    const events = { format: 'events/0.1', film: 'dangling-lock', fps: '30/1', frames: 1, events: [] };
+    const savedLock = process.env.BEIMING_AUDIO_LOCK;
+    delete process.env.BEIMING_AUDIO_LOCK;
+    t.after(() => {
+      if (savedLock !== undefined) process.env.BEIMING_AUDIO_LOCK = savedLock; else delete process.env.BEIMING_AUDIO_LOCK;
+    });
+
+    const rProbe = runAudioScript({ script: probeScript, events, outPath: join(dir, 'o1', 'a.wav'), expectedFrames: 1, fps: '30/1' });
+    assert.equal(rProbe.report.lock, danglingLock);
+
+    const pyPath = process.env.PYTHONPATH ? `${REPO_ROOT}${delimiter}${process.env.PYTHONPATH}` : REPO_ROOT;
+    assert.throws(
+      () => runAudioScript({
+        script: cueScript, events, outPath: join(dir, 'o2', 'a.wav'), expectedFrames: 1, fps: '30/1',
+        env: { PYTHONPATH: pyPath },
+      }),
+      (err) => err instanceof CompError && err.code === 'failure.audio-script' && /AudioLockError/.test(err.message),
+    );
   });
 });

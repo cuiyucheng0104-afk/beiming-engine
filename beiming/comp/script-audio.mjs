@@ -4,7 +4,7 @@
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -497,7 +497,11 @@ export function runAudioScript(opts) {
     const siblingLock = join(dirname(scriptPath), 'audio.lock.json');
     const hasCustomLock = Object.keys(customEnv).some((k) => (process.platform === 'win32' ? k.toUpperCase() : k) === 'BEIMING_AUDIO_LOCK');
     const hasCustomPolicy = Object.keys(customEnv).some((k) => (process.platform === 'win32' ? k.toUpperCase() : k) === 'BEIMING_SFX_POLICY');
-    const autoLock = !explicitLock && !baseEnv.BEIMING_AUDIO_LOCK && !hasCustomLock && existsSync(siblingLock) && statSync(siblingLock).isFile() ? siblingLock : null;
+    let autoLock = null;
+    if (!explicitLock && !baseEnv.BEIMING_AUDIO_LOCK && !hasCustomLock) {
+      try { const st = lstatSync(siblingLock); if (st.isFile() || st.isSymbolicLink()) autoLock = siblingLock; }
+      catch (err) { if (err?.code !== 'ENOENT') throw bad(`无法探测同目录 audio.lock.json：${err?.code ?? err?.message}`); }
+    }
     const childEnv = mergeEnv(baseEnv, {
       PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1',
       BEIMING_EVENTS: eventsPath, BEIMING_AUDIO_OUT: stagedOutWav,

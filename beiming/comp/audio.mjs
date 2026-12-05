@@ -169,6 +169,7 @@ function addInto(mix, src, at, gain = 1) {
 
 const LOCK_SCHEMA = 'beiming.audio-lock/1';
 const LOCK_TIERS = new Set(['tier0_lock', 'tier1_byo', 'tier1_bne', 'tier2_freesound', 'tier3_procedural']);
+const LOADED_LOCK = Symbol('loadedAudioLock');
 const isPlainObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const outsideRoot = (rootReal, target) => {
   const rel = relative(rootReal, target);
@@ -184,7 +185,7 @@ function checkLockRelPath(raw, key) {
   return parts.join('/');
 }
 
-/** 加载并严格校验 beiming.audio-lock/1 资产锁（Fail-Closed）；接受文件路径或已解析对象。 */
+/** 加载并严格校验 beiming.audio-lock/1 资产锁（Fail-Closed）；忽略磁盘/普通对象 raw.cacheDir，消费端契约仅收 48 kHz 1/2 声道 RIFF WAV。 */
 export function loadAudioLock(lockInput, { cacheDir } = {}) {
   let raw = lockInput, defaultDir = null;
   if (typeof lockInput === 'string') {
@@ -204,9 +205,9 @@ export function loadAudioLock(lockInput, { cacheDir } = {}) {
     if (typeof ent.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(ent.sha256)) throw bad(`audioLock 条目 ${k} sha256 非法`);
     entries[k] = { ...ent, rel_path: rel, cache_path: rel, sha256: ent.sha256.toLowerCase() };
   }
-  const dirRaw = cacheDir ?? raw.cacheDir ?? defaultDir;
+  const dirRaw = cacheDir ?? (typeof lockInput !== 'string' && Object.hasOwn(raw, LOADED_LOCK) && raw[LOADED_LOCK] === true ? raw.cacheDir : defaultDir);
   if (dirRaw != null && (typeof dirRaw !== 'string' || !dirRaw.trim() || dirRaw.includes('\0'))) throw bad('audioLockCacheDir 非法');
-  return { schema: LOCK_SCHEMA, policy: raw.policy ?? 'real_first', entries, cacheDir: dirRaw ? resolve(dirRaw) : null };
+  return Object.freeze(Object.defineProperty({ schema: LOCK_SCHEMA, policy: raw.policy ?? 'real_first', entries, cacheDir: dirRaw ? resolve(dirRaw) : null }, LOADED_LOCK, { value: true }));
 }
 
 function cueAnchor(samples, sync) {
@@ -245,6 +246,7 @@ function cueAnchor(samples, sync) {
   return Math.max(0, Math.min(n - 1, Math.round((wSum > 0 ? wk / wSum : kMs) * hop + 0.85 * win)));
 }
 
+/** 校验并读取单条锁定实录（Fail-Closed）；beiming/comp/audio.mjs 消费端契约仅收 48 kHz 1/2 声道 RIFF WAV（不做在线重采样）。 */
 function readLockedCue(entry, cacheDir, cache) {
   const key = `${entry.sha256}:${entry.rel_path}`;
   if (cache.has(key)) return cache.get(key);
@@ -257,7 +259,8 @@ function readLockedCue(entry, cacheDir, cache) {
   if (outsideRoot(rootReal, fileReal) || !statSync(fileReal).isFile()) throw bad(`audioLock 缓存文件越界或不是普通文件：${entry.rel_path}`);
   try { buf = readFileSync(fileReal); } catch (err) { throw bad(`无法读取 audioLock 缓存文件 ${entry.rel_path}：${err.message}`); }
   if (createHash('sha256').update(buf).digest('hex') !== entry.sha256) throw bad(`audioLock 缓存 sha256 不匹配：${entry.rel_path}`);
-  const samples = readWav(buf);
+  let samples;
+  try { samples = readWav(buf); } catch (err) { throw bad(`audioLock 条目 ${entry.rel_path} 不满足 beiming/comp/audio.mjs 48 kHz 1/2 声道 RIFF WAV 消费契约：${err.message}`); }
   if (samples.left.length === 0) throw bad(`audioLock 缓存 WAV 为空：${entry.rel_path}`);
   cache.set(key, samples);
   return samples;
@@ -385,7 +388,7 @@ export function parseWavHeader(buf, { errorCode = 'usage.bad-argument', checkBlo
   }
   if (!fmt || !data) throw fail('WAV 缺 fmt 或 data 段');
   if (fmt.sampleRate !== SAMPLE_RATE) {
-    throw fail(`WAV 的采样率是 ${fmt.sampleRate} Hz，只收 ${SAMPLE_RATE} Hz`);
+    throw fail(`WAV 的采样率是 ${fmt.sampleRate} Hz，beiming/comp/audio.mjs 消费端契约仅收 ${SAMPLE_RATE} Hz（48 kHz）1/2 声道 RIFF WAV`);
   }
   if (fmt.channels !== 1 && fmt.channels !== 2) {
     throw fail(`WAV 只收单声道或两声道，给的是 ${fmt.channels} 声道`);
