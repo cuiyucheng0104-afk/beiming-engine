@@ -8,10 +8,10 @@ from typing import Any, Callable
 class SymlinkFixture:
     """自清理符号链接句柄：支持 with 上下文管理、cleanup() 与 os.PathLike。"""
     def __init__(self, link_path: Path, target: Path):
-        self.path, self.target = link_path, target
+        self.path, self.target, self._abs_path = link_path, target, Path(os.path.abspath(link_path))
     def __fspath__(self) -> str: return os.fspath(self.path)
     def cleanup(self) -> None:
-        try: self.path.unlink()
+        try: self._abs_path.unlink()
         except FileNotFoundError: pass
     def __enter__(self) -> 'SymlinkFixture': return self
     def __exit__(self, *_exc: Any) -> None: self.cleanup()
@@ -26,7 +26,7 @@ def dangling_symlink(directory: str | os.PathLike[str], name: str = 'dangling-li
 
 def escape_symlink(directory: str | os.PathLike[str], outside_target: str | os.PathLike[str], name: str = 'escape-link') -> SymlinkFixture:
     """2. 指向目录外目标的逃逸符号链接自清理夹具。"""
-    link_path, target = Path(directory) / name, Path(outside_target)
+    link_path, target = Path(directory) / name, Path(os.path.abspath(os.fspath(outside_target)))
     link_path.parent.mkdir(parents=True, exist_ok=True)
     os.symlink(target, link_path, target_is_directory=target.is_dir())
     return SymlinkFixture(link_path, target)

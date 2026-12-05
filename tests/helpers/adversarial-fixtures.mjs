@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const makeSymlinkHandle = (linkPath, target) => {
-  const cleanup = () => { fs.rmSync(linkPath, { force: true }); };
+  const absLink = path.resolve(linkPath);
+  const cleanup = () => { fs.rmSync(absLink, { force: true }); };
   return Object.freeze({ path: linkPath, target, cleanup, [Symbol.dispose]: cleanup });
 };
 
@@ -20,11 +21,12 @@ export function danglingSymlink(dir, name = 'dangling-link') {
 /** 2. 指向目录外目标的逃逸符号链接自清理夹具。 */
 export function escapeSymlink(dir, outsideTarget, name = 'escape-link') {
   const linkPath = path.join(dir, name);
+  const absTarget = path.resolve(outsideTarget);
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   let kind = 'file';
-  try { if (fs.statSync(outsideTarget).isDirectory()) kind = 'dir'; } catch { /* 缺失目标回落 file */ }
-  fs.symlinkSync(outsideTarget, linkPath, kind);
-  return makeSymlinkHandle(linkPath, outsideTarget);
+  try { if (fs.statSync(absTarget).isDirectory()) kind = 'dir'; } catch { /* 缺失目标回落 file */ }
+  fs.symlinkSync(absTarget, linkPath, kind);
+  return makeSymlinkHandle(linkPath, absTarget);
 }
 
 /** 3. 路径穿越向量：../、Windows ..\、NUL 字节、跨盘符与 POSIX 含 \ 文件名。 */

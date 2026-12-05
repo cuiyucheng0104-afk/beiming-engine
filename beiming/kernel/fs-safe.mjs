@@ -119,13 +119,14 @@ export function resolveContainedPath(baseDir, relOrTarget, { allowMissingLeaf = 
   return resolved.real;
 }
 
-/** 原子写盘：先拒符号链接目标与父目录，再独占写同目录随机临时文件 + 可选 fsync + rename，异常零残片。 */
+/** 原子写盘：先全祖先链拒符号链接目标与祖先目录，再独占写同目录随机临时文件 + 可选 fsync + rename，异常零残片。 */
 export function atomicWriteFileSync(destPath, data, { mode, fsync = false } = {}) {
   assertValidPath(destPath, 'destPath');
   if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new TypeError('atomicWriteFileSync: data 必须是字符串或 TypedArray/Buffer');
   if (mode !== undefined && (!Number.isInteger(mode) || mode < 0)) throw new TypeError('atomicWriteFileSync: mode 必须是非负整数');
   const dest = path.resolve(stripWinExtendedPrefix(destPath));
   const checkTarget = () => {
+    if (hasSymlinkAncestor(dest)) throw escapeError(`拒绝写入符号链接目标或祖先目录：${destPath}`);
     try {
       const st = fs.lstatSync(dest);
       if (st.isSymbolicLink()) throw escapeError(`拒绝写入符号链接目标：${destPath}`);

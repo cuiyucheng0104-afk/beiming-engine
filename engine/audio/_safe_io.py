@@ -105,14 +105,18 @@ def safe_child_path(base_dir: str | os.PathLike[str], *parts: str, allow_missing
     return resolved
 
 
+def _has_reparse_or_symlink_ancestor(p: Path) -> bool:
+    return is_reparse_or_symlink(p) or any(is_reparse_or_symlink(a) for a in p.parents)
+
+
 def atomic_write_bytes(dest: str | os.PathLike[str], payload: bytes) -> Path:
-    """拒 symlink/junction，同目录独占临时文件写入 + os.replace 原子替换，失败零残片。"""
+    """全祖先链拒 symlink/junction，同目录独占临时文件写入 + os.replace 原子替换，失败零残片。"""
     dest_raw = _coerce_path_str(dest, 'dest')
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise TypeError(f'atomic_write_bytes 仅接受字节载荷：{type(payload).__name__}')
-    target = Path(strip_win_ext(dest_raw))
+    target = Path(strip_win_ext(os.path.abspath(strip_win_ext(dest_raw))))
     parent = target.parent
-    if is_reparse_or_symlink(target) or is_reparse_or_symlink(parent):
+    if _has_reparse_or_symlink_ancestor(target):
         raise ValueError(f'拒绝写入符号链接或 junction：{target}')
     if target.exists() and target.is_dir():
         raise IsADirectoryError(f'目标路径是目录：{target}')
@@ -126,7 +130,7 @@ def atomic_write_bytes(dest: str | os.PathLike[str], payload: bytes) -> Path:
             fd = -1
             fh.write(payload)
             fh.flush()
-        if is_reparse_or_symlink(target):
+        if _has_reparse_or_symlink_ancestor(target):
             raise ValueError(f'拒绝覆盖符号链接或 junction：{target}')
         os.replace(tmp, target)
         return target

@@ -81,7 +81,7 @@ class TestSafeIo(unittest.TestCase):
 
     def test_atomic_write_bytes_guards_and_zero_tmp_residue(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = sio.resolve_norm(td)
             base, outside = root / 'base', root / 'outside'
             base.mkdir(); outside.mkdir()
             dest = base / 'lock.json'
@@ -91,9 +91,18 @@ class TestSafeIo(unittest.TestCase):
             with fx.dangling_symlink(base, 'sym-dest') as dlink:
                 with self.assertRaises(ValueError): sio.atomic_write_bytes(dlink.path, b'evil')
                 self.assertFalse(dlink.target.exists())
+            outside_sub = outside / 'sub'; outside_sub.mkdir(); (outside_sub / 'keep.bin').write_bytes(b'keep')
             with fx.escape_symlink(base, outside, 'sym-dir') as elink:
                 with self.assertRaises(ValueError): sio.atomic_write_bytes(elink.path / 'pwn.bin', b'evil')
-                self.assertEqual(list(outside.iterdir()), [])
+                with self.assertRaises(ValueError): sio.atomic_write_bytes(elink.path / 'sub' / 'state', b'evil')
+                with self.assertRaises(ValueError): sio.atomic_write_bytes(elink.path / 'sub' / 'keep.bin', b'evil')
+                self.assertFalse((outside / 'pwn.bin').exists() or (outside_sub / 'state').exists())
+                self.assertEqual((outside_sub / 'keep.bin').read_bytes(), b'keep')
+                self.assertEqual([p.name for p in outside_sub.iterdir()], ['keep.bin'])
+            jdir = base / 'jdir'; (jdir / 'sub').mkdir(parents=True)
+            with mock.patch.object(os.path, 'isjunction', side_effect=lambda p: Path(p) == jdir, create=True):
+                with self.assertRaises(ValueError): sio.atomic_write_bytes(jdir / 'sub' / 'state', b'evil')
+            self.assertFalse((jdir / 'sub' / 'state').exists())
             with mock.patch.object(os, 'replace', side_effect=OSError('disk full')):
                 with self.assertRaises(OSError): sio.atomic_write_bytes(dest, b'fail')
             self.assertEqual(dest.read_bytes(), b'{"ok":true}')
@@ -105,6 +114,22 @@ class TestSafeIo(unittest.TestCase):
             self.assertEqual(reentrant.value, 'reentrant-1')
             self.assertEqual(json.loads(json.dumps(reentrant, default=lambda o: o.to_json())), {'ok': True, 'calls': 2})
             self.assertEqual(seen, [('getter', 1), ('to_json', 2)])
+
+    def test_escape_symlink_resolves_relative_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = sio.resolve_norm(td)
+            base, outside = root / 'base', root / 'outside'; base.mkdir(); outside.mkdir()
+            (outside / 'probe.txt').write_text('ok', encoding='utf-8')
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                with fx.escape_symlink('base', 'outside') as elink:
+                    self.assertEqual(elink.target, Path(os.path.abspath('outside')))
+                    self.assertTrue(elink.path.exists() and elink.path.is_dir())
+                    self.assertEqual(sio.resolve_norm(elink.path), outside)
+                    self.assertEqual((elink.path / 'probe.txt').read_text(encoding='utf-8'), 'ok')
+                self.assertFalse(os.path.islink(base / 'escape-link'))
+            finally: os.chdir(prev_cwd)
 
     def test_ndjson_and_unicode_confusable_fixture_vectors(self):
         for sample in fx.truncated_or_corrupt_ndjson():

@@ -95,8 +95,8 @@ test('resolveContainedPath: 放行合法路径与 ..foo，拦截穿越、跨盘�
   }
 });
 
-test('atomicWriteFileSync: 原子写入、fsync、覆盖与零残片清理，拒绝符号链接目标和父目录', (t) => {
-  const { base, outside } = makeSandbox(t);
+test('atomicWriteFileSync: 原子写入、fsync、覆盖与零残片清理，拒绝符号链接目标及任意层级祖先目录', (t) => {
+  const sb = makeSandbox(t), base = fs.realpathSync(sb.base), outside = fs.realpathSync(sb.outside);
   const dest = path.join(base, 'state.json');
   assert.equal(atomicWriteFileSync(dest, '{"v":1}', { fsync: true }), path.resolve(dest));
   assert.equal(fs.readFileSync(dest, 'utf8'), '{"v":1}');
@@ -111,6 +111,13 @@ test('atomicWriteFileSync: 原子写入、fsync、覆盖与零残片清理，拒
   fs.symlinkSync(outside, symParent, 'dir');
   assert.throws(() => atomicWriteFileSync(path.join(symParent, 'pwn.txt'), 'evil'), { code: 'security.path-escape' });
   assert.equal(fs.readdirSync(outside).length, 0);
+  const outsideSub = path.join(outside, 'sub'); fs.mkdirSync(outsideSub);
+  fs.writeFileSync(path.join(outsideSub, 'keep.txt'), 'keep');
+  assert.throws(() => atomicWriteFileSync(path.join(symParent, 'sub', 'state'), 'evil'), { code: 'security.path-escape' });
+  assert.throws(() => atomicWriteFileSync(path.join(symParent, 'sub', 'keep.txt'), 'evil'), { code: 'security.path-escape' });
+  assert.equal(fs.existsSync(path.join(outsideSub, 'state')), false);
+  assert.equal(fs.readFileSync(path.join(outsideSub, 'keep.txt'), 'utf8'), 'keep');
+  assert.deepEqual(fs.readdirSync(outsideSub), ['keep.txt']);
   const dirTarget = path.join(base, 'dir-dest');
   fs.mkdirSync(dirTarget);
   assert.throws(() => atomicWriteFileSync(dirTarget, 'x'), { code: 'EISDIR' });
