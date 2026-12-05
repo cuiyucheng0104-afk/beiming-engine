@@ -365,6 +365,36 @@ pub fn light_groups(lights: &[scene::GpuLight]) -> Vec<[f32; 4]> {
     out
 }
 
+/// 北冥：本地灯多于 `gpu::RIS_EXACT` 盏时内核每个着色点挑一盏（light.wgsl `lamp_pick_on`）。灯的功率不全相同时按功率挑：本地灯
+/// 记录（在内核的灯序里，平行光之后）的 `x[3]` 写累积分布，到这一盏为止的份额，最后一盏是 1；盏数不多、功率全相同或全黑时都写 0，
+/// 内核照均匀挑，与按功率挑之前逐位相同。功率照 Cycles 灯光树的口径（scene/light_tree.cpp：强度绝对值的平均，乘上 eval_fac 里的
+/// 常数）：点光与聚光是辐射强度，矩形面光是辐亮度乘面积。场景准备时写一次（`prepare_inner`），灯表照这一份上传。
+pub fn lamp_pick_cdf(lights: &mut [scene::GpuLight]) {
+    let nd = lights.iter().take_while(|l| l.pos[3] == 0.0).count();
+    let local = &mut lights[nd..];
+    for l in local.iter_mut() {
+        l.x[3] = 0.0;
+    }
+    if local.len() <= gpu::RIS_EXACT {
+        return;
+    }
+    let power = |l: &scene::GpuLight| {
+        let i = l.color[..3].iter().map(|c| c.abs() as f64).sum::<f64>() / 3.0;
+        if l.pos[3] == 3.0 { i * 4.0 * Vec3::from_slice(&l.ext[..3]).length() as f64 * l.dir[3].abs() as f64 } else { i }
+    };
+    let w: Vec<f64> = local.iter().map(power).collect();
+    let total: f64 = w.iter().sum();
+    if !(total > 0.0 && total.is_finite()) || w.iter().all(|&x| x == w[0]) {
+        return;
+    }
+    let mut acc = 0.0;
+    for (l, x) in local.iter_mut().zip(&w) {
+        acc += x;
+        l.x[3] = (acc / total) as f32;
+    }
+    local[local.len() - 1].x[3] = 1.0;
+}
+
 /// Buckets of the emitter CDF's guide table (pathtrace.wgsl `EMITTER_GUIDE`, a power of two).
 pub const EMITTER_GUIDE: usize = 65536;
 
@@ -658,6 +688,7 @@ fn prepare_inner(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f
     let class = light_class;
     let order = light_order(&sc.lights);
     sc.lights = order.iter().map(|&i| sc.lights[i]).collect();
+    lamp_pick_cdf(&mut sc.lights);
     if sc.retained.light_nodes.len() == order.len() {
         sc.retained.light_nodes = order.iter().map(|&i| sc.retained.light_nodes[i].clone()).collect();
     }
@@ -1390,5 +1421,40 @@ mod light_lod_tests {
         let t = light_groups(&dark);
         assert!(t[0][3] > 0.0);
         assert_eq!(t[1][3], -1.0);
+    }
+
+    /// 北冥：按功率挑灯的累积分布（`lamp_pick_cdf`）：本地灯多于 RIS_EXACT 盏、功率不全相同时，相邻两盏之差与功率（点光是强度，
+    /// 矩形面光是辐亮度乘面积）成比例、最后一盏正好是 1，平行光不写；功率全相同、全黑或盏数不多时全写 0（内核照均匀挑）
+    #[test]
+    fn lamp_pick_cdf_follows_power() {
+        let sun = scene::GpuLight { pos: [0.0, 0.0, 0.0, 0.0], x: [1.0, 1.0, 0.0, 0.5], ..Default::default() };
+        let point = |i: f32| scene::GpuLight { pos: [0.0, 1.0, 0.0, 1.0], color: [i, i, i, 0.0], x: [1.0, 1.0, 0.0, 7.0], ..Default::default() };
+        // 矩形面光：半宽 0.5（ext 的长度）、半高 0.25（dir.w），面积 0.5；颜色的平均是 2，按功率等于强度 1 的点光
+        let rect = scene::GpuLight { pos: [0.0, 1.0, 0.0, 3.0], dir: [0.0, -1.0, 0.0, 0.25], color: [1.0, 2.0, 3.0, 0.0], ext: [0.5, 0.0, 0.0, 1.0], ..Default::default() };
+        let mut lights = vec![sun];
+        lights.extend((0..gpu::RIS_EXACT).map(|k| point(1.0 + k as f32)));
+        lights.push(rect);
+        lights.push(point(0.0));
+        lamp_pick_cdf(&mut lights);
+        assert_eq!(lights[0].x[3], 0.5, "平行光不写");
+        let total = (1..=gpu::RIS_EXACT).sum::<usize>() as f64 + 1.0;
+        let cdf: Vec<f64> = lights[1..].iter().map(|l| l.x[3] as f64).collect();
+        assert_eq!(*cdf.last().unwrap(), 1.0);
+        let mut prev = 0.0;
+        for (k, want) in (1..=gpu::RIS_EXACT).map(|k| k as f64).chain([1.0, 0.0]).enumerate() {
+            assert!((cdf[k] - prev - want / total).abs() < 1e-6, "第 {k} 盏：{} 对 {}", cdf[k] - prev, want / total);
+            prev = cdf[k];
+        }
+        // 功率全相同（颜色相同的点光）：全写 0，原来写在那一格的数也清掉
+        let mut same: Vec<_> = (0..gpu::RIS_EXACT + 1).map(|_| point(300.0)).collect();
+        lamp_pick_cdf(&mut same);
+        assert!(same.iter().all(|l| l.x[3] == 0.0));
+        // 全黑、不多于 RIS_EXACT 盏：全写 0
+        let mut dark: Vec<_> = (0..gpu::RIS_EXACT + 4).map(|_| point(0.0)).collect();
+        lamp_pick_cdf(&mut dark);
+        assert!(dark.iter().all(|l| l.x[3] == 0.0));
+        let mut few: Vec<_> = (0..gpu::RIS_EXACT).map(|k| point(1.0 + k as f32)).collect();
+        lamp_pick_cdf(&mut few);
+        assert!(few.iter().all(|l| l.x[3] == 0.0));
     }
 }

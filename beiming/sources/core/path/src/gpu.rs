@@ -1674,7 +1674,8 @@ pub const F_PATTERN: u32 = 1 << 29;
 /// 相机射线逐盏看本地灯（light.wgsl `bm_rect_camera`）。别的场景里那一段编译期去掉：每个样本的相机射线逐盏读一遍本地灯，
 /// 24 盏点光的计时场景稳态慢 24%（RTX 5090）。
 pub const F_RECT_CAMERA: u32 = 1 << 30;
-/// 北冥：本地灯（非平行光）多于 `RIS_EXACT` 盏：移植的闭包上每个着色点均匀抽一盏本地灯走逐盏的那一路（light.wgsl `direct_light`）。
+/// 北冥：本地灯（非平行光）多于 `RIS_EXACT` 盏：移植的闭包上每个着色点挑一盏本地灯走逐盏的那一路（light.wgsl `direct_light`）；灯的
+/// 功率不全相同时按功率挑（灯表 `x[3]` 的累积分布，lib.rs `lamp_pick_cdf`），全相同时均匀挑。
 /// 别的场景里抽灯那一段编译期去掉（本地灯都逐盏算，用不到它）：编进去时 1 盏灯的计时场景稳态慢 0.7%（RTX 5090）。
 pub const F_MANY_LOCAL: u32 = 1 << 26;
 /// 北冥：有材质可能各向异性（`GpuMaterial::flags` 带 `scene::MATERIAL_FLAG_ANISOTROPIC`，场景包材质的 `anisotropic` 大于 0
