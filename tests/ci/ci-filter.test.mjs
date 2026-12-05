@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { classifyCiPaths, findCaseCollisions, isPureDocOrSitePath, isWindowsSkippablePath } from './ci-filter.mjs';
+import { classifyCiPaths, findCaseCollisions, isEnvSmokeSensitivePath, isPureDocOrSitePath, isWindowsSkippablePath } from './ci-filter.mjs';
 import { makeRepo, REPO } from './helpers.mjs';
 
 const CLI = path.join(REPO, 'tests/ci/ci-filter.mjs');
@@ -382,10 +382,48 @@ test('空变更列表 fail-closed：输出 run_render=true 与 run_windows=true�
   assert.equal(r2.run_windows, true);
 });
 
-// 前三行是 GITHUB_OUTPUT 键值，第四行 plan=<JSON>（分片计划，由 ci-plan.test.mjs 核对）
-const threeLines = r => r.stdout.replace(/^plan=.*\n/m, '');
+test('env-smoke 门控（run_env_smoke）：仅纯文档/作品站或未触及环境/依赖/工作流/根配置的可分流/仅测试 PR 为 false，其余一律 Fail-Closed true', () => {
+  for (const paths of [
+    ['README.md', 'docs/CLI.md', 'site/index.html'],
+    ['beiming/api/x.mjs'],
+    ['tools/offscreen/x.mjs'],
+    ['audio/x.py'],
+    ['routes/a-webgl/template/x.js'],
+    ['.claude/skills/demo/SKILL.md'],
+    ['tools/repo-check/rules/agent/x.mjs'],
+    ['beiming/jobs/x.test.mjs'],
+    ['tests/ci/x.test.mjs'],
+  ]) {
+    const r = classifyCiPaths(paths, { gitNull: true });
+    assert.equal(r.run_env_smoke, false, `应跳过 env-smoke-matrix：${paths.join(', ')}`);
+  }
+  const mustRunEnv = [
+    'tools/env/doctor.mjs', 'tools/env/setup.mjs', 'tools/env/foo.test.mjs',
+    'package.json', 'package-lock.json', 'requirements.txt', 'requirements.in', 'requirements.lock',
+    'tests/ci/requirements-lint.txt', 'pyproject.toml', 'fonts/fonts.lock.json',
+    '.github/workflows/ci.yml', '.github/workflows/release.yml', '.gitattributes', '.nvmrc',
+  ];
+  for (const p of mustRunEnv) {
+    assert.equal(isEnvSmokeSensitivePath(p, { gitNull: true }), true, `应判 env-smoke 敏感：${p}`);
+    assert.equal(classifyCiPaths([p], { gitNull: true }).run_env_smoke, true, `单独变更须 run_env_smoke=true：${p}`);
+    assert.equal(classifyCiPaths(['beiming/infer/x.mjs', p], { gitNull: true }).run_env_smoke, true, `混入可分流路径仍须 run_env_smoke=true：${p}`);
+  }
+  for (const r of [
+    classifyCiPaths([], { gitNull: true }),
+    classifyCiPaths(['docs/CLI.md'], { gitNull: true, treeError: true }),
+    classifyCiPaths(['docs/cli.md'], { gitNull: true, treePaths: ['docs/CLI.md', 'docs/cli.md'] }),
+    classifyCiPaths(['engine/render/video.mjs'], { gitNull: true }),
+    classifyCiPaths(['REUSE.toml'], { gitNull: true }),
+  ]) assert.equal(r.run_env_smoke, true);
+  const full = spawnSync(process.execPath, [CLI, '--full'], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(full.status, 0, full.stderr);
+  assert.match(full.stdout, /^run_env_smoke=true$/m);
+});
 
-test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行 GITHUB_OUTPUT 键值与一行 plan=', t => {
+// 前四行是 GITHUB_OUTPUT 键值，第五行 plan=<JSON>（分片计划，由 ci-plan.test.mjs 核对）
+const fourLines = r => r.stdout.replace(/^plan=.*\n/m, '');
+
+test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出四行 GITHUB_OUTPUT 键值与一行 plan=', t => {
   const { root, cleanup } = makeRepo({
     'README.md': '初版\n',
     'docs/中文说明.md': '初版\n',
@@ -406,12 +444,12 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行
   const diffBuf = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head}`]);
   const r1 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf, encoding: 'utf8' });
   assert.equal(r1.status, 0, r1.stderr);
-  assert.equal(threeLines(r1), 'docs_or_site_only=true\nrun_render=false\nrun_windows=false\n');
+  assert.equal(fourLines(r1), 'docs_or_site_only=true\nrun_render=false\nrun_windows=false\nrun_env_smoke=false\n');
 
   // --tree-ref 指向不存在引用时 fail-closed（不得跳过）
   const rBadRef = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'refs/heads/does-not-exist'], { cwd: root, input: diffBuf, encoding: 'utf8' });
   assert.equal(rBadRef.status, 0, rBadRef.stderr);
-  assert.equal(threeLines(rBadRef), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(fourLines(rBadRef), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\nrun_env_smoke=true\n');
 
   // 真实 git 树中同时存在 docs/CLI.md 与 docs/cli.md/readme.md（经索引构树，兼容大小写不敏感宿主文件系统）→ --tree-ref 必须拦截
   const blobCli = execFileSync('git', ['-C', root, 'hash-object', '-w', '--stdin'], { input: '# CLI\n', encoding: 'utf8' }).trim();
@@ -433,7 +471,7 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行
   const diffCol = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${baseColCommit}...${headColCommit}`]);
   const rCol = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', headColCommit], { cwd: root, input: diffCol, encoding: 'utf8' });
   assert.equal(rCol.status, 0, rCol.stderr);
-  assert.equal(threeLines(rCol), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(fourLines(rCol), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\nrun_env_smoke=true\n');
   assert.match(rCol.stderr, /大小写/);
 
   // 混入许可/导演文档/案例说明 → 触发渲染与全量检查，但仍安全跳过 Windows CI
@@ -448,7 +486,7 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行
   const diffBuf2 = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head2}`]);
   const r2 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf2, encoding: 'utf8' });
   assert.equal(r2.status, 0, r2.stderr);
-  assert.equal(threeLines(r2), 'docs_or_site_only=false\nrun_render=true\nrun_windows=false\n');
+  assert.equal(fourLines(r2), 'docs_or_site_only=false\nrun_render=true\nrun_windows=false\nrun_env_smoke=true\n');
 
   // 再混入一个代码文件 → 必须切回 run_render=true 且 run_windows=true
   fs.mkdirSync(path.join(root, 'tools'), { recursive: true });
@@ -459,5 +497,5 @@ test('CLI：--null 与真实 git diff -z 管道兼容中文路径并输出三行
   const diffBuf3 = execFileSync('git', ['-C', root, 'diff', '-z', '--name-only', '--no-renames', `${base}...${head3}`]);
   const r3 = spawnSync(process.execPath, [CLI, '--null', '--tree-ref', 'HEAD'], { cwd: root, input: diffBuf3, encoding: 'utf8' });
   assert.equal(r3.status, 0, r3.stderr);
-  assert.equal(threeLines(r3), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\n');
+  assert.equal(fourLines(r3), 'docs_or_site_only=false\nrun_render=true\nrun_windows=true\nrun_env_smoke=true\n');
 });

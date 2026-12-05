@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { parse as parseYaml } from 'yaml';
 import { REPO } from './helpers.mjs';
 import { planCi, splitBeiming, WINDOWS_LEGS } from './shards.mjs';
+import { PHASES as SMOKE_PHASES } from './smoke-render.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
 const WORKFLOWS = [
@@ -159,6 +160,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
   assert.match(jobs.filter, /docs_or_site_only: \$\{\{ steps\.classify\.outputs\.docs_or_site_only \}\}/);
   assert.match(jobs.filter, /run_render: \$\{\{ steps\.classify\.outputs\.run_render \}\}/);
   assert.match(jobs.filter, /run_windows: \$\{\{ steps\.classify\.outputs\.run_windows \}\}/);
+  assert.match(jobs.filter, /run_env_smoke: \$\{\{ steps\.classify\.outputs\.run_env_smoke \}\}/);
   assert.match(jobs.filter, /- id: classify\b|id: classify\b/);
   assert.match(jobs.filter, /FROM_CALL: \$\{\{ inputs\.from_call \}\}/);
   assert.match(jobs.filter, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
@@ -167,10 +169,12 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
   assert.match(jobs.filter, /plan: \$\{\{ steps\.classify\.outputs\.plan \}\}/);
   assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null --tree-ref HEAD >> "\$GITHUB_OUTPUT"/);
   assert.match(text, /\n {6}from_call:\n(?: {8}.*\n)*? {8}type: boolean\n(?: {8}.*\n)*? {8}default: true\n/, 'ci.yml 的 workflow_call 要有布尔哨兵 from_call，默认 true');
-  for (const k of ['unit-node24', 'render', 'env-smoke-matrix']) {
+  for (const k of ['unit-node24', 'render']) {
     assert.match(jobs[k], /needs: filter\b/, `${k} 要依赖 filter`);
     assert.match(jobs[k], /if: needs\.filter\.outputs\.run_render == 'true'/, `${k} 要按 filter.outputs.run_render 门控`);
   }
+  assert.match(jobs['env-smoke-matrix'], /needs: filter\b/, 'env-smoke-matrix 要依赖 filter');
+  assert.match(jobs['env-smoke-matrix'], /if: needs\.filter\.outputs\.run_env_smoke == 'true'/, 'env-smoke-matrix 要按 filter.outputs.run_env_smoke 门控');
   assert.match(jobs['windows-paths-matrix'], /needs: filter\b/, 'windows-paths-matrix 要依赖 filter');
   assert.match(jobs['windows-paths-matrix'], /if: needs\.filter\.outputs\.run_windows == 'true'/, 'windows-paths-matrix 要按 filter.outputs.run_windows 门控');
   // unit-node24 只跑不依赖浏览器/FFmpeg 的纯单测域，不得安装浏览器、FFmpeg、apt 依赖或字体
@@ -184,7 +188,8 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
   assert.match(jobs['env-smoke'], /if: always\(\)/);
   assert.match(jobs['env-smoke'], /test "\$FILTER_RESULT" = success/);
   assert.match(jobs['env-smoke'], /test "\$ENV_RESULT" = success/);
-  assert.match(jobs['env-smoke'], /if \[ "\$RUN_RENDER" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
+  assert.match(jobs['env-smoke'], /RUN_ENV_SMOKE: \$\{\{ needs\.filter\.outputs\.run_env_smoke \}\}/);
+  assert.match(jobs['env-smoke'], /if \[ "\$RUN_ENV_SMOKE" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
   assert.match(jobs['windows-paths'], /RUN_WINDOWS: \$\{\{ needs\.filter\.outputs\.run_windows \}\}/);
   assert.match(jobs['windows-paths'], /if \[ "\$RUN_WINDOWS" = false \] && \[ "\$WINDOWS_RESULT" = skipped \]/);
   // 真实执行 smoke-render、env-smoke 与 windows-paths 汇总门脚本，核验状态组合、矩阵单路取消拦截与 REST API 最终一致性轮询
@@ -194,7 +199,7 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
       'render (golden)', 'render (smoke)', 'render (tests-engine)', 'render (tests-render-env)', 'render (tests-beiming-b)',
       'render (tests-rest)', 'render (tests-audio)', 'render (tests-beiming-api)', 'render (tests-beiming-bench)', 'render (tests-beiming-a)',
     ], 'UNIT_NODE24_RESULT'],
-    ['env-smoke', 'ENV_RESULT', 'RUN_RENDER', 'env-smoke', [
+    ['env-smoke', 'ENV_RESULT', 'RUN_ENV_SMOKE', 'env-smoke', [
       'env-smoke (ubuntu-24.04)', 'env-smoke (macos-26)', 'env-smoke (windows-2025)',
     ], null],
     ['windows-paths', 'WINDOWS_RESULT', 'RUN_WINDOWS', 'windows-paths', [
@@ -533,12 +538,19 @@ test('ci.yml：unit-node24 与 render 的各路、golden 和 smoke 并行且互�
   assert.match(find(/node tools\/run-tests\.mjs/), /--parallel --timeout 900 --require "\$REQUIRE_CAPS" \$TESTS_ARGS/);
   assert.match(find(/playwright-core install --with-deps chromium-headless-shell/), /if: matrix\.setup_browser\b/);
   assert.match(find(/node tools\/fonts\/fetch\.mjs/), /if: matrix\.setup_browser\b/);
-  const smokeStep = steps.find(s => /smoke-render\.mjs --only a,c,b,b-render,d-render,beiming/.test(s));
-  const goldenStep = steps.find(s => /smoke-render\.mjs --only golden/.test(s));
+  const smokeStep = steps.find(s => /if: matrix\.part == 'smoke'/.test(s) && /smoke-render\.mjs/.test(s));
+  const goldenStep = steps.find(s => /if: matrix\.part == 'golden'/.test(s) && /smoke-render\.mjs/.test(s));
   assert.ok(smokeStep && goldenStep, 'render 必须分别包含独立的 smoke 与 golden 步骤');
-  assert.match(smokeStep, /if: matrix\.part == 'smoke'/);
-  assert.match(smokeStep, /--only a,c,b,b-render,d-render,beiming --parallel 2\b/, 'render (smoke) 须显式运行非金标准阶段并启用 --parallel 2');
-  assert.match(goldenStep, /if: matrix\.part == 'golden'/);
+  const onlyList = step => /smoke-render\.mjs[^\n]*--only\s+([a-z0-9,-]+)/.exec(step)?.[1]?.split(',').filter(Boolean) ?? [];
+  const smokeOnly = onlyList(smokeStep);
+  const goldenOnly = onlyList(goldenStep);
+  assert.ok(smokeOnly.length > 0 && goldenOnly.length > 0, 'render (smoke) 与 render (golden) 须声明非空 --only 阶段列表');
+  assert.equal(new Set(smokeOnly).size, smokeOnly.length, 'render (smoke) 的 --only 阶段不得重复');
+  assert.equal(new Set(goldenOnly).size, goldenOnly.length, 'render (golden) 的 --only 阶段不得重复');
+  assert.deepEqual(smokeOnly.filter(p => goldenOnly.includes(p)), [], 'render (smoke) 与 render (golden) 的 --only 阶段列表必须互斥');
+  const expectedPhases = Array.isArray(SMOKE_PHASES) ? SMOKE_PHASES : Object.keys(SMOKE_PHASES);
+  assert.deepEqual([...smokeOnly, ...goldenOnly].sort(), [...expectedPhases].sort(), 'render (smoke) 与 render (golden) 的 --only 并集必须严格等于 smoke-render.mjs 的 PHASES');
+  assert.match(smokeStep, /--parallel 2\b/, 'render (smoke) 须启用 --parallel 2');
   assert.match(goldenStep, /--only golden --golden-jobs 4\b/, 'render (golden) 须显式透传 --golden-jobs 4');
   assert.match(find(/name: smoke-render\n/), /matrix\.part == 'smoke'/, 'smoke-render 产物（release.yml 下载）只能由 smoke 一路上传，名字不能撞');
   assert.match(find(/name: render-golden\n/), /matrix\.part == 'golden'/, 'render-golden 报告只能由 golden 一路上传');
@@ -597,10 +609,10 @@ test('ci.yml：render、unit-matrix 与 windows-paths-matrix 的运行器路由�
 
   // filter：classify 步骤与时限不动，只追加 plan 与三个路由输出、排在最前的 runner 步骤；检出步骤不带条件（classify 要跑仓库脚本）
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
-  for (const k of ['docs_or_site_only', 'plan', 'run_render', 'run_windows']) {
+  for (const k of ['docs_or_site_only', 'plan', 'run_env_smoke', 'run_render', 'run_windows']) {
     assert.equal(parsed.jobs.filter.outputs[k], `\${{ steps.classify.outputs.${k} }}`, `${k} 仍由 classify 给出`);
   }
-  assert.deepEqual(Object.keys(parsed.jobs.filter.outputs).sort(), ['docs_or_site_only', 'plan', 'run_render', 'run_windows', 'use_isolated_render', 'use_isolated_unit', 'windows_runs_on']);
+  assert.deepEqual(Object.keys(parsed.jobs.filter.outputs).sort(), ['docs_or_site_only', 'plan', 'run_env_smoke', 'run_render', 'run_windows', 'use_isolated_render', 'use_isolated_unit', 'windows_runs_on']);
   assert.match(jobs.filter, /use_isolated_render: \$\{\{ steps\.runner\.outputs\.use_isolated_render \}\}/);
   assert.match(jobs.filter, /use_isolated_unit: \$\{\{ steps\.runner\.outputs\.use_isolated_unit \}\}/);
   assert.match(jobs.filter, /windows_runs_on: \$\{\{ steps\.runner\.outputs\.windows_runs_on \}\}/);
@@ -1817,8 +1829,14 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
   assert.ok(renderInstall && linuxCache && linuxInstall, 'render 或 env-smoke-matrix 缺少 Linux FFmpeg 缓存或安装步骤');
   assert.equal(renderInstall.env?.RUNNER_ENVIRONMENT, '${{ runner.environment }}', 'render 安装 FFmpeg 须经 env 传入 RUNNER_ENVIRONMENT');
   assert.match(renderInstall.run, /CI_PREBAKED_FFMPEG_DIR:-\/opt\/ci-cache\/beiming-ffmpeg/, 'render 自托管须优先检测预装 /opt/ci-cache/beiming-ffmpeg');
-  assert.match(renderInstall.run, /\[ "\$\{RUNNER_ENVIRONMENT:-\}" = "self-hosted" \] && \[ -f "\$prebaked\/bin\/ffmpeg" \] && \[ -x "\$prebaked\/bin\/ffmpeg" \] && \[ -f "\$prebaked\/bin\/ffprobe" \] && \[ -x "\$prebaked\/bin\/ffprobe" \]/, 'render 自托管仅在预装 ffmpeg 与 ffprobe 均为可执行文件时复用');
+  assert.match(renderInstall.run, /\[ "\$\{RUNNER_ENVIRONMENT:-\}" = "self-hosted" \] && \[ -f "\$prebaked\/\.sha256" \] && \[ "\$\(tr -d '\[:space:\]' < "\$prebaked\/\.sha256"\)" = "\$FFMPEG_SHA256" \] && \[ -f "\$prebaked\/bin\/ffmpeg" \] && \[ -x "\$prebaked\/bin\/ffmpeg" \] && \[ -f "\$prebaked\/bin\/ffprobe" \] && \[ -x "\$prebaked\/bin\/ffprobe" \]/, 'render 自托管仅在预装 .sha256 精确匹配且 ffmpeg/ffprobe 均为可执行文件时复用');
   assert.match(renderInstall.run, /sha256sum -c -/, 'render 预装缺失或托管缓存未命中时须回退校验 sha256');
+  const renderFontsStep = renderSteps.find(s => s.name === '取锁定的 OFL 字体（= npm run fonts:fetch）');
+  assert.ok(renderFontsStep, 'render 缺少字体获取步骤');
+  assert.equal(renderFontsStep.env?.RUNNER_ENVIRONMENT, '${{ runner.environment }}', 'render 字体步骤须经 env 传入 RUNNER_ENVIRONMENT');
+  assert.match(renderFontsStep.run, /CI_PREBAKED_FONTS_DIR:-\/opt\/ci-cache\/fonts/, 'render 自托管须优先检测预装 /opt/ci-cache/fonts');
+  assert.match(renderFontsStep.run, /node tools\/fonts\/fetch\.mjs --cache "\$prebaked_fonts" --check/, 'render 自托管须用 fetch.mjs --cache --check 逐字节核对 sha256');
+  assert.match(renderFontsStep.run, /echo "BEIMING_FONT_CACHE=\$prebaked_fonts" >> "\$GITHUB_ENV"/, '核对通过须写 BEIMING_FONT_CACHE 进 GITHUB_ENV');
   assert.equal(linuxCache.if, "runner.os == 'Linux'");
   assert.equal(linuxCache.with?.path, renderFfmpegCache.with?.path, 'Linux FFmpeg 缓存路径须与 render 一致');
   assert.equal(linuxCache.with?.key, renderFfmpegCache.with?.key, 'Linux FFmpeg 缓存键须与 render 一致');
@@ -1882,13 +1900,14 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
       assert.match(rPartial.stdout, /ffmpeg version 8\.1-fresh/);
       assert.equal(fs.existsSync(staleFile), false, '重下解压前必须 rm -rf 清除半损目录里的残留文件');
 
-      // 自托管优先复用预烤 /opt/ci-cache/beiming-ffmpeg（零下载、零复制），缺失自动回退下载+SHA256 校验，托管环境不走预烤分支
+      // 自托管优先复用预烤 /opt/ci-cache/beiming-ffmpeg（须 .sha256 精确匹配才零下载复用），缺/错 .sha256 或缺 ffprobe 均回退下载+SHA256 校验，托管环境不走预烤分支
       const prebakedDir = path.join(tmp, 'prebaked-ffmpeg');
       const prebakedBin = path.join(prebakedDir, 'bin');
       const selfHome = path.join(tmp, 'self-home');
       const selfGhPath = path.join(tmp, 'self_github_path.txt');
       fs.mkdirSync(prebakedBin, { recursive: true });
       fs.mkdirSync(selfHome, { recursive: true });
+      fs.writeFileSync(path.join(prebakedDir, '.sha256'), `${'0'.repeat(64)}\n`);
       fs.writeFileSync(path.join(prebakedBin, 'ffmpeg'), '#!/bin/sh\necho "ffmpeg version 8.1-prebaked"\n', { mode: 0o755 });
       fs.writeFileSync(path.join(prebakedBin, 'ffprobe'), '#!/bin/sh\necho "ffprobe version 8.1-prebaked"\n', { mode: 0o755 });
       fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\necho "curl must not be called on prebaked hit" >&2\nexit 99\n', { mode: 0o755 });
@@ -1910,6 +1929,34 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
       assert.match(rPrebaked.stdout, /ffmpeg version 8\.1-prebaked/);
       assert.equal(fs.readFileSync(selfGhPath, 'utf8').trim(), prebakedBin);
       assert.equal(fs.existsSync(path.join(selfHome, '.cache', 'beiming-ffmpeg')), false, '命中预装时零复制、不创建 ~/.cache/beiming-ffmpeg');
+
+      // 负向实跑：预装目录缺 .sha256 或 .sha256 不匹配旧版二进制时，必须拒绝复用并回退下载+sha256sum 校验
+      fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\nout=""; while [ "$#" -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; printf "mock-tar" > "$out"\n', { mode: 0o755 });
+      for (const [tag, marker] of [['missing-marker', null], ['wrong-marker', `${'1'.repeat(64)}\n`], ['empty-marker', '   \n']]) {
+        const homeNeg = path.join(tmp, `self-home-${tag}`);
+        const ghNeg = path.join(tmp, `gh_${tag}.txt`);
+        fs.mkdirSync(homeNeg, { recursive: true });
+        if (marker === null) fs.rmSync(path.join(prebakedDir, '.sha256'), { force: true });
+        else fs.writeFileSync(path.join(prebakedDir, '.sha256'), marker);
+        const rNeg = spawnSync('bash', ['-c', renderInstall.run], {
+          cwd: tmp,
+          env: {
+            PATH: `${mockTools}:${process.env.PATH || ''}`,
+            HOME: homeNeg,
+            RUNNER_TEMP: tmp,
+            GITHUB_PATH: ghNeg,
+            RUNNER_ENVIRONMENT: 'self-hosted',
+            CI_PREBAKED_FFMPEG_DIR: prebakedDir,
+            FFMPEG_URL: 'https://invalid.example/ffmpeg.tar.xz',
+            FFMPEG_SHA256: '0'.repeat(64),
+          },
+          encoding: 'utf8',
+        });
+        assert.equal(rNeg.status, 0, `${tag} 应拒绝旧预装并回退下载校验：${rNeg.stdout} ${rNeg.stderr}`);
+        assert.match(rNeg.stdout, /ffmpeg version 8\.1-fresh/, `${tag} 绝不能复用未通过 .sha256 核验的旧二进制`);
+        assert.equal(fs.readFileSync(ghNeg, 'utf8').trim(), path.join(homeNeg, '.cache', 'beiming-ffmpeg', 'bin'));
+      }
+      fs.writeFileSync(path.join(prebakedDir, '.sha256'), `${'0'.repeat(64)}\n`);
 
       // 托管环境即便存在预装目录也不走预装分支，继续使用 ~/.cache/beiming-ffmpeg
       const hostedGhPath = path.join(tmp, 'hosted_github_path.txt');
@@ -1933,7 +1980,6 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
 
       // 自托管预装缺 ffprobe → 无缝回退下载+校验路径
       fs.rmSync(path.join(prebakedBin, 'ffprobe'));
-      fs.writeFileSync(path.join(mockTools, 'curl'), '#!/bin/sh\nout=""; while [ "$#" -gt 0 ]; do [ "$1" = "-o" ] && out="$2" && shift; shift; done; printf "mock-tar" > "$out"\n', { mode: 0o755 });
       const fallbackGhPath = path.join(tmp, 'fallback_github_path.txt');
       const rFallback = spawnSync('bash', ['-c', renderInstall.run], {
         cwd: tmp,
@@ -1952,6 +1998,47 @@ test('ci.yml：render 与 env-smoke-matrix 的 Linux/Windows 复用按 sha256 �
       assert.equal(rFallback.status, 0, `自托管预装缺失 ffprobe 应无缝回退下载校验：${rFallback.stdout} ${rFallback.stderr}`);
       assert.match(rFallback.stdout, /ffmpeg version 8\.1-fresh/);
       assert.equal(fs.readFileSync(fallbackGhPath, 'utf8').trim(), path.join(selfHome, '.cache', 'beiming-ffmpeg', 'bin'));
+
+      // 自托管预装字体步骤：--check 核对通过写 BEIMING_FONT_CACHE 进 GITHUB_ENV；核对失败/缺目录/托管均 Fail-Closed 回退 fetch.mjs
+      const fontWs = path.join(tmp, 'font-ws');
+      const prebakedFonts = path.join(tmp, 'prebaked-fonts');
+      fs.mkdirSync(path.join(fontWs, 'tools/fonts'), { recursive: true });
+      fs.mkdirSync(prebakedFonts, { recursive: true });
+      const fontLog = path.join(tmp, 'font-fetch.log');
+      fs.writeFileSync(path.join(fontWs, 'tools/fonts/fetch.mjs'), [
+        "import fs from 'node:fs';",
+        'const args = process.argv.slice(2);',
+        `fs.appendFileSync(${JSON.stringify(fontLog)}, JSON.stringify(args) + '\\n');`,
+        "if (args.includes('--check') && process.env.MOCK_FONT_CHECK_FAIL === '1') process.exit(4);",
+      ].join('\n') + '\n');
+      const runFonts = (tag, extraEnv) => {
+        const ghEnv = path.join(tmp, `gh-env-${tag}.txt`);
+        fs.writeFileSync(ghEnv, '');
+        fs.writeFileSync(fontLog, '');
+        const r = spawnSync('bash', ['-c', renderFontsStep.run], {
+          cwd: fontWs,
+          env: { PATH: `${path.dirname(process.execPath)}:${process.env.PATH || ''}`, GITHUB_ENV: ghEnv, CI_PREBAKED_FONTS_DIR: prebakedFonts, ...extraEnv },
+          encoding: 'utf8',
+        });
+        const calls = fs.readFileSync(fontLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+        return { ...r, ghEnv: fs.readFileSync(ghEnv, 'utf8'), calls };
+      };
+      const fHit = runFonts('hit', { RUNNER_ENVIRONMENT: 'self-hosted' });
+      assert.equal(fHit.status, 0, `预装字体 --check 通过应零下载复用：${fHit.stderr}`);
+      assert.equal(fHit.ghEnv.trim(), `BEIMING_FONT_CACHE=${prebakedFonts}`);
+      assert.deepEqual(fHit.calls, [['--cache', prebakedFonts, '--check']]);
+      const fFail = runFonts('mismatch', { RUNNER_ENVIRONMENT: 'self-hosted', MOCK_FONT_CHECK_FAIL: '1' });
+      assert.equal(fFail.status, 0, `预装字体 --check 失败应回退 fetch.mjs：${fFail.stderr}`);
+      assert.equal(fFail.ghEnv.trim(), '');
+      assert.deepEqual(fFail.calls, [['--cache', prebakedFonts, '--check'], []]);
+      const fMiss = runFonts('missing', { RUNNER_ENVIRONMENT: 'self-hosted', CI_PREBAKED_FONTS_DIR: path.join(tmp, 'no-fonts') });
+      assert.equal(fMiss.status, 0);
+      assert.equal(fMiss.ghEnv.trim(), '');
+      assert.deepEqual(fMiss.calls, [[]]);
+      const fHosted = runFonts('hosted', { RUNNER_ENVIRONMENT: 'github-hosted' });
+      assert.equal(fHosted.status, 0);
+      assert.equal(fHosted.ghEnv.trim(), '');
+      assert.deepEqual(fHosted.calls, [[]]);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

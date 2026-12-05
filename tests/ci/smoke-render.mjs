@@ -40,6 +40,7 @@ import {
 export const PHASES = ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden'];
 export const DEFAULT_PARALLEL = 2;
 export const DEFAULT_GOLDEN_JOBS = 2;
+export const MAX_GOLDEN_JOBS = 16;
 const PHASE_WEIGHT = { golden: 6, a: 5, c: 4, beiming: 3, b: 2, 'b-render': 2, 'd-render': 1 };
 const NEEDS = {   // 每段要的能力（预检；缺了 exit 3）
   a: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
@@ -72,7 +73,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
   --golden <模式>         auto（默认：有清单就比对，缺失时跳过采集）、compare、capture、off
   --platform <平台键>     金标准平台键（默认 <系统>-swiftshader，CI 上是 linux-swiftshader；不是软件渲染时没有默认值）
   --golden-set <名,…>     金标准集合（默认：软件渲染 ci，见 docs/style-baselines/POLICY.md 第 8 节；用 --platform 指明 GPU 平台时 beiming-core,lab）
-  --golden-jobs <n>       金标准截帧并发页面数（正整数，默认 ${DEFAULT_GOLDEN_JOBS}；透传给 tools/baseline/golden.mjs --jobs）
+  --golden-jobs <n>       金标准截帧并发页面数（1..${MAX_GOLDEN_JOBS} 的整数，默认 ${DEFAULT_GOLDEN_JOBS}；透传给 tools/baseline/golden.mjs --jobs）
   --python <解释器>       Python（默认依次找 BEIMING_PYTHON、BEIMING_PY、PYTHON、.venv、python3、python、py -3.12、py -3）
   --timeout <秒>          每一步的时限（默认 600）
   --keep                  保留 films/ 下的临时作品（排查用）
@@ -250,6 +251,7 @@ export async function main(argv = process.argv.slice(2)) {
     for (const n of [...opts.only, ...opts.skip]) if (!PHASES.includes(n)) throw new CliError(EXIT.USAGE, 'usage.bad-value', `不认识的阶段「${n}」`, `可用：${PHASES.join('、')}`);
     const golden = opts.golden || 'auto';
     if (!['auto', 'compare', 'capture', 'off'].includes(golden)) throw new CliError(EXIT.USAGE, 'usage.bad-value', `--golden 只能是 auto、compare、capture、off，现在是「${golden}」`);
+    if (opts['golden-jobs'] != null && opts['golden-jobs'] > MAX_GOLDEN_JOBS) throw new CliError(EXIT.USAGE, 'usage.bad-value', `--golden-jobs 不能超过 ${MAX_GOLDEN_JOBS}（需与 tools/baseline/golden.mjs --jobs 的 1..${MAX_GOLDEN_JOBS} 约束一致），现在是「${opts['golden-jobs']}」`);
     if (opts.root && !fs.existsSync(path.resolve(opts.root))) throw new CliError(EXIT.USAGE, 'usage.bad-value', `--root 指向的目录不存在：${opts.root}`);
     const root = opts.root ? fs.realpathSync(path.resolve(opts.root)) : ROOT;   // 真实路径：被调用的工具按真实路径判断自己是不是入口
     const software = (process.env.BEIMING_ANGLE || '').toLowerCase() === 'swiftshader';

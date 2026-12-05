@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { discover } from '../../tools/run-tests.mjs';
 import { makeRepo, runNode, REPO } from './helpers.mjs';
-import { UNIT_LEGS, RENDER_LEGS, WINDOWS_LEGS, BEIMING_WEIGHT, BEIMING_SPLIT, splitBeiming, beimingHalf, planCi } from './shards.mjs';
+import { UNIT_LEGS, RENDER_LEGS, WINDOWS_LEGS, BEIMING_WEIGHT, BEIMING_SPLIT, GOLDEN_PIXEL_PATHS, isGoldenPixelPath, splitBeiming, beimingHalf, planCi } from './shards.mjs';
 
 const BEIMING = discover(REPO).find(s => s.id === 'beiming:node')?.files ?? [];
 const parts = (plan, m) => plan[m].map(l => l.part);
@@ -52,9 +52,15 @@ test('planCi：全量 = 三张分片表（render 按 LPT 耗时降序置顶 gold
     [['tests-media', 'tests-rest'], ['tests-engine', 'tests-rest'], ['core', 'tests-core-media']],
   ]);
   // 不属于任何分片的域：unit 与 windows 由兜底片接住，render 没有可跑的路就退回全量
-  assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['golden', 'smoke', 'tests-rest'], ['core', 'tests-rest']], '改了代码就照跑金标准与冒烟');
+  assert.deepEqual(shape(planCi({ domains: ['tools'] })), [['tests-rest'], ['golden', 'smoke', 'tests-rest'], ['core', 'tests-rest']], '改了代码默认（needGolden=true）照跑金标准与冒烟');
+  assert.deepEqual(shape(planCi({ domains: ['beiming'], halves: ['b'], needGolden: false })), [['tests-beiming'], ['smoke', 'tests-beiming-b'], ['core', 'tests-beiming']], 'needGolden=false 仅跳过 golden、保留 smoke');
+  assert.deepEqual(shape(planCi({ domains: ['agent-layer'], needGolden: false })), [['tests-rest'], ['smoke'], ['core', 'tests-bench']], '纯单测域非 testOnly + needGolden=false 保留 smoke 不退回全量');
+  assert.deepEqual(planCi({ full: true, needGolden: false }), full, 'full=true 时忽略 needGolden=false，强制保留 golden');
   assert.equal(planCi({ domains: ['ci'], testOnly: true }).full, true, 'render 矩阵为空（只改了纯单测域的测试）时退回全量');
   assert.deepEqual(planCi({ domains: ['ci'], testOnly: true }), full);
+  assert.ok(GOLDEN_PIXEL_PATHS.includes('routes/a-webgl/template') && GOLDEN_PIXEL_PATHS.includes('tools/baseline/sets.json'));
+  assert.equal(isGoldenPixelPath('routes/a-webgl/template/x.js'), true);
+  assert.equal(isGoldenPixelPath('beiming/api/x.mjs'), false);
   for (const p of [planCi({ domains: ['beiming', 'audio', 'tools'], testOnly: true }), planCi({ domains: ['render', 'env'] })]) {
     assert.deepEqual(p.windows.map(l => l.part), ['core', ...p.windows.map(l => l.part).slice(1)], 'core 始终排在 windows 计划里');
     for (const m of ['unit', 'render', 'windows']) assert.ok(parts(p, m).every(part => parts(full, m).includes(part)), `${m} 的分流计划必须是全量的子集`);

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, planCi, beimingHalf, domainOf } from './shards.mjs';
+import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, isGoldenPixelPath, planCi, beimingHalf, domainOf } from './shards.mjs';
 
 export const ROOT_PURE_DOCS = new Set([
   'README.md',
@@ -226,13 +226,28 @@ export function isWindowsSkippablePath(raw, { gitNull = false } = {}) {
   return false;
 }
 
+// 触及三平台环境装机与自检链路的路径（命中任一条即强制 run_env_smoke=true，Fail-Closed）
+const ENV_SMOKE_REQUIREMENTS_RE = /^requirements[^/]*\.(?:in|lock|txt)$/i;
+export function isEnvSmokeSensitivePath(raw, { gitNull = false } = {}) {
+  const p = normalizeRepoPath(raw, { gitNull });
+  if (!p) return true;
+  const lower = p.toLowerCase();
+  if (lower.startsWith('tools/env/') || lower.startsWith('.github/workflows/') || lower === 'fonts/fonts.lock.json') return true;
+  const base = p.slice(p.lastIndexOf('/') + 1);
+  if (BUILD_OR_DEP_BASENAME_RE.test(base) || ENV_SMOKE_REQUIREMENTS_RE.test(base)) return true;
+  if (!p.includes('/') && !ROOT_PURE_DOCS.has(p)) return true;
+  return false;
+}
+
 // 触发渲染的改动（blocking）→ 分流结果；返回 null 表示不可分流，一律全量。
-// 全是测试文件：只跑这些测试所在的域与分片（testOnly，冒烟出片不跑；被别的域的测试读的测试文件除外，它们一律全量）。代码文件落在 ROUTABLE 区域里：跑该区域受影响的域与分片。
-// 其余任何一条路径（根配置、工作流、共享脚本、未知目录、tests/ 下的非测试文件、区域里的非代码文件、读不出规范路径的条目）都返回 null
+// 全是测试文件：只跑这些测试所在的域与分片（testOnly，冒烟出片与金标准均不跑；被别的域的测试读的测试文件除外，它们一律全量）。
+// 受控文件落在 ROUTABLE 区域里：跑该区域受影响的域与分片；仅当区域标明 golden:false 且不直达 GOLDEN_PIXEL_PATHS 时允许跳过 render (golden)。
+// 其余任何一条路径（根配置、工作流、共享脚本、未知目录、tests/ 下的非测试文件、区域里的非受控文件、读不出规范路径的条目）都返回 null
 export function routeChanges(blocking, { gitNull = false } = {}) {
   if (!blocking.length) return null;
   const domains = new Set(), halves = new Set();
   let testOnly = true;
+  let needGolden = false;
   for (const raw of blocking) {
     const p = normalizeRepoPath(raw, { gitNull });
     const area = p && Object.keys(ROUTABLE).find(a => p.startsWith(a));
@@ -240,20 +255,27 @@ export function routeChanges(blocking, { gitNull = false } = {}) {
       if (TEST_ALWAYS_FULL_RE.test(p) || TESTS_READ_BY_OTHERS.includes(p)) return null;
       domains.add(domainOf(p));
       if (domainOf(p) === 'beiming') halves.add(beimingHalf(p));
-    } else if (p && area && ROUTABLE_CODE_RE.test(p)) {
+    } else if (p && area && (ROUTABLE[area].fileRe ?? ROUTABLE_CODE_RE).test(p)) {
       testOnly = false;
-      ROUTABLE[area].domains.forEach(d => domains.add(d));
-      (ROUTABLE[area].halves ?? ['a', 'b']).forEach(h => halves.add(h));
+      const spec = ROUTABLE[area];
+      spec.domains.forEach(d => domains.add(d));
+      if (spec.domains.includes('beiming')) (spec.halves ?? ['a', 'b']).forEach(h => halves.add(h));
+      if (spec.golden !== false || isGoldenPixelPath(p)) needGolden = true;
     } else return null;
   }
-  return { domains: [...domains].sort(), halves: halves.size === 2 ? null : [...halves].sort(), testOnly };
+  return { domains: [...domains].sort(), halves: halves.size === 1 ? [...halves] : null, testOnly, needGolden };
 }
 
 const FULL_PLAN = planCi({ full: true });
 
-// classify 的结果之外附带 route（分流结果，不可分流时为 null）与 plan（三个矩阵各跑哪几路；不可分流、纯文档、大小写冲突、读不到目标树时都是全量计划）
+// classify 的结果之外附带 run_env_smoke（env-smoke-matrix 门控，默认 Fail-Closed true）、route（分流结果，不可分流时为 null）与 plan（三个矩阵各跑哪几路）
 export function classifyCiPaths(paths, opts = {}) {
-  const r = classify(paths, opts);
+  const cleaned = [];
+  for (const raw of paths) {
+    const s = String(raw);
+    if (s.length > 0) cleaned.push(s);
+  }
+  const r = classify(cleaned, opts);
   const route = r.blocking.length && !r.tree_error && !r.case_collisions.length ? routeChanges(r.blocking, opts) : null;
   let plan = route ? planCi(route) : FULL_PLAN;
   if (route) {
@@ -262,7 +284,10 @@ export function classifyCiPaths(paths, opts = {}) {
       plan = { ...plan, windows: FULL_PLAN.windows, windows_gate: FULL_PLAN.windows_gate };
     }
   }
-  return { ...r, route, plan };
+  const envSensitive = r.total === 0 || !!r.tree_error || r.case_collisions.length > 0
+    || cleaned.some(p => isEnvSmokeSensitivePath(p, opts));
+  const runEnvSmoke = envSensitive || (!r.docs_or_site_only && !route);
+  return { ...r, run_env_smoke: runEnvSmoke, route, plan };
 }
 
 function classify(paths, { gitNull = false, treePaths = null, treeError = false } = {}) {
@@ -373,6 +398,9 @@ if (isEntry()) {
       for (const p of r.windows_blocking.slice(0, 20)) process.stderr.write(`触发 Windows CI：${p}\n`);
       if (r.windows_blocking.length > 20) process.stderr.write(`… 另有 ${r.windows_blocking.length - 20} 个 Windows 触发路径\n`);
     }
+    if (!r.run_env_smoke) {
+      process.stderr.write(`未触及环境/依赖/工作流/根配置（共 ${r.total} 个路径）：跳过 env-smoke-matrix，汇总门 env-smoke 按路径过滤放行\n`);
+    }
   }
-  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\nrun_windows=${r.run_windows}\nplan=${JSON.stringify(r.plan)}\n`);
+  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\nrun_windows=${r.run_windows}\nrun_env_smoke=${r.run_env_smoke}\nplan=${JSON.stringify(r.plan)}\n`);
 }
