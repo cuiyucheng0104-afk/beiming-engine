@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse as parseYaml } from 'yaml';
 import { REPO } from './helpers.mjs';
-import { planCi, splitBeiming, WINDOWS_LEGS } from './shards.mjs';
+import { planCi, splitBeiming, splitAudioPy, WINDOWS_LEGS } from './shards.mjs';
 import { PHASES as SMOKE_PHASES } from './smoke-render.mjs';
 
 const read = rel => fs.readFileSync(path.join(REPO, rel), 'utf8');
@@ -203,7 +203,9 @@ test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 un
       'env-smoke (ubuntu-24.04)', 'env-smoke (macos-26)', 'env-smoke (windows-2025)',
     ], null],
     ['windows-paths', 'WINDOWS_RESULT', 'RUN_WINDOWS', 'windows-paths', [
-      'windows-paths (core)', 'windows-paths (tests-audio)', 'windows-paths (tests-beiming)', 'windows-paths (tests-offscreen)', 'windows-paths (tests-bench)', 'windows-paths (tests-core-media)', 'windows-paths (tests-rest)',
+      'windows-paths (core)', 'windows-paths (tests-rest)', 'windows-paths (tests-audio-py-a)', 'windows-paths (tests-audio-py-b)',
+      'windows-paths (tests-beiming)', 'windows-paths (tests-core-media)', 'windows-paths (tests-api-prod)',
+      'windows-paths (tests-bench)', 'windows-paths (tests-offscreen)', 'windows-paths (tests-audio-node)',
     ], null],
   ];
   let sharedCheckLegsTail = null;
@@ -877,27 +879,59 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
     assert.ok(jobs[gate].includes(`fromJSON(needs.filter.outputs.plan || '{}').${key}_gate`), `${gate} 要核对的各路要取 filter 的分片计划`);
   }
 
-  // 1) windows-paths 六片测试不重不漏（core 只跑检查与路径编码，不跑测试）
-  const winShards = legArgs(FULL.windows.filter(l => l.part !== 'core'));
-  assert.equal(winShards.length, 6, 'windows-paths-matrix 应有 core + 6 路测试分片');
+  // 1) windows-paths 九片测试不重不漏（core 只跑检查与路径编码，不跑测试；audio:python 经 shard-tests.mjs 二分）
+  const winTestLegs = FULL.windows.filter(l => l.part !== 'core');
+  assert.equal(winTestLegs.length, 9, 'windows-paths-matrix 应有 core + 9 路测试分片');
   assert.deepEqual(WINDOWS_LEGS.filter(l => l.always).map(l => l.part), ['core'], 'core 一路在任何计划里都跑');
   for (const plan of [FULL, planCi({ domains: ['audio'], testOnly: true }), planCi({ domains: ['beiming'] })]) assert.ok(plan.windows.some(l => l.part === 'core'), '任何计划都含 core');
+  for (const l of FULL.windows) assert.equal(typeof l.needs_python, 'boolean', `windows-paths (${l.part}) 须显式输出布尔 needs_python（防止 GHA null == false 误跳过 Python）`);
   const winSeen = new Map();
+  const winDomainClaim = new Map();
+  const winLegFiles = new Map();
   {
-    for (const [part, args] of winShards) {
-      for (const f of shardFiles(args)) {
-        assert.ok(!winSeen.has(f), `windows-paths-matrix：${f} 同时在 ${winSeen.get(f)} 与 ${part} 两路里跑`);
-        winSeen.set(f, part);
+    for (const leg of winTestLegs) {
+      const args = leg.tests_args.split(/\s+/);
+      const suites = listSuites(args).map(s => {
+        if (!leg.shard) return s;
+        assert.equal(s.id, 'audio:python', `windows ${leg.part} 分片仅支持 audio:python，发现 ${s.id}`);
+        return { ...s, files: splitAudioPy(s.files)[leg.shard] };
+      });
+      const legList = [];
+      for (const s of suites) {
+        const key = `${s.domain}:${s.kind}${leg.shard ? `#${leg.shard}` : ''}`;
+        assert.ok(!winDomainClaim.has(key), `windows-paths-matrix：套件 ${key} 被 ${winDomainClaim.get(key)} 与 ${leg.part} 重复认领`);
+        winDomainClaim.set(key, leg.part);
+        for (const f of s.files.map(file => `${s.domain}:${file}`)) {
+          assert.ok(!winSeen.has(f), `windows-paths-matrix：${f} 同时在 ${winSeen.get(f)} 与 ${leg.part} 两路里跑`);
+          winSeen.set(f, leg.part);
+          legList.push({ domain: s.domain, kind: s.kind, file: f.slice(s.domain.length + 1) });
+        }
+      }
+      winLegFiles.set(leg.part, legList);
+    }
+    assert.deepEqual([...winSeen.keys()].sort(), all, 'windows-paths-matrix 各路并起来要恰好等于不分片时的全集（zero-skip parity）');
+    const winOnlyDomains = [...new Set(winTestLegs.flatMap(l => {
+      const args = l.tests_args.split(/\s+/);
+      return args[0] === '--only' ? args[1].split(',') : [];
+    }))].sort();
+    const winSkipLegs = winTestLegs.filter(l => l.tests_args.startsWith('--skip '));
+    assert.equal(winSkipLegs.length, 1, 'windows-paths-matrix 要恰有一片用 --skip 兜底');
+    assert.equal(winSkipLegs[0].part, 'tests-rest', 'windows-paths-matrix 的兜底片必须是 tests-rest（保留 fetch-depth: 0）');
+    assert.deepEqual(winSkipLegs[0].tests_args.split(/\s+/)[1].split(',').sort(), winOnlyDomains, 'windows-paths-matrix 兜底片的 --skip 必须恰好等于其余各片 --only 的并集');
+    const winRestDomains = new Set(listSuites(winSkipLegs[0].tests_args.split(/\s+/)).map(s => s.domain));
+    assert.ok(winRestDomains.has('tools') && winRestDomains.has('golden'), 'windows-paths-matrix 的 tests-rest 必须继续覆盖需完整历史的 tools 与 golden 域');
+    // Fail-Closed Python 覆盖守卫：扫描全仓所有 test_*.py 套件与直接调用 Python 的 Node 测试，严禁任何 needs_python: false 分片认领
+    const pyDomains = new Set(allSuites.filter(s => s.kind === 'python').map(s => s.domain));
+    const directPyRe = /(?:resolvePython|pythonEnv|tools\/env\/py\.mjs|beiming\/jobs\/python\/py\.mjs|beiming\/comp\/script-audio\.mjs|tools\/audio\/qa\.mjs|tools\/fonts\/subset\.mjs|spawnSync\s*\(\s*['"]python)/;
+    for (const leg of winTestLegs.filter(l => l.needs_python === false)) {
+      const claimed = winLegFiles.get(leg.part) ?? [];
+      assert.ok(claimed.length > 0, `needs_python: false 分片 ${leg.part} 不得为空`);
+      for (const { domain, kind, file } of claimed) {
+        assert.notEqual(kind, 'python', `Fail-Closed：needs_python: false 分片 ${leg.part} 认领了 Python 测试 ${file}`);
+        assert.ok(!pyDomains.has(domain), `Fail-Closed：needs_python: false 分片 ${leg.part} 认领了含 test_*.py 的域 ${domain}`);
+        assert.doesNotMatch(read(file), directPyRe, `Fail-Closed：needs_python: false 分片 ${leg.part} 里的 Node 测试 ${file} 直接依赖 Python`);
       }
     }
-    assert.deepEqual([...winSeen.keys()].sort(), all, 'windows-paths-matrix 各路并起来要恰好等于不分片时的全集');
-    const winOnlyDomains = winShards.flatMap(([, args]) => (args[0] === '--only' ? args[1].split(',') : [])).sort();
-    const winSkipShards = winShards.filter(([, args]) => args[0] === '--skip');
-    assert.equal(winSkipShards.length, 1, 'windows-paths-matrix 要恰有一片用 --skip 兜底');
-    assert.equal(winSkipShards[0][0], 'tests-rest', 'windows-paths-matrix 的兜底片必须是 tests-rest（保留 fetch-depth: 0）');
-    assert.deepEqual(winSkipShards[0][1][1].split(',').sort(), winOnlyDomains, 'windows-paths-matrix 兜底片的 --skip 必须恰好等于其余各片 --only 的并集');
-    const winRestDomains = new Set(listSuites(winSkipShards[0][1]).map(s => s.domain));
-    assert.ok(winRestDomains.has('tools') && winRestDomains.has('golden'), 'windows-paths-matrix 的 tests-rest 必须继续覆盖需完整历史的 tools 与 golden 域');
   }
 
   // 1b) Node 22 的 unit-matrix 各片不重不漏：覆盖全部 Node 22 *.test.mjs（含 audio 域全部 .test.mjs）与非 audio 的 Python 套件；
@@ -966,10 +1000,13 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
     }
   }
   assert.deepEqual([...seenN24.keys()].sort(), all, 'Node 24（unit-node24 + render 八片）并起来要恰好等于不分片时的全集');
-  // 0 漏检双平台硬守卫：audio 域全部 Python 3.12 套件必须由 render (tests-audio)（Linux）与 windows-paths (tests-audio)（Windows）双平台 100% 覆盖
+  // 0 漏检双平台硬守卫：audio 域全部 Python 3.12 套件必须由 render (tests-audio)（Linux）与 windows-paths (tests-audio-py-a / b)（Windows）双平台 100% 覆盖
   for (const f of audioPyFiles) {
     assert.equal(seenN24.get(f), 'tests-audio', `render (tests-audio)（Linux）必须 100% 覆盖 audio Python 套件：${f}`);
-    assert.equal(winSeen.get(f), 'tests-audio', `windows-paths (tests-audio)（Windows）必须 100% 覆盖 audio Python 套件：${f}`);
+    assert.ok(['tests-audio-py-a', 'tests-audio-py-b'].includes(winSeen.get(f)), `windows-paths (tests-audio-py-a/b)（Windows）必须 100% 覆盖 audio Python 套件：${f}（实际 ${winSeen.get(f)}）`);
+  }
+  for (const f of audioNodeFiles) {
+    assert.equal(winSeen.get(f), 'tests-audio-node', `windows-paths (tests-audio-node) 必须 100% 覆盖 audio Node 套件：${f}`);
   }
 
   // 3) 真实源码扫描 + suite.json requires 核对每个域的 browser / ffmpeg 依赖，验证域划分严格符合真实能力需求
@@ -995,13 +1032,21 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四片测
     }
   }
 
-  // windows-paths 的检查与路径编码只在 core 一路里跑，且仍在失败后照跑（if: always()）；core 一路不跑测试
+  // windows-paths 的检查与路径编码只在 core 一路里跑，且仍在失败后照跑（if: always()）；core 一路不跑测试；纯 Node 分片跳过 Python/pip/字体，FFmpeg 仅给 tests-audio-py-a/b 安装
   const steps = jobs['windows-paths-matrix'].split(/\n {6}- /);
   for (const re of [/node tools\/check-all\.mjs --skip tests/, /node tests\/ci\/windows-paths\.mjs/]) {
     const step = steps.find(x => re.test(x));
     assert.match(step, /if: always\(\) && matrix\.part == 'core'/);
   }
-  assert.match(steps.find(x => /node tools\/run-tests\.mjs/.test(x)), /if: matrix\.part != 'core'\n/, 'core 一路只跑检查与路径编码，不跑测试');
+  assert.match(steps.find(x => /node tools\/run-tests\.mjs/.test(x)), /if: matrix\.part != 'core' && !matrix\.shard\n/, '非 shard 测试分片走 run-tests.mjs，core 与 shard 分片不走它');
+  const winShardStep = steps.find(x => /node tests\/ci\/shard-tests\.mjs/.test(x));
+  assert.ok(winShardStep, 'windows-paths-matrix 须包含 shard-tests.mjs 执行步骤');
+  assert.match(winShardStep, /if: matrix\.shard\n/);
+  assert.match(winShardStep, /--domain audio --kind python --part "\$env:SHARD" --parallel --report out\/ci\/windows-unit-\$\{\{ matrix\.part \}\}\.json/);
+  assert.match(steps.find(x => /actions\/setup-python@/.test(x)), /if: matrix\.needs_python != false\n/, 'setup-python 须用 matrix.needs_python != false 门控');
+  assert.match(steps.find(x => /requirements\.lock/.test(x)), /if: matrix\.needs_python != false\n/, '安装 Python 依赖须用 matrix.needs_python != false 门控');
+  assert.match(steps.find(x => /FFMPEG_WIN_URL/.test(x)), /if: matrix\.part == 'tests-audio-py-a' \|\| matrix\.part == 'tests-audio-py-b'\n/, 'FFmpeg 仅给 tests-audio-py-a/b 安装');
+  assert.match(steps.find(x => /tools\/fonts\/subset\.mjs/.test(x)), /if: matrix\.part == 'core' \|\| matrix\.part == 'tests-core-media' \|\| matrix\.part == 'tests-rest'\n/, '离线字体子集仅给需要 wonderx 字体的分片生成');
   assert.match(jobs['windows-paths-matrix'], /fail-fast: false/);
   assert.match(jobs['windows-paths-matrix'], /name: windows-paths-\$\{\{ matrix\.part \}\}\n/, '各路报告用自己的产物名，不撞');
   assert.match(jobs['windows-paths'], /^ {4}name: windows-paths$/m, '汇总门沿用必需检查名 windows-paths');
@@ -1408,7 +1453,7 @@ test('ci.yml：自托管路径跳过全部云端缓存读写，托管路径保�
   const winSteps = parsed.jobs['windows-paths-matrix'].steps;
   const winCaches = winSteps.filter(s => String(s.uses).startsWith('actions/cache'));
   assert.deepEqual(winCaches.map(s => s.name), ['缓存字体'], 'windows-paths-matrix 应有字体云端缓存步骤');
-  assert.equal(winCaches[0].if, "runner.environment != 'self-hosted'", 'windows-paths-matrix 字体缓存须排除自托管');
+  assert.equal(winCaches[0].if, "runner.environment != 'self-hosted' && (matrix.part == 'core' || matrix.part == 'tests-core-media' || matrix.part == 'tests-rest')", 'windows-paths-matrix 字体缓存须排除自托管且仅对需字体的分片启用');
   assert.equal(winCaches[0].with?.path, '.cache/fonts', 'windows-paths-matrix 字体缓存路径须为 .cache/fonts');
   assert.equal(winCaches[0].with?.key, "fonts-win-${{ hashFiles('fonts/fonts.lock.json') }}", 'windows-paths-matrix 字体缓存键须按 fonts/fonts.lock.json 分键');
 
@@ -1802,7 +1847,7 @@ test('ci.yml：fetch-depth 精确白名单——filter / check / render (golden)
   const matrixSpecs = [
     ['unit-matrix', FULL.unit, new Set(['tests-rest']), 3],
     ['render', FULL.render, new Set(['golden', 'tests-rest']), 8],
-    ['windows-paths-matrix', FULL.windows, new Set(['core', 'tests-rest']), 5],
+    ['windows-paths-matrix', FULL.windows, new Set(['core', 'tests-rest']), 8],
   ];
   for (const [jobName, legs, fullParts, shallowCount] of matrixSpecs) {
     const depthExpr = checkoutOf(jobName).with?.['fetch-depth'];

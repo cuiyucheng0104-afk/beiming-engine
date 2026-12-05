@@ -40,8 +40,8 @@
 #                  分支保护只需要选它，不会漏掉任何一路。
 #   env-smoke      Linux、macOS、Windows 三平台：按锁文件一键装环境（tools/env/setup.mjs）并跑环境自检（tools/env/doctor.mjs）。
 #   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，各路并行（matrix.part）：由 filter.outputs.run_windows 门控，
-#                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按域分六片，core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
-#                  矩阵取自 filter.outputs.plan，直接 PR 至少跑 core 与命中改动域的测试片，其余情况七路全跑。
+#                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按 LPT 耗时降序分九片（audio:python 二分、beiming-api/production/qa 拆出、纯 Node 分片跳过 pip/字体），core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
+#                  矩阵取自 filter.outputs.plan，直接 PR 至少跑 core 与命中改动域的测试片，其余情况十路全跑。
 #   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
 # 四个汇总门（unit、smoke-render、env-smoke、windows-paths）共用 tests/ci/gate-legs.mjs 逐路核对各路结果（按最新一次尝试判定；接口 5xx、429、网络错误有上限地重试，4xx 不重试）。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
@@ -830,7 +830,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false   # 一路红了其他路照样跑完
-      # 七路（core + 六片测试）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs。
+      # 十路（core + 九片测试，按 LPT 耗时降序置顶）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs。
       # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
         include: ${{ fromJSON(needs.filter.outputs.plan || '{}').windows }}
@@ -860,6 +860,7 @@ jobs:
           cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
           package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
+        if: matrix.needs_python != false
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -868,6 +869,7 @@ jobs:
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 安装 Python 依赖（有 requirements.lock 时按哈希装，优先 uv 加速）
+        if: matrix.needs_python != false
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
@@ -880,12 +882,13 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 缓存字体
-        if: runner.environment != 'self-hosted'
+        if: runner.environment != 'self-hosted' && (matrix.part == 'core' || matrix.part == 'tests-core-media' || matrix.part == 'tests-rest')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/fonts
           key: fonts-win-${{ hashFiles('fonts/fonts.lock.json') }}
       - name: 生成离线演示的字体子集并核对哈希
+        if: matrix.part == 'core' || matrix.part == 'tests-core-media' || matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
@@ -901,7 +904,7 @@ jobs:
           $sh = Get-Command sh -ErrorAction SilentlyContinue
           if ($sh) { Write-Output "::warning title=sh 仍在 PATH 里::$($sh.Source)" } else { Write-Output 'sh 不在 PATH 里（与只有 PowerShell 的工作站一致）' }
       - name: 为真实音频回归安装锁定的 FFmpeg
-        if: matrix.part == 'tests-audio'
+        if: matrix.part == 'tests-audio-py-a' || matrix.part == 'tests-audio-py-b'
         run: |
           $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid()))
           $zip = Join-Path $dir.FullName 'package.zip'
@@ -913,11 +916,17 @@ jobs:
           if (-not $exe -or -not (Test-Path (Join-Path $exe.DirectoryName 'ffprobe.exe'))) { throw '缺少 ffmpeg 或 ffprobe' }
           $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       # PowerShell 调 npm.ps1 时会吞掉单独的 --，参数传不到脚本里，所以直接用 node 调入口（与 npm test / npm run check 等价）
-      - name: 测试（= npm test 的这一路，分片见 tests/ci/shards.mjs；core 一路不跑测试）
-        if: matrix.part != 'core'
+      - name: 测试（= npm test 的这一路，分片见 tests/ci/shards.mjs；core 一路不跑测试，带 shard 的音频 Python 分片走分片执行器）
+        if: matrix.part != 'core' && !matrix.shard
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/run-tests.mjs --parallel ${{ matrix.tests_args }} --report out/ci/windows-unit-${{ matrix.part }}.json
+      - name: 测试（audio Python 域内二分分片，分片见 tests/ci/shards.mjs）
+        if: matrix.shard
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
+          SHARD: ${{ matrix.shard }}
+        run: node tests/ci/shard-tests.mjs --domain audio --kind python --part "$env:SHARD" --parallel --report out/ci/windows-unit-${{ matrix.part }}.json
       # 检查与路径编码挪到单独的 core 一路：直接 PR 按改动只跑命中的测试片时，这两项仍然必跑
       - name: 检查（= npm run check，不依赖 sh）
         if: always() && matrix.part == 'core'

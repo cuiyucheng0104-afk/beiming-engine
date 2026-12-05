@@ -45,19 +45,33 @@ export const RENDER_LEGS = [
   leg('tests-beiming-a', { only: ['beiming'], shard: 'a', ...HEAVY }),
 ];
 
-// windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余六路测试合起来 = npm test。
-// 按 windows-2025 实测耗时配平：audio 的 Python 组约 414 秒；原 tests-beiming（beiming + offscreen 约 464 秒）拆为 tests-beiming 与 tests-offscreen；
-// tests-bench（beiming-bench + agent-layer）；原 tests-rest（约 443 秒）拆出无完整历史依赖的 engine/film/render/env 为 tests-core-media，
-// 其余各域（含需完整历史的 tools 与 golden）留在 tests-rest 兜底并保持 fetch-depth: 0
+// windows-paths-matrix（Windows Server 2025）：core 只跑检查与路径编码（PR 阶段必跑），其余 9 路测试按 LPT 耗时降序置顶并合起来 = npm test。
+// 按 windows-2025 实测耗时配平：
+//   1) 原 tests-audio（约 487s）拆为 tests-audio-py-a / b（audio:python 按稳定 POSIX 路径奇偶交替二分，经 shard-tests.mjs 执行，装 FFmpeg）+ tests-audio-node（--only audio --kind node，不装 FFmpeg/字体，仍保留 Python 供 audio:qa/texts 调 engine.audio.qa）；
+//   2) 原 tests-rest（约 497s）拆出零 Python 依赖的胖纯 Node 域 beiming-api/production/qa 为 tests-api-prod（needs_python: false、浅克隆 fetch-depth: 1），tests-rest 保留 --skip 兜底与 fetch-depth: 0（含需完整历史的 tools 与 golden）；
+//   3) 零 Python 依赖的纯 Node 分片（tests-api-prod、tests-offscreen）显式标 needs_python: false 跳过 setup-python 与 pip；其余分片显式 defaults 为 needs_python: true（Fail-Closed，避免 GHA 中 null == false 误跳 Python）。
+const winLeg = (part, opts = {}) => leg(part, { needs_python: true, ...opts });
 export const WINDOWS_LEGS = [
-  leg('core', { always: true }),
-  leg('tests-audio', { only: ['audio'] }),
-  leg('tests-beiming', { only: ['beiming'] }),
-  leg('tests-offscreen', { only: ['offscreen'] }),
-  leg('tests-bench', { only: ['beiming-bench', 'agent-layer'] }),
-  leg('tests-core-media', { only: ['engine', 'film', 'render', 'env'] }),
-  leg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer', 'engine', 'film', 'render', 'env'] }),
+  winLeg('core', { always: true }),
+  winLeg('tests-rest', { skip: ['audio', 'beiming', 'offscreen', 'beiming-bench', 'agent-layer', 'engine', 'film', 'render', 'env', 'beiming-api', 'production', 'qa'] }),
+  winLeg('tests-audio-py-a', { only: ['audio'], extra_args: '--kind python', shard: 'a' }),
+  winLeg('tests-audio-py-b', { only: ['audio'], extra_args: '--kind python', shard: 'b' }),
+  winLeg('tests-beiming', { only: ['beiming'] }),
+  winLeg('tests-core-media', { only: ['engine', 'film', 'render', 'env'] }),
+  winLeg('tests-api-prod', { only: ['beiming-api', 'production', 'qa'], needs_python: false }),
+  winLeg('tests-bench', { only: ['beiming-bench', 'agent-layer'] }),
+  winLeg('tests-offscreen', { only: ['offscreen'], needs_python: false }),
+  winLeg('tests-audio-node', { only: ['audio'], extra_args: '--kind node' }),
 ];
+
+// audio:python 域分片（Windows 矩阵）：按稳定 POSIX 路径排序后奇偶交替二分，避免前缀相近的重型文件扎堆同一片；
+// 任意新加的 test_*.py 按路径序自动落入 a / b 之一，并集恒为全集（0 遗漏）、交集为空（0 重复）、输入顺序无关。
+export function splitAudioPy(files) {
+  const sorted = [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const out = { a: [], b: [] };
+  sorted.forEach((f, i) => out[i % 2 === 0 ? 'a' : 'b'].push(f));
+  return out;
+}
 
 // beiming 域分片：按一级子目录分两片。BEIMING_WEIGHT 是 main 一次实跑里各目录的串行耗时之和（秒，Node 组并发约 3 路）：
 // a 片 694 秒（最长单文件 m1a-cards 324 秒是它的墙钟下限）、b 片 724 秒（含串行名单的 6 个文件 77 秒），两片墙钟都在 5 到 6 分钟。
@@ -129,11 +143,13 @@ export const ROUTABLE = {
 export function legsFor(legs, domains, halves = null) {
   const needRest = domains.some(d => !legs.some(l => l.domains.includes(d) || l.skip.includes(d)));
   return legs.filter(l => l.always || (l.catchAll ? needRest
-    : l.domains.some(d => domains.includes(d)) && (!l.shard || !halves || halves.includes(l.shard))));
+    : l.domains.some(d => domains.includes(d)) && (!l.shard || !l.domains.includes('beiming') || !halves || halves.includes(l.shard))));
 }
 
-const MATRIX_KEYS = ['part', 'tests_args', 'setup_browser', 'require_caps', 'shard'];
-const matrixOf = legs => legs.map(l => Object.fromEntries(MATRIX_KEYS.filter(k => l[k]).map(k => [k, l[k]])));   // 空值（core 的 tests_args）不进矩阵
+const MATRIX_KEYS = ['part', 'tests_args', 'setup_browser', 'require_caps', 'shard', 'needs_python'];
+const matrixOf = legs => legs.map(l => Object.fromEntries(
+  MATRIX_KEYS.filter(k => (k === 'needs_python' ? typeof l[k] === 'boolean' : Boolean(l[k]))).map(k => [k, l[k]]),
+));   // 空值（core 的 tests_args）不进矩阵；needs_python 保留显式布尔值（false 也透传）
 const gateOf = (prefix, legs) => legs.map(l => `${prefix} (${l.part})`).join('\n');
 
 const SMOKE_PARTS = new Set(['smoke', 'golden']);
