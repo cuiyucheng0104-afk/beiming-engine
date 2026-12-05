@@ -1,9 +1,10 @@
-// Code2Video 异步长任务适配器：Submit → Poll → Materialize 三段式，面向超长时异步视频生成端点。
-// POST /v1/code2video/jobs 幂等提交（Header + body 双传 idempotencyKey）；GET /v1/code2video/jobs/:id 轮询；
-// 超时、中止或中途出错时以独立 cancelTimeoutMs 发 POST /v1/code2video/jobs/:id/cancel 收尾；终态先严格校验 film/3.0 manifest。
+// Code2Video 异步长任务适配器：Submit → Poll → Materialize 三段式与断点续接（reattachJob），面向外部异步视频生成端点。
+// POST /v1/code2video/jobs 幂等提交（Header + body 双传 idempotencyKey）；GET /v1/code2video/jobs/:id 轮询与断点续接；
+// GET /v1/code2video/health 只读探针；超时/中止以独立 cancelTimeoutMs 发 POST /v1/code2video/jobs/:id/cancel；终态校验 film/3.0 与用量回执。
 import { Buffer } from 'node:buffer';
+import { performance } from 'node:perf_hooks';
 import { URL } from 'node:url';
-import { badValue, InferError, unreachable } from '../errors.mjs';
+import { badValue, digestMismatch, InferError, unreachable } from '../errors.mjs';
 import { computeInferKey, INFER_USAGE_UNITS, sha256Hex } from '../protocol.mjs';
 import { checkBaseUrl, jsonHeaders, parseJson, request, wait, withBudget } from '../transport.mjs';
 
@@ -14,6 +15,7 @@ const ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const ROLE_RE = /^[a-z][a-z0-9-]*$/;
 const MIME_RE = /^[^\s/]+\/[^\s]+$/;
 const CAS_URI_RE = /^cas:\/\/sha256\/[a-f0-9]{64}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
 const IDEM_KEY_RE = /^[!-~](?:[ -~]{0,254}[!-~])?$/;
 const BASE64_CHARS_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -22,13 +24,51 @@ const isValidBase64 = (s) => typeof s === 'string' && s.length > 0 && s.length %
 export const CODE2VIDEO_MANIFEST_SCHEMA = 'film/3.0';
 export const CODE2VIDEO_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 export const CODE2VIDEO_CANCEL_TIMEOUT_MS = 2000;
+export const CODE2VIDEO_PROBE_TIMEOUT_MS = 5000;
+export const CODE2VIDEO_LEDGER_FORMAT = 'job-ledger/0.2';
+export const CODE2VIDEO_USAGE_POOL = 'infer';
+export const CODE2VIDEO_DEFAULT_ACCEL_CLASS = 'remote-async';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const isInt = (v, min, max) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
 const isAmount = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 const hasCtrl = (s, ws = false) => [...s].some((ch) => ch.codePointAt(0) < (ws ? 0x21 : 0x20) || ch.codePointAt(0) === 0x7f);
+const isValidRemoteJobId = (v) => typeof v === 'string' && v.length > 0 && !hasCtrl(v, true) && !/[\\/%]/.test(v) && !v.includes('..') && ID_RE.test(v);
 const need = (ok, msg) => { if (!ok) throw badValue(msg); };
 const proto = (ok, msg) => { if (!ok) throw unreachable(msg); };
+const elapsedMsSince = (started) => Math.max(0, Math.round((performance.now() - started) * 1000) / 1000);
+
+function validateRemoteJobId(remoteJobId, label = 'remoteJobId') {
+  need(isValidRemoteJobId(remoteJobId), `${label} 必须匹配 /^[a-z0-9][a-z0-9._-]{0,63}$/i，且不得包含控制符、路径穿越或编码斜杠。`);
+  return remoteJobId;
+}
+
+/** 构造可被 job-ledger/0.2 checkPoolUsage 原样接受的严格六键 poolUsage 条目（Fail-Closed 校验）。 */
+export function toLedgerUsage(raw) {
+  need(isPlain(raw), 'poolUsage 入参必须是普通对象。');
+  const {
+    pool = CODE2VIDEO_USAGE_POOL,
+    accelClass = CODE2VIDEO_DEFAULT_ACCEL_CLASS,
+    unit,
+    quantity,
+    wallMs = 0,
+    cacheHit = false,
+  } = raw;
+  need(pool === CODE2VIDEO_USAGE_POOL, `poolUsage.pool 必须等于 "${CODE2VIDEO_USAGE_POOL}"。`);
+  need(typeof accelClass === 'string' && accelClass !== '', 'poolUsage.accelClass 必须是非空字符串。');
+  need(typeof unit === 'string' && INFER_USAGE_UNITS.includes(unit), `poolUsage.unit 必须是 ${INFER_USAGE_UNITS.join('、')} 之一。`);
+  need(isAmount(quantity), 'poolUsage.quantity 必须是大于等于 0 的有限数（非 NaN / Infinity）。');
+  need(isAmount(wallMs), 'poolUsage.wallMs 必须是大于等于 0 的有限数（非 NaN / Infinity）。');
+  need(typeof cacheHit === 'boolean', 'poolUsage.cacheHit 必须是布尔值。');
+  return Object.freeze({
+    pool: CODE2VIDEO_USAGE_POOL,
+    accelClass,
+    unit,
+    quantity: quantity === 0 ? 0 : quantity,
+    wallMs: wallMs === 0 ? 0 : wallMs,
+    cacheHit,
+  });
+}
 
 function validateAssetUri(uri, at) {
   need(typeof uri === 'string' && uri.length > 0 && !hasCtrl(uri, true) && !uri.includes('\\'), `${at} 必须是不含空白、控制符或反斜杠的非空字符串。`);
@@ -92,9 +132,30 @@ export const assertCode2VideoManifest = validateCode2VideoManifest;
 function readRecord(bytes, what, expectId = null) {
   const record = parseJson(bytes, what);
   const jobId = record?.jobId;
-  proto(isPlain(record) && typeof jobId === 'string' && jobId !== '' && jobId !== '.' && jobId !== '..' && !/[\\/]/.test(jobId) && !hasCtrl(jobId, true) && STATUSES.includes(record.status), `${what} 回的记录缺合法 jobId，或 status 不在 ${STATUSES.join('、')} 里。`);
+  proto(isPlain(record) && isValidRemoteJobId(jobId) && STATUSES.includes(record.status), `${what} 回的记录缺合法 jobId，或 status 不在 ${STATUSES.join('、')} 里。`);
   proto(expectId === null || jobId === expectId, `${what} 回的 jobId 与请求的不一致。`);
   return record;
+}
+
+function verifyReattachIdentity(record, { idempotencyKey, requestDigest }, { pending = false } = {}) {
+  const badDigest = pending
+    ? typeof record.requestDigest === 'string' && record.requestDigest !== requestDigest
+    : Object.hasOwn(record, 'requestDigest') && record.requestDigest !== undefined && record.requestDigest !== requestDigest;
+  if (badDigest) throw digestMismatch('续接作业返回的 requestDigest 与预期不一致。', '核对持久化上下文与远端作业记录，勿跨任务复用 remoteJobId。');
+  const badKey = pending
+    ? typeof record.idempotencyKey === 'string' && record.idempotencyKey !== idempotencyKey
+    : Object.hasOwn(record, 'idempotencyKey') && record.idempotencyKey !== undefined && record.idempotencyKey !== idempotencyKey;
+  if (badKey) throw digestMismatch('续接作业返回的 idempotencyKey 与预期不一致。', '核对持久化上下文与远端作业记录，勿跨任务复用 remoteJobId。');
+}
+
+function normalizeCapabilities(raw) {
+  if (raw === undefined) return Object.freeze({});
+  if (Array.isArray(raw)) {
+    proto(raw.every((item) => typeof item === 'string' && item !== '' && !hasCtrl(item)), '探针回执 capabilities 数组元素必须是非空无控制符字符串。');
+    return Object.freeze([...raw]);
+  }
+  proto(isPlain(raw), '探针回执 capabilities 必须是普通对象或非空字符串数组。');
+  return Object.freeze({ ...raw });
 }
 
 function safeErrorSummary(raw) {
@@ -110,7 +171,7 @@ function explicitIdempotencyKey(job) {
   return key;
 }
 
-async function materialize(adapter, record, idempotencyKey, signal) {
+async function materialize(adapter, record, idempotencyKey, signal, { reattached = false, requestDigest, started } = {}) {
   const manifest = assertCode2VideoManifest(record.manifest);
   const usage = record.usage;
   proto(isPlain(usage) && INFER_USAGE_UNITS.includes(usage.unit) && isAmount(usage.quantity), `succeeded 的作业记录缺 usage（unit 须是 ${INFER_USAGE_UNITS.join('、')} 之一，quantity 须是非负数）。`);
@@ -146,7 +207,24 @@ async function materialize(adapter, record, idempotencyKey, signal) {
     roles.add(output.role);
     outputs.push({ role: output.role, bytes, ...(mime ? { mime } : {}) });
   }
-  return { outputs, usage: { unit: usage.unit, quantity: usage.quantity, cacheHit: false }, detail: { jobId: record.jobId, idempotencyKey, filmSchema: manifest.schema, shotCount: manifest.shots.length } };
+  const ledgerEntry = toLedgerUsage({
+    pool: CODE2VIDEO_USAGE_POOL,
+    accelClass: adapter.accelClass,
+    unit: usage.unit,
+    quantity: usage.quantity,
+    wallMs: started === undefined ? 0 : elapsedMsSince(started),
+    cacheHit: false,
+  });
+  const usageReceipt = Object.freeze({
+    format: CODE2VIDEO_LEDGER_FORMAT,
+    poolUsage: Object.freeze([ledgerEntry]),
+    remoteJobId: validateRemoteJobId(record.jobId, 'usageReceipt.remoteJobId'),
+    reattached,
+  });
+  const detail = reattached
+    ? { jobId: record.jobId, idempotencyKey, requestDigest, filmSchema: manifest.schema, shotCount: manifest.shots.length, reattached: true }
+    : { jobId: record.jobId, idempotencyKey, filmSchema: manifest.schema, shotCount: manifest.shots.length };
+  return { outputs, usage: { unit: usage.unit, quantity: usage.quantity, cacheHit: false }, usageReceipt, detail };
 }
 
 async function submit(adapter, job, explicitKey, baseKey, { signal, readInput }) {
@@ -164,12 +242,13 @@ async function submit(adapter, job, explicitKey, baseKey, { signal, readInput })
   return { idempotencyKey, record: readRecord(bytes, '提交 Code2Video 作业') };
 }
 
-async function poll(adapter, jobId, signal) {
-  for (;;) {
-    await wait(adapter.pollIntervalMs, signal);
+async function poll(adapter, jobId, signal, { immediate = false, onPending } = {}) {
+  for (let first = true; ; first = false) {
+    if (!first || !immediate) await wait(adapter.pollIntervalMs, signal);
     const { bytes } = await request(adapter.fetchImpl, `${adapter.baseUrl}/v1/code2video/jobs/${encodeURIComponent(jobId)}`, { headers: adapter.headers, signal, maxBytes: adapter.maxResponseBytes, what: '轮询 Code2Video 作业' });
     const record = readRecord(bytes, '轮询 Code2Video 作业', jobId);
     if (!PENDING.has(record.status)) return record;
+    onPending?.(record);
   }
 }
 
@@ -180,18 +259,51 @@ async function cancel(adapter, jobId) {
   } catch (error) { return { ok: false, message: error.message }; }
 }
 
-async function execute(adapter, job, explicitKey, baseKey, state, context) {
+async function execute(adapter, job, explicitKey, baseKey, state, context, started) {
   const { idempotencyKey, record: submitted } = await submit(adapter, job, explicitKey, baseKey, context);
   state.jobId = submitted.jobId;
   const record = PENDING.has(submitted.status) ? await poll(adapter, submitted.jobId, context.signal) : submitted;
   state.terminal = true;
   if (record.status === 'failed' || record.status === 'canceled') throw new InferError('failure.infer-backend', `后端把作业判为 ${record.status}${safeErrorSummary(record.error)}。`, { hint: '检查后端日志与请求参数后重试。' });
-  return materialize(adapter, record, idempotencyKey, context.signal);
+  return materialize(adapter, record, idempotencyKey, context.signal, { reattached: false, started });
 }
 
-/** Code2Video 异步长任务适配器：兼容 createInferClient，严格校验 film/3.0 manifest。 */
+async function executeReattach(adapter, opts, state, signal, started) {
+  state.jobId = opts.remoteJobId;
+  const record = await poll(adapter, opts.remoteJobId, signal, {
+    immediate: true,
+    onPending: (pendingRecord) => {
+      try { verifyReattachIdentity(pendingRecord, opts, { pending: true }); }
+      catch (error) { state.terminal = true; throw error; }
+    },
+  });
+  state.terminal = true;
+  verifyReattachIdentity(record, opts);
+  if (record.status === 'failed' || record.status === 'canceled') throw new InferError('failure.infer-backend', `后端把作业判为 ${record.status}${safeErrorSummary(record.error)}。`, { hint: '检查后端日志与请求参数后重试。' });
+  return materialize(adapter, record, opts.idempotencyKey, signal, { reattached: true, requestDigest: opts.requestDigest, started });
+}
+
+async function executeProbe(adapter, { timeoutMs = CODE2VIDEO_PROBE_TIMEOUT_MS, signal } = {}) {
+  need(Number.isSafeInteger(timeoutMs) && timeoutMs >= 1, 'timeoutMs 必须是正安全整数。');
+  need(signal === undefined || signal instanceof globalThis.AbortSignal, 'signal 必须是 AbortSignal。');
+  const healthUrl = new URL(`${adapter.baseUrl}/v1/code2video/health`);
+  proto(healthUrl.origin === adapter.baseOrigin, '探针地址超出同源范围。');
+  const headers = { accept: 'application/json', ...(adapter.headers.authorization ? { authorization: adapter.headers.authorization } : {}) };
+  return withBudget(timeoutMs, signal, async (combined) => {
+    const started = performance.now();
+    const { status, bytes } = await request(adapter.fetchImpl, healthUrl.href, { method: 'GET', headers, signal: combined, maxBytes: adapter.maxResponseBytes, what: '探针检查 Code2Video 端点' });
+    const latencyMs = elapsedMsSince(started);
+    const body = parseJson(bytes, '探针检查 Code2Video 端点');
+    proto(isPlain(body), '探针检查 Code2Video 端点 回的 JSON 必须是对象。');
+    proto(body.ok === undefined || typeof body.ok === 'boolean', '探针检查 Code2Video 端点 回的 ok 必须是布尔值。');
+    const capabilities = normalizeCapabilities(body.capabilities);
+    return Object.freeze({ ok: body.ok ?? true, status, latencyMs, capabilities });
+  });
+}
+
+/** Code2Video 异步长任务适配器：兼容 createInferClient，严格校验 film/3.0 manifest，支持断点续接与健康探针。 */
 export function createCode2VideoAsyncAdapter({
-  baseUrl, apiKey, id = 'code2video-async', accelClass = 'remote-async', driverFingerprint = 'code2video-async/0.1',
+  baseUrl, apiKey, id = 'code2video-async', accelClass = CODE2VIDEO_DEFAULT_ACCEL_CLASS, driverFingerprint = 'code2video-async/0.1',
   pollIntervalMs = 1000, maxPollMs = 4 * 3600 * 1000, maxResponseBytes = CODE2VIDEO_MAX_RESPONSE_BYTES,
   cancelTimeoutMs = CODE2VIDEO_CANCEL_TIMEOUT_MS, allowedOrigins = [], fetchImpl = globalThis.fetch,
 } = {}) {
@@ -208,7 +320,7 @@ export function createCode2VideoAsyncAdapter({
     return p.origin;
   }));
   need(typeof fetchImpl === 'function', 'fetchImpl 必须是函数。');
-  const adapter = { baseUrl: normalizedBaseUrl, baseOrigin: new URL(normalizedBaseUrl).origin, headers: jsonHeaders(apiKey), allowedOrigins: originSet, fetchImpl, maxResponseBytes, pollIntervalMs, maxPollMs, cancelTimeoutMs };
+  const adapter = { baseUrl: normalizedBaseUrl, baseOrigin: new URL(normalizedBaseUrl).origin, headers: jsonHeaders(apiKey), allowedOrigins: originSet, fetchImpl, maxResponseBytes, pollIntervalMs, maxPollMs, cancelTimeoutMs, accelClass };
   return Object.freeze({
     id, tasks: TASKS, accelClass, driverFingerprint,
     async run(job, { signal, readInput } = {}) {
@@ -220,8 +332,45 @@ export function createCode2VideoAsyncAdapter({
       const baseKey = explicitKey === null ? computeInferKey(job) : null;
       const wallBudgetMs = rawWallMs === undefined ? adapter.maxPollMs : Math.min(rawWallMs, adapter.maxPollMs);
       const state = { jobId: null, terminal: false };
-      try { return await withBudget(wallBudgetMs, signal, (combined) => execute(adapter, job, explicitKey, baseKey, state, { signal: combined, readInput })); }
+      const started = performance.now();
+      try { return await withBudget(wallBudgetMs, signal, (combined) => execute(adapter, job, explicitKey, baseKey, state, { signal: combined, readInput }, started)); }
       catch (error) { if (state.jobId !== null && !state.terminal) error.cancel = await cancel(adapter, state.jobId); throw error; }
     },
+    async reattach(opts = {}) {
+      need(isPlain(opts), 'reattach 参数必须是普通对象。');
+      const { remoteJobId, idempotencyKey, requestDigest, timeoutMs, signal } = opts;
+      validateRemoteJobId(remoteJobId);
+      need(typeof idempotencyKey === 'string' && IDEM_KEY_RE.test(idempotencyKey), 'idempotencyKey 必须是非空单行 ASCII 字符串（≤ 256 字符）。');
+      need(typeof requestDigest === 'string' && SHA256_HEX_RE.test(requestDigest), 'requestDigest 必须是 64 位小写 sha256 十六进制字符串。');
+      need(timeoutMs === undefined || (Number.isSafeInteger(timeoutMs) && timeoutMs >= 1), 'timeoutMs 必须是正安全整数。');
+      need(signal === undefined || signal instanceof globalThis.AbortSignal, 'signal 必须是 AbortSignal。');
+      const wallBudgetMs = timeoutMs === undefined ? adapter.maxPollMs : Math.min(timeoutMs, adapter.maxPollMs);
+      const state = { jobId: null, terminal: false };
+      const started = performance.now();
+      try { return await withBudget(wallBudgetMs, signal, (combined) => executeReattach(adapter, { remoteJobId, idempotencyKey, requestDigest }, state, combined, started)); }
+      catch (error) { if (state.jobId !== null && !state.terminal) error.cancel = await cancel(adapter, state.jobId); throw error; }
+    },
+    async probeEndpoint(opts = {}) {
+      need(isPlain(opts), 'probeEndpoint 参数必须是普通对象。');
+      return executeProbe(adapter, opts);
+    },
   });
+}
+
+/** 独立断点续接入口：支持传入适配器实例或端点配置对象，跳过重复提交直接进入 Poll → Materialize。 */
+export async function reattachJob(target, params) {
+  if (typeof target?.reattach === 'function') return target.reattach(params);
+  need(isPlain(target), 'reattachJob 第一个参数必须是适配器实例或配置对象。');
+  if (params !== undefined) return createCode2VideoAsyncAdapter(target).reattach(params);
+  const { remoteJobId, idempotencyKey, requestDigest, timeoutMs, signal, ...adapterOpts } = target;
+  return createCode2VideoAsyncAdapter(adapterOpts).reattach({ remoteJobId, idempotencyKey, requestDigest, timeoutMs, signal });
+}
+
+/** 独立只读健康探针入口：支持传入适配器实例或端点配置对象，请求 GET /v1/code2video/health。 */
+export async function probeEndpoint(target, opts) {
+  if (typeof target?.probeEndpoint === 'function') return target.probeEndpoint(opts);
+  need(isPlain(target), 'probeEndpoint 第一个参数必须是适配器实例或配置对象。');
+  if (opts !== undefined) return createCode2VideoAsyncAdapter(target).probeEndpoint(opts);
+  const { timeoutMs, signal, ...adapterOpts } = target;
+  return createCode2VideoAsyncAdapter(adapterOpts).probeEndpoint({ timeoutMs, signal });
 }

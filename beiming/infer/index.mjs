@@ -200,7 +200,7 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
 }
 
 export { createAsyncMediaAdapter } from './adapters/async-media.mjs';
-export { createCode2VideoAsyncAdapter, validateCode2VideoManifest } from './adapters/code2video-async.mjs';
+export { createCode2VideoAsyncAdapter, probeEndpoint, reattachJob, toLedgerUsage, validateCode2VideoManifest } from './adapters/code2video-async.mjs';
 export { createOpenAiAdapter } from './adapters/openai.mjs';
 export { openInferCas } from './cache.mjs';
 export { InferError } from './errors.mjs';
