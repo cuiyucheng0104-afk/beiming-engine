@@ -856,6 +856,64 @@ class RenderTest(unittest.TestCase):
                 self.assertIsNotNone(s_e)
                 self.assertTrue(np.isfinite(y_e).all() and np.isfinite(s_e).all())
 
+    def test_tonal_no_am_activity_gate_side_consistency(self):
+        n, ga, gb = 14400, 2400, 10800
+        fi = min(int(0.002 * SR), max(1, ga))
+        fo = min(int(0.010 * SR), max(1, n - gb))
+        raw = tonal_asset(n=n, seed=41, side=True, side_tonal=True, fq=True, shape=True,
+                          shape_tonal=True, with_am=False, dc=True)
+        raw["noise_A_all"] = np.zeros_like(raw["noise_A_all"])
+        raw["side_r"] = np.zeros_like(raw["side_r"])
+        raw["gate_a"] = np.int32(ga)
+        raw["gate_b"] = np.int32(gb)
+        self.assertGreater(float(np.abs(raw["side_c"]).max()), 0.05)
+
+        # 1) 噪声严格为 0 且 side_r=0：门控区外 [0, ga) 与 [gb, n) 的 M 与 S 严格为 0.0，活动区与淡入淡出精确一致
+        y, s = render_layer(raw, shape=False)
+        self.assertIsNotNone(s)
+        self.assertEqual(float(np.abs(y[:ga]).max()), 0.0)
+        self.assertEqual(float(np.abs(y[gb:]).max()), 0.0)
+        self.assertEqual(float(np.abs(s[:ga]).max()), 0.0)
+        self.assertEqual(float(np.abs(s[gb:]).max()), 0.0)
+
+        ton_m = tonal_synth(raw["ton_f"], deq_amp(raw["ton_qa"]), deq_phase(raw["ton_qp"]), n) + float(raw["ton_dc"])
+        ton_s = tonal_synth(raw["ton_f"], deq_amp(raw["ton_sqa"]), deq_phase(raw["ton_sqp"]), n) + float(raw["ton_sdc"])
+        self.assertGreater(float(np.abs(y[ga + fi:gb - fo]).max()), 1e-2)
+        self.assertGreater(float(np.abs(s[ga + fi:gb - fo]).max()), 1e-2)
+        np.testing.assert_array_equal(y[ga + fi:gb - fo], ton_m[ga + fi:gb - fo].astype(np.float32))
+        np.testing.assert_array_equal(s[ga + fi:gb - fo], ton_s[ga + fi:gb - fo].astype(np.float32))
+        np.testing.assert_array_equal(y, render._apply_activity_gate(ton_m, ga, gb, SR).astype(np.float32))
+        np.testing.assert_array_equal(s, render._apply_activity_gate(ton_s, ga, gb, SR).astype(np.float32))
+
+        # 2) 独立隔离侧谱线清零分支：验证 y - ton_m_gated 全长严格抵消，不产生 -ton_m 负拷贝泄露到 side_render2
+        raw_no_side_lines = dict(raw, ton_sqa=np.zeros_like(raw["ton_sqa"]), ton_sdc=np.float32(0.0))
+        ym_only, sm_only = render_layer(raw_no_side_lines, shape=False)
+        np.testing.assert_array_equal(ym_only, y)
+        self.assertEqual(float(np.abs(sm_only).max()), 0.0)
+
+        # 3) 开启柔和峰整形（shape_tonal）后门控区外仍严格为 0.0，活动区谱线保持有效能量
+        ys, ss = render_layer(raw, shape=True)
+        self.assertIsNotNone(ss)
+        self.assertEqual(float(np.abs(ys[:ga]).max()), 0.0)
+        self.assertEqual(float(np.abs(ys[gb:]).max()), 0.0)
+        self.assertEqual(float(np.abs(ss[:ga]).max()), 0.0)
+        self.assertEqual(float(np.abs(ss[gb:]).max()), 0.0)
+        self.assertGreater(float(np.abs(ys[ga + fi:gb - fo]).max()), 1e-2)
+        self.assertGreater(float(np.abs(ss[ga + fi:gb - fo]).max()), 1e-2)
+
+        # 4) 经 pack_bne/unpack_bne 往返（noise_A_all 对数量化底噪 ~1e-12）：门控区外 M 严格 0.0、S < 1e-12，活动区谱线完整保留
+        z = unpack_bne(pack_bne(raw))
+        yz, sz = render_layer(z, shape=False)
+        self.assertIsNotNone(sz)
+        self.assertEqual(float(np.abs(yz[:ga]).max()), 0.0)
+        self.assertEqual(float(np.abs(yz[gb:]).max()), 0.0)
+        self.assertLess(float(np.abs(sz[:ga]).max()), 1e-12)
+        self.assertLess(float(np.abs(sz[gb:]).max()), 1e-12)
+        ton_m_z = tonal_synth(z["ton_f"], deq_amp(z["ton_qa"]), deq_phase(z["ton_qp"]), n) + float(z["ton_dc"])
+        ton_s_z = tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n) + float(z["ton_sdc"])
+        np.testing.assert_allclose(yz[ga + fi:gb - fo], ton_m_z[ga + fi:gb - fo].astype(np.float32), rtol=0, atol=1e-6)
+        np.testing.assert_allclose(sz[ga + fi:gb - fo], ton_s_z[ga + fi:gb - fo].astype(np.float32), rtol=0, atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()

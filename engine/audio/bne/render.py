@@ -572,6 +572,21 @@ def am_apply(x, am, t0=0):
 
 # ---------------- 单层回放（fitlib.npz_render 等价） ----------------
 
+def _apply_activity_gate(x, ga, gb, sr):
+    """对单声道信号施加与单层 gate_a/gate_b 一致的活动区门控及淡入淡出（返回 float64 新数组）。"""
+    out = np.array(x, dtype=np.float64, copy=True)
+    n = len(out)
+    fi = min(int(0.002 * sr), max(1, ga))
+    fo = min(int(0.010 * sr), max(1, n - gb))
+    if ga > 0:
+        out[:ga] = 0.0
+        out[ga:ga + fi] *= np.linspace(0, 1, fi)
+    if gb < n:
+        out[gb - fo:gb] *= np.linspace(1, 0, fo)
+        out[gb:] = 0.0
+    return out
+
+
 def _render_base(z, shape=True):
     """单层资产 dict → (M, S|None) float32。中间量 float64；支持模态、调性谱线、细频率雕刻、点击层、门控、侧声道、峰整形。"""
     sr, n = int(z["sr"]), int(z["n"])
@@ -644,25 +659,28 @@ def _render_base(z, shape=True):
             nn = 1 << int(np.ceil(np.log2(n + ker.shape[1])))
             ck += np.fft.irfft(np.fft.rfft(sb, nn) * np.fft.rfft(ker[b], nn), nn)[:n]
         y += np.fft.irfft(np.fft.rfft(ck) * _bw_mask(n, float(z["clk_fc"])), n)
-    if "gate_a" in z:
+    has_gate = "gate_a" in z
+    ton_m_gated = ton_m
+    if has_gate:
         ga, gb = int(z["gate_a"]), int(z["gate_b"])
-        fi = min(int(0.002 * sr), max(1, ga))
-        fo = min(int(0.010 * sr), max(1, n - gb))
-        if ga > 0:
-            y[:ga] = 0.0
-            y[ga:ga + fi] *= np.linspace(0, 1, fi)
-        if gb < n:
-            y[gb - fo:gb] *= np.linspace(1, 0, fo)
-            y[gb:] = 0.0
+        y = _apply_activity_gate(y, ga, gb, sr)
+        if ton_m is not None:
+            ton_m_gated = _apply_activity_gate(ton_m, ga, gb, sr)
     side = None
     if "side_c" in z:
         if ton_m is not None and "ton_sqa" in z:
-            side = side_render2(y - ton_m, z)
+            side = side_render2(y - ton_m_gated, z)
             if "fq_gs" in z:
                 side = fq_apply(side, z["fq_gs"])
-            side = side + tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n)
-            if "ton_sdc" in z:
-                side = side + float(z["ton_sdc"])
+            if has_gate:
+                ton_s = tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n)
+                if "ton_sdc" in z:
+                    ton_s = ton_s + float(z["ton_sdc"])
+                side = side + _apply_activity_gate(ton_s, ga, gb, sr)
+            else:
+                side = side + tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n)
+                if "ton_sdc" in z:
+                    side = side + float(z["ton_sdc"])
         else:
             side = side_render2(y, z)
             if "fq_gs" in z:
