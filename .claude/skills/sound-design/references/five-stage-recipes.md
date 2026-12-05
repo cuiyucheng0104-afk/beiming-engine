@@ -1,6 +1,6 @@
 # 五段音效工程速查与代码模板（Five-Stage Recipes）
 
-本文档配套 `sound-design` 技能，提供五段管线与 `engine/stage/telemetry.js`、`engine/render/build.mjs` 及 `engine.audio.{spotting,composer,music_gen,sfx_vocab,sfx_library,resolve_sfx,procedural,editorial,foley,director,mixing,stream,library,sfx_judge,qa,cues}` 真实源码 100% `inspect.signature` 核验对齐的常量名、函数签名、推荐参数区间、CLI 命令与听感取证速查表。
+本文档配套 `sound-design` 技能，提供五段管线与 `engine/stage/telemetry.js`、`engine/render/build.mjs` 及 `engine.audio.{spotting,composer,music_gen,sfx_vocab,sfx_library,resolve_sfx,procedural,editorial,foley,director,mixing,stream,library,sfx_judge,filmspec,qa,cues}` 真实源码 100% `inspect.signature` 核验对齐的常量名、函数签名、推荐参数区间、CLI 命令与听感取证速查表。
 
 ---
 
@@ -100,14 +100,14 @@ npm run audio:music -- build films/<名字> --provider acestep --style cinematic
   - `sfx_library.available(cache_dir=None, config_path=None) -> bool`
   - `sfx_library.search(query=None, *, brand=None, sub=None, cat=None, subcat=None, role=None, norm_cat=None, source_root=None, license=None, dur_min=None, dur_max=None, include_defective=False, group_variants=False, limit=20, index=None, index_path=None, cache_dir=None, config_path=None, use_fts=True) -> list`
   - `sfx_library.resolve(id_or_path: str, *, fetch: bool = False, index=None, index_path=None, cache_dir=None, config_path=None, remote: str | None = None, downloader=None) -> str | None`
-  - `resolve_sfx(query: str, *, cue_id: str | None = None, category: str | None = None, policy: str | None = None, lock_path: str | os.PathLike | None = None, lock: AudioLock | dict[str, Any] | None = None, cache_dir: str | os.PathLike | None = None, sfx_config: str | os.PathLike | dict[str, Any] | None = None, bne_bank_dir: str | os.PathLike | None = None, bne_license: str | None = None, freesound_fetcher: Any = None, judge_fn: Any = None, offline: bool | None = None, seed: int = 0, duration_s: float = 0.6, sr: int = 48000, _persist_lock: bool = True) -> ResolvedSfx`
+  - `resolve_sfx(query: str, *, cue_id: str | None = None, category: str | None = None, policy: str | None = None, lock_path: str | os.PathLike | None = None, lock: AudioLock | dict[str, Any] | None = None, cache_dir: str | os.PathLike | None = None, sfx_config: str | os.PathLike | dict[str, Any] | None = None, bne_bank_dir: str | os.PathLike | None = None, bne_license: str | None = None, freesound_fetcher: Any = None, judge_fn: Any = None, offline: bool | None = None, seed: int = 0, duration_s: float = 0.6, sr: int = 48000, _persist_lock: bool = True) -> ResolvedSfx`（`freesound_fetcher` 默认为 `None`；不传则跳过 Tier 2 Freesound，BYO 未命中时直接锁定 `tier3_procedural` 兜底，且后续准备会复用已锁条目）
   - `prepare_audio_lock(cues: list[dict[str, Any]] | dict[str, Any], lock_path: str | os.PathLike, **kwargs: Any) -> dict[str, ResolvedSfx]`
   - `resolve_from_lock_only(lock_path: str | os.PathLike, cue_id: str, cache_dir: str | os.PathLike | None = None) -> ResolvedSfx`
   - `AudioLock.load_lock(path: str | os.PathLike) -> AudioLock` ｜ `AudioLock.save_lock(path: str | os.PathLike, data: AudioLock | dict[str, Any]) -> Path` ｜ `AudioLock.verify_entry(entry: dict[str, Any], base_dir: str | os.PathLike) -> Path`
 
 ```sh
-# BYO 多根目录配置、增量 FTS5 扫盘与检索（零私有静态索引入仓）
-npm run audio:sfx -- init-config --root local=/path/to/your-sfx|byo-commercial
+# BYO 多根目录配置、增量 FTS5 扫盘与检索（零私有静态索引入仓；含 `|` 的 `--root` 须整体加引号防被 Bash/PowerShell 拆作管道）
+npm run audio:sfx -- init-config --root "local=/path/to/your-sfx|byo-commercial"
 npm run audio:sfx -- scan --json
 npm run audio:sfx -- status --json
 npm run audio:sfx -- search "金属 机关" --norm-cat mechanical --dur-max 3 --json
@@ -117,12 +117,40 @@ npm run audio:sfx -- search "金属 机关" --norm-cat mechanical --dur-max 3 --
 import os
 from pathlib import Path
 from engine.audio import prepare_audio_lock, resolve_from_lock_only, sfx_judge
+from tools import fetch_sfx
+
+# 注意：resolve_sfx / prepare_audio_lock 的 freesound_fetcher 默认为 None；
+# 若不显式传入（或设 offline=True / BEIMING_SFX_OFFLINE=1），Tier 2 Freesound 会被直接跳过，
+# BYO 未命中时会直接锁定 tier3_procedural 兜底（需清除锁条目后重跑才能改锁实录）。
+def fetch_cc0(query: str, cache_dir: str, **_kw) -> dict | None:
+    """Tier 2 Freesound CC0 适配器：返回 {"path", "source_id", "license": "cc0"} 供 resolve_sfx 校验入锁。"""
+    token = os.environ.get("FREESOUND_TOKEN")
+    for hit in fetch_sfx.search_pool(query, token=token, top_n=5, probe_audio=True):
+        if hit.get("license") != fetch_sfx.CC0:
+            continue
+        prev = hit.get("previews") or {}
+        ogg_url = (prev.get("preview-hq-ogg") or "").strip()
+        mp3_url = (prev.get("preview-hq-mp3") or "").strip()
+        url, ext = (ogg_url, ".ogg") if ogg_url else (mp3_url, ".mp3")
+        if not url:
+            continue
+        audio_path = Path(cache_dir) / f"fs_{hit['id']}{ext}"
+        tmp_path = audio_path.with_name(f"{audio_path.name}.part")
+        try:
+            fetch_sfx.curl(url, out=tmp_path)
+            tmp_path.replace(audio_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            continue
+        return {"path": str(audio_path), "source_id": f"fs:{hit['id']}", "license": "cc0"}
+    return None
 
 lock_file = Path("films/<名字>/audio.lock.json")
 # 1) 准备期：按 real_first（BYO FTS5 -> Freesound CC0 -> procedural；或 policy="gpu_bne_first"）批量锁盘
 prepare_audio_lock(
     {"latch_hit": {"query": "metal latch click", "category": "mechanical", "duration_s": 0.35, "seed": 7}},
-    lock_path=lock_file, policy="real_first", judge_fn=sfx_judge.judge_file,
+    lock_path=lock_file, policy="real_first",
+    freesound_fetcher=fetch_cc0, judge_fn=sfx_judge.judge_file,
 )
 # 2) 渲染期：film build 自动注入 BEIMING_AUDIO_LOCK，零网络/零扫盘/SHA-256 Fail-Closed 严读锁
 hit = resolve_from_lock_only(os.environ.get("BEIMING_AUDIO_LOCK", str(lock_file)), "latch_hit")
@@ -380,7 +408,7 @@ coast_amb_st = editorial.build_layered_ambience(
 
 ---
 
-## 4. 阶段 ⑤：四干线对白共振峰融合、双向乐效平衡与短/长片 SSL 总线粘合母带模板（`engine.audio.{editorial,director,mixing,stream,qa}`）
+## 4. 阶段 ⑤：四干线对白共振峰融合、双向乐效平衡与短/长片 SSL 总线粘合母带模板（`engine.audio.{editorial,director,mixing,stream,filmspec,qa}`）
 
 ### 4.1 黄金分轨响度配比与精确反射签名
 
@@ -400,10 +428,11 @@ coast_amb_st = editorial.build_layered_ambience(
   - `stream.bus_glue_compress(x, *, threshold_db: float = -18.0, ratio: float = 2.0, attack_ms: float = 25.0, release_ms: float = 160.0, knee_db: float = 6.0, sc_hpf_hz: float = 110.0, makeup_db: float = 0.0, mix: float = 1.0, chunk_s: float = 10.0) -> (x, gr_db)`（长片 `float32` 跨分块保状态粘合压缩，原地更新并返回 `(x, gr_db)`）
   - `stream.master_chain(x, *, target_lufs: float = -13.3, max_tp: float = -1.5, glue: bool = True, glue_ratio: float = 2.0, max_gr_db: float = 3.2, sub_hpf_hz: float = 28.0, mono_bass_hz: float = 100.0, air_db: float = 0.5, chunk_s: float = 10.0) -> (x, diagnostics_dict)`（长片原地分块保 `zi` 与 `@njit` 包络状态母带，10 分钟立体声峰值内存 `< 1.0 GB`，返回 `(x, diagnostics_dict)`，其中诊断字典与 `mixing.master_chain` 完全同构共 12 键）
   - `qa.MUSIC_DOMINANCE_WARN_DB = 9.0` ｜ `qa.MUSIC_BURIED_WARN_LU = 8.5` ｜ `audio.dialogue`（`stems/vo.wav` 有声窗 `1–4 kHz` `SNR >= +2.0 dB` 通过，`[-2.0, 2.0) dB` 报 `dialogue_masked` 告警，`< -2.0 dB` 或削波退出码 4）
+  - `filmspec.load(target) -> dict` ｜ `qa.analyze(wav, *, fps=None, frames=None, cuts=(), target_lufs=-14.0, tol_lu=0.5, max_tp=-1.0, chunk_s=10.0, loudness_at='mix', film=None, strict_masking=None, precise_window=None, kinematics=None, video=None, sync_stem=None, sync_path='auto', sync_fps_mode='auto', sync_warn_frames=None, sync_fail_frames=None) -> (checks, info)`（须同时传 `film=filmspec.load(...)` 与 `strict_masking=True` 才启用 `audio.masking`、`music_dominance` 与 `music_buried`）
 
 ```python
 import os
-from engine.audio import editorial, director, mixing, stream, cues, qa
+from engine.audio import editorial, director, mixing, stream, cues, filmspec, qa
 
 # FourStemWorkstation（兼容 ThreeStemWorkstation）默认开启 glue_eq=True、master_glue=True、
 # music_ceiling_offset_db=-2.6、continuous_duck_db=1.8
@@ -481,9 +510,16 @@ ws.add_foley_series(
 master_st, stems, report = ws.mixdown()
 mix_path = cues.write(out_dir, master_st, stems=stems)
 
-# 6) Python 侧直接调用严苛 QA 核验（含 audio.dialogue、零 music_dominance、零 music_buried）
-checks, wav_info = qa.analyze(mix_path, fps=60.0, frames=1140, cuts=(480, 840), target_lufs=-13.3, max_tp=-1.5)
-qa_report = qa.build_report(checks, wav=mix_path, fail_on_warn=True)
+# 6) Python 侧直接调用严苛 QA 核验（须加载 film_spec 并传 film=film_spec, strict_masking=True，
+#    才能触发 audio.masking、零 music_dominance、零 music_buried 与 audio.dialogue 完整核验）
+film_spec = filmspec.load("films/<名字>")
+checks, wav_info = qa.analyze(
+    mix_path,
+    fps=film_spec["fps"], frames=film_spec["frameCount"], cuts=film_spec["cuts"],
+    target_lufs=-13.3, max_tp=-1.5,
+    film=film_spec, strict_masking=True,
+)
+qa_report = qa.build_report(checks, film=film_spec, wav=mix_path, fail_on_warn=True)
 assert qa_report["ok"], qa_report["summary"]
 ```
 
