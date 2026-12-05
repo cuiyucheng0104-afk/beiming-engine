@@ -8,7 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { planShards, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
+import { assertWorkerOutcome, buildLocalWorkerArgv, planShards, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
 import { assertShardId, createPullLeaseFarmServer, resolveSafeWorkPath, runPullLeaseWorker, schedulePullLeaseShards } from '../../tools/offscreen/pull-lease-farm.mjs';
 import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer, PullLeaseError } from '../../beiming/jobs/index.mjs';
 import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
@@ -418,4 +418,169 @@ test('P2 回归：延迟心跳在切片完成后返回不再重装 deadlineTimer
   const timeoutsAfter = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
   assert.equal(lateHbEvent, false, '切片完成后迟到的心跳回调不得再触发事件或重装定时器');
   assert.ok(timeoutsAfter <= timeoutsBefore, `迟到心跳残留了活跃 Timeout：before=${timeoutsBefore}, after=${timeoutsAfter}`);
+});
+
+test('P2 回归（claim 在途中止）：client.claim 在途期间外层 signal 中止立即取消请求且不启动执行器', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const farmSrv = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 10_000, maxAttempts: 2 });
+  t.after(() => farmSrv.close());
+  await farmSrv.queue.enqueue({
+    idempotencyKey: 'inflight-claim-abort', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 2,
+    payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  let markClaimArrived, releaseClaim, holdTimer = null;
+  const claimArrivedP = new Promise((r) => { markClaimArrived = r; });
+  const releaseClaimP = new Promise((r) => { releaseClaim = r; });
+  const proxy = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? Buffer.concat(chunks) : undefined;
+    if (req.url?.endsWith('/claim')) {
+      markClaimArrived();
+      holdTimer = setTimeout(releaseClaim, 500);
+      holdTimer.unref?.();
+      await releaseClaimP;
+    }
+    if (res.destroyed || req.destroyed) return;
+    const headers = { ...req.headers }; delete headers.host;
+    const up = await fetch(`${farmSrv.url}${req.url}`, { method: req.method, headers, body });
+    const text = await up.text();
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(up.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+      res.end(text);
+    }
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { clearTimeout(holdTimer); releaseClaim(); return new Promise((r) => { proxy.closeIdleConnections?.(); proxy.close(r); proxy.closeAllConnections?.(); }); });
+  const ctrl = new AbortController();
+  let executorCalled = false;
+  const wp = runPullLeaseWorker({
+    baseUrl: `http://127.0.0.1:${proxy.address().port}`, authToken: farmSrv.authToken, workerId: 'node-abort-claim',
+    leaseMs: 10_000, pollMs: 20, idleExitMs: 2000, signal: ctrl.signal,
+    executor: async (payload, ctx) => { executorCalled = true; return fakeExecutor()(payload, ctx); },
+  });
+  await claimArrivedP;
+  const t0 = Date.now();
+  ctrl.abort();
+  const sum = await wp;
+  const elapsed = Date.now() - t0;
+  clearTimeout(holdTimer);
+  releaseClaim();
+  assert.ok(elapsed < 350, `外层 signal 中止应立即取消在途 claim，实测耗时 ${elapsed}ms`);
+  assert.equal(executorCalled, false, '外层 signal 已中止时不得调用执行器');
+  assert.equal(sum.completed, 0);
+  assert.equal(sum.failed, 0);
+});
+
+test('P2 回归（受管 worker 空转）：本机受管 worker 启动参数固定 --idle-exit-ms 0，单节点崩溃后健康节点存活接管回收切片', async (t) => {
+  const argv = buildLocalWorkerArgv({
+    coordinator: 'http://127.0.0.1:9999', authTokenFile: '/tmp/tok', workerId: 'local-1',
+    opts: { pool: 'offscreen', lane: 'render', 'locality-group': 'local', 'lease-ms': 60000, 'poll-ms': 300, 'idle-exit-ms': 15000, 'max-worker-failures': 3 },
+    caps: ['webgpu'], workDir: '/tmp/w',
+  });
+  const idleIdx = argv.indexOf('--idle-exit-ms');
+  assert.ok(idleIdx >= 0, '受管 worker 参数必须显式包含 --idle-exit-ms');
+  assert.equal(argv[idleIdx + 1], '0', '本机受管 worker 必须固定传 --idle-exit-ms 0');
+
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 250, maxAttempts: 2 });
+  t.after(() => server.close());
+  const sched = schedulePullLeaseShards({ server, shards: [[0, 6], [6, 12]], basePayload: stubPayload(), workDir: path.join(dir, 'out'), leaseMs: 250, retries: 1, pollMs: 20, farmTimeoutMs: 10_000 });
+  const crashed = createPullLeaseClient({ baseUrl: server.url, authToken: server.authToken, workerId: 'node-crashed' });
+  const abandoned = await crashed.claim({ pools: ['offscreen'], lanes: ['render'], caps: ['webgpu'], localityGroup: 'local', leaseMs: 250 });
+  assert.ok(abandoned);
+  const healthy = await runPullLeaseWorker({
+    baseUrl: server.url, authToken: server.authToken, workerId: 'node-managed',
+    leaseMs: 250, heartbeatMs: 80, pollMs: 20, idleExitMs: 0, executor: fakeExecutor({ delayMs: 10 }),
+  });
+  const results = await sched;
+  assert.equal(healthy.completed, 2, 'idleExitMs=0 受管节点应存活至崩溃节点租约回收并完成全部切片');
+  assert.ok(results.every((r) => r.ok && r.workerId === 'node-managed'));
+});
+
+test('P2 回归（墙钟预算）：maxWallMs 预算定时器不可被心跳续期重置，触顶上报 timeout.budget 且零残留 timer', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 120, maxAttempts: 1 });
+  t.after(() => server.close());
+  const enq = await server.queue.enqueue({
+    idempotencyKey: 'wall-budget-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 220, maxAttempts: 1,
+    payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  let heartbeats = 0, aborted = false, sentinelExpired = false;
+  const failedCodes = [];
+  const timeoutsBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const sum = await runPullLeaseWorker({
+    baseUrl: server.url, authToken: server.authToken, workerId: 'node-budget',
+    leaseMs: 120, heartbeatMs: 30, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
+    onEvent: (ev) => {
+      if (ev.type === 'heartbeat') heartbeats++;
+      if (ev.type === 'failed') failedCodes.push(ev.code);
+    },
+    executor: async (_payload, { signal }) => await new Promise((_res, rej) => {
+      if (signal.aborted) { aborted = true; return rej(Object.assign(new Error('aborted'), { code: 'busy.lease-expired' })); }
+      const sentinel = setTimeout(() => { sentinelExpired = true; rej(new Error('budget timer did not fire')); }, 2000);
+      sentinel.unref?.();
+      signal.addEventListener('abort', () => { clearTimeout(sentinel); aborted = true; rej(Object.assign(new Error('aborted'), { code: 'busy.lease-expired' })); }, { once: true });
+    }),
+  });
+  const timeoutsAfter = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const jobSnap = await server.queue.getJob(enq.jobId);
+  assert.ok(heartbeats >= 2, `心跳应正常续租超过 leaseMs，实测 ${heartbeats} 次`);
+  assert.equal(aborted, true, '超过 maxWallMs 必须中止执行器');
+  assert.equal(sentinelExpired, false, 'maxWallMs 预算定时器应在哨兵超时前触发');
+  assert.equal(sum.lastError?.code, 'timeout.budget');
+  assert.ok(failedCodes.includes('timeout.budget'));
+  assert.equal(jobSnap.lastError?.code, 'timeout.budget', '协调器侧应记录 timeout.budget');
+  assert.ok(timeoutsAfter <= timeoutsBefore, `预算定时器结束后不得残留活跃 Timeout：before=${timeoutsBefore}, after=${timeoutsAfter}`);
+});
+
+test('P2 回归（失败阈值退出码）：独立 farm worker 耗尽 maxConsecutiveFailures 时非 env/非隔离亦必非 0 退出（含 completed > 0 场景）', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), authToken: 'exhaust-tok', defaultLeaseMs: 5000, maxAttempts: 3, maxWorkerFailures: 5 });
+  t.after(() => server.close());
+  await server.queue.enqueue({
+    idempotencyKey: 'bad-work-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 3,
+    payload: { ...stubPayload({ work: 'films/nonexistent-p2-4/missing.mjs' }), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  const cliRes = await new Promise((res) => execFile(
+    process.execPath,
+    [FARM, 'worker', '--coordinator', server.url, '--auth-token', 'exhaust-tok', '--worker-id', 'node-exhaust-cli', '--max-worker-failures', '1', '--poll-ms', '50', '--idle-exit-ms', '1000', '--json'],
+    { cwd: ROOT, encoding: 'utf8', timeout: 15_000 },
+    (err, stdout, stderr) => res({ status: err?.code ?? 0, stdout, stderr }),
+  ));
+  assert.equal(cliRes.status, 4, `contract.bad-path 耗尽阈值须退出 4（非 0）：${cliRes.stderr}`);
+  const env = JSON.parse(cliRes.stdout);
+  assert.equal(env.ok, false);
+  assert.equal(env.error.code, 'contract.bad-path');
+  assert.equal(server.queue.isQuarantined('node-exhaust-cli'), false, '未达协调器隔离阈值时仍须因本地阈值耗尽返回非 0');
+
+  // completed > 0 后连续失败耗尽 maxConsecutiveFailures 同样触发非 0；已恢复的瞬态失败不误判
+  const server2 = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q2'), casDir: path.join(dir, 'cas2'), defaultLeaseMs: 5000, maxAttempts: 2, maxWorkerFailures: 5 });
+  t.after(() => server2.close());
+  for (const [i, from, to] of [[0, 0, 4], [1, 4, 8]]) {
+    await server2.queue.enqueue({
+      idempotencyKey: `partial-exhaust-${i}`, pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 2,
+      payload: { ...stubPayload(), shardIndex: i, shardId: `shard-00000${from}-00000${to}`, from, to },
+    });
+  }
+  const partialSum = await runPullLeaseWorker({
+    baseUrl: server2.url, authToken: server2.authToken, workerId: 'node-partial-exhaust',
+    leaseMs: 5000, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
+    executor: async (payload, ctx) => {
+      if (payload.shardIndex === 1) throw Object.assign(new Error('second shard failed'), { code: 'failure.source-worker' });
+      return fakeExecutor()(payload, ctx);
+    },
+  });
+  assert.equal(partialSum.completed, 1);
+  assert.equal(partialSum.quarantined, false);
+  assert.equal(partialSum.failureLimitReached, true);
+  assert.throws(() => assertWorkerOutcome(partialSum), (e) => e?.code === 'failure.source-worker' && e?.exitCode === 1);
+  assert.doesNotThrow(() => assertWorkerOutcome({
+    workerId: 'node-recovered', completed: 2, failed: 1, quarantined: false, failureLimitReached: false,
+    lastError: { code: 'failure.source-worker', message: 'recovered transient error' },
+  }));
 });

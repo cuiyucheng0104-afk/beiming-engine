@@ -38,6 +38,7 @@
       "module": "offscreen.mjs",
       "evaluation": "absolute",
       "lookPreset": "beiming-original@v1/wide",
+      "transition": "continuous",
       "note": "一拍一收镜对照段：镜头与光感每帧连续缓推，stateKey 按 Fail-Closed 返回 null，24 帧全部实渲零误复用"
     }
   ],

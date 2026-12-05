@@ -256,7 +256,7 @@ export const command = defineCommand({
     caps: { type: 'string', default: 'webgpu', arg: '<能力,…>', describe: 'pull-lease 能力标签（逗号分隔，默认 webgpu）' },
     'max-worker-failures': { type: 'integer', default: 3, min: 1, arg: '<n>', describe: '单个节点连续失败隔离阈值（默认 3）' },
     'farm-timeout-ms': { type: 'integer', min: 1000, arg: '<毫秒>', describe: 'pull-lease 整场调度超时（可选）' },
-    'idle-exit-ms': { type: 'integer', default: 15000, min: 0, arg: '<毫秒>', describe: 'worker 空转退出时长（默认 15000；0 表示仅等协调器完成）' },
+    'idle-exit-ms': { type: 'integer', default: 15000, min: 0, arg: '<毫秒>', describe: 'worker 空转退出时长（默认 15000；0 表示仅等协调器完成；协调器拉起的本机受管 worker 固定传 0）' },
     'ready-file': { type: 'string', arg: '<路径>', describe: 'pull-lease 协调器就绪后写入连接信息的 JSON 文件（权限 0600，结束时自动清理）' },
     stitchable: { type: 'boolean', describe: '使用跨系统 x264 MP4 切片协议（帧率必须整除 12288）' },
     'normalize-pts': { type: 'boolean', describe: '合片使用锁定时间基 12288 取整 PTS、DTS 与帧时长' },
@@ -323,9 +323,7 @@ export const command = defineCommand({
         });
         summary = await workerPromise;
       } catch (e) { throw toCliError(e); } finally { unregisterWorkerCleanup(); }
-      if (summary.completed === 0 && summary.lastError && (String(summary.lastError.code).startsWith('env.') || summary.quarantined)) {
-        throw new CliError(summary.lastError.code, summary.lastError.message, null);
-      }
+      assertWorkerOutcome(summary);
       ctx.out(`工作节点 ${summary.workerId} 退出：完成 ${summary.completed} 片，失败 ${summary.failed} 次${summary.quarantined ? '（已隔离）' : ''}`);
       return { data: summary };
     }
@@ -456,13 +454,10 @@ export const command = defineCommand({
         const localCoordUrl = host === '0.0.0.0' ? `http://127.0.0.1:${server.port}` : host === '::' ? `http://[::1]:${server.port}` : server.url;
         const capsList = parseCaps(o.caps);
         for (let i = 0; i < localCount; i++) {
-          const wArgv = [
-            fileURLToPath(import.meta.url), 'worker', '--coordinator', localCoordUrl, '--auth-token-file', tokenFile,
-            '--worker-id', `local-${process.pid}-${i + 1}`, '--pool', o.pool, '--lane', o.lane, '--locality-group', o['locality-group'],
-            '--caps', capsList.join(','), '--lease-ms', String(o['lease-ms']), ...(o['heartbeat-ms'] ? ['--heartbeat-ms', String(o['heartbeat-ms'])] : []),
-            '--poll-ms', String(o['poll-ms']), '--idle-exit-ms', String(o['idle-exit-ms']), '--max-worker-failures', String(o['max-worker-failures']),
-            '--work-dir', workDir,
-          ];
+          const wArgv = buildLocalWorkerArgv({
+            coordinator: localCoordUrl, authTokenFile: tokenFile, workerId: `local-${process.pid}-${i + 1}`,
+            opts: o, caps: capsList, workDir,
+          });
           const child = spawn(process.execPath, wArgv, { cwd: ROOT, windowsHide: true, stdio: 'ignore' });
           liveLocal++;
           child.once('close', () => { liveLocal = Math.max(0, liveLocal - 1); });
@@ -547,6 +542,25 @@ export const command = defineCommand({
     };
   },
 });
+
+/** 构造协调器拉起的本机受管 worker 启动参数：固定 --idle-exit-ms 0，防单节点崩溃后健康节点空转早退导致租约回收无人接管。 */
+export function buildLocalWorkerArgv({ coordinator, authTokenFile, workerId, opts, caps, workDir }) {
+  return [
+    fileURLToPath(import.meta.url), 'worker', '--coordinator', coordinator, '--auth-token-file', authTokenFile,
+    '--worker-id', workerId, '--pool', opts.pool, '--lane', opts.lane, '--locality-group', opts['locality-group'],
+    '--caps', caps.join(','), '--lease-ms', String(opts['lease-ms']), ...(opts['heartbeat-ms'] ? ['--heartbeat-ms', String(opts['heartbeat-ms'])] : []),
+    '--poll-ms', String(opts['poll-ms']), '--idle-exit-ms', '0', '--max-worker-failures', String(opts['max-worker-failures']),
+    '--work-dir', workDir,
+  ];
+}
+
+/** 独立 worker 退出门禁：耗尽 maxConsecutiveFailures（无论此前是否完成过切片）或零完成且遇环境/隔离异常时，保留原错误码抛 CliError 退出非 0。 */
+export function assertWorkerOutcome(summary) {
+  if (summary.failureLimitReached || (summary.completed === 0 && summary.lastError && (String(summary.lastError.code).startsWith('env.') || summary.quarantined))) {
+    const err = summary.lastError ?? { code: 'failure.source-worker', message: `工作节点 ${summary.workerId} 连续失败达上限，已退出` };
+    throw new CliError(err.code, err.message, null);
+  }
+}
 
 function existsSafe(p) { try { fs.accessSync(p); return true; } catch { return false; } }
 function parseListen(spec) {
