@@ -32,9 +32,7 @@ def _lock_file(path):
         with sidecar.open('a+b') as stream:
             if os.name == 'nt':
                 import msvcrt
-                if stream.tell() == 0:
-                    stream.write(b'\0')
-                    stream.flush()
+                # 字节锁可跨过 EOF，写入占位字节会与其他进程的锁冲突。
                 stream.seek(0)
                 deadline, delay = time.monotonic() + 30, 0.01
                 while True:
@@ -43,7 +41,9 @@ def _lock_file(path):
                         break
                     except OSError as exc:
                         remaining = deadline - time.monotonic()
-                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or remaining <= 0:
+                        busy = (exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                                or getattr(exc, 'winerror', None) in (33, 32))
+                        if not busy or remaining <= 0:
                             raise
                         time.sleep(min(remaining, random.uniform(delay / 2, delay)))
                         delay = min(0.5, delay * 2)
@@ -55,4 +55,7 @@ def _lock_file(path):
                 yield
             finally:
                 held.remove(key)
-                # 关闭文件描述符会释放 Windows 字节锁及 POSIX flock。
+                if os.name == 'nt':
+                    with contextlib.suppress(OSError):
+                        stream.seek(0)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)

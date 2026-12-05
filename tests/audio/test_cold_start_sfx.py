@@ -472,9 +472,41 @@ class ColdStartSfxTest(unittest.TestCase):
                 self.assertEqual(len(list(cache.rglob('index.sqlite'))), 1)
                 sfx_library.scan_roots(config_path=cfg, cache_dir=cache)
                 cfg.write_text(json.dumps({'roots': []}), encoding='utf-8')
+                self.assertTrue(sfx_library.load_config()['roots_disabled'])
                 self.assertEqual(resolve_sfx('iron latch', cue_id='revoked', lock_path=lock).tier, 'tier3_procedural')
+                replacement = _write_wav(root / 'env_library' / 'iron_latch.wav', freq_hz=880)
+                with mock.patch.dict(os.environ, {'BEIMING_SFX_ROOT': str(replacement.parent)}):
+                    self.assertFalse(sfx_library.load_config()['roots_disabled'])
+                    result = resolve_sfx('iron latch', cue_id='override', lock_path=lock)
+                    self.assertEqual((result.tier, result.sha256), ('tier1_byo', rmod._sha256_file(replacement)))
                 cfg.write_text('{}', encoding='utf-8')
                 self.assertEqual(resolve_sfx('iron latch', cue_id='indexed', lock_path=lock).tier, 'tier1_byo')
+
+    def test_windows_lock_retries_on_empty_sidecar_and_unlocks(self):
+        from engine.audio import _file_lock
+
+        with _isolated() as root:
+            crt = mock.Mock(LK_NBLCK=2, LK_UNLCK=0)
+            operations = []
+
+            def locking(fd, operation, length):
+                self.assertEqual(os.fstat(fd).st_size, 0)
+                self.assertEqual((os.lseek(fd, 0, os.SEEK_CUR), length), (0, 1))
+                operations.append(operation)
+                if len(operations) <= 2:
+                    exc = OSError('模拟其他进程占锁')
+                    exc.winerror = (33, 32)[len(operations) - 1]
+                    raise exc
+                if operation == crt.LK_NBLCK:
+                    os.lseek(fd, 1, os.SEEK_SET)
+
+            crt.locking.side_effect = locking
+            with (mock.patch.object(_file_lock, 'os', name='os') as lock_os,
+                  mock.patch.dict(sys.modules, {'msvcrt': crt})):
+                lock_os.name = 'nt'
+                with self.assertRaisesRegex(RuntimeError, '中断'), _file_lock._lock_file(root / 'index'):
+                    raise RuntimeError('中断')
+            self.assertEqual(operations, [crt.LK_NBLCK] * 3 + [crt.LK_UNLCK])
 
     def test_four_processes_share_cold_byo_index(self):
         with _isolated() as root:

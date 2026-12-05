@@ -463,7 +463,7 @@ def load_config(config_path=None, *, env_override: bool = True) -> dict:
         'schema': 'beiming.sfx-config/1',
         'config_path': str(cfg_p),
         'config_exists': config_exists,
-        'roots_disabled': config_exists and raw.get('roots') == [],
+        'roots_disabled': config_exists and raw.get('roots') == [] and not roots,
         'cache_dir': eff_cache,
         'roots': roots,
     }
