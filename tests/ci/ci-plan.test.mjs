@@ -9,8 +9,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { classifyCiPaths, DISCOVERED_TEST_RE } from './ci-filter.mjs';
-import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, planCi, splitBeiming, beimingHalf, domainOf } from './shards.mjs';
+import { classifyCiPaths, isPureDocOrSitePath, DISCOVERED_TEST_RE } from './ci-filter.mjs';
+import { GOLDEN_PIXEL_PATHS, ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, isGoldenPixelPath, planCi, splitBeiming, beimingHalf, domainOf } from './shards.mjs';
 import { discover, OPT_IN_DOMAINS } from '../../tools/run-tests.mjs';
 import { REPO } from './helpers.mjs';
 
@@ -65,16 +65,27 @@ function oracle() {
     const specs = isPy(f) ? [...src.matchAll(PY_RE)].map(m => m[1] || m[2]) : [...src.matchAll(IMPORT_RE)].map(m => m[1] || m[2] || m[3] || m[4]);
     for (const s of specs) { const x = isPy(f) ? pyTarget(f, s) : jsTarget(f, s); if (x) out.add(x); }
     for (const m of src.matchAll(/["'`]([^"'\n]{3,200})["'`]/g)) {
-      const s = m[1], rel = s.startsWith('.') ? path.posix.normalize(path.posix.join(path.posix.dirname(f), s)) : s;
+      const s = m[1], rel = /^\.\.?\//.test(s) ? path.posix.normalize(path.posix.join(path.posix.dirname(f), s)) : s;
       if (tracked.has(rel)) { literals.add(rel); if (code.has(rel)) out.add(rel); }
       else if (/^[a-z]\w*(?:\.\w+)+$/.test(s)) { const x = pyTarget(f, s); if (x) out.add(x); }
     }
     deps.set(f, out); refs.set(f, literals);
   }
-  const reach = f => { const acc = new Set([f]); for (const q = [f]; q.length;) for (const d of deps.get(q.pop())) if (!acc.has(d)) { acc.add(d); q.push(d); } return acc; };
+  const reach = f => { const acc = new Set([f]); for (const q = [f]; q.length;) for (const d of deps.get(q.pop()) ?? []) if (!acc.has(d)) { acc.add(d); q.push(d); } return acc; };
   const seen = new Map([...DEFAULT].map(t => { const s = reach(t); for (const x of s) for (const r of refs.get(x) ?? []) s.add(r); return [t, s]; }));
   const hit = (t, p) => { const k = p.replace(/\/$/, ''); return [...seen.get(t)].some(x => x === k || x.startsWith(`${k}/`)); };
-  return { tracked, tests: [...DEFAULT], hit, reads: (t, u) => seen.get(t).has(u) };
+  // 金标准像素路径传递闭包：所有在 GOLDEN_PIXEL_PATHS 或 tools/baseline/ 下的非测试文件及其静态代码传递依赖与引用
+  const pixelClosure = new Set();
+  const isPixelSeed = f => (isGoldenPixelPath(f) || f.startsWith('tools/baseline/')) && !DISCOVERED_TEST_RE.test(f);
+  for (const f of tracked) if (isPixelSeed(f)) pixelClosure.add(f);
+  for (const f of [...pixelClosure]) {
+    if (!code.has(f)) continue;
+    for (const x of reach(f)) {
+      pixelClosure.add(x);
+      for (const r of refs.get(x) ?? []) pixelClosure.add(r);
+    }
+  }
+  return { tracked, tests: [...DEFAULT], hit, reads: (t, u) => seen.get(t).has(u), pixelClosure };
 }
 const ORACLE = oracle();
 
@@ -83,8 +94,9 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
     'package.json', 'package-lock.json', 'requirements.in', 'requirements.lock', 'requirements.txt', '.gitattributes', '.npmrc',
     '.github/workflows/ci.yml', '.github/workflows/release.yml', 'tools/run-tests.mjs', 'tests/ci/helpers.mjs', 'tests/ci/shards.mjs', 'tests/audio/suite.json',
     'engine/render/page.mjs', 'engine/offscreen/tsl/x.mjs', 'engine/shade/x.js', 'engine/audio/scope.py', 'engine/audio/README.md',
-    'unknown-pkg/x.mjs', 'newdir/deep/nested/file.py', 'tools2/x.mjs', 'beiming/newdir/x.mjs', 'tests/ci/new-helper.mjs', 'films/x/src/a.mjs', 'routes/a-webgl/x.mjs', 'lab/x.mjs',
-    'audio/README.md', 'audio/requirements.in', 'beiming/api/README.md', 'beiming/jobs/contracts/x.json', 'beiming/calib/data.json',
+    'unknown-pkg/x.mjs', 'newdir/deep/nested/file.py', 'tools2/x.mjs', 'beiming/newdir/x.mjs', 'tests/ci/new-helper.mjs', 'films/x/src/a.mjs', 'routes/c-style/x.mjs', 'lab/x.mjs',
+    'audio/README.md', 'audio/requirements.in', 'beiming/api/README.md', 'beiming/jobs/contracts/x.json', 'beiming/calib/data.json', 'beiming/cards/x.json',
+    'routes/a-webgl/template/x.json', 'routes/d-pathtrace/template/x.ts', '.claude/skills/evil.mjs', 'tools/repo-check/rules/agent/x.json',
     'beiming/cards/two-d/overlay-title/selftest.test.mjs', 'beiming/cards/camera/fit/blender_selftest.test.mjs', 'engine/audio/test_audio.py',
     'audio\0evil', 'audio\\x.mjs', '../audio/x.mjs', '/audio/x.mjs', 'audio//x.mjs', 'audio/x.mjs/', 'audio/CON.mjs', 'Audio/x.MJS',
   ];
@@ -104,7 +116,7 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   // 命中 windows_blocking 但不在 blocking 内的路径（如 site/dev/stage/check.mjs）混入可分流路径时，windows 矩阵强制回退全量兜底
   const winFallback = classifyCiPaths(['beiming/infer/x.mjs', 'site/dev/stage/check.mjs']);
   assert.equal(partsOf(winFallback.plan, 'unit'), 'tests-beiming');
-  assert.equal(partsOf(winFallback.plan, 'render'), 'golden smoke tests-beiming-b');
+  assert.equal(partsOf(winFallback.plan, 'render'), 'smoke tests-beiming-b');
   assert.deepEqual(winFallback.plan.windows, FULL.windows, '存在仅命中 windows_blocking 的路径时 windows 矩阵必须全量兜底');
   assert.equal(winFallback.plan.windows_gate, FULL.windows_gate, 'windows_gate 同步回退全量');
   const winFallbackTestOnly = classifyCiPaths(['beiming/infer/x.test.mjs', 'site/dev/stage/check.mjs']);
@@ -114,15 +126,23 @@ test('Fail-Closed：下列任何一条路径都让三个矩阵回到全量（rou
   assert.equal(winFallbackTestOnly.plan.windows_gate, FULL.windows_gate);
 });
 
-test('精确命中：五个可分流区域与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
+test('精确命中：可分流区域（含 golden pixelPaths 门控）与「只改测试文件」只跑受影响的分片（unit | render | windows）', () => {
   const x = area => `${area}x.mjs`;
   for (const [p, want] of [
     [x('audio/'), 'tests-audio tests-media tests-rest | golden smoke tests-render-env tests-rest tests-audio | core tests-audio tests-core-media tests-rest'],
-    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | golden smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-a | core tests-beiming tests-core-media tests-rest'],
-    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | golden smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
-    [x('beiming/calib/'), 'tests-beiming tests-rest | golden smoke tests-beiming-b tests-beiming-a | core tests-beiming tests-rest'],   // ci 域在 render 的每片里都被跳过
-    [x('beiming/infer/'), 'tests-beiming | golden smoke tests-beiming-b | core tests-beiming'],
-    [x('beiming/api/') + ' docs/a.md', textOf(planCi(ROUTABLE['beiming/api/']))],   // 纯文档不参与分流
+    [x('beiming/api/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-a | core tests-beiming tests-core-media tests-rest'],
+    [x('beiming/jobs/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
+    [x('beiming/calib/'), 'tests-beiming tests-rest | smoke tests-beiming-b tests-beiming-a | core tests-beiming tests-rest'],
+    [x('beiming/infer/'), 'tests-beiming | smoke tests-beiming-b | core tests-beiming'],
+    [x('tools/offscreen/'), 'tests-rest | smoke tests-rest | core tests-offscreen tests-rest'],
+    [x('beiming/bench/'), 'tests-beiming tests-media tests-rest | smoke tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-offscreen tests-bench tests-rest'],
+    [x('beiming/cards/'), 'tests-beiming tests-media tests-rest | smoke tests-render-env tests-beiming-b tests-rest tests-beiming-api tests-beiming-bench tests-beiming-a | core tests-beiming tests-offscreen tests-bench tests-core-media tests-rest'],
+    [x('routes/a-webgl/'), 'tests-beiming tests-audio tests-media tests-rest | golden smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-audio tests-beiming tests-offscreen tests-core-media tests-rest'],
+    [x('routes/b-native/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-audio tests-beiming tests-offscreen tests-core-media tests-rest'],
+    [x('routes/d-pathtrace/'), 'tests-beiming tests-audio tests-media tests-rest | smoke tests-engine tests-render-env tests-beiming-b tests-rest tests-audio | core tests-audio tests-beiming tests-offscreen tests-core-media tests-rest'],
+    ['.claude/skills/demo/SKILL.md', 'tests-rest | smoke | core tests-bench'],
+    ['tools/repo-check/rules/agent/x.mjs', 'tests-media tests-rest | smoke tests-render-env tests-rest | core tests-bench tests-core-media tests-rest'],
+    [x('beiming/api/') + ' docs/a.md', textOf(planCi({ ...ROUTABLE['beiming/api/'], needGolden: false }))],
     ['beiming/jobs/x.test.mjs', 'tests-beiming | tests-beiming-b | core tests-beiming'],
     ['beiming/cards/x.test.mjs', 'tests-beiming | tests-beiming-a | core tests-beiming'],
     ['engine/audio/x.test.mjs', 'tests-audio | tests-audio | core tests-audio'],
@@ -133,6 +153,30 @@ test('精确命中：五个可分流区域与「只改测试文件」只跑受�
     const r = classifyCiPaths(p.split(' '));
     assert.equal(textOf(r.plan), want, p);
     assert.equal(r.route.testOnly, /\.test\.mjs/.test(p), p);
+    assert.equal(r.run_env_smoke, false, `${p} 不触及环境/依赖/工作流/根配置，应跳过 env-smoke-matrix`);
+  }
+  // 混入可影响像素的可分流路径时必须强制保留 render (golden)
+  for (const mix of [['beiming/infer/x.mjs', 'routes/a-webgl/template/x.js'], ['beiming/infer/x.mjs', 'audio/x.py']]) {
+    const r = classifyCiPaths(mix);
+    assert.equal(r.route.needGolden, true, mix.join(' + '));
+    assert.ok(r.plan.render.some(l => l.part === 'golden'), mix.join(' + '));
+  }
+});
+
+test('golden 像素路径静态不变量：任一可直达或经静态引用图传递影响 GOLDEN_PIXEL_PATHS 的非测试路径绝不允许跳过 render (golden)', () => {
+  assert.ok(GOLDEN_PIXEL_PATHS.length >= 12 && ORACLE.pixelClosure.size >= 50, 'pixelPaths 闭包规模异常偏小');
+  const violations = [];
+  for (const p of ORACLE.pixelClosure) {
+    if (DISCOVERED_TEST_RE.test(p) || isPureDocOrSitePath(p)) continue;
+    const r = classifyCiPaths([p]);
+    if (!r.run_render || !r.plan.render.some(l => l.part === 'golden')) violations.push(p);
+  }
+  assert.deepEqual(violations, [], '下列可通向 golden pixelPaths 的路径不得跳过 render (golden)');
+  // 区域级双保险：ROUTABLE 中凡受控文件触及 pixelClosure 或 isGoldenPixelPath，绝不能标 golden: false
+  for (const [area, spec] of Object.entries(ROUTABLE)) {
+    const re = spec.fileRe ?? /\.(?:mjs|js|cjs|py)$/i;
+    const hits = [...ORACLE.tracked].filter(f => f.startsWith(area) && re.test(f) && (isGoldenPixelPath(f) || ORACLE.pixelClosure.has(f)));
+    if (hits.length) assert.notEqual(spec.golden, false, `${area} 的受控文件 ${hits[0]} 可通向 pixelPaths，禁止设 golden: false`);
   }
 });
 
@@ -164,14 +208,14 @@ const pick = xs => xs[Math.floor(rnd() * xs.length)];
 const POOLS = [
   ['测试文件', 30, () => pick(ORACLE.tests)],
   ['区域代码', 25, () => pick(AREA_CODE)],
-  ['未知目录', 12, () => pick(['unknown-pkg/x.mjs', 'newdir/deep/nested/file.py', 'tools2/x.mjs', 'beiming/newdir/x.mjs', 'tests/ci/new-helper.mjs', 'films/x/src/a.mjs', 'routes/a-webgl/x.mjs', 'lab/x.mjs', 'x/y/z/w/deep/file.ts'])],
+  ['未知目录', 12, () => pick(['unknown-pkg/x.mjs', 'newdir/deep/nested/file.py', 'tools2/x.mjs', 'beiming/newdir/x.mjs', 'tests/ci/new-helper.mjs', 'films/x/src/a.mjs', 'routes/c-style/x.mjs', 'lab/x.mjs', 'x/y/z/w/deep/file.ts'])],
   ['根配置', 10, () => pick(['package.json', 'package-lock.json', 'requirements.in', 'requirements.lock', 'requirements.txt', '.gitattributes', '.npmrc'])],
   ['工作流与共享脚本', 6, () => pick(['.github/workflows/ci.yml', '.github/workflows/release.yml', 'tools/run-tests.mjs', 'tests/ci/helpers.mjs', 'tests/ci/shards.mjs', 'tests/audio/suite.json'])],
   ['engine', 6, () => pick(['engine/render/page.mjs', 'engine/offscreen/tsl/x.mjs', 'engine/shade/x.js', 'engine/audio/scope.py'])],
   ['区域非代码', 4, () => pick(['audio/README.md', 'audio/requirements.in', 'beiming/api/README.md', 'beiming/jobs/contracts/x.json', 'beiming/calib/data.json'])],
   ['纯文档', 7, () => pick(['docs/a.md', 'site/a.js', 'changelog.d/x.changed.md', 'README.md', 'cases/INDEX.md'])],
 ];
-const AREA_CODE = Object.keys(ROUTABLE).flatMap(a => [...ORACLE.tracked].filter(f => f.startsWith(a) && /\.(?:mjs|js|cjs|py)$/.test(f)));
+const AREA_CODE = Object.keys(ROUTABLE).flatMap(a => [...ORACLE.tracked].filter(f => f.startsWith(a) && (ROUTABLE[a].fileRe ?? /\.(?:mjs|js|cjs|py)$/i).test(f)));
 const flat = pools => pools.flatMap(([, w, gen]) => Array(w).fill(gen));
 const OK = flat(POOLS.filter(([tag]) => ['测试文件', '区域代码', '纯文档'].includes(tag))), BAD = flat(POOLS.filter(([tag]) => !['测试文件', '区域代码', '纯文档'].includes(tag))), ALL = flat(POOLS);
 const CASES = Array.from({ length: 160 }, (_, i) => {
@@ -184,16 +228,22 @@ const CASES = Array.from({ length: 160 }, (_, i) => {
 // ④ 0 误降级：只改测试文件时，计划里每一片（冒烟除外）都跑得到受影响的测试；⑤ 顺序与重复不影响结果
 const STATS = { cases: 0, paths: 0, full: 0, routed: 0, testOnly: 0, missed: 0, downgraded: 0 };
 function checkCase({ tainted, paths }) {
-  const { route, plan, blocking } = classifyCiPaths(paths);
+  const { route, plan, blocking, run_env_smoke } = classifyCiPaths(paths);
   STATS.cases++;
   STATS.paths += paths.length;
-  if (tainted) assert.equal(route, null, `${paths} 混有不可分流的路径，却分流出去了`);
+  if (tainted) {
+    assert.equal(route, null, `${paths} 混有不可分流的路径，却分流出去了`);
+    assert.equal(run_env_smoke, true, `${paths} 混有不可分流的路径，必须保留 env-smoke`);
+  }
   if (!route || plan.full) {
     STATS.full++;
     assert.deepEqual(plan, FULL, `${paths} 应当全量`);
     return;
   }
   STATS.routed++;
+  if (blocking.some(p => !DISCOVERED_TEST_RE.test(p) && (isGoldenPixelPath(p) || ORACLE.pixelClosure.has(p)))) {
+    assert.ok(plan.render.some(l => l.part === 'golden'), `${paths} 命中 golden pixelPaths 闭包，绝不允许跳过 golden`);
+  }
   for (const m of MATRICES) assert.ok(plan[m].length && plan[m].every(l => FULL[m].some(f => f.part === l.part)), `${m}：${partsOf(plan, m)} 不是全量的非空子集`);
   // 受影响的测试（只看触发渲染的路径，纯文档不算）：测试文件 = 它自己加上读它的测试；代码文件 = 闭包里有它的测试
   const hit = new Set();

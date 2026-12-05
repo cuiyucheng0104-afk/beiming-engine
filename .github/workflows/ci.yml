@@ -1,9 +1,10 @@
 # 北冥仓库 · 持续集成：每个 PR、每次推 main 都跑；release.yml 打标签发布前整套复用（workflow_call）。
 #   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke-matrix（run_render=false），
 #                  仅触及非跨平台文档/许可/作品站静态资源/样式元数据/案例说明的 PR 跳过 windows-paths-matrix（run_windows=false），
-#                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows）。
-#                  另按改动给出三个矩阵的分片计划 plan（分片表与分流规则只在 tests/ci/shards.mjs）：直接 PR 只改测试文件、或只改可分流区域里的代码
-#                  （audio/、beiming/api|jobs|calib|infer/）时只跑受影响的分片；其余路径（根配置、工作流、共享脚本、未知目录、engine/……）、
+#                  纯文档/作品站或完全命中可分流区域/仅改测试且零触及 tools/env、依赖锁文件、工作流与根配置的 PR 跳过 env-smoke-matrix（run_env_smoke=false），
+#                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows 与 env-smoke）。
+#                  另按改动给出三个矩阵的分片计划 plan（分片表与分流规则只在 tests/ci/shards.mjs）：直接 PR 只改测试文件、或只改可分流区域里的受控文件
+#                  时只跑受影响的分片，且零直达/传递影响金标准 pixelPaths 时跳过 render (golden)；其余路径（根配置、工作流、共享脚本、未知目录、engine/……）、
 #                  空变更、读不到目标树一律全量（fail-closed）。仓库变量 CI_FULL_ONLY 设为字符串 "true" 时一律全量（回滚开关，不用回滚代码）。
 #                  另给出运行器路由 use_isolated_render / use_isolated_unit（兼容保留，unit-matrix 已固定使用免费零排队的托管 ubuntu-24.04）/ windows_runs_on（默认关闭，render 留在托管 ubuntu-24.04，
 #                  windows-paths-matrix 留在托管 ["windows-2025"]）：仓库变量 ENABLE_ISOLATED_CI_RUNNERS / ENABLE_ISOLATED_WIN_CI_RUNNERS 分别设为字符串 "true" 时，
@@ -101,6 +102,7 @@ jobs:
       docs_or_site_only: ${{ steps.classify.outputs.docs_or_site_only }}
       run_render: ${{ steps.classify.outputs.run_render }}
       run_windows: ${{ steps.classify.outputs.run_windows }}
+      run_env_smoke: ${{ steps.classify.outputs.run_env_smoke }}
       plan: ${{ steps.classify.outputs.plan }}
       use_isolated_render: ${{ steps.runner.outputs.use_isolated_render }}
       use_isolated_unit: ${{ steps.runner.outputs.use_isolated_unit }}
@@ -435,7 +437,7 @@ jobs:
         run: |
           set -euo pipefail
           prebaked="${CI_PREBAKED_FFMPEG_DIR:-/opt/ci-cache/beiming-ffmpeg}"
-          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -f "$prebaked/bin/ffmpeg" ] && [ -x "$prebaked/bin/ffmpeg" ] && [ -f "$prebaked/bin/ffprobe" ] && [ -x "$prebaked/bin/ffprobe" ]; then
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -f "$prebaked/.sha256" ] && [ "$(tr -d '[:space:]' < "$prebaked/.sha256")" = "$FFMPEG_SHA256" ] && [ -f "$prebaked/bin/ffmpeg" ] && [ -x "$prebaked/bin/ffmpeg" ] && [ -f "$prebaked/bin/ffprobe" ] && [ -x "$prebaked/bin/ffprobe" ]; then
             dir="$prebaked"
           else
             dir="$HOME/.cache/beiming-ffmpeg"
@@ -461,7 +463,17 @@ jobs:
           key: fonts-${{ hashFiles('fonts/fonts.lock.json') }}
       - name: 取锁定的 OFL 字体（= npm run fonts:fetch）
         if: matrix.setup_browser
-        run: node tools/fonts/fetch.mjs
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          prebaked_fonts="${CI_PREBAKED_FONTS_DIR:-/opt/ci-cache/fonts}"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -d "$prebaked_fonts" ] && node tools/fonts/fetch.mjs --cache "$prebaked_fonts" --check; then
+            echo "BEIMING_FONT_CACHE=$prebaked_fonts" >> "$GITHUB_ENV"
+            echo "复用自托管预装字体缓存：$prebaked_fonts（sha256 已核对）"
+          else
+            node tools/fonts/fetch.mjs
+          fi
       - name: 生成 WonderX 字体子集
         if: matrix.part == 'tests-rest' || matrix.part == 'tests-render-env' || matrix.part == 'tests-engine'
         run: node tools/fonts/subset.mjs films/wonderx-m0
@@ -655,7 +667,7 @@ jobs:
   env-smoke-matrix:
     name: env-smoke (${{ matrix.os }})
     needs: filter
-    if: needs.filter.outputs.run_render == 'true'
+    if: needs.filter.outputs.run_env_smoke == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -780,11 +792,11 @@ jobs:
         run: |
           echo "::error::工作流已取消，env-smoke 汇总门不得通过"
           exit 1
-      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+      - name: env-smoke 三平台都要通过（纯文档/作品站或未触及环境/依赖的可分流 PR 按 run_env_smoke=false 跳过时放行；任一路取消必拒）
         if: always() && !cancelled()
         env:
           FILTER_RESULT: ${{ needs.filter.result }}
-          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
+          RUN_ENV_SMOKE: ${{ needs.filter.outputs.run_env_smoke }}
           ENV_RESULT: ${{ needs.env-smoke-matrix.result }}
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
@@ -795,13 +807,13 @@ jobs:
             env-smoke (windows-2025)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
+          echo "filter: $FILTER_RESULT, run_env_smoke: $RUN_ENV_SMOKE, env-smoke-matrix: $ENV_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac
           test "$FILTER_RESULT" = success
-          if [ "$RUN_RENDER" = false ] && [ "$ENV_RESULT" = skipped ]; then
-            echo "纯文档或作品站 PR，已跳过 env-smoke 三平台自检"
+          if [ "$RUN_ENV_SMOKE" = false ] && [ "$ENV_RESULT" = skipped ]; then
+            echo "PR 仅触及纯文档/作品站或未触及环境/依赖/工作流/根配置的可分流路径（run_env_smoke=false），已跳过 env-smoke-matrix 并放行必需汇总门"
             exit 0
           fi
           test "$ENV_RESULT" = success
