@@ -34,6 +34,8 @@ id_ed25519
 .cache
 # 作品目录只提交源码与描述（D10）：产物只写 films/<名>/out/，媒体与帧序列兜底忽略（P02、P10）
 films/*/out/
+films/*/audio_cache/
+films/**/*.lock
 films/**/*.mp4
 films/**/*.mov
 films/**/*.mkv
