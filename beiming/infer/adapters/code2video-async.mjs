@@ -4,7 +4,7 @@
 import { Buffer } from 'node:buffer';
 import { URL } from 'node:url';
 import { badValue, InferError, unreachable } from '../errors.mjs';
-import { computeInferKey, INFER_USAGE_UNITS } from '../protocol.mjs';
+import { computeInferKey, INFER_USAGE_UNITS, sha256Hex } from '../protocol.mjs';
 import { checkBaseUrl, jsonHeaders, parseJson, request, wait, withBudget } from '../transport.mjs';
 
 const TASKS = Object.freeze(['video-gen']);
@@ -16,7 +16,9 @@ const MIME_RE = /^[^\s/]+\/[^\s]+$/;
 const CAS_URI_RE = /^cas:\/\/sha256\/[a-f0-9]{64}$/;
 const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
 const IDEM_KEY_RE = /^[!-~](?:[ -~]{0,254}[!-~])?$/;
-const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+const BASE64_CHARS_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const isValidBase64 = (s) => typeof s === 'string' && s.length > 0 && s.length % 4 === 0 && BASE64_CHARS_RE.test(s)
+  && (s.endsWith('==') ? 'AQgw'.includes(s[s.length - 3]) : s.endsWith('=') ? 'AEIMQUYcgkosw048'.includes(s[s.length - 2]) : true);
 export const CODE2VIDEO_MANIFEST_SCHEMA = 'film/3.0';
 export const CODE2VIDEO_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 export const CODE2VIDEO_CANCEL_TIMEOUT_MS = 2000;
@@ -77,7 +79,7 @@ export function validateCode2VideoManifest(raw) {
     need(typeof mime === 'string' && MIME_RE.test(mime), `${at}.asset.mime 必须是合法 MIME 类型。`);
     const hasUri = uri !== undefined;
     need(hasUri !== (data !== undefined), `${at}.asset 必须且只能提供 uri 或 data 之一。`);
-    if (!hasUri) need(typeof data === 'string' && BASE64_RE.test(data), `${at}.asset.data 必须是合法非空 base64 字符串。`);
+    if (!hasUri) need(isValidBase64(data), `${at}.asset.data 必须是合法非空 base64 字符串。`);
     const asset = Object.freeze(hasUri ? { role, uri: validateAssetUri(uri, `${at}.asset.uri`), mime } : { role, data, mime });
     return Object.freeze({ id: shotId, startSec: startSec === 0 ? 0 : startSec, durationSec, asset });
   });
@@ -99,13 +101,11 @@ function safeErrorSummary(raw) {
   return clean ? `：${clean.slice(0, 200)}` : '';
 }
 
-function resolveIdempotencyKey(job) {
-  if (isPlain(job.params) && Object.hasOwn(job.params, 'idempotencyKey') && job.params.idempotencyKey !== undefined) {
-    const key = job.params.idempotencyKey;
-    need(typeof key === 'string' && IDEM_KEY_RE.test(key), 'job.params.idempotencyKey 必须是非空单行 ASCII 字符串（≤ 256 字符）。');
-    return key;
-  }
-  return computeInferKey(job);
+function explicitIdempotencyKey(job) {
+  if (!isPlain(job.params) || !Object.hasOwn(job.params, 'idempotencyKey') || job.params.idempotencyKey === undefined) return null;
+  const key = job.params.idempotencyKey;
+  need(typeof key === 'string' && IDEM_KEY_RE.test(key), 'job.params.idempotencyKey 必须是非空单行 ASCII 字符串（≤ 256 字符）。');
+  return key;
 }
 
 async function materialize(adapter, record, idempotencyKey, signal) {
@@ -124,7 +124,7 @@ async function materialize(adapter, record, idempotencyKey, signal) {
     proto(hasData !== (output.url !== undefined), `${at} 必须且只能提供 data 或 url 之一。`);
     let bytes;
     if (hasData) {
-      proto(typeof output.data === 'string' && BASE64_RE.test(output.data), `${at}.data 必须是合法非空 base64。`);
+      proto(isValidBase64(output.data), `${at}.data 必须是合法非空 base64。`);
       bytes = Buffer.from(output.data, 'base64');
       proto(bytes.length <= adapter.maxResponseBytes, `${at}.data 解码后超过上限 ${adapter.maxResponseBytes} 字节。`);
     } else {
@@ -147,16 +147,19 @@ async function materialize(adapter, record, idempotencyKey, signal) {
   return { outputs, usage: { unit: usage.unit, quantity: usage.quantity, cacheHit: false }, detail: { jobId: record.jobId, idempotencyKey, filmSchema: manifest.schema, shotCount: manifest.shots.length } };
 }
 
-async function submit(adapter, job, idempotencyKey, { signal, readInput }) {
-  const inputs = [];
+async function submit(adapter, job, explicitKey, baseKey, { signal, readInput }) {
+  const inputs = [], digests = [];
   for (const input of job.inputs ?? []) {
     need(typeof readInput === 'function', '含 inputs 的作业需要 readInput 回调。');
     const bytes = Buffer.from(await readInput(input.ref));
-    inputs.push({ role: input.role, mime: input.ref.mime ?? null, bytes: bytes.length, data: bytes.toString('base64') });
+    const mime = input.ref?.mime ?? null;
+    inputs.push({ role: input.role, mime, bytes: bytes.length, data: bytes.toString('base64') });
+    if (explicitKey === null) digests.push({ role: input.role, mime, sha256: sha256Hex(bytes) });
   }
+  const idempotencyKey = explicitKey ?? (digests.length === 0 ? baseKey : `sha256:${sha256Hex(Buffer.from(JSON.stringify({ requestKey: baseKey, inputs: digests }), 'utf8'))}`);
   const body = JSON.stringify({ idempotencyKey, task: job.task, model: job.model, params: job.params, ...(job.seed !== undefined && { seed: job.seed }), inputs });
   const { bytes } = await request(adapter.fetchImpl, `${adapter.baseUrl}/v1/code2video/jobs`, { method: 'POST', headers: { ...adapter.headers, 'Idempotency-Key': idempotencyKey }, body, signal, maxBytes: adapter.maxResponseBytes, what: '提交 Code2Video 作业' });
-  return readRecord(bytes, '提交 Code2Video 作业');
+  return { idempotencyKey, record: readRecord(bytes, '提交 Code2Video 作业') };
 }
 
 async function poll(adapter, jobId, signal) {
@@ -175,8 +178,8 @@ async function cancel(adapter, jobId) {
   } catch (error) { return { ok: false, message: error.message }; }
 }
 
-async function execute(adapter, job, idempotencyKey, state, context) {
-  const submitted = await submit(adapter, job, idempotencyKey, context);
+async function execute(adapter, job, explicitKey, baseKey, state, context) {
+  const { idempotencyKey, record: submitted } = await submit(adapter, job, explicitKey, baseKey, context);
   state.jobId = submitted.jobId;
   const record = PENDING.has(submitted.status) ? await poll(adapter, submitted.jobId, context.signal) : submitted;
   state.terminal = true;
@@ -211,10 +214,11 @@ export function createCode2VideoAsyncAdapter({
       need(job.budget === undefined || isPlain(job.budget), 'job.budget 必须是普通对象。');
       const rawWallMs = job.budget?.maxWallMs;
       need(rawWallMs === undefined || (Number.isSafeInteger(rawWallMs) && rawWallMs >= 1), 'budget.maxWallMs 必须是正安全整数。');
-      const idempotencyKey = resolveIdempotencyKey(job);
+      const explicitKey = explicitIdempotencyKey(job);
+      const baseKey = explicitKey === null ? computeInferKey(job) : null;
       const wallBudgetMs = rawWallMs === undefined ? adapter.maxPollMs : Math.min(rawWallMs, adapter.maxPollMs);
       const state = { jobId: null, terminal: false };
-      try { return await withBudget(wallBudgetMs, signal, (combined) => execute(adapter, job, idempotencyKey, state, { signal: combined, readInput })); }
+      try { return await withBudget(wallBudgetMs, signal, (combined) => execute(adapter, job, explicitKey, baseKey, state, { signal: combined, readInput })); }
       catch (error) { if (state.jobId !== null && !state.terminal) error.cancel = await cancel(adapter, state.jobId); throw error; }
     },
   });

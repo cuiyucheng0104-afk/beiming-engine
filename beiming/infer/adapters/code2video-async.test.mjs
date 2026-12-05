@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { openInferCas } from '../cache.mjs';
 import { createCode2VideoAsyncAdapter, createInferClient, validateCode2VideoManifest } from '../index.mjs';
 import { computeInferKey, validateInferLock } from '../protocol.mjs';
@@ -63,9 +64,7 @@ test('validateCode2VideoManifest：非法 schema/类型强转/重复 shot.id/负
 test('createCode2VideoAsyncAdapter：构造参数、任务类型、预算与 idempotencyKey 校验', async () => {
   const closed = await closedPort();
   for (const opts of [{}, { baseUrl: 'ftp://host' }, { baseUrl: closed, apiKey: '' }, { baseUrl: closed, id: '' }, { baseUrl: closed, pollIntervalMs: 0 },
-    { baseUrl: closed, maxPollMs: 0 }, { baseUrl: closed, maxResponseBytes: 0 }, { baseUrl: closed, cancelTimeoutMs: 0 }, { baseUrl: closed, allowedOrigins: ['ftp://x'] }, { baseUrl: closed, fetchImpl: null }]) {
-    assert.throws(() => createCode2VideoAsyncAdapter(opts), badValue(/.+/));
-  }
+    { baseUrl: closed, maxPollMs: 0 }, { baseUrl: closed, maxResponseBytes: 0 }, { baseUrl: closed, cancelTimeoutMs: 0 }, { baseUrl: closed, allowedOrigins: ['ftp://x'] }, { baseUrl: closed, fetchImpl: null }]) assert.throws(() => createCode2VideoAsyncAdapter(opts), badValue(/.+/));
   const adapter = createCode2VideoAsyncAdapter({ baseUrl: closed });
   await assert.rejects(adapter.run(makeJob({ task: 'llm-plan' }), {}), badValue(/不执行 llm-plan/));
   await assert.rejects(adapter.run(videoJob({ idempotencyKey: '' }), {}), badValue(/idempotencyKey/));
@@ -74,10 +73,7 @@ test('createCode2VideoAsyncAdapter：构造参数、任务类型、预算与 ide
 });
 
 test('端到端闭环：Submit → Poll(queued→running→succeeded) → Materialize 落盘 CAS 并签发 infer-lock/0.1', async (t) => {
-  const cas = casFixture(t);
-  const videoBytes = Buffer.from('ftypmp42-demo-video');
-  const thumbBytes = Buffer.from('thumb-png');
-  const manifest = validManifest();
+  const cas = casFixture(t), videoBytes = Buffer.from('ftypmp42-demo-video'), thumbBytes = Buffer.from('thumb-png'), manifest = validManifest();
   let polls = 0;
   const server = await listen((req, res) => {
     if (req.method === 'POST' && req.url === '/v1/code2video/jobs') return sendJson(res, 200, { jobId: 'c2v-100', status: 'queued' });
@@ -136,8 +132,7 @@ test('异常 Fail-Closed：外部 AbortSignal 取消触发 AbortError(infer.canc
   t.after(server.close);
 
   const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 5 });
-  const preAborted = new AbortController();
-  preAborted.abort(new Error('already-aborted'));
+  const preAborted = new AbortController(); preAborted.abort(new Error('already-aborted'));
   await assert.rejects(adapter.run(videoJob(), { signal: preAborted.signal }), (e) => e.name === 'AbortError' && e.code === 'infer.canceled');
   assert.equal(server.requests.length, 0);
   await assert.rejects(adapter.run(videoJob(), { signal: controller.signal }), (e) => e.name === 'AbortError' && e.code === 'infer.canceled' && e.cause?.message === 'caller-stop' && e.cancel?.ok === true);
@@ -178,11 +173,10 @@ test('异常 Fail-Closed：succeeded 返回非法 film/3.0 manifest 时立抛 co
   const cas = casFixture(t);
   let assetFetches = 0;
   const badManifests = [
-    validManifest({ schema: 'film/1.0' }),
+    validManifest({ schema: 'film/1.0' }), validManifest({ id: 999 }),
     validManifest({ shots: [validManifest().shots[0], { ...validManifest().shots[1], id: 'shot-1' }] }),
     validManifest({ shots: [{ ...validManifest().shots[0], durationSec: -1 }] }),
     validManifest({ shots: [{ ...validManifest().shots[0], asset: { role: 'video', uri: '../escape.mp4', mime: 'video/mp4' } }] }),
-    validManifest({ id: 999 }),
   ];
   const server = await listen((req, res) => {
     if (req.url.startsWith('/files/')) { assetFetches += 1; return sendRaw(res, 200, Buffer.from('dirty')); }
@@ -197,4 +191,29 @@ test('异常 Fail-Closed：succeeded 返回非法 film/3.0 manifest 时立抛 co
     assert.equal(cas.getLock(computeInferKey(job)), null);
   }
   assert.deepEqual([assetFetches, server.requests.some((r) => r.url.endsWith('/cancel'))], [0, false]);
+});
+
+test('回归：file:// 同长度覆写改变默认 Idempotency-Key，同字节重提一致且显式键优先', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bm-c2v-idem-')), file = join(dir, 'in.bin'), server = await listen((_, res) => sendJson(res, 200, succeededRecord()));
+  t.after(async () => { await server.close(); rmSync(dir, { recursive: true, force: true }); });
+  writeFileSync(file, 'AAAA');
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl }), client = createInferClient({ cas: openInferCas(join(dir, 'cas')), adapters: [adapter] });
+  const job = videoJob({ prompt: 'ink' }, { inputs: [{ role: 'ref', ref: { uri: pathToFileURL(file).href, bytes: 4, mime: 'text/plain' } }] });
+  const r1 = await client.run(job);
+  writeFileSync(file, 'BBBB');
+  const [r2, r3, r4] = [await client.run(job), await adapter.run(job, { readInput: () => Buffer.from('AAAA') }), await adapter.run(videoJob({ idempotencyKey: 'fixed-k' }, { inputs: job.inputs }), { readInput: () => Buffer.from('BBBB') })];
+  assert.notEqual(r1.detail.idempotencyKey, r2.detail.idempotencyKey);
+  assert.deepEqual([r1.detail.idempotencyKey, r4.detail.idempotencyKey, r2.cacheHit, server.requests.map((r) => [r.headers['idempotency-key'], JSON.parse(r.body.toString('utf8')).idempotencyKey])], [r3.detail.idempotencyKey, 'fixed-k', false, [r1, r2, r3, r4].map((r) => [r.detail.idempotencyKey, r.detail.idempotencyKey])]);
+});
+
+test('回归：8 MiB 内联 base64 校验与物化不爆栈，非法 base64 仍抛 contract.bad-value', async (t) => {
+  const bigBuf = Buffer.alloc(8 * 1024 * 1024), bigB64 = bigBuf.toString('base64');
+  const bigManifest = validManifest({ shots: [{ id: 's-big', startSec: 0, durationSec: 1, asset: { role: 'still', data: bigB64, mime: 'image/png' } }] });
+  assert.equal(validateCode2VideoManifest(bigManifest).shots[0].asset.data.length, bigB64.length);
+  for (const bad of ['', 'AAA', 'AAAA==', 'AA=A', '====', 'AB==', 'AAB=', 'not!base64']) assert.throws(() => validateCode2VideoManifest(validManifest({ shots: [{ id: 's1', startSec: 0, durationSec: 1, asset: { role: 'still', data: bad, mime: 'image/png' } }] })), badValue(/base64/));
+  const server = await listen((req, res) => sendJson(res, 200, succeededRecord(JSON.parse(req.body.toString('utf8')).params.bad ? { outputs: [{ role: 'video', data: 'AB==' }] } : { manifest: bigManifest, outputs: [{ role: 'video', data: bigB64, mime: 'video/mp4', bytes: bigBuf.length }] })));
+  t.after(server.close);
+  const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl });
+  assert.equal((await adapter.run(videoJob({}), {})).outputs[1].bytes.length, bigBuf.length);
+  await assert.rejects(adapter.run(videoJob({ bad: true }), {}), unreachable(/base64/));
 });
