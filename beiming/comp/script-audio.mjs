@@ -1,6 +1,7 @@
 // 事件表驱动的 Python+numpy 程序化声音脚本工序：
 // 自包含解析 Python 解释器，不经 shell 启动未修改的 .py 声音脚本（传 --events / --out 与 BEIMING_* 环境变量），
 // 校验产出的 48 kHz WAV（声道、有限样本、与片长帧数一致）及可选伴随产物（report.json、stems/*.wav）。
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -12,6 +13,39 @@ import { SAMPLE_RATE, parseWavHeader, readWav } from './audio.mjs';
 import { CompError, bad, parseFps } from './stitch.mjs';
 
 export const DEFAULT_SCRIPT_TIMEOUT_MS = 600000;
+
+/** 统一声源路由层（engine/audio/resolve_sfx.py）支持的策略；comp 默认 real_first。 */
+export const SFX_POLICIES = Object.freeze(['real_first', 'gpu_bne_first']);
+export const DEFAULT_SFX_POLICY = 'real_first';
+const TRUTHY_ENV = new Set(['1', 'true', 'yes', 'on']);
+
+/**
+ * comp 默认声源路由接线：声音脚本里的离散音效一律经 resolve_sfx 解析，comp 自己不拉在线源。
+ *
+ * - `BEIMING_SFX_POLICY` 缺省或为空时取 `real_first`；非法值 Fail-Closed（与 resolve_sfx 的白名单一致）。
+ * - `BEIMING_SFX_OFFLINE` 原样透传；为真时再删掉子进程的 `FREESOUND_TOKEN`——离线不得回落在线 fetcher。
+ * - `BEIMING_AUDIO_LOCK`（作品目录的 audio.lock.json）由环境透传，comp 不改写。
+ *
+ * @param {Record<string, string|undefined>} [baseEnv] 已合并的环境变量（默认 process.env）
+ * @returns {Record<string, string|undefined>} 要叠加到子进程的环境变量（undefined 表示删除）
+ */
+export function sfxRoutingEnv(baseEnv = process.env) {
+  const raw = baseEnv?.BEIMING_SFX_POLICY;
+  const policy = raw === undefined || String(raw).trim() === '' ? DEFAULT_SFX_POLICY : String(raw).trim().toLowerCase();
+  if (!SFX_POLICIES.includes(policy)) {
+    throw new CompError(
+      'usage.bad-argument',
+      `非法音效路由策略 BEIMING_SFX_POLICY=${String(raw)}（仅允许 ${SFX_POLICIES.join(' / ')}）`,
+      '改 BEIMING_SFX_POLICY 或取消该变量',
+    );
+  }
+  const offline = TRUTHY_ENV.has(String(baseEnv?.BEIMING_SFX_OFFLINE ?? '').trim().toLowerCase());
+  return {
+    BEIMING_SFX_POLICY: policy,
+    BEIMING_SFX_OFFLINE: offline ? '1' : '',
+    ...(offline ? { FREESOUND_TOKEN: undefined } : {}),
+  };
+}
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -526,6 +560,7 @@ export function runAudioScript(opts) {
       PYTHONDONTWRITEBYTECODE: '1',
       BEIMING_EVENTS: eventsPath,
       BEIMING_AUDIO_OUT: stagedOutWav,
+      ...sfxRoutingEnv(mergeEnv(process.env, customEnv)),
       ...(framesForEnv !== undefined ? { BEIMING_FRAMES: String(framesForEnv) } : {}),
       ...(fpsForEnv !== undefined ? { BEIMING_FPS: String(fpsForEnv) } : {}),
     });

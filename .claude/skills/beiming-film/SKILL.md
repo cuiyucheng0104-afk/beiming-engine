@@ -48,7 +48,7 @@ npm run new -- <a|b|c|d> <名字> --title <片名>    # 等价：node tools/new-
 - 构图别默认居中；主体与背景要有明度分离；字幕与片名不压主体，留出安全区；片名不贴主体。
 - 质感要像材料本身（纸纹是纸纤维而不是大理石色斑，墨线有起收笔），不要滤镜堆叠和塑料感。
 - 字体子集必须覆盖片中每个字，缺字会静默回落系统字体；读字时长按 DIRECTING 步骤 9 的公式。
-- 声音：叙事动作要有声，至少两处真静默；封装时不要再做一次 loudnorm。
+- 声音：叙事动作要有声，至少两处真静默；封装时不要再做一次 loudnorm。离散音效用模版声音脚本里的 `sfx_pick()` 选材（默认经 `resolve_sfx` 的 `real_first` 路由并写 `films/<名字>/audio.lock.json`），不要自己拉在线源；离线出片设 `BEIMING_SFX_OFFLINE=1`。
 - 借风格库的方法，不借它示例片的故事、镜头和时间线；成片里不出现第三方风格库的署名或水印。
 
 **6 出片与验收**　出片命令以所选路线手册的「最快上手」「验收」两节为准（`npm run film -- --help` 能运行时优先用统一入口）。终渲后先过机器 QA 门 `node tools/qa/cli.mjs report <成片>`，exit 0 才能写「代理检查通过」；再用 `beiming-review` skill 做代理审片与闸门记录。声音与检查脚本要带 numpy、numba 的 Python：先 `npm run setup` 建仓库的 `.venv`，或用 `BEIMING_PYTHON` 环境变量指定已有解释器（`node tools/env/py.mjs` 按这个顺序找），不要假定系统 `python3` 装齐了包；环境不全先跑 `npm run env:doctor`。

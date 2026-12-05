@@ -32,6 +32,50 @@ ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 sys.path.insert(0, ROOT)
 
 
+def sfx_cue(query, cue_id, *, category=None, duration_s=0.6, seed=0, lock_path=None, cache_dir=None):
+    """默认声源路由：离散音效一律经 engine.audio.resolve_sfx 解析，别自己拉在线源。
+
+    默认策略 real_first（BEIMING_SFX_POLICY 可改 gpu_bne_first，非法值 Fail-Closed）；永不传在线 fetcher，
+    BEIMING_SFX_OFFLINE=1 时零网络。资产锁默认写 <作品目录>/audio.lock.json（BEIMING_AUDIO_LOCK 可覆盖），
+    解析缓存写 <作品目录>/out/sfx-cache。
+    """
+    from engine.audio.resolve_sfx import resolve_sfx
+    lock = lock_path or os.environ.get('BEIMING_AUDIO_LOCK') or os.path.join(HERE, 'audio.lock.json')
+    cache = cache_dir or os.path.join(HERE, 'out', 'sfx-cache')
+    return resolve_sfx(query, cue_id=cue_id, category=category, lock_path=lock, cache_dir=cache,
+                       freesound_fetcher=None, seed=seed, duration_s=duration_s)
+
+
+def sfx_pick(query, cue_id, synth, *, category=None, duration_s=0.6, seed=0, lock_path=None, cache_dir=None):
+    """离散音效选材：命中真实录音（tier1_byo / tier1_bne）就用它，否则用模版自带的程序化合成。
+
+    选材结果与合成音同长、同峰值，并裁掉起音前的静音，事件帧对位与响度自检不受影响；
+    路由落到程序化层（tier3_procedural，含锁里记的来源层）时返回原合成音，模版默认输出逐位不变。
+    """
+    import numpy as np
+    import soundfile as sf
+    r = sfx_cue(query, cue_id, category=category, duration_s=duration_s, seed=seed, lock_path=lock_path, cache_dir=cache_dir)
+    origin = (r.meta or {}).get('origin_tier') or r.tier
+    if origin == 'tier3_procedural':
+        return synth
+    data, sr = sf.read(r.path, dtype='float32', always_2d=True)
+    if sr != 48000 or data.size == 0:
+        return synth
+    if synth.ndim == 1:
+        data = data.mean(axis=1)
+    elif data.shape[1] == 1:
+        data = np.repeat(data, 2, axis=1)
+    peak = float(np.abs(data).max())
+    if peak <= 1e-9:
+        return synth
+    env = np.abs(data).max(axis=1) if data.ndim == 2 else np.abs(data)
+    data = data[int(np.argmax(env > peak * 0.01)):]
+    out = np.zeros(synth.shape, dtype=np.float32)
+    seg = data[:len(out)]
+    out[:len(seg)] = seg
+    return out * (float(np.abs(synth).max()) / peak)
+
+
 def die(code, msg, hint=''):
     sys.stderr.write(f'sound.py：{msg}\n' + (f'下一步：{hint}\n' if hint else ''))
     sys.exit(code)
@@ -123,6 +167,7 @@ def build(film_dir):
         key='F',
         seed=31,
     )
+    bell_mono = sfx_pick('bronze bell', 'sun-break:bell', bell_mono, duration_s=bell_dur, seed=31)   # 默认经 resolve_sfx 选材
     bells = np.zeros((n, 2))
     place(bells, bell_mono, t_sun, 1.0, 0.28)
     bells = reverb(bells, make_ir(rt=3.4, pre=0.028, seed=5, length=min(4.2, D)), wet=0.50, dry=1.0, cross=0.35)
@@ -134,6 +179,7 @@ def build(film_dir):
     td = max(0.05, min(0.14, D - t_title))
     tt = T(td)
     wood_tap, _ = modal_impact('wood_hollow', dur=td, hardness=0.76, size_scale=0.82, damp_scale=1.35, seed=42)
+    wood_tap = sfx_pick('wood tap', 'title-in:wood-tap', wood_tap, duration_s=td, seed=42)   # 默认经 resolve_sfx 选材
     tick = bp(white(N(td), rk), 2800, 9600, 2) * smoothstep(0, 0.0012, tt) * np.exp(-tt / 0.022)
     touch = np.zeros((n, 2))
     place(touch, tick + wood_tap * 0.55, t_title, 1.0, -0.32)
