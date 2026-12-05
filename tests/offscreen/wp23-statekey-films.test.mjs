@@ -45,6 +45,10 @@ const mkTmp = prefix => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 const probeGpu = spawnSync(process.execPath, ['--input-type=module', '-e',
   "try { const { loadGpu } = await import('./engine/offscreen/load.mjs'); const { createHost } = await import('./engine/offscreen/host.mjs'); await (await createHost({ gpu: await loadGpu(), width: 64, height: 64 })).dispose(); } catch(e) { console.error(e.message); process.exitCode=e.code?.startsWith('env.')?3:1; }"],
 { cwd: ROOT, encoding: 'utf8', timeout: 60000 });
+assert.ok(
+  probeGpu.status === 0 || probeGpu.status === 3,
+  `离屏 GPU 探针非环境失败（status=${probeGpu.status}，signal=${probeGpu.signal ?? 'none'}）：${probeGpu.error?.message || probeGpu.stderr?.trim() || probeGpu.stdout?.trim() || '未知错误'}`,
+);
 const noGpu = probeGpu.status === 3 && `离屏 GPU 不可用：${probeGpu.stderr.trim()}`;
 const ffmpegOk = spawnSync(FFMPEG(), ['-version'], { stdio: 'ignore' }).status === 0;
 const noEncode = noGpu || (!ffmpegOk && '缺少 FFmpeg');
@@ -170,6 +174,8 @@ test('createCanvasFilm：透传 stateKey、校验非法类型，实卡 YUV 复�
 
 test('Property-Based Test（ink-beat）：全片节拍复键精确、250 组随机参数微变 0 误命中、Fail-Closed 护栏与 retiming 单一时间源', () => {
   const timing = deriveTiming(INK_BEAT_FILM);
+  const qaFilmMeta = loadQaFilm(INK_BEAT_FILM_PATH);
+  assert.equal(qaFilmMeta.cuts.find(c => c.shot === 'S3')?.transition, 'continuous', 'S3 连续缓推镜头须声明 transition="continuous"');
   const baseOpts = { timing, fps: timing.fps, width: 1920, height: 1080, animatic: false, msaa: 4, notext: false, lookdevSig: '' };
 
   // 1) 全片确定性复键与边界检查（全部由 film.json 派生）
@@ -334,6 +340,11 @@ test('实卡端到端（ink-beat）：默认缓存 vs --no-cache、batch 与 dae
     const freezePass = visPass.checks.find(c => c.id === 'visual.freeze');
     assert.equal(freezePass.status, 'pass', `带 qa.intentional 时 visual.freeze 应 PASS：${JSON.stringify(freezePass)}`);
     assert.ok(freezePass.evidence.segments.length >= 1, '解码器应实际检出 96–119 帧定格段（防假通过）');
+    const cutsPass = visPass.checks.find(c => c.id === 'visual.cuts');
+    const missingCuts = (cutsPass.findings || []).filter(f => String(f.key || '').startsWith('missing@'));
+    assert.equal(cutsPass.status, 'pass', `带 S3 transition="continuous" 时 visual.cuts 应 PASS：${JSON.stringify(cutsPass)}`);
+    assert.equal(missingCuts.length, 0, `visual.cuts 不得存在 missing 告警：${JSON.stringify(missingCuts)}`);
+    assert.ok(cutsPass.evidence.matched.some(m => m.expected === 72), 'S1->S2 第 72 帧硬切应被真实检出并匹配');
     const visFail = await runVisual({ input: cMp4, profile, film: { ...qaFilm, qa: { ...qaFilm.qa, intentional: [] } } });
     const freezeFail = visFail.checks.find(c => c.id === 'visual.freeze');
     assert.equal(freezeFail.status, 'fail', `移除 qa.intentional 后 visual.freeze 必须判 FAIL：${JSON.stringify(freezeFail)}`);
