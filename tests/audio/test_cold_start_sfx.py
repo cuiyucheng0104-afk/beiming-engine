@@ -2,7 +2,7 @@
 """Step 0 洁净室冷启动端到端音频测试：resolve_sfx + audio.lock.json + 混音母带 + QA 门禁 + 配置强校验回归。"""
 from __future__ import annotations
 import contextlib, importlib, json, multiprocessing, os, sqlite3, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 import numpy as np, soundfile as sf  # noqa: E401
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
@@ -631,5 +631,47 @@ class ColdStartSfxTest(unittest.TestCase):
             (cache / 'tier3_procedural').symlink_to(outside, target_is_directory=True)
             with self.assertRaises(AudioLockError): resolve_sfx('tone', cache_dir=cache, sfx_config={'roots': []})
             self.assertEqual(list(outside.iterdir()), [])
+
+    def test_win_realpath_ext_prefix_norm_and_cache_child_guards(self):
+        ext, unc = r'\\?' + '\\', r'\\'
+        cd_s, unc_s = 'C:' + r'\w\cd', unc + r'srv\share\cd'
+        long_s, vol_s, out_s = ext + 'C:' + r'\long\cd', ext + r'Volume{1234}\cd', ext + 'D:' + r'\out'
+        res_map, symlinks, junctions = {}, set(), set()
+        class _FakeWinPath(PureWindowsPath):
+            def expanduser(self): return self
+            def resolve(self): return type(self)(res_map.get(str(self), str(self)))
+            def is_symlink(self): return str(self) in symlinks
+            def is_junction(self): return str(self) in junctions
+        win_os, posix_os = mock.Mock(wraps=os), mock.Mock(wraps=os)
+        win_os.name, posix_os.name = 'nt', 'posix'
+        with mock.patch.object(rmod, 'os', posix_os):
+            self.assertEqual(str(rmod._strip_win_ext(_FakeWinPath(ext + cd_s))), ext + cd_s)
+        with mock.patch.object(rmod, 'os', win_os):
+            for raw, exp in ((ext + cd_s, cd_s), (ext + 'c:' + r'\w\cd', 'c:' + r'\w\cd'), (ext + r'UNC\srv\share\cd', unc_s), (ext + r'unc\srv\share\cd', unc_s), (vol_s, vol_s), (ext + 'C:', ext + 'C:')):
+                self.assertEqual(str(rmod._strip_win_ext(_FakeWinPath(raw))), exp)
+            cd_p, unc_p, long_p, t3, wav = _FakeWinPath(cd_s), _FakeWinPath(unc_s), _FakeWinPath(long_s), 'tier3_procedural', 'tier3_procedural/a.wav'
+            res_map.update({
+                str(cd_p / t3): ext + str(cd_p / t3), str(cd_p / t3 / 'a.wav'): ext + str(cd_p / t3 / 'a.wav'),
+                str(unc_p / t3): ext + 'UNC\\' + str(unc_p / t3)[2:], str(unc_p / t3 / 'a.wav'): ext + 'UNC\\' + str(unc_p / t3 / 'a.wav')[2:],
+                str(cd_p / 'vol'): vol_s, str(cd_p / 'esc'): out_s, str(cd_p / 'esc' / 'a.wav'): out_s + r'\a.wav', str(long_p / 'esc'): out_s,
+            })
+            self.assertEqual((rmod._resolve_norm(cd_p / t3), rmod._resolve_norm(unc_p / t3), rmod._resolve_norm(long_p / t3)), (cd_p / t3, unc_p / t3, long_p / t3))
+            self.assertEqual(str(rmod._resolve_norm(cd_p / 'vol')), vol_s)
+            for base in (cd_p, unc_p, long_p):
+                self.assertEqual((rmod._cache_child(base, t3), rmod._safe_under(base, wav)), (base / t3, base / t3 / 'a.wav'))
+            lock_f = _FakeWinPath('C:' + r'\w\proj\audio.lock.json')
+            res_map[str(lock_f)], res_map[str(lock_f.parent / 'audio_cache')] = ext + str(lock_f), ext + str(lock_f.parent / 'audio_cache')
+            with mock.patch.object(rmod, 'Path', _FakeWinPath):
+                self.assertEqual((rmod._default_cache_dir(lock_f, None, None), rmod._default_cache_dir(None, long_p, None)), (lock_f.parent / 'audio_cache', long_p))
+            symlinks.add(str(cd_p / 'sym')); junctions.add(str(cd_p / 'junc'))
+            for bad in ('sym', 'junc', 'esc', 'vol', '..', '../out', '.', 'a/b'):
+                with self.assertRaisesRegex(AudioLockError, '缓存子目录不能是符号链接'): rmod._cache_child(cd_p, bad)
+            with self.assertRaisesRegex(AudioLockError, '缓存子目录不能是符号链接'): rmod._cache_child(long_p, 'esc')
+            with self.assertRaises(AudioLockError): rmod._safe_under(cd_p, 'esc/a.wav')
+        with _isolated() as root:
+            cache = root / 'dangling_cache'; cache.mkdir()
+            (cache / 'tier3_procedural').symlink_to(root / 'missing_target', target_is_directory=True)
+            for bad in ('tier3_procedural', '..'):
+                with self.assertRaisesRegex(AudioLockError, '缓存子目录不能是符号链接'): rmod._cache_child(cache, bad)
 
 if __name__ == '__main__': unittest.main()
