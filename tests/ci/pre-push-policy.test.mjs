@@ -222,7 +222,7 @@ test('检查分派：双档门禁（changelog / py_compile / env.vars / --with-a
   assert.ok(afterCommit.some(j => j.label === '合规扫描（待推送提交 1 个文件）' && j.args?.[0] === 'tools/compliance/scan.mjs' && j.args[1] === '--staged' && j.args[2] === '--root' && j.args[3] === REPO && typeof j.prepare === 'function'));
   assert.ok(afterCommit.some(j => j.label === 'ESLint（待检 .mjs 1 个）' && j.args?.[0].endsWith('eslint.js') && j.args.includes('--no-config-lookup') && j.args.includes('tools/x.mjs') && typeof j.prepare === 'function'));
   assert.ok(afterCommit.some(j => j.label === '变更日志检查' && j.args?.[0] === 'tests/ci/changelog.mjs' && typeof j.prepare === 'function'));
-  assert.ok(afterCommit.some(j => j.label === '环境变量登记检查（env.vars）' && j.args?.[0] === 'tools/repo-check.mjs' && j.args.includes('env.vars')));
+  assert.ok(afterCommit.some(j => j.label === '环境变量登记检查（env.vars）' && j.args?.[0] === 'tools/repo-check.mjs' && j.args.includes('env.vars') && typeof j.run === 'function'));
   const both = planChecks({ staged: ['a.mjs'], pushed: ['b.mjs'], base, mjs: ['a.mjs', 'b.mjs'], eslintOk: true });
   assert.deepEqual(both.filter(j => j.label.startsWith('合规扫描')).map(j => j.label), ['合规扫描（暂存区 1 个文件）', '合规扫描（待推送提交 1 个文件）']);
   const noEslint = planChecks({ staged: ['a.mjs'], pushed: [], base: null, mjs: ['a.mjs'], eslintOk: false });
@@ -562,6 +562,189 @@ test('变更日志与环境变量登记检查：changelog 快照忽略未跟踪�
     assert.equal(ev.ok, false);
     assert.match(l2.join('\n'), /UNREGISTERED_PREPUSH_DEMO/);
   } finally { envRepo.cleanup(); }
+});
+
+test('env.vars 快照隔离回归：只检 Git index / HEAD 快照（工作区未暂存改动与暂存区修复均不可掩盖），快照缺失或损坏 Fail-Closed，非 Git 回退子进程', { timeout: 120000 }, async () => {
+  const validSpec = JSON.stringify({ envVars: [], systemVars: [] });
+  const validDoc = '# 环境\n\n## 环境变量\n\n| 变量 | 说明 |\n|---|---|\n';
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'tools/repo-check.mjs': '// placeholder\n',
+    'tools/env/spec.json': validSpec,
+    'docs/ENVIRONMENT.md': validDoc,
+    'tools/ok.mjs': 'export const ok = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+
+    // 1) 暂存区含未登记环境变量读取，工作区删除该读取（不暂存）：必须检查 index 快照并拦截退出 4
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = process.env.BEIMING_UNREGISTERED_SNAPSHOT_X;\n');
+    git('add', '--', 'tools/probe.mjs');
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = 1;\n');
+    const l1 = [], t1 = Date.now();
+    const r1 = await runChecks({ out: t => l1.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t1, deadline: t1 + 60000, root });
+    assert.equal(r1.exitCode, 4, `暂存区含未登记变量但工作区删掉后仍应拦截：\n${l1.join('\n')}`);
+    const ev1 = r1.data.results.find(x => x.label === '环境变量登记检查（env.vars）');
+    assert.equal(ev1.ok, false);
+    assert.equal(ev1.code, 4);
+    assert.match(l1.join('\n'), /BEIMING_UNREGISTERED_SNAPSHOT_X/);
+    assert.match(ev1.summary, /index/);
+
+    // 2) HEAD 提交未登记环境变量读取，仅在暂存区修复而不提交：必须额外检查 HEAD 快照并拦截退出 4
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = process.env.BEIMING_UNREGISTERED_SNAPSHOT_X;\n');
+    git('add', '--', 'tools/probe.mjs');
+    git('commit', '-q', '-m', 'c2-head-unregistered-env');
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = 1;\n');
+    git('add', '--', 'tools/probe.mjs');
+    const l2 = [], t2 = Date.now();
+    const r2 = await runChecks({ out: t => l2.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2, deadline: t2 + 60000, root });
+    assert.equal(r2.exitCode, 4, `HEAD 含未登记变量仅在暂存区修复未提交时仍应拦截 HEAD 快照：\n${l2.join('\n')}`);
+    const ev2 = r2.data.results.find(x => x.label === '环境变量登记检查（env.vars）');
+    assert.equal(ev2.ok, false);
+    assert.equal(ev2.code, 4);
+    assert.match(l2.join('\n'), /BEIMING_UNREGISTERED_SNAPSHOT_X/);
+    assert.match(ev2.summary, /HEAD/);
+
+    // 2b) HEAD 含未登记环境变量读取，仅在暂存区修改 spec.json + docs/ENVIRONMENT.md 登记而不提交：仍须拦截 HEAD 快照
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = process.env.BEIMING_UNREGISTERED_SNAPSHOT_X;\n');
+    git('add', '--', 'tools/probe.mjs');
+    fs.writeFileSync(path.join(root, 'tools/env/spec.json'), JSON.stringify({ envVars: [{ name: 'BEIMING_UNREGISTERED_SNAPSHOT_X', readBy: ['tools/probe.mjs'] }], systemVars: [] }));
+    fs.writeFileSync(path.join(root, 'docs/ENVIRONMENT.md'), `${validDoc}| \`BEIMING_UNREGISTERED_SNAPSHOT_X\` | demo |\n`);
+    git('add', '--', 'tools/env/spec.json', 'docs/ENVIRONMENT.md');
+    const l2b = [], t2b = Date.now();
+    const r2b = await runChecks({ out: t => l2b.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t2b, deadline: t2b + 60000, root });
+    assert.equal(r2b.exitCode, 4, `HEAD 含未登记变量仅在暂存区登记 spec/doc 未提交时仍应拦截 HEAD 快照：\n${l2b.join('\n')}`);
+    assert.match(r2b.data.results.find(x => x.label === '环境变量登记检查（env.vars）').summary, /HEAD/);
+
+    // 3) 提交修复后放行
+    fs.writeFileSync(path.join(root, 'tools/probe.mjs'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(root, 'tools/env/spec.json'), validSpec);
+    fs.writeFileSync(path.join(root, 'docs/ENVIRONMENT.md'), validDoc);
+    git('add', '--', 'tools/probe.mjs', 'tools/env/spec.json', 'docs/ENVIRONMENT.md');
+    git('commit', '-q', '-m', 'c3-fix-env');
+    const l3 = [], t3 = Date.now();
+    const r3 = await runChecks({ out: t => l3.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t3, deadline: t3 + 60000, root });
+    assert.equal(r3.exitCode, undefined, `提交修复后应放行：\n${l3.join('\n')}`);
+    assert.equal(r3.data.results.find(x => x.label === '环境变量登记检查（env.vars）').ok, true);
+
+    // 4) 快照中 spec.json 损坏（工作区改好但未暂存）或被删除 → 均 Fail-Closed（exit 4）
+    fs.writeFileSync(path.join(root, 'tools/env/spec.json'), '{broken');
+    git('add', '--', 'tools/env/spec.json');
+    fs.writeFileSync(path.join(root, 'tools/env/spec.json'), validSpec);
+    const l4 = [], t4 = Date.now();
+    const r4 = await runChecks({ out: t => l4.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t4, deadline: t4 + 60000, root });
+    assert.equal(r4.exitCode, 4, `暂存区 spec.json 损坏时应 Fail-Closed：\n${l4.join('\n')}`);
+    assert.match(r4.data.results.find(x => x.label === '环境变量登记检查（env.vars）').summary, /不是合法 JSON/);
+
+    git('rm', '-qf', 'tools/env/spec.json');
+    fs.mkdirSync(path.join(root, 'tools/env'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'tools/env/spec.json'), validSpec);
+    const l5 = [], t5 = Date.now();
+    const r5 = await runChecks({ out: t => l5.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t5, deadline: t5 + 60000, root });
+    assert.equal(r5.exitCode, 4, `暂存区缺少 spec.json 时应 Fail-Closed：\n${l5.join('\n')}`);
+    assert.match(r5.data.results.find(x => x.label === '环境变量登记检查（env.vars）').summary, /缺少 tools\/env\/spec\.json/);
+
+    // 恢复 spec.json，改为暂存删除 docs/ENVIRONMENT.md（工作区保留该文件）→ 同样 Fail-Closed
+    git('add', '--', 'tools/env/spec.json');
+    git('rm', '-qf', 'docs/ENVIRONMENT.md');
+    fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'docs/ENVIRONMENT.md'), validDoc);
+    const l6 = [], t6 = Date.now();
+    const r6 = await runChecks({ out: t => l6.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0: t6, deadline: t6 + 60000, root });
+    assert.equal(r6.exitCode, 4, `暂存区缺少 docs/ENVIRONMENT.md 时应 Fail-Closed：\n${l6.join('\n')}`);
+    assert.match(r6.data.results.find(x => x.label === '环境变量登记检查（env.vars）').summary, /缺少 docs\/ENVIRONMENT\.md/);
+  } finally { cleanup(); }
+
+  // 5) 非 Git 目录回退至原 [REPO_CHECK, '--only', 'env.vars', '--root', root]
+  const nonGit = makeRepo({
+    'tools/repo-check.mjs': '// placeholder\n',
+    'tools/env/spec.json': validSpec,
+    'docs/ENVIRONMENT.md': validDoc,
+  });
+  try {
+    const jobs = planChecks({ staged: ['tools/a.mjs'], pushed: [], base: null, mjs: ['tools/a.mjs'], eslintOk: true, root: nonGit.root });
+    const evJob = jobs.find(j => j.label === '环境变量登记检查（env.vars）');
+    assert.deepEqual(evJob.args, ['tools/repo-check.mjs', '--only', 'env.vars', '--root', nonGit.root]);
+    assert.equal(evJob.run, undefined);
+  } finally { nonGit.cleanup(); }
+});
+
+test('纯删除提交 --with-affected 回归：deleted 路径命中受影响轻量域与 env.vars，ESLint 与 py_compile 正常跳过不报错', { timeout: 120000 }, async () => {
+  const { root, cleanup } = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'routes/a-webgl/template/world.js': 'export const world = 1;\n',
+  }, { git: true });
+  try {
+    const git = tempGit(root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    // 暂存删除与提交删除均须进入 deleted
+    git('rm', '-q', 'routes/a-webgl/template/world.js');
+    const fStaged = collectFiles(root);
+    assert.equal(fStaged.error, null);
+    assert.deepEqual(fStaged.staged, []);
+    assert.deepEqual(fStaged.pushed, []);
+    assert.deepEqual(fStaged.deleted, ['routes/a-webgl/template/world.js']);
+
+    git('commit', '-q', '-m', 'c2-delete-world');
+    const f = collectFiles(root);
+    assert.equal(f.error, null);
+    assert.deepEqual(f.staged, []);
+    assert.deepEqual(f.pushed, []);
+    assert.deepEqual(f.files, []);
+    assert.deepEqual(f.deleted, ['routes/a-webgl/template/world.js']);
+
+    const jobs = planChecks({
+      staged: f.staged,
+      pushed: f.pushed,
+      deleted: f.deleted,
+      base: f.base,
+      mjs: [],
+      py: [],
+      eslintOk: true,
+      withAffected: true,
+      root: REPO,
+    });
+    const affJob = jobs.find(j => j.label.startsWith('受影响域快测'));
+    assert.equal(affJob.skipped, undefined, '纯删除提交不应被「没有待检文件」跳过');
+    assert.equal(affJob.label, '受影响域快测（assets, audio, governance, routes）');
+    assert.deepEqual(affJob.args, ['tools/run-tests.mjs', '--only', 'assets,audio,governance,routes', '--kind', 'node', '--root', REPO]);
+    const envJob = jobs.find(j => j.label === '环境变量登记检查（env.vars）');
+    assert.equal(envJob.skipped, undefined, '删除代码路径应触发 env.vars');
+    assert.equal(typeof envJob.run, 'function');
+    assert.ok(jobs.find(j => j.label.startsWith('ESLint')).skipped, 'ESLint 应跳过已删除文件');
+    assert.ok(jobs.find(j => j.label.startsWith('Python 语法检查')).skipped, 'py_compile 应跳过已删除文件');
+    assert.ok(jobs.find(j => j.label.startsWith('合规扫描')).skipped, '纯删除提交无新增/修改 blob 时合规扫描跳过');
+  } finally { cleanup(); }
+
+  // 端到端 runChecks：纯删除提交下真跑受影响域 routes 且 ESLint / py_compile 安全跳过
+  const e2eRepo = makeRepo({
+    '.orca/track-policy.json': JSON.stringify(policy),
+    'tests/routes/keep.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('keep', () => assert.equal(2 + 2, 4));\n",
+    'tests/routes/obsolete.test.mjs': "import test from 'node:test';\ntest('old', () => {});\n",
+  }, { git: true });
+  try {
+    const git = tempGit(e2eRepo.root);
+    git('commit', '-q', '-m', 'c1');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    git('rm', '-q', 'tests/routes/obsolete.test.mjs');
+    git('commit', '-q', '-m', 'c2-del-obsolete');
+    const f = collectFiles(e2eRepo.root);
+    assert.deepEqual(f.staged, []);
+    assert.deepEqual(f.pushed, []);
+    assert.deepEqual(f.deleted, ['tests/routes/obsolete.test.mjs']);
+    const lines = [], t0 = Date.now();
+    const r = await runChecks({ out: t => lines.push(t), warn: () => {}, onCleanup: () => () => {} }, { budgetMs: 60000, t0, deadline: t0 + 60000, root: e2eRepo.root, withAffected: true });
+    assert.equal(r.exitCode, undefined, `纯删除提交端到端受影响域快测应通过：\n${lines.join('\n')}`);
+    assert.equal(r.data.files.deleted, 1);
+    const aff = r.data.results.find(x => x.label === '受影响域快测（routes）');
+    assert.ok(aff && aff.ok, `应运行 routes 受影响域：${JSON.stringify(r.data.results)}`);
+    assert.match(aff.summary, /^pass 1 \/ fail 0 \/ skipped 0$/);
+    assert.equal(r.data.results.find(x => x.label.startsWith('ESLint')).ok, true);
+    assert.equal(r.data.results.find(x => x.label.startsWith('Python 语法检查')).ok, true);
+  } finally { e2eRepo.cleanup(); }
 });
 
 test('--with-affected 端到端：命中纯 Node 轻量测试域时真跑 run-tests --only <domains> --kind node，且 skipped > 0 时 Fail-Closed 拦截', { timeout: 120000 }, async () => {
