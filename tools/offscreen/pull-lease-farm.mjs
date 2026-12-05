@@ -464,7 +464,7 @@ export function createFarmPullLeaseClient({ baseUrl, authToken = null, workerId 
     enqueue: (env) => req('POST', '/enqueue', env),
     claim: ({ workerId: id, pools, lanes, caps = [], localityGroup, leaseMs, signal } = {}) => req('POST', '/claim', { workerId: id ?? workerId, pools, lanes, caps, localityGroup, ...(leaseMs !== undefined ? { leaseMs } : {}) }, { signal }),
     heartbeat: (leaseId, { progress, partialArtifacts = [], extendMs, signal } = {}) => req('POST', `/leases/${decodeSeg(leaseId, 'leaseId')}/heartbeat`, { partialArtifacts, ...(progress !== undefined ? { progress } : {}), ...(extendMs !== undefined ? { extendMs } : {}) }, { signal }),
-    complete: (leaseId, outcome = {}) => req('POST', `/leases/${decodeSeg(leaseId, 'leaseId')}/complete`, { outcome }),
+    complete: (leaseId, outcome = {}, { signal } = {}) => req('POST', `/leases/${decodeSeg(leaseId, 'leaseId')}/complete`, { outcome }, { signal }),
     fail: (leaseId, error, { retryable = false } = {}) => req('POST', `/leases/${decodeSeg(leaseId, 'leaseId')}/fail`, { error: describeError(error), retryable: Boolean(retryable) }),
     getJob: (jobId) => req('GET', `/jobs/${decodeSeg(jobId, 'jobId')}`),
   });
@@ -703,7 +703,9 @@ export async function runPullLeaseWorker({
           : await uploadFileHttp({ url: `${client.baseUrl}/farm/v0.1/artifacts/${encodeURIComponent(shardId)}`, authToken, leaseId: lease.leaseId, sha256, filePath: outFile, timeoutMs: uploadTimeoutMs, signal: leaseAbort.signal });
         if (budgetExceeded) throw new PullLeaseError('timeout.budget', `切片 ${shardId} 超过墙钟预算 ${wallBudgetMs}ms，已中止。`, { status: 504 });
         if (leaseLost || leaseAbort.signal.aborted) throw new PullLeaseError('busy.lease-expired', '渲染期间租约已失效。', { status: 409 });
-        await client.complete(lease.leaseId, { shardIndex: payload.shardIndex, shardId, from: payload.from, to: payload.to, frames: result.frames, seconds: result.seconds, renderFps: result.renderFps, encode: result.encode, adapter: result.adapter ?? null, frameHashes: result.frameHashes ?? null, sha256, artifactUri: uploaded.uri, workerId });
+        await client.complete(lease.leaseId, { shardIndex: payload.shardIndex, shardId, from: payload.from, to: payload.to, frames: result.frames, seconds: result.seconds, renderFps: result.renderFps, encode: result.encode, adapter: result.adapter ?? null, frameHashes: result.frameHashes ?? null, sha256, artifactUri: uploaded.uri, workerId }, { signal: leaseAbort.signal });
+        if (budgetExceeded) throw new PullLeaseError('timeout.budget', `切片 ${shardId} 超过墙钟预算 ${wallBudgetMs}ms，已中止。`, { status: 504 });
+        if (leaseLost || leaseAbort.signal.aborted) throw new PullLeaseError('busy.lease-expired', '渲染期间租约已失效。', { status: 409 });
         completed++; consecutive = 0;
         onEvent?.({ type: 'completed', workerId, shardId, frames: result.frames, seconds: result.seconds });
       } catch (rawErr) {

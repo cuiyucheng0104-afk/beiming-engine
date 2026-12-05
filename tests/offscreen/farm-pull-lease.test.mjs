@@ -429,30 +429,34 @@ test('P2 回归（claim 在途中止）：client.claim 在途期间外层 signal
     idempotencyKey: 'inflight-claim-abort', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 2,
     payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
   });
-  let markClaimArrived, releaseClaim, holdTimer = null;
+  let markClaimArrived, resolveClaim, holdTimer = null, claimReleased = false;
   const claimArrivedP = new Promise((r) => { markClaimArrived = r; });
-  const releaseClaimP = new Promise((r) => { releaseClaim = r; });
+  const releaseClaimP = new Promise((r) => { resolveClaim = r; });
+  const releaseClaim = (forward = true) => { claimReleased = true; resolveClaim(forward); };
   const proxy = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = chunks.length ? Buffer.concat(chunks) : undefined;
     if (req.url?.endsWith('/claim')) {
       markClaimArrived();
-      holdTimer = setTimeout(releaseClaim, 500);
+      holdTimer = setTimeout(() => releaseClaim(true), 5000);
       holdTimer.unref?.();
-      await releaseClaimP;
+      if (!(await releaseClaimP)) return res.destroy();
     }
-    if (res.destroyed || req.destroyed) return;
-    const headers = { ...req.headers }; delete headers.host;
-    const up = await fetch(`${farmSrv.url}${req.url}`, { method: req.method, headers, body });
-    const text = await up.text();
-    if (!res.writableEnded && !res.destroyed) {
-      res.writeHead(up.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
-      res.end(text);
-    }
+    if (res.destroyed || res.closed) return;
+    const headers = {};
+    for (const k of ['authorization', 'content-type', 'accept']) if (req.headers[k]) headers[k] = req.headers[k];
+    try {
+      const up = await fetch(`${farmSrv.url}${req.url}`, { method: req.method, headers, body });
+      const text = await up.text();
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(up.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) });
+        res.end(text);
+      }
+    } catch { if (!res.writableEnded && !res.destroyed) res.destroy(); }
   });
   await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => { clearTimeout(holdTimer); releaseClaim(); return new Promise((r) => { proxy.closeIdleConnections?.(); proxy.close(r); proxy.closeAllConnections?.(); }); });
+  t.after(() => { clearTimeout(holdTimer); releaseClaim(false); return new Promise((r) => { proxy.closeIdleConnections?.(); proxy.close(r); proxy.closeAllConnections?.(); }); });
   const ctrl = new AbortController();
   let executorCalled = false;
   const wp = runPullLeaseWorker({
@@ -461,13 +465,11 @@ test('P2 回归（claim 在途中止）：client.claim 在途期间外层 signal
     executor: async (payload, ctx) => { executorCalled = true; return fakeExecutor()(payload, ctx); },
   });
   await claimArrivedP;
-  const t0 = Date.now();
   ctrl.abort();
   const sum = await wp;
-  const elapsed = Date.now() - t0;
+  assert.equal(claimReleased, false, '外层 signal 中止必须在代理释放 claim 之前就让 runPullLeaseWorker 退出');
   clearTimeout(holdTimer);
-  releaseClaim();
-  assert.ok(elapsed < 350, `外层 signal 中止应立即取消在途 claim，实测耗时 ${elapsed}ms`);
+  releaseClaim(false);
   assert.equal(executorCalled, false, '外层 signal 已中止时不得调用执行器');
   assert.equal(sum.completed, 0);
   assert.equal(sum.failed, 0);
@@ -583,4 +585,61 @@ test('P2 回归（失败阈值退出码）：独立 farm worker 耗尽 maxConsec
     workerId: 'node-recovered', completed: 2, failed: 1, quarantined: false, failureLimitReached: false,
     lastError: { code: 'failure.source-worker', message: 'recovered transient error' },
   }));
+});
+
+test('P2 回归（complete 在途预算触顶）：maxWallMs 在 client.complete 在途期间到期必须取消请求并上报 timeout.budget', async (t) => {
+  const dir = mkTmp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const farmSrv = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 10_000, maxAttempts: 1 });
+  t.after(() => farmSrv.close());
+  const enq = await farmSrv.queue.enqueue({
+    idempotencyKey: 'inflight-complete-budget', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 350, maxAttempts: 1,
+    payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
+  });
+  let resolveComplete, holdTimer = null, completeSeen = false, completeReleased = false;
+  const releaseCompleteP = new Promise((r) => { resolveComplete = r; });
+  const releaseComplete = (forward = true) => { completeReleased = true; resolveComplete(forward); };
+  const proxy = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? Buffer.concat(chunks) : undefined;
+    if (req.method === 'POST' && /\/leases\/[^/]+\/complete$/.test(req.url || '')) {
+      completeSeen = true;
+      holdTimer = setTimeout(() => releaseComplete(true), 5000);
+      holdTimer.unref?.();
+      if (!(await releaseCompleteP)) return res.destroy();
+    }
+    if (res.destroyed || res.closed) return;
+    const headers = {};
+    for (const k of ['authorization', 'content-type', 'accept', 'x-lease-id', 'x-shard-sha256']) {
+      if (req.headers[k]) headers[k] = req.headers[k];
+    }
+    try {
+      const up = await fetch(`${farmSrv.url}${req.url}`, { method: req.method, headers, body });
+      const text = await up.text();
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(up.status, { 'content-type': up.headers.get('content-type') || 'application/json', 'content-length': Buffer.byteLength(text) });
+        res.end(text);
+      }
+    } catch { if (!res.writableEnded && !res.destroyed) res.destroy(); }
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { clearTimeout(holdTimer); releaseComplete(false); return new Promise((r) => { proxy.closeIdleConnections?.(); proxy.close(r); proxy.closeAllConnections?.(); }); });
+  const failedCodes = [];
+  const sum = await runPullLeaseWorker({
+    baseUrl: `http://127.0.0.1:${proxy.address().port}`, authToken: farmSrv.authToken, workerId: 'node-complete-budget',
+    leaseMs: 10_000, heartbeatMs: 5000, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
+    onEvent: (ev) => { if (ev.type === 'failed') failedCodes.push(ev.code); },
+    executor: fakeExecutor(),
+  });
+  assert.equal(completeSeen, true, '必须进入 /complete 在途阶段后再由预算触发中止');
+  assert.equal(completeReleased, false, 'maxWallMs 预算触发必须在代理释放 complete 之前就中止请求');
+  clearTimeout(holdTimer);
+  releaseComplete(false);
+  const jobSnap = await farmSrv.queue.getJob(enq.jobId);
+  assert.equal(sum.completed, 0);
+  assert.equal(sum.failed, 1);
+  assert.equal(sum.lastError?.code, 'timeout.budget');
+  assert.ok(failedCodes.includes('timeout.budget'));
+  assert.equal(jobSnap.lastError?.code, 'timeout.budget', '协调器侧应记录 timeout.budget');
 });
