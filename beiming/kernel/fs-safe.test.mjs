@@ -1,5 +1,6 @@
 // 北冥内核 · fs-safe.mjs 单元测试（零外部依赖、零墙钟断言、跨平台安全边界全覆盖）。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -225,4 +226,93 @@ test('isDarwinCanonicalAlias & hasSymlinkAncestor: 仅 Darwin 根级规范系统
       true,
     );
   }
+});
+
+test('createTrustedStamp: 拒绝顶层与任意嵌套层级的不可深度冻结可变值（class 实例/Map/Set/Date/RegExp/TypedArray/Buffer/Function）', () => {
+  const stamp = createTrustedStamp('strict-seal');
+  class Config {
+    constructor(cacheDir) {
+      this.cacheDir = cacheDir;
+    }
+  }
+  const cfg = new Config('/safe/cache');
+  const rejected = [
+    cfg,
+    new Map([['k', 'v']]),
+    new Set(['x']),
+    new Date(0),
+    /abc/,
+    new Uint8Array([1, 2]),
+    Buffer.from('buf'),
+    () => 'fn',
+    { config: cfg },
+    { deep: { arr: [cfg] } },
+    { map: new Map([['a', 1]]) },
+    { set: new Set([1]) },
+    { when: new Date(0) },
+    { pattern: /re/ },
+    { bytes: new Uint8Array([1]) },
+    { raw: Buffer.from('x') },
+    { cb: () => 'x' },
+    { get lazyCfg() { return new Config('/mut'); } },
+  ];
+  for (const bad of rejected) assert.throws(() => stamp.seal(bad), TypeError);
+  const nullProto = Object.assign(Object.create(null), { dir: '/safe/null-proto' });
+  const sym = Symbol('tag');
+  const okInput = {
+    n: null, u: undefined, b: true, num: 42, big: 1n, s: 'ok', sym, np: nullProto, arr: [1, { x: 2 }],
+  };
+  const sealed = stamp.seal(okInput);
+  assert.equal(stamp.isTrusted(sealed), true);
+  assert.equal(Object.isFrozen(sealed.np), true);
+  assert.equal(Object.getPrototypeOf(sealed.np), null);
+  nullProto.dir = '/mutated';
+  assert.equal(sealed.np.dir, '/safe/null-proto');
+  assert.equal(sealed.sym, sym);
+  assert.equal(sealed.big, 1n);
+});
+
+test('atomicWriteFileSync: 覆盖已有文件保留 POSIX 受限权限、显式 mode 精确生效、新建文件沿用 umask 且拒绝非法 mode', (t) => {
+  const sb = makeSandbox(t), base = fs.realpathSync(sb.base);
+  const badTarget = path.join(base, 'bad-mode.txt');
+  for (const badMode of [-1, 1.5, '0600', Number.NaN]) {
+    assert.throws(() => atomicWriteFileSync(badTarget, 'x', { mode: badMode }), TypeError);
+  }
+  const privDest = path.join(base, 'private.json');
+  fs.writeFileSync(privDest, '{"v":1}');
+  if (process.platform !== 'win32') {
+    fs.chmodSync(privDest, 0o600);
+    assert.equal(fs.statSync(privDest).mode & 0o777, 0o600);
+    atomicWriteFileSync(privDest, '{"v":2}');
+    assert.equal(fs.readFileSync(privDest, 'utf8'), '{"v":2}');
+    assert.equal(fs.statSync(privDest).mode & 0o777, 0o600);
+
+    atomicWriteFileSync(privDest, '{"v":3}', { mode: 0o640 });
+    assert.equal(fs.readFileSync(privDest, 'utf8'), '{"v":3}');
+    assert.equal(fs.statSync(privDest).mode & 0o777, 0o640);
+
+    atomicWriteFileSync(privDest, '{"v":4}', { mode: 0o660 });
+    assert.equal(fs.statSync(privDest).mode & 0o777, 0o660);
+
+    const roDest = path.join(base, 'readonly.json');
+    fs.writeFileSync(roDest, 'ro-v1');
+    fs.chmodSync(roDest, 0o400);
+    atomicWriteFileSync(roDest, 'ro-v2', { fsync: true });
+    assert.equal(fs.readFileSync(roDest, 'utf8'), 'ro-v2');
+    assert.equal(fs.statSync(roDest).mode & 0o777, 0o400);
+
+    const newExplicit = path.join(base, 'new-explicit.json');
+    atomicWriteFileSync(newExplicit, 'exp', { mode: 0o640 });
+    assert.equal(fs.statSync(newExplicit).mode & 0o777, 0o640);
+
+    const refFile = path.join(base, 'umask-ref.txt');
+    const newDefault = path.join(base, 'new-default.txt');
+    fs.writeFileSync(refFile, 'ref');
+    atomicWriteFileSync(newDefault, 'def');
+    assert.equal(fs.statSync(newDefault).mode & 0o777, fs.statSync(refFile).mode & 0o777);
+  } else {
+    atomicWriteFileSync(privDest, '{"v":2}', { mode: 0o600 });
+    assert.equal(fs.readFileSync(privDest, 'utf8'), '{"v":2}');
+  }
+  assert.deepEqual(fs.readdirSync(base).filter((n) => n.endsWith('.tmp')), []);
 });

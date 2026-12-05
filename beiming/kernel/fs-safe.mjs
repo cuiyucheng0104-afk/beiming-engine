@@ -139,7 +139,7 @@ export function resolveContainedPath(baseDir, relOrTarget, { allowMissingLeaf = 
   return resolved.real;
 }
 
-/** 原子写盘：先全祖先链拒符号链接目标与祖先目录（支持 stopAt 受控工作区边界），再独占写同目录随机临时文件 + 可选 fsync + rename，异常零残片。 */
+/** 原子写盘：先全祖先链拒符号链接目标与祖先目录（支持 stopAt 受控工作区边界），再独占写同目录随机临时文件 + 可选 fsync + 权限保真 + rename，异常零残片。 */
 export function atomicWriteFileSync(destPath, data, { mode, fsync = false, stopAt } = {}) {
   assertValidPath(destPath, 'destPath');
   if (typeof data !== 'string' && !ArrayBuffer.isView(data)) throw new TypeError('atomicWriteFileSync: data 必须是字符串或 TypedArray/Buffer');
@@ -151,22 +151,30 @@ export function atomicWriteFileSync(destPath, data, { mode, fsync = false, stopA
       const st = fs.lstatSync(dest);
       if (st.isSymbolicLink()) throw escapeError(`拒绝写入符号链接目标：${destPath}`);
       if (st.isDirectory()) throw Object.assign(new Error(`目标路径是目录：${destPath}`), { code: 'EISDIR' });
+      return !IS_WIN ? (st.mode & 0o777) : undefined;
     } catch (err) { if (err?.code !== 'ENOENT') throw err; }
+    return undefined;
   };
-  checkTarget();
+  const existingMode = checkTarget();
+  const targetMode = !IS_WIN ? (mode !== undefined ? (mode & 0o777) : existingMode) : undefined;
+  const openMode = !IS_WIN ? (targetMode !== undefined ? 0o600 : 0o666) : (mode ?? 0o666);
   const parentDir = path.dirname(dest);
   const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   const tmpPath = path.join(parentDir, `.${path.basename(dest)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
   let fd, created = false, renamed = false;
   try {
-    fd = fs.openSync(tmpPath, flags, mode ?? 0o666);
+    fd = fs.openSync(tmpPath, flags, openMode);
     created = true;
     for (let off = 0; off < buf.length;) off += fs.writeSync(fd, buf, off, buf.length - off);
     if (fsync) fs.fsyncSync(fd);
+    const postMode = checkTarget();
+    if (!IS_WIN) {
+      const finalMode = mode !== undefined ? targetMode : (postMode ?? targetMode);
+      if (finalMode !== undefined) fs.fchmodSync(fd, finalMode);
+    }
     fs.closeSync(fd);
     fd = undefined;
-    checkTarget();
     fs.renameSync(tmpPath, dest);
     renamed = true;
     return dest;
@@ -183,6 +191,7 @@ const isPlainObject = (v) => {
 };
 
 const deepCloneFreeze = (value, clones, isRoot = false) => {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
   if (Array.isArray(value)) {
     if (clones.has(value)) return clones.get(value);
     const arr = [];
@@ -190,7 +199,7 @@ const deepCloneFreeze = (value, clones, isRoot = false) => {
     for (let i = 0; i < value.length; i += 1) arr[i] = deepCloneFreeze(value[i], clones);
     return Object.freeze(arr);
   }
-  if (isRoot || isPlainObject(value)) {
+  if (isPlainObject(value)) {
     if (clones.has(value)) return clones.get(value);
     const out = !isRoot && Object.getPrototypeOf(value) === null ? Object.create(null) : {};
     clones.set(value, out);
@@ -204,7 +213,7 @@ const deepCloneFreeze = (value, clones, isRoot = false) => {
     }
     return isRoot ? out : Object.freeze(out);
   }
-  return value;
+  throw new TypeError('seal 拒绝不可深度冻结的值（仅允许原始值、数组与纯对象）');
 };
 
 /** 基于私有 Symbol + WeakSet + 递归深拷贝深冻结的受信任对象签章工厂，封堵 JSON/展开/原型/符号窃取与嵌套对象篡改。 */
@@ -213,7 +222,7 @@ export function createTrustedStamp(label) {
   const token = Symbol(`beiming.trusted:${label.trim()}`);
   const registry = new WeakSet();
   const seal = (obj) => {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError('seal 仅接受非数组对象');
+    if (!isPlainObject(obj)) throw new TypeError('seal 仅接受纯对象');
     const copy = deepCloneFreeze(obj, new WeakMap(), true);
     Object.defineProperty(copy, token, { value: true, enumerable: false, writable: false, configurable: false });
     Object.freeze(copy);
