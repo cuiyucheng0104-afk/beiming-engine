@@ -68,6 +68,29 @@ def pack_bne(z, qscale=0.1):
         tf = z["ton_f"]
         if tf.ndim != 1:
             raise ValueError(f"ton_f 必须为一维数组：ndim={tf.ndim}")
+        if tf.dtype.kind not in "iuf":
+            raise ValueError(f"ton_f 必须为实数值数组：dtype={tf.dtype}")
+        tf64 = tf.astype(np.float64)
+        if not np.isfinite(tf64).all() or (tf64 < 0.0).any():
+            raise ValueError("ton_f 包含非有限或负频率元素")
+        if "sr" in z:
+            sr_a = z["sr"]
+            if sr_a.ndim == 0 and sr_a.dtype.kind in "iuf":
+                sr_v = float(sr_a.item())
+                if math.isfinite(sr_v) and sr_v > 0.0 and (tf64 > sr_v / 2.0).any():
+                    raise ValueError(f"ton_f 包含超奈奎斯特频率元素（sr={sr_v}）")
+        st_ton = None
+        if tf.dtype.kind == "f" and tf.size:
+            if isinstance(qscale, bool) or not isinstance(qscale, (int, float, np.integer, np.floating)):
+                raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
+            qs = float(qscale)
+            st_ton = STEPS["ton_f"][1] * qs
+            if not math.isfinite(qs) or qs <= 0.0 or not math.isfinite(st_ton) or st_ton <= 0.0:
+                raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
+            with np.errstate(over="ignore", invalid="ignore"):
+                q_flt = np.round(tf64 / st_ton)
+            if not np.isfinite(q_flt).all() or (np.abs(q_flt) > 0x7FFFFFFF).any():
+                raise ValueError("ton_f 量化值超出 int32 安全范围")
         o = np.argsort(tf, kind="stable")
         for k in ("ton_f", "ton_qa", "ton_qp", "ton_sqa", "ton_sqp"):
             if k in z:
@@ -75,6 +98,11 @@ def pack_bne(z, qscale=0.1):
                 if a.ndim != 1 or len(a) != len(tf):
                     raise ValueError(f"{k} 必须为一维且与 ton_f 等长：{a.shape} vs {tf.shape}")
                 z[k] = a[o]
+        if st_ton is not None:
+            q_sorted = np.round(z["ton_f"].astype(np.float64) / st_ton).astype(np.int64)
+            dq = np.diff(q_sorted, prepend=0)
+            if (np.abs(q_sorted) > 0x7FFFFFFF).any() or (np.abs(dq) > 0x7FFFFFFF).any():
+                raise ValueError("ton_f 量化值或相邻差分超出 int32 安全范围")
     meta, blobs = {}, []
     for k, a in z.items():
         if k in STEPS and a.dtype.kind == "f" and a.size:

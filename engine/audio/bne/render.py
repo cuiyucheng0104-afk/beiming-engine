@@ -453,8 +453,15 @@ def _validate_tonal(z, sr):
         _check_fq_gain(z["fq_gm"], "fq_gm")
     if "fq_gs" in z:
         _check_fq_gain(z["fq_gs"], "fq_gs")
-    if "am" in z and ("clk_dpos" in z or "gate_a" in z):
-        raise ValueError("调性 am 路径不支持点击层（clk_dpos）或门控（gate_a）")
+    if "am" in z:
+        if "clk_dpos" in z or "gate_a" in z:
+            raise ValueError("调性 am 路径不支持点击层（clk_dpos）或门控（gate_a）")
+        if "use_modal" in z:
+            um = np.asarray(z["use_modal"])
+            if um.ndim != 0 or um.dtype.kind not in "iub":
+                raise ValueError(f"use_modal 必须为整型或布尔标量：shape={um.shape}, dtype={um.dtype}")
+            if int(um.item()) != 0:
+                raise ValueError("调性 am 路径不支持模态层（use_modal）")
 
 
 def deq_amp(q):
@@ -731,8 +738,12 @@ def render_layer(z, seed=None, shape=True):
         if "am" in z:
             am = z["am"]
             t0 = _check_int_scalar(z["am_t0"], "am_t0") if "am_t0" in z else 0
-            drop = {"am", "am_t0", "fq_gm", "fq_gs", "side_c", "side_r", "side_A"}
+            drop = {
+                "am", "am_t0", "fq_gm", "fq_gs", "side_c", "side_r", "side_A",
+                "mod_f", "mod_alpha", "mod_A", "mod_phi", "mod_tau", "mod_t0",
+            }
             zn = {k: v for k, v in z.items() if k not in drop}
+            zn["use_modal"] = np.int32(0)
             for k in ("ton_qa", "ton_sqa", "ton_dc", "ton_sdc"):
                 if k in zn:
                     zn[k] = np.zeros_like(zn[k])

@@ -253,6 +253,44 @@ class CodecTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack_bne({**z_m_only, "ton_qa": ton_qa[:-1]})
 
+    def test_pack_tonal_fail_closed_frequencies(self):
+        # 无 sr 与有 sr 两种形态下，非法 ton_f 均在 pack_bne 量化前即被拦下，杜绝折返绕过 _validate_tonal
+        z_with_sr = {
+            "sr": np.int32(SR),
+            "ton_f": np.array([220.0, 440.0], np.float64),
+            "ton_qa": np.array([180, 190], np.uint8),
+            "ton_qp": np.array([10, 20], np.uint8),
+        }
+        bad_freqs = [
+            ("nan", np.array([np.nan, 440.0], np.float64)),
+            ("pos_inf", np.array([np.inf, 440.0], np.float64)),
+            ("neg_inf", np.array([-np.inf, 440.0], np.float64)),
+            ("neg_val", np.array([-10.0, 440.0], np.float64)),
+            ("overflow_1e30", np.array([1e30, 440.0], np.float64)),
+            ("overflow_int32_step", np.array([900000.0, 440.0], np.float64)),
+            ("bool_dtype", np.array([True, False], dtype=bool)),
+            ("complex_dtype", np.array([220.0 + 1j, 440.0], dtype=np.complex128)),
+            ("str_dtype", np.array(["220.0", "440.0"])),
+        ]
+        for label, bad_tf in bad_freqs:
+            with self.subTest(scope="with_sr", case=label):
+                with self.assertRaises(ValueError):
+                    pack_bne({**z_with_sr, "ton_f": bad_tf})
+            with self.subTest(scope="no_sr", case=label):
+                with self.assertRaises(ValueError):
+                    pack_bne({"ton_f": bad_tf})
+        # 带 sr 时超奈奎斯特被拦；无 sr 时合法有限非负且不超 int32 量化上限的频率正常往返
+        with self.assertRaises(ValueError):
+            pack_bne({**z_with_sr, "ton_f": np.array([24001.0, 440.0], np.float64)})
+        only_ton = unpack_bne(pack_bne({"ton_f": np.array([880.5, 220.25], np.float64)}))
+        self.assertEqual(only_ton["ton_f"].dtype, np.float64)
+        np.testing.assert_allclose(only_ton["ton_f"], np.array([220.25, 880.5]), rtol=0, atol=0.0004)
+        # 非法 qscale（<=0、NaN、inf、bool）在浮点 ton_f 量化路径下被拦
+        for bad_qs in (0.0, -0.1, np.nan, np.inf, True, "0.1"):
+            with self.subTest(bad_qscale=bad_qs):
+                with self.assertRaises(ValueError):
+                    pack_bne({"ton_f": np.array([220.0, 440.0], np.float64)}, qscale=bad_qs)
+
 
 class RenderTest(unittest.TestCase):
     @classmethod
@@ -913,6 +951,73 @@ class RenderTest(unittest.TestCase):
         ton_s_z = tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n) + float(z["ton_sdc"])
         np.testing.assert_allclose(yz[ga + fi:gb - fo], ton_m_z[ga + fi:gb - fo].astype(np.float32), rtol=0, atol=1e-6)
         np.testing.assert_allclose(sz[ga + fi:gb - fo], ton_s_z[ga + fi:gb - fo].astype(np.float32), rtol=0, atol=1e-6)
+
+    def test_tonal_am_modal_rejected_and_zero_modal_isolated(self):
+        n = 14400
+        modal_fields = {
+            "mod_f": np.array([620.0, 1240.0, 2480.0], np.float32),
+            "mod_alpha": np.array([3.0, 4.0, 5.0], np.float16),
+            "mod_A": np.array([0.25, 0.2, 0.15], np.float16),
+            "mod_phi": np.array([0.2, 1.1, 2.3], np.float16),
+            "mod_tau": np.array([0.0, 0.001, 0.002], np.float32),
+            "mod_t0": np.float32(0.0),
+        }
+        base_am = tonal_asset(n=n, seed=37, side=True, side_tonal=True, fq=True, shape=True,
+                              shape_tonal=True, with_am=True, am_t0=123, dc=True)
+        # 1) 调性 + am + use_modal=1（含完整 mod_*）在直接调用与 pack/unpack 往返后均抛 ValueError
+        bad_modal_am = {**base_am, "use_modal": np.int32(1), **modal_fields}
+        with self.assertRaises(ValueError):
+            render_layer(bad_modal_am, shape=False)
+        with self.assertRaises(ValueError):
+            render_layer(unpack_bne(pack_bne(bad_modal_am)), shape=True)
+        # 非零布尔/负整型与非法形状/类型 use_modal 均 Fail-Closed
+        for label, bad_um in (
+            ("bool_true", np.bool_(True)),
+            ("neg_int", np.int32(-1)),
+            ("float_zero", np.float32(0.0)),
+            ("float_nan", np.float64(np.nan)),
+            ("1d_array", np.array([0], np.int32)),
+            ("str_zero", np.array("0")),
+        ):
+            with self.subTest(bad_use_modal=label):
+                with self.assertRaises(ValueError):
+                    render_layer({**base_am, "use_modal": bad_um}, shape=False)
+
+        # 2) 调性 + am + use_modal=0（无 mod_* 与布尔 False）正常放行，且附带残留 mod_* 时输出逐位一致
+        z_am_clean = unpack_bne(pack_bne(base_am))
+        y_clean_f, s_clean_f = render_layer(z_am_clean, shape=False)
+        y_clean_t, s_clean_t = render_layer(z_am_clean, shape=True)
+        self.assertTrue(np.isfinite(y_clean_t).all() and np.isfinite(s_clean_t).all())
+        y_bool0, s_bool0 = render_layer({**z_am_clean, "use_modal": np.bool_(False)}, shape=True)
+        np.testing.assert_array_equal(y_bool0, y_clean_t)
+        np.testing.assert_array_equal(s_bool0, s_clean_t)
+
+        z_am_stale_mod = {**z_am_clean, "use_modal": np.int32(0), **modal_fields}
+        y_stale_f, s_stale_f = render_layer(z_am_stale_mod, shape=False)
+        y_stale_t, s_stale_t = render_layer(z_am_stale_mod, shape=True)
+        np.testing.assert_array_equal(y_stale_f, y_clean_f)
+        np.testing.assert_array_equal(s_stale_f, s_clean_f)
+        np.testing.assert_array_equal(y_stale_t, y_clean_t)
+        np.testing.assert_array_equal(s_stale_t, s_clean_t)
+        # 噪声底清零 + 侧残差清零 + 谱线清零后 M/S 严格全 0，确保无任何模态泄露到 AM 纯噪声底
+        z_am_zero_noise = {
+            **z_am_stale_mod,
+            "noise_A_all": np.zeros_like(z_am_stale_mod["noise_A_all"]),
+            "side_r": np.zeros_like(z_am_stale_mod["side_r"]),
+            "ton_qa": np.zeros_like(z_am_stale_mod["ton_qa"]),
+            "ton_sqa": np.zeros_like(z_am_stale_mod["ton_sqa"]),
+            "ton_dc": np.float32(0.0),
+            "ton_sdc": np.float32(0.0),
+        }
+        yz, sz = render_layer(z_am_zero_noise, shape=False)
+        self.assertEqual(float(np.abs(yz).max()), 0.0)
+        self.assertEqual(float(np.abs(sz).max()), 0.0)
+
+        # 3) 无 am 调性路径 + use_modal=1（含完整 mod_*）行为保持不变且模态贡献真实存在
+        base_no_am = tonal_asset(n=n, seed=37, side=True, side_tonal=True, fq=True, shape=False, with_am=False)
+        y_m0, _ = render_layer({**base_no_am, "use_modal": np.int32(0)}, shape=False)
+        y_m1, _ = render_layer({**base_no_am, "use_modal": np.int32(1), **modal_fields}, shape=False)
+        self.assertGreater(float(np.abs(y_m1 - y_m0).max()), 1e-2)
 
 
 if __name__ == '__main__':
