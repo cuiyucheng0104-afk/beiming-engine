@@ -44,11 +44,13 @@ function validateAssetUri(uri, at) {
     return uri;
   }
   const pathPart = uri.split(/[?#]/, 1)[0];
-  need(!pathPart.split('/').includes('..'), `${at} 相对路径禁止 .. 目录穿越。`);
-  let decoded;
-  try { decoded = decodeURIComponent(pathPart); } catch { throw badValue(`${at} 含非法百分号编码。`); }
-  need(!hasCtrl(decoded) && !decoded.includes('\\') && !decoded.startsWith('//') && !/^file:/i.test(decoded) && !decoded.split('/').includes('..'), `${at} 相对路径禁止 .. 目录穿越或非法路径形态。`);
-  return uri;
+  need(!pathPart.startsWith('/') && !pathPart.split('/').includes('..'), `${at} 相对路径禁止绝对路径或 .. 目录穿越。`);
+  for (let i = 0, decoded = pathPart, next; ; i += 1, decoded = next) {
+    try { next = decodeURIComponent(decoded); } catch { throw badValue(`${at} 含非法百分号编码。`); }
+    need(!hasCtrl(next) && !/^\s/.test(next) && !next.includes('\\') && !next.startsWith('/') && !SCHEME_RE.test(next) && !next.split('/').includes('..'), `${at} 相对路径禁止绝对路径、协议、.. 目录穿越或非法路径形态。`);
+    if (next === decoded) return uri;
+    need(i < 2, `${at} 含过多层百分号编码。`);
+  }
 }
 
 /** 最小 Code2Video manifest → film/3.0 严格结构校验（Fail-Closed 抛 contract.bad-value），返回深度冻结的规范化对象。 */
@@ -90,7 +92,7 @@ export const assertCode2VideoManifest = validateCode2VideoManifest;
 function readRecord(bytes, what, expectId = null) {
   const record = parseJson(bytes, what);
   const jobId = record?.jobId;
-  proto(isPlain(record) && typeof jobId === 'string' && jobId !== '' && jobId !== '.' && jobId !== '..' && !hasCtrl(jobId, true) && STATUSES.includes(record.status), `${what} 回的记录缺合法 jobId，或 status 不在 ${STATUSES.join('、')} 里。`);
+  proto(isPlain(record) && typeof jobId === 'string' && jobId !== '' && jobId !== '.' && jobId !== '..' && !/[\\/]/.test(jobId) && !hasCtrl(jobId, true) && STATUSES.includes(record.status), `${what} 回的记录缺合法 jobId，或 status 不在 ${STATUSES.join('、')} 里。`);
   proto(expectId === null || jobId === expectId, `${what} 回的 jobId 与请求的不一致。`);
   return record;
 }

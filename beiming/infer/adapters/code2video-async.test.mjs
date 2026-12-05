@@ -59,6 +59,7 @@ test('validateCode2VideoManifest：非法 schema/类型强转/重复 shot.id/负
     [badAsset({ role: 'video', data: 'not!base64', mime: 'video/mp4' }), /base64/], [badAsset({ role: 'video', uri: 42, mime: 'video/mp4' }), /非空字符串/],
   ];
   for (const [sample, re] of cases) assert.throws(() => validateCode2VideoManifest(sample), badValue(re));
+  for (const uri of ['/etc/passwd', '%2fetc/passwd', '%252fetc/passwd', '%20/etc/passwd', '%20javascript:alert(1)', 'c%3a/Windows/win.ini', 'c%253a/Windows/win.ini', 'ftp%3a//evil.example/a.mp4', 'javascript%3aalert(1)', 'shots/%252e%252e/secret.mp4', '%2525252fetc/passwd']) assert.throws(() => validateCode2VideoManifest(badAsset({ role: 'video', uri, mime: 'video/mp4' })), badValue(/绝对路径|协议|穿越|编码/));
 });
 
 test('createCode2VideoAsyncAdapter：构造参数、任务类型、预算与 idempotencyKey 校验', async () => {
@@ -114,7 +115,6 @@ test('异常 Fail-Closed：预算超时与 maxPollMs 封顶触发 timeout.budget
   const server = await listen((req, res) => (req.url.endsWith('/cancel') ? sendJson(res, 202, { jobId: 'c2v-slow', status: 'canceled' }) : sendJson(res, 200, { jobId: 'c2v-slow', status: 'running' })));
   const brokenCancel = await listen((req, res) => (req.url.endsWith('/cancel') ? sendJson(res, 500, {}) : sendJson(res, 200, { jobId: 'c2v-bc', status: 'running' })));
   t.after(() => Promise.all([server.close(), brokenCancel.close()]));
-
   await assert.rejects(createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 8 }).run(videoJob({}, { budget: { maxWallMs: 30 } }), {}), (e) => e.code === 'timeout.budget' && e.cancel?.ok === true && e.cancel.status === 202);
   await assert.rejects(createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 8, maxPollMs: 30 }).run(videoJob({}, { budget: { maxWallMs: 60000 } }), {}), (e) => e.code === 'timeout.budget' && e.cancel?.ok === true);
   assert.equal(server.requests.filter((r) => r.method === 'POST' && r.url === '/v1/code2video/jobs/c2v-slow/cancel').length, 2);
@@ -130,7 +130,6 @@ test('异常 Fail-Closed：外部 AbortSignal 取消触发 AbortError(infer.canc
     return sendJson(res, 200, { jobId: 'c2v-ab', status: 'running' });
   });
   t.after(server.close);
-
   const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 5 });
   const preAborted = new AbortController(); preAborted.abort(new Error('already-aborted'));
   await assert.rejects(adapter.run(videoJob(), { signal: preAborted.signal }), (e) => e.name === 'AbortError' && e.code === 'infer.canceled');
@@ -145,28 +144,26 @@ test('异常 Fail-Closed：上游 failed/HTTP 500/跨源限制/超字节上限 �
     if (req.url.endsWith('/cancel')) return sendJson(res, 202, {});
     if (req.method === 'GET' && req.url === '/files/big') return sendRaw(res, 200, Buffer.alloc(1024, 0x41), { 'content-type': 'video/mp4' });
     if (req.method === 'GET' && req.url.endsWith('/c2v-p500')) return sendJson(res, 500, { error: { message: 'poll-boom' } });
-    const mode = JSON.parse(req.body.toString('utf8')).params.mode;
+    const { mode, badId } = JSON.parse(req.body.toString('utf8')).params;
     if (mode === 'failed') return sendJson(res, 200, { jobId: 'c2v-f', status: 'failed', error: `${'E'.repeat(240)}\nsecret-tail` });
     if (mode === 'canceled') return sendJson(res, 200, { jobId: 'c2v-c', status: 'canceled' });
     if (mode === 'http500') return sendJson(res, 500, { error: { message: 'backend-500' } });
     if (mode === 'poll500') return sendJson(res, 200, { jobId: 'c2v-p500', status: 'running' });
     if (mode === 'big') return sendJson(res, 200, succeededRecord({ outputs: [{ role: 'video', url: '/files/big' }] }));
     if (mode === 'cdn') return sendJson(res, 200, succeededRecord({ outputs: [{ role: 'video', url: `${cdn.baseUrl}/v.mp4` }] }));
-    return sendJson(res, 200, { jobId: '..', status: 'queued' });
+    return sendJson(res, 200, { jobId: badId ?? '..', status: 'queued' });
   });
   t.after(() => Promise.all([cdn.close(), server.close()]));
-
   const adapter = createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, apiKey: 'secret-k', pollIntervalMs: 5, maxResponseBytes: 512 });
   await assert.rejects(adapter.run(videoJob({ mode: 'failed' }), {}), (e) => e.code === 'failure.infer-backend' && !e.message.includes('secret-tail') && !e.message.includes('\n'));
   await assert.rejects(adapter.run(videoJob({ mode: 'canceled' }), {}), (e) => e.code === 'failure.infer-backend');
   await assert.rejects(adapter.run(videoJob({ mode: 'http500' }), {}), unreachable(/HTTP 500：backend-500/));
   await assert.rejects(adapter.run(videoJob({ mode: 'poll500' }), {}), (e) => e.code === 'env.infer-backend-unreachable' && e.cancel?.ok === true);
-  await assert.rejects(adapter.run(videoJob({ mode: 'bad-id' }), {}), unreachable(/缺合法 jobId/));
+  for (const badId of ['..', '../admin', '..\\admin']) await assert.rejects(adapter.run(videoJob({ mode: 'bad-id', badId }), {}), unreachable(/缺合法 jobId/));
   await assert.rejects(adapter.run(videoJob({ mode: 'big' }), {}), unreachable(/超过上限 512/));
   await assert.rejects(adapter.run(videoJob({ mode: 'cdn' }), {}), unreachable(/未被允许/));
-
   const ok = await createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, apiKey: 'secret-k', allowedOrigins: [new URL(cdn.baseUrl).origin] }).run(videoJob({ mode: 'cdn' }), {});
-  assert.deepEqual([ok.outputs[1].bytes.toString(), cdn.requests[0].headers.authorization], ['cdn-mp4', undefined]);
+  assert.deepEqual([ok.outputs[1].bytes.toString(), cdn.requests[0].headers.authorization, server.requests.some((r) => /%2f|%5c|admin/i.test(r.url))], ['cdn-mp4', undefined, false]);
 });
 
 test('异常 Fail-Closed：succeeded 返回非法 film/3.0 manifest 时立抛 contract.bad-value，不拉取产出且不写 CAS', async (t) => {
