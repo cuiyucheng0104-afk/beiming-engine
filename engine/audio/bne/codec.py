@@ -56,6 +56,11 @@ def _int_dtype(q):
 
 def pack_bne(z, qscale=0.1):
     """dict → .bne 字节。z 的值先 np.asarray；mod_f/ton_f 存在时分别按频率升序重排联动数组（求和与顺序无关，排序后差分更可压）。"""
+    if isinstance(qscale, (bool, np.bool_)) or not isinstance(qscale, (int, float, np.integer, np.floating)):
+        raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
+    qscale = float(qscale)
+    if not math.isfinite(qscale) or qscale <= 0.0:
+        raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
     z = {k: np.asarray(z[k]) for k in z.keys()}
     if "mod_f" in z:
         o = np.argsort(z["mod_f"])
@@ -73,19 +78,19 @@ def pack_bne(z, qscale=0.1):
         tf64 = tf.astype(np.float64)
         if not np.isfinite(tf64).all() or (tf64 < 0.0).any():
             raise ValueError("ton_f 包含非有限或负频率元素")
+        sr_v = None
         if "sr" in z:
             sr_a = z["sr"]
             if sr_a.ndim == 0 and sr_a.dtype.kind in "iuf":
-                sr_v = float(sr_a.item())
-                if math.isfinite(sr_v) and sr_v > 0.0 and (tf64 > sr_v / 2.0).any():
-                    raise ValueError(f"ton_f 包含超奈奎斯特频率元素（sr={sr_v}）")
+                v = float(sr_a.item())
+                if math.isfinite(v) and v > 0.0:
+                    sr_v = v
+                    if (tf64 > sr_v / 2.0).any():
+                        raise ValueError(f"ton_f 包含超奈奎斯特频率元素（sr={sr_v}）")
         st_ton = None
         if tf.dtype.kind == "f" and tf.size:
-            if isinstance(qscale, bool) or not isinstance(qscale, (int, float, np.integer, np.floating)):
-                raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
-            qs = float(qscale)
-            st_ton = STEPS["ton_f"][1] * qs
-            if not math.isfinite(qs) or qs <= 0.0 or not math.isfinite(st_ton) or st_ton <= 0.0:
+            st_ton = float(STEPS["ton_f"][1]) * qscale
+            if not math.isfinite(st_ton) or st_ton <= 0.0:
                 raise ValueError(f"qscale 必须为有限正实数：{qscale!r}")
             with np.errstate(over="ignore", invalid="ignore"):
                 q_flt = np.round(tf64 / st_ton)
@@ -103,11 +108,15 @@ def pack_bne(z, qscale=0.1):
             dq = np.diff(q_sorted, prepend=0)
             if (np.abs(q_sorted) > 0x7FFFFFFF).any() or (np.abs(dq) > 0x7FFFFFFF).any():
                 raise ValueError("ton_f 量化值或相邻差分超出 int32 安全范围")
+            if sr_v is not None and not (q_sorted.astype(np.float64) * st_ton <= sr_v / 2.0).all():
+                raise ValueError(f"ton_f 量化上舍入超出奈奎斯特频率上限（sr={sr_v}, qscale={qscale}）")
     meta, blobs = {}, []
     for k, a in z.items():
         if k in STEPS and a.dtype.kind == "f" and a.size:
             tf, st, dl = STEPS[k]
-            st = st * qscale
+            st = float(st) * qscale
+            if not math.isfinite(st) or st <= 0.0:
+                raise ValueError(f"qscale 超出字段 {k!r} 量化步长安全范围：{qscale!r}")
             x = np.log(np.maximum(a.astype(np.float64), 1e-12)) if tf == "log" else a.astype(np.float64)
             q = np.round(x / st).astype(np.int64)
             if dl:

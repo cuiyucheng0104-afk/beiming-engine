@@ -287,9 +287,12 @@ def _sh_count(m, s, d3, rms0, w=96, margin=0.03):
 
 def _sh_swell(m, s, crest_db, rms0, w=4800, iters=40):
     """调性包柔和峰整形：在最高峰处施加 100 ms（w=4800）汉宁局部增益，使峰/rms0 逼近 crest_db。"""
+    crest_db = _check_crest_db(crest_db, "shape_crest_db")
     if len(m) == 0 or rms0 <= 0.0:
         return m, s
     thr = rms0 * 10 ** (crest_db / 20)
+    if not math.isfinite(thr):
+        raise ValueError(f"shape_crest_db 目标阈值非有限：{thr!r}")
     if thr <= 0.0:
         return m, s
     hw = np.hanning(w)
@@ -311,7 +314,8 @@ def shape_apply(m, s, z, stages=None):
     """m: 单声道 M（float64），s: S 或 None；z: 含 shape_gamma / shape_crest_db 的资产。
     stages 逐字符执行：a=分频段凸起对比度 c=限幅/抬峰 e=频响还原 n=3×RMS 尖峰个数校准（需 shape_d3，没有则跳过）t=柔和峰整形（调性包）。"""
     if stages is None:
-        stages = "t" if "shape_tonal" in z else ("acencne" if "shape_d3" in z else "acecece")
+        use_tonal_shape = _check_flag_scalar(z["shape_tonal"], "shape_tonal") if "shape_tonal" in z else False
+        stages = "t" if use_tonal_shape else ("acencne" if "shape_d3" in z else "acecece")
     m = m.astype(np.float64)
     s = None if s is None else s.astype(np.float64)
     rms0 = float(np.sqrt(np.mean(m ** 2)))
@@ -328,7 +332,7 @@ def shape_apply(m, s, z, stages=None):
         elif ch == "n" and "shape_d3" in z:
             m, s = _sh_count(m, s, float(z["shape_d3"]), rms0)
         elif ch == "t":
-            m, s = _sh_swell(m, s, _check_real_scalar(z["shape_crest_db"], "shape_crest_db"), rms0)
+            m, s = _sh_swell(m, s, _check_crest_db(z["shape_crest_db"], "shape_crest_db"), rms0)
     return m, s
 
 
@@ -336,7 +340,7 @@ def swell_conv(y, side, crest_db, passes=8, tol_db=0.05):
     """调性 + am 路径的峰因子迭代收敛整形：重复执行 _sh_swell 直至峰/RMS 落入 crest_db ± tol_db，末段恢复原始 RMS。"""
     y = np.asarray(y, np.float64)
     side = None if side is None else np.asarray(side, np.float64)
-    crest_db = _check_real_scalar(crest_db, "shape_crest_db")
+    crest_db = _check_crest_db(crest_db, "shape_crest_db")
     if len(y) == 0:
         return y, side
     r0 = float(np.sqrt(np.mean(y ** 2)))
@@ -372,6 +376,11 @@ FQ_FREQS = np.concatenate([
 ])  # 长度 1110（683 + 427）
 
 
+_CREST_DB_MAX = 200.0
+_INT_SCALAR_MAX = 1 << 53
+_FQ_GAIN_MAX = 256.0
+
+
 def _check_real_scalar(val, name):
     """校验有限实数标量（拒绝 bool、复数、字符串、NaN/inf 与非标量）。"""
     a = np.asarray(val)
@@ -383,17 +392,39 @@ def _check_real_scalar(val, name):
     return v
 
 
+def _check_crest_db(val, name="shape_crest_db"):
+    """校验峰因子目标（dB）：有限实数标量且 |crest_db| <= 200 dB（防 10**(crest_db/20) 溢出）。"""
+    v = _check_real_scalar(val, name)
+    if abs(v) > _CREST_DB_MAX:
+        raise ValueError(f"{name} 超出安全值域 [-{_CREST_DB_MAX:g}, {_CREST_DB_MAX:g}] dB：{v!r}")
+    return v
+
+
+def _check_flag_scalar(val, name):
+    """校验整型或布尔标志标量（允许 0 维 bool/int/uint，非零为真；拒绝浮点、字符串与多维数组）。"""
+    a = np.asarray(val)
+    if a.ndim != 0 or a.dtype.kind not in "iub":
+        raise ValueError(f"{name} 必须为整型或布尔标量：shape={a.shape}, dtype={a.dtype}")
+    return int(a.item()) != 0
+
+
 def _check_int_scalar(val, name):
-    """校验有限整数标量（拒绝 bool、NaN/inf、分数与非标量）。"""
+    """校验安全有限整数标量（拒绝 bool、NaN/inf、分数、非标量及超 ±2^53 越界值）。"""
     a = np.asarray(val)
     if a.ndim != 0 or a.dtype.kind not in "iuf":
         raise ValueError(f"{name} 必须为有限整数标量：{val!r}")
     if a.dtype.kind in "iu":
-        return int(a.item())
-    v = float(a.item())
-    if not math.isfinite(v) or not v.is_integer():
-        raise ValueError(f"{name} 必须为有限整数标量：{val!r}")
-    return int(v)
+        v = int(a.item())
+    else:
+        vf = float(a.item())
+        if not math.isfinite(vf) or not vf.is_integer():
+            raise ValueError(f"{name} 必须为有限整数标量：{val!r}")
+        if abs(vf) > _INT_SCALAR_MAX:
+            raise ValueError(f"{name} 超出安全整数范围 [-{_INT_SCALAR_MAX}, {_INT_SCALAR_MAX}]：{vf!r}")
+        v = int(vf)
+    if abs(v) > _INT_SCALAR_MAX:
+        raise ValueError(f"{name} 超出安全整数范围 [-{_INT_SCALAR_MAX}, {_INT_SCALAR_MAX}]：{v!r}")
+    return v
 
 
 def _check_tonal_q(val, name, expected_len):
@@ -416,13 +447,20 @@ def _check_tonal_q(val, name, expected_len):
 
 
 def _check_fq_gain(g, name="fq_g"):
-    """校验细频率雕刻增益数组：1D、长度 len(FQ_FREQS)（1110）、有限数值。"""
+    """校验细频率雕刻增益数组：1D、长度 len(FQ_FREQS)（1110）、有限数值且落在安全值域 [-256, 256]（±128 dB）。"""
     a = np.asarray(g)
     if a.ndim != 1 or len(a) != len(FQ_FREQS) or a.dtype.kind not in "iuf":
         raise ValueError(f"{name} 必须为长度 {len(FQ_FREQS)} 的一维有限数值数组：shape={a.shape}, dtype={a.dtype}")
     af = a.astype(np.float64)
     if not np.isfinite(af).all():
         raise ValueError(f"{name} 包含非有限值（NaN/inf）")
+    max_abs = float(np.abs(af).max())
+    if max_abs > _FQ_GAIN_MAX:
+        raise ValueError(f"{name} 超出安全值域 [-{_FQ_GAIN_MAX:g}, {_FQ_GAIN_MAX:g}]：max_abs={max_abs!r}")
+    with np.errstate(over="ignore", invalid="ignore"):
+        lin = 10.0 ** (af * FQ_STEP / 20.0)
+    if not np.isfinite(lin).all():
+        raise ValueError(f"{name} 线性增益溢出（非有限值）")
     return af
 
 
@@ -453,15 +491,17 @@ def _validate_tonal(z, sr):
         _check_fq_gain(z["fq_gm"], "fq_gm")
     if "fq_gs" in z:
         _check_fq_gain(z["fq_gs"], "fq_gs")
+    if "shape_crest_db" in z:
+        _check_crest_db(z["shape_crest_db"], "shape_crest_db")
+    if "shape_tonal" in z:
+        _check_flag_scalar(z["shape_tonal"], "shape_tonal")
     if "am" in z:
         if "clk_dpos" in z or "gate_a" in z:
             raise ValueError("调性 am 路径不支持点击层（clk_dpos）或门控（gate_a）")
-        if "use_modal" in z:
-            um = np.asarray(z["use_modal"])
-            if um.ndim != 0 or um.dtype.kind not in "iub":
-                raise ValueError(f"use_modal 必须为整型或布尔标量：shape={um.shape}, dtype={um.dtype}")
-            if int(um.item()) != 0:
-                raise ValueError("调性 am 路径不支持模态层（use_modal）")
+        if "side_A" in z:
+            raise ValueError("调性 am 路径不支持旧版 side_A（仅支持 side_c/side_r）")
+        if "use_modal" in z and _check_flag_scalar(z["use_modal"], "use_modal"):
+            raise ValueError("调性 am 路径不支持模态层（use_modal）")
 
 
 def deq_amp(q):
@@ -556,6 +596,7 @@ def am_pack(fm, A):
 def am_gains(am, n, t0=0):
     """返回 [AM_NB, n] 增益；g_b(t) = c_b·max(0, 1 + Σ_h Re(A_bh e^{j2π h fm t}))，c_b 让一个周期内 g² 均值 = 1。t = (t0 + arange(n)) / SR。"""
     fm, H, A = am_unpack(am)
+    t0 = _check_int_scalar(t0, "am_t0")
     h = np.arange(1, H + 1)
     tp = np.arange(4096) / 4096 / fm
     t = (t0 + np.arange(n)) / SR
@@ -705,7 +746,8 @@ def _render_base(z, shape=True):
         side = s * (env_m / (np.mean(env_m) + 1e-9))
     if shape and "shape_gamma" in z:
         if "ton_f" in z:
-            stages = "t" if "shape_tonal" in z else "acecece"
+            use_tonal_shape = _check_flag_scalar(z["shape_tonal"], "shape_tonal") if "shape_tonal" in z else False
+            stages = "t" if use_tonal_shape else "acecece"
             y, side = shape_apply(y, side, z, stages=stages)
         else:
             y, side = shape_apply(y, side, z)
@@ -766,7 +808,7 @@ def render_layer(z, seed=None, shape=True):
                     if "ton_sdc" in z:
                         side = side + float(z["ton_sdc"])
             if shape and "shape_gamma" in z:
-                crest_db = _check_real_scalar(z["shape_crest_db"], "shape_crest_db")
+                crest_db = _check_crest_db(z["shape_crest_db"], "shape_crest_db")
                 y, side = swell_conv(y, side, crest_db, passes=8, tol_db=0.05)
             return y.astype(np.float32), (side.astype(np.float32) if side is not None else None)
         return _render_base(z, shape=shape)

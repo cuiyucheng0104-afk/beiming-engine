@@ -286,10 +286,36 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(only_ton["ton_f"].dtype, np.float64)
         np.testing.assert_allclose(only_ton["ton_f"], np.array([220.25, 880.5]), rtol=0, atol=0.0004)
         # 非法 qscale（<=0、NaN、inf、bool）在浮点 ton_f 量化路径下被拦
-        for bad_qs in (0.0, -0.1, np.nan, np.inf, True, "0.1"):
+        for bad_qs in (0.0, -0.1, np.nan, np.inf, True, np.bool_(True), "0.1"):
             with self.subTest(bad_qscale=bad_qs):
                 with self.assertRaises(ValueError):
                     pack_bne({"ton_f": np.array([220.0, 440.0], np.float64)}, qscale=bad_qs)
+
+    def test_pack_qscale_numpy_floating_and_nyquist_roundup(self):
+        # P2-1：np.floating / np.integer qscale 转为 Python float，json.dumps 不抛 TypeError
+        for qs in (np.float32(0.1), np.float64(0.1), np.int32(1)):
+            with self.subTest(qscale=repr(qs)):
+                z_ton = unpack_bne(pack_bne({"ton_f": np.array([220.0, 440.0])}, qscale=qs))
+                self.assertEqual(z_ton["ton_f"].dtype, np.float64)
+                np.testing.assert_allclose(z_ton["ton_f"], [220.0, 440.0], rtol=0, atol=0.004 * float(qs))
+        z_bb = unpack_bne(pack_bne(single_asset(), qscale=np.float32(0.1)))
+        self.assertIn("noise_Gg", z_bb)
+
+        # P2-2：近奈奎斯特 ton_f 经非整除 qscale=0.7 量化上舍入超 SR/2 时在 pack_bne 即 Fail-Closed
+        z_nyq = tonal_asset(n=4800, seed=51, side=False, fq=False, shape=False, n_lines=1)
+        z_nyq["ton_f"] = np.array([24000.0], np.float64)
+        with self.assertRaisesRegex(ValueError, "奈奎斯特"):
+            pack_bne({"sr": np.int32(SR), "ton_f": np.array([24000.0], np.float64)}, qscale=0.7)
+        with self.assertRaisesRegex(ValueError, "奈奎斯特"):
+            pack_bne(z_nyq, qscale=0.7)
+        # 整除 qscale=0.1 与 qscale=2.0 正常往返且 render_layer 成功
+        for qs in (0.1, 2.0):
+            with self.subTest(nyquist_qscale=qs):
+                z_rt = unpack_bne(pack_bne(z_nyq, qscale=qs))
+                self.assertLessEqual(float(z_rt["ton_f"].max()), SR / 2.0)
+                y_rt, _ = render_layer(z_rt, shape=False)
+                self.assertEqual(y_rt.shape, (4800,))
+                self.assertTrue(np.isfinite(y_rt).all())
 
 
 class RenderTest(unittest.TestCase):
@@ -1018,6 +1044,243 @@ class RenderTest(unittest.TestCase):
         y_m0, _ = render_layer({**base_no_am, "use_modal": np.int32(0)}, shape=False)
         y_m1, _ = render_layer({**base_no_am, "use_modal": np.int32(1), **modal_fields}, shape=False)
         self.assertGreater(float(np.abs(y_m1 - y_m0).max()), 1e-2)
+
+    def test_fq_freqs_grid_and_independent_fft_oracle(self):
+        # P2-3：独立校验 FQ_FREQS 非均匀两段网格（精细段 FQ_DF 683 点 + 粗段 16*FQ_DF 427 点），必杀 M5 粗段步长变异
+        df = 48000.0 / 16384.0
+        fine_n = 683
+        coarse_n = 427
+        expected_fine = np.arange(fine_n, dtype=np.float64) * df
+        expected_coarse = fine_n * df + np.arange(1, coarse_n + 1, dtype=np.float64) * (16.0 * df)
+        expected_grid = np.concatenate([expected_fine, expected_coarse])
+
+        self.assertEqual(len(render.FQ_FREQS), fine_n + coarse_n)
+        self.assertEqual(len(render.FQ_FREQS), 1110)
+        self.assertEqual(render.FQ_FREQS[0], 0.0)
+        self.assertEqual(render.FQ_FREQS[fine_n - 1], 682.0 * df)
+        self.assertEqual(render.FQ_FREQS[fine_n], 699.0 * df)
+        self.assertEqual(render.FQ_FREQS[fine_n] - render.FQ_FREQS[fine_n - 1], 17.0 * df)
+        self.assertEqual(render.FQ_FREQS[-1], 7515.0 * df)
+        np.testing.assert_allclose(np.diff(render.FQ_FREQS[:fine_n]), df, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(np.diff(render.FQ_FREQS[fine_n:]), 16.0 * df, rtol=0, atol=1e-12)
+        np.testing.assert_array_equal(render.FQ_FREQS, expected_grid)
+
+        # 独立 FFT oracle：仅在粗段 ~10 kHz（index=853，3419*df ≈ 10016.6015625 Hz）施加局部阶跃/平台增益，不引用 render.FQ_FREQS
+        idx_10k = 853
+        f_hit = float(expected_grid[idx_10k])
+        self.assertAlmostEqual(f_hit, 3419.0 * df, places=12)
+        g_local = np.zeros(1110, dtype=np.float64)
+        g_local[idx_10k - 2:idx_10k + 3] = [10.0, 20.0, 20.0, 20.0, 10.0]  # 粗段 ~10 kHz 局部 +10 dB 平台
+
+        rng = np.random.default_rng(202612)
+        for sig_n in (4096, 20000):
+            with self.subTest(oracle_sig_n=sig_n):
+                x = rng.standard_normal(sig_n)
+                y_got = fq_apply(x, g_local)
+                pad = min(16384, max(0, sig_n - 1))
+                xp = np.pad(x, (pad, pad), mode="reflect")
+                fr = np.fft.rfftfreq(len(xp), 1.0 / SR)
+                gdb = np.interp(fr, expected_grid, g_local * 0.5)
+                y_ref = np.fft.irfft(np.fft.rfft(xp) * (10.0 ** (gdb / 20.0)), len(xp))[pad:pad + sig_n]
+                self.assertLess(float(np.abs(y_got - y_ref).max()), 1e-12)
+
+        # 独立多音窄带频响验证：目标 ~10 kHz 精确放大 +10 dB，未设增益频点（含 M5 偏移频点 ~6008.8 Hz）增益保持 1.0
+        n_tone = 32768
+        t = np.arange(n_tone, dtype=np.float64) / SR
+        f_m5_alias = (fine_n + (idx_10k - fine_n + 1) * 8.0) * df  # 若粗段误为 8*FQ_DF，index 853 将落于此频点
+        f_low = 341.0 * df
+        f_high = 5461.0 * df
+        x_tones = (np.cos(2.0 * np.pi * f_hit * t)
+                   + np.cos(2.0 * np.pi * f_m5_alias * t)
+                   + np.cos(2.0 * np.pi * f_low * t)
+                   + np.cos(2.0 * np.pi * f_high * t))
+        y_tones = fq_apply(x_tones, g_local)
+        sl = slice(8192, n_tone - 8192)  # 长度 16384，使上述频点严格落在 rfft 整数 bin 上
+        w = np.hanning(n_tone - 16384)
+        spec_in = np.abs(np.fft.rfft(x_tones[sl] * w))
+        spec_out = np.abs(np.fft.rfft(y_tones[sl] * w))
+        freqs = np.fft.rfftfreq(len(w), 1.0 / SR)
+
+        def tone_gain(freq_hz):
+            k = int(np.argmin(np.abs(freqs - freq_hz)))
+            return float(spec_out[k] / spec_in[k])
+
+        self.assertAlmostEqual(tone_gain(f_hit), 10.0 ** (10.0 / 20.0), delta=1e-3)
+        for f_flat in (f_low, f_m5_alias, f_high):
+            with self.subTest(flat_freq=f_flat):
+                self.assertAlmostEqual(tone_gain(f_flat), 1.0, delta=1e-3)
+
+    def test_p1_numeric_range_fail_closed_and_cli_exit2(self):
+        base_no_am = tonal_asset(n=4800, seed=61, side=True, side_tonal=True, fq=True, shape=True,
+                                 shape_tonal=True, with_am=False, n_lines=6)
+        base_am = tonal_asset(n=4800, seed=61, side=True, side_tonal=True, fq=True, shape=True,
+                              shape_tonal=True, with_am=True, am_t0=100, n_lines=6)
+        base_bb_am = dict(self.z1, am=base_am["am"], am_t0=np.int64(100))
+
+        # P1-1：fq_gm / fq_gs 大有限值越界一律抛 ValueError（防 10**(gdb/20) 溢出 inf/NaN）
+        fq_12332 = np.zeros(1110, dtype=np.int16)
+        fq_12332[0] = 12332
+        fq_20000 = np.full(1110, 20000.0, dtype=np.float64)
+        fq_1600 = np.zeros(1110, dtype=np.int16)
+        fq_1600[10] = 1600
+        fq_257 = np.zeros(1110, dtype=np.float64)
+        fq_257[5] = -257.0
+        for label, bad_fq in (
+            ("fq_gm_12332_i16", fq_12332),
+            ("fq_gm_20000_f64", fq_20000),
+            ("fq_gm_1600_i16", fq_1600),
+            ("fq_gm_neg257_f64", fq_257),
+        ):
+            with self.subTest(p1_1=label):
+                with self.assertRaises(ValueError):
+                    fq_apply(np.ones(256), bad_fq)
+                with self.assertRaises(ValueError):
+                    render_layer({**base_no_am, "fq_gm": bad_fq})
+                with self.assertRaises(ValueError):
+                    render_layer({**base_no_am, "fq_gs": bad_fq})
+        # 安全边界 ±256.0 正常放行且输出有限
+        for bound in (256.0, -256.0):
+            g_ok = np.zeros(1110, dtype=np.float64)
+            g_ok[0] = bound
+            self.assertTrue(np.isfinite(fq_apply(np.ones(256) * 0.01, g_ok)).all())
+
+        # P1-2：shape_crest_db 大有限值在无 am（stages="t"）与带 am（swell_conv）均抛 ValueError 而非 OverflowError
+        for bad_crest in (np.float32(6166.0), np.float64(10000.0), np.float64(-201.0), np.float64(200.1)):
+            with self.subTest(p1_2_crest=float(bad_crest)):
+                with self.assertRaises(ValueError):
+                    render_layer({**base_no_am, "shape_crest_db": bad_crest}, shape=True)
+                with self.assertRaises(ValueError):
+                    render_layer({**base_am, "shape_crest_db": bad_crest}, shape=True)
+                with self.assertRaises(ValueError):
+                    render._sh_swell(np.ones(256), None, bad_crest, 1.0)
+                with self.assertRaises(ValueError):
+                    swell_conv(np.ones(256), None, bad_crest)
+        # _sh_swell 目标阈值溢出为 inf 亦抛 ValueError；安全边界 ±200 dB 正常放行
+        with self.assertRaises(ValueError):
+            render._sh_swell(np.ones(256), None, 200.0, 1e305)
+        for ok_crest in (200.0, -200.0):
+            y_ok, _ = swell_conv(np.ones(256) * 0.1, None, ok_crest)
+            self.assertTrue(np.isfinite(y_ok).all())
+
+        # P1-3：超 int64 / 超 ±2^53 的 am_t0 在调性带 am、宽带带 am 与 am_gains 均抛 ValueError 而非 OverflowError
+        for label, bad_t0 in (
+            ("f64_1e20", np.float64(1e20)),
+            ("u64_1shl63", np.uint64(1 << 63)),
+            ("i64_over_2p53", np.int64((1 << 53) + 1)),
+            ("i64_under_neg2p53", np.int64(-(1 << 53) - 1)),
+        ):
+            with self.subTest(p1_3_t0=label):
+                with self.assertRaises(ValueError):
+                    render_layer({**base_am, "am_t0": bad_t0})
+                with self.assertRaises(ValueError):
+                    render_layer({**base_bb_am, "am_t0": bad_t0})
+                with self.assertRaises(ValueError):
+                    render.am_gains(base_am["am"], 128, bad_t0)
+        # 安全边界 ±2^53 正常放行且输出有限
+        for ok_t0 in (np.int64(1 << 53), np.int64(-(1 << 53))):
+            G_ok = render.am_gains(base_am["am"], 128, ok_t0)
+            self.assertTrue(np.isfinite(G_ok).all())
+
+        # CLI 子进程端到端断言：全部 P1 坏包经 python -m engine.audio.bne 返回 exitCode=2（usage.bad-pack）且不写出 WAV
+        cli_bad_packs = [
+            ("p1-1-fq-12332", {**base_no_am, "fq_gm": fq_12332}),
+            ("p1-1-fq-20000", {**base_no_am, "fq_gm": fq_20000}),
+            ("p1-1-fq-1600", {**base_no_am, "fq_gm": fq_1600}),
+            ("p1-2-crest-6166-noam", {**base_no_am, "shape_crest_db": np.float32(6166.0)}),
+            ("p1-2-crest-10000-noam", {**base_no_am, "shape_crest_db": np.float64(10000.0)}),
+            ("p1-2-crest-6166-am", {**base_am, "shape_crest_db": np.float32(6166.0)}),
+            ("p1-2-crest-10000-am", {**base_am, "shape_crest_db": np.float64(10000.0)}),
+            ("p1-3-t0-1e20-tonal", {**base_am, "am_t0": np.float64(1e20)}),
+            ("p1-3-t0-u64-tonal", {**base_am, "am_t0": np.uint64(1 << 63)}),
+            ("p1-3-t0-1e20-bb", {**base_bb_am, "am_t0": np.float64(1e20)}),
+            ("p1-3-t0-u64-bb", {**base_bb_am, "am_t0": np.uint64(1 << 63)}),
+        ]
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run_cli_case(item):
+            name, bad_z = item
+            p = pack_file(self.tmp, f"{name}.bne", bad_z)
+            out = os.path.join(self.tmp, f"{name}.wav")
+            r = H.run(['python', '-m', 'engine.audio.bne', '--in', p, '--out', out, '--json'])
+            return name, out, r
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            cli_results = list(pool.map(run_cli_case, cli_bad_packs))
+        for name, out, r in cli_results:
+            with self.subTest(cli_p1=name):
+                self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+                env = H.envelope(r)
+                self.assertEqual(env['exitCode'], 2)
+                self.assertEqual(env['error']['code'], 'usage.bad-pack')
+                self.assertFalse(os.path.exists(out))
+
+    def test_tonal_shape_flag_truthiness_and_am_side_a_rejected(self):
+        # P3-2：shape_tonal 按标量真值判定（0/False 走 acecece，1/True 走 stages="t"，非法类型/形状抛 ValueError）
+        raw = tonal_asset(n=14400, seed=71, side=True, side_tonal=True, fq=True, shape=True,
+                          shape_tonal=True, with_am=False)
+        z1 = unpack_bne(pack_bne(raw))
+        z_absent = {k: v for k, v in z1.items() if k != "shape_tonal"}
+        z0 = dict(z_absent, shape_tonal=np.int32(0))
+        z_false = dict(z_absent, shape_tonal=np.bool_(False))
+        z_true = dict(z_absent, shape_tonal=np.bool_(True))
+
+        y_t1, s_t1 = render_layer(z1, shape=True)
+        y_ttrue, s_ttrue = render_layer(z_true, shape=True)
+        y_absent, s_absent = render_layer(z_absent, shape=True)
+        y_t0, s_t0 = render_layer(z0, shape=True)
+        y_tfalse, s_tfalse = render_layer(z_false, shape=True)
+
+        np.testing.assert_array_equal(y_ttrue, y_t1)
+        np.testing.assert_array_equal(s_ttrue, s_t1)
+        np.testing.assert_array_equal(y_t0, y_absent)
+        np.testing.assert_array_equal(s_t0, s_absent)
+        np.testing.assert_array_equal(y_tfalse, y_absent)
+        np.testing.assert_array_equal(s_tfalse, s_absent)
+        self.assertGreater(float(np.abs(y_t1 - y_t0).max()), 1e-4)
+
+        # shape_apply(stages=None) 同步按标量真值选择路径
+        y_unshaped, s_unshaped = render_layer(z_absent, shape=False)
+        ya0, sa0 = render.shape_apply(y_unshaped, s_unshaped, z0)
+        ya_ref, sa_ref = render.shape_apply(y_unshaped, s_unshaped, z_absent, stages="acecece")
+        np.testing.assert_array_equal(ya0, ya_ref)
+        np.testing.assert_array_equal(sa0, sa_ref)
+        ya1, sa1 = render.shape_apply(y_unshaped, s_unshaped, z1)
+        yt_ref, st_ref = render.shape_apply(y_unshaped, s_unshaped, z1, stages="t")
+        np.testing.assert_array_equal(ya1, yt_ref)
+        np.testing.assert_array_equal(sa1, st_ref)
+
+        for label, bad_flag in (
+            ("float_one", np.float32(1.0)),
+            ("float_zero", np.float64(0.0)),
+            ("1d_array", np.array([1], np.int32)),
+            ("str_one", np.array("1")),
+        ):
+            with self.subTest(bad_shape_tonal=label):
+                with self.assertRaises(ValueError):
+                    render_layer({**z_absent, "shape_tonal": bad_flag}, shape=True)
+                with self.assertRaises(ValueError):
+                    render.shape_apply(y_unshaped, s_unshaped, {**z_absent, "shape_tonal": bad_flag})
+
+        # P3-3：调性 + am 含旧版 side_A 一律 Fail-Closed 抛 ValueError（禁止静默返回 side=None），CLI 返回 exitCode=2
+        base_am = tonal_asset(n=4800, seed=73, side=False, fq=True, shape=True, with_am=True, am_t0=64, n_lines=6)
+        side_a_arr = np.ones(28, dtype=np.float32) * 0.05
+        bad_am_side_a = {**base_am, "side_A": side_a_arr, "side_rms": np.float32(0.02)}
+        with self.assertRaisesRegex(ValueError, "side_A"):
+            render_layer(bad_am_side_a, shape=False)
+        with self.assertRaisesRegex(ValueError, "side_A"):
+            render_layer({**bad_am_side_a, "side_c": np.zeros(128, np.float16), "side_r": np.zeros(128, np.float32)})
+        p_sa = pack_file(self.tmp, "p3-3-tonal-am-side-a.bne", bad_am_side_a)
+        out_sa = os.path.join(self.tmp, "p3-3-tonal-am-side-a.wav")
+        r = H.run(['python', '-m', 'engine.audio.bne', '--in', p_sa, '--out', out_sa, '--json'])
+        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+        self.assertEqual(H.envelope(r)['error']['code'], 'usage.bad-pack')
+        self.assertFalse(os.path.exists(out_sa))
+        # 无 am 调性包使用旧版 side_A 仍正常出侧声道
+        no_am_side_a = {**tonal_asset(n=4800, seed=73, side=False, fq=False, shape=False, with_am=False, n_lines=6),
+                        "side_A": side_a_arr, "side_rms": np.float32(0.02)}
+        y_sa, s_sa = render_layer(no_am_side_a, shape=False)
+        self.assertIsNotNone(s_sa)
+        self.assertTrue(np.isfinite(y_sa).all() and np.isfinite(s_sa).all())
 
 
 if __name__ == '__main__':
