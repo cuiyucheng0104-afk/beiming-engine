@@ -31,6 +31,8 @@ from engine.audio.mixing import master_chain
 from engine.audio.synth import glass_tone
 
 FILM = CU.load(HERE)
+LOCAL_LOCK = os.path.join(FILM.dir, 'audio.lock.json')
+CUE_LOCK = None if (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip() else (LOCAL_LOCK if (os.path.isfile(LOCAL_LOCK) or os.path.islink(LOCAL_LOCK)) else None)
 CUE_T = FILM.timeline['t']
 DUR = FILM.dur
 L = N(DUR)
@@ -146,7 +148,7 @@ def title(e):
 def seal(e):
     t0 = ON.mark(e['t'], e['cue'])
     p = float(cap_pan(e['pan']))
-    real_seal = load_template_cue('seal', 'wooden stamp seal thud paper', sr=SR, max_dur_s=0.8, mono=True)
+    real_seal = load_template_cue('seal', 'wooden stamp seal thud paper', sr=SR, max_dur_s=0.8, mono=True, lock_path=CUE_LOCK)
     if real_seal is not None:
         seal_w, seal_anc = real_seal
         place(foley, norm(seal_w, 0.85), t0 - seal_anc, pan=p)

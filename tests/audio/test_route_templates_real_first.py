@@ -11,7 +11,7 @@ import numpy as np, soundfile as sf  # noqa: E401
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
 
-from engine.audio import AudioLock, AudioLockError, dsp, load_template_cue, meter, sfx_library  # noqa: E402
+from engine.audio import AudioLock, AudioLockError, dsp, library, load_template_cue, meter, sfx_library  # noqa: E402
 rmod = importlib.import_module('engine.audio.resolve_sfx')
 SR = dsp.SR
 
@@ -188,6 +188,70 @@ class RouteTemplatesRealFirstTest(unittest.TestCase):
                     self.assertNotEqual(r_t.returncode, 0); self.assertIn('AudioLockError', r_t.stderr)
                     bad_lock = film_dir / 'corrupt.lock.json'; bad_lock.write_text('{not-json', encoding='utf-8')
                     r_c = _run_route_script(route, film_dir, script_path, film_dir / 'out_b2' / 'mix.wav', {'BEIMING_AUDIO_LOCK': str(bad_lock)})
+                    self.assertNotEqual(r_c.returncode, 0); self.assertIn('AudioLockError', r_c.stderr)
+
+    def test_max_dur_preserves_delayed_transient_and_adjusts_anchor(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_p, cache_d = root / 'audio.lock.json', root / 'audio_cache'
+            # 700ms 前导静音 + 450ms 打击（总长 1.15s），以及再追加 500ms 尾段（总长 1.65s，覆盖首尾双淡变）
+            short_rel, long_rel = 'tier1_byo/delayed_short.wav', 'tier1_byo/delayed_long.wav'
+            short_sha = _make_signature_wav(cache_d / short_rel, 3200.0, dur_s=0.45, lead_s=0.70)
+            long_p = cache_d / long_rel
+            _make_signature_wav(long_p, 3200.0, dur_s=0.45, lead_s=0.70)
+            y_l, _ = sf.read(str(long_p), dtype='float64', always_2d=True)
+            sf.write(str(long_p), np.concatenate([y_l, np.zeros((int(round(0.50 * SR)), 2), dtype=np.float64)]), SR, subtype='PCM_24')
+            long_sha = hashlib.sha256(long_p.read_bytes()).hexdigest()
+            AudioLock.save_lock(lock_p, {'schema': 'beiming.audio-lock/1', 'policy': 'real_first', 'entries': {
+                'delayed-short': {'cache_path': short_rel, 'sha256': short_sha, 'tier': 'tier1_byo', 'source_id': 'byo:ds', 'license': 'cc0', 'policy': 'real_first', 'duration_s': 1.15},
+                'delayed-long': {'cache_path': long_rel, 'sha256': long_sha, 'tier': 'tier1_byo', 'source_id': 'byo:dl', 'license': 'cc0', 'policy': 'real_first', 'duration_s': 1.65},
+            }})
+            with mock.patch.dict(os.environ, _clean_env({'BEIMING_AUDIO_LOCK': str(lock_p)}), clear=True):
+                for cid, check_tail in (('delayed-short', False), ('delayed-long', True)):
+                    w, anc = load_template_cue(cid, 'brush stroke paper', sr=SR, max_dur_s=0.6, mono=True)
+                    self.assertEqual(len(w), int(round(0.6 * SR)))
+                    self.assertGreater(float(np.max(np.abs(w))), 0.1)
+                    self.assertTrue(0.0 <= anc < len(w) / float(SR))
+                    onset_s = int(np.flatnonzero(np.abs(w) > 0.1)[0]) / float(SR)
+                    self.assertLess(abs(anc - onset_s), 0.020)
+                    self.assertLess(abs(anc - float(library.sync_anchor(w, sr=SR))), 0.020)
+                    self.assertLess(abs(float(w[0])), 1e-4)
+                    if check_tail:
+                        self.assertLess(abs(float(w[-1])), 1e-4)
+
+    def test_route_templates_auto_discover_film_local_lock_without_env(self):
+        route_cues = {
+            'a': {'sun-break': ('a_bell.wav', 3100.0, 0.8), 'title-in': ('a_brush.wav', 4300.0, 0.3)},
+            'b': {'title': ('b_glass.wav', 2750.0, 0.8)},
+            'c': {'seal': ('c_seal.wav', 2900.0, 0.45)},
+            'd': {'sweep-strike': ('d_sweep.wav', 3600.0, 0.45), 'reveal-lock': ('d_lock.wav', 3200.0, 0.65)},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for route, cue_specs in route_cues.items():
+                with self.subTest(route=route):
+                    film_dir, script_path = _instantiate_route(route, root)
+                    wav_proc, wav_auto = film_dir / 'out_proc' / 'mix.wav', film_dir / 'out_auto' / 'mix.wav'
+                    self.assertEqual(_run_route_script(route, film_dir, script_path, wav_proc).returncode, 0)
+                    y_proc, _ = sf.read(str(wav_proc), dtype='float64', always_2d=True)
+                    # 仅在作品目录放 audio.lock.json，不设 BEIMING_AUDIO_LOCK（B 路线仅靠 BNE_FILM / BNE_OUT）
+                    lock_p, cache_d = film_dir / 'audio.lock.json', film_dir / 'audio_cache'
+                    wavs = _write_lock(lock_p, cache_d, cue_specs)
+                    r_auto = _run_route_script(route, film_dir, script_path, wav_auto)
+                    self.assertEqual(r_auto.returncode, 0, f'route={route} auto-lock: {r_auto.stderr}')
+                    y_auto, _ = sf.read(str(wav_auto), dtype='float64', always_2d=True)
+                    self.assertGreater(float(np.max(np.abs(y_auto - y_proc))), 1e-3)
+                    # 显式 BEIMING_AUDIO_LOCK 仍优先于作品目录内 audio.lock.json
+                    bad_env_lock = film_dir / 'override_bad.lock.json'; bad_env_lock.write_text('{bad', encoding='utf-8')
+                    r_over = _run_route_script(route, film_dir, script_path, film_dir / 'out_ov' / 'mix.wav', {'BEIMING_AUDIO_LOCK': str(bad_env_lock)})
+                    self.assertNotEqual(r_over.returncode, 0); self.assertIn('AudioLockError', r_over.stderr)
+                    # 无 BEIMING_AUDIO_LOCK 时篡改锁定 WAV 或损坏本地锁仍严格 Fail-Closed
+                    first_wav = next(iter(wavs.values()))
+                    first_wav.write_bytes(first_wav.read_bytes() + b'TAMPER')
+                    r_t = _run_route_script(route, film_dir, script_path, film_dir / 'out_t1' / 'mix.wav')
+                    self.assertNotEqual(r_t.returncode, 0); self.assertIn('AudioLockError', r_t.stderr)
+                    lock_p.write_text('{corrupt-local-lock', encoding='utf-8')
+                    r_c = _run_route_script(route, film_dir, script_path, film_dir / 'out_t2' / 'mix.wav')
                     self.assertNotEqual(r_c.returncode, 0); self.assertIn('AudioLockError', r_c.stderr)
 
 

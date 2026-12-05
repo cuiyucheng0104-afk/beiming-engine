@@ -567,21 +567,33 @@ def _decode_template_audio(path: Path, *, sr: int, max_dur_s: float | None, mono
     import numpy as np, soundfile as sf, soxr  # noqa: E401
     from . import library, sfx_library
     try:
+        sr_i = int(sr)
         try: x, rate = sf.read(str(path), dtype='float64', always_2d=True)
-        except Exception: x, rate = sfx_library._decode_via_ffmpeg(str(path), int(sr))
+        except Exception: x, rate = sfx_library._decode_via_ffmpeg(str(path), sr_i)
         if len(x) == 0 or not np.all(np.isfinite(x)):
             raise AudioLockError(f'模板音频为空或含非有限样本：{path.name}')
         x = sfx_library._to_stereo(np.asarray(x, dtype=np.float64))
-        if int(rate) != int(sr): x = np.asarray(soxr.resample(x, float(rate), float(sr), quality='HQ'), dtype=np.float64)
+        if int(rate) != sr_i: x = np.asarray(soxr.resample(x, float(rate), float(sr_i), quality='HQ'), dtype=np.float64)
         if len(x) == 0 or not np.all(np.isfinite(x)):
             raise AudioLockError(f'模板音频重采样后无效：{path.name}')
+        orig_len = len(x)
+        orig_anchor = float(min(max(0.0, float(library.sync_anchor(x, sr=sr_i))), max(0, orig_len - 1) / float(sr_i)))
+        anchor_s = orig_anchor
         if max_dur_s is not None:
-            max_n = max(1, int(round(float(max_dur_s) * int(sr))))
-            if len(x) > max_n:
-                x = x[:max_n].copy()
-                fn = min(max_n // 4, int(round(min(0.03, float(max_dur_s) * 0.25) * int(sr))))
-                if fn > 1: x[-fn:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fn))))[:, None]
-        anchor_s = float(library.sync_anchor(x, sr=int(sr)))
+            max_n = max(1, int(round(float(max_dur_s) * sr_i)))
+            if orig_len > max_n:
+                anchor_idx = int(round(orig_anchor * sr_i))
+                lead_n = min(anchor_idx, int(round(min(0.08, float(max_dur_s) * 0.25) * sr_i)))
+                start = max(0, min(anchor_idx - lead_n, orig_len - max_n))
+                end = start + max_n
+                x = x[start:end].copy()
+                if start > 0:
+                    fi = min(max_n // 8, max(0, anchor_idx - start) // 2, int(round(0.003 * sr_i)))
+                    if fi > 1: x[:fi] *= (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fi))))[:, None]
+                if end < orig_len:
+                    fn = min(max_n // 4, int(round(min(0.03, float(max_dur_s) * 0.25) * sr_i)))
+                    if fn > 1: x[-fn:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fn))))[:, None]
+                anchor_s = float(min(max(0.0, orig_anchor - start / float(sr_i)), max(0, len(x) - 1) / float(sr_i)))
         return (x.mean(axis=1) if mono else x), anchor_s
     except AudioLockError:
         if strict: raise

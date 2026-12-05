@@ -114,9 +114,11 @@ def build(film_dir):
     swell = svf(src, 300 + 1500 * ramp(t_cut, t_sun, t), 0.9, 'bp') * (swell_on ** 1.5)[:, None]
     swell, _, _ = match_level(swell, -26.5, 'mom', t_cut, t_sun)
 
+    local_lock = os.path.join(film_dir, 'audio.lock.json')
+    cue_lock = None if (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip() else (local_lock if (os.path.isfile(local_lock) or os.path.islink(local_lock)) else None)
     bell_dur = max(0.4, D - t_sun)
     bells = np.zeros((n, 2))
-    real_bell = load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, max_dur_s=bell_dur, mono=True)
+    real_bell = load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, max_dur_s=bell_dur, mono=True, lock_path=cue_lock)
     if real_bell is not None:
         bell_w, bell_anc = real_bell
         place(bells, bell_w, t_sun - bell_anc, 1.0, 0.28)
@@ -138,7 +140,7 @@ def build(film_dir):
     # ── 3. 拟音干线 foley：优先实录（audio.lock / BYO），否则回落 modal_impact 硬木笔杆微叩 + 笔锋触纸脆擦 + 宣纸墨洇 ──
     rk = rng(41)
     touch = np.zeros((n, 2))
-    real_touch = load_template_cue('title-in', 'brush stroke paper wood tap', sr=SR, max_dur_s=min(0.6, max(0.14, D - t_title)), mono=True)
+    real_touch = load_template_cue('title-in', 'brush stroke paper wood tap', sr=SR, max_dur_s=min(0.6, max(0.14, D - t_title)), mono=True, lock_path=cue_lock)
     if real_touch is not None:
         touch_w, touch_anc = real_touch
         place(touch, touch_w, t_title - touch_anc, 1.0, -0.32)

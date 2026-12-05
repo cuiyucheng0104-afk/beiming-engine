@@ -27,7 +27,9 @@ y += ambience.water(D, 12, 'far') * .004
 t = dsp.T(D)
 drone = sum(np.sin(2 * np.pi * f * t) * g for f, g in [(98.0, 1), (147.0, .5), (196.0, .25)])
 dsp.place(y, drone * np.minimum(1, t / 1.2) * .01, 0, 1, 0)
-real_title = load_template_cue('title', 'glass bell chime ring', sr=dsp.SR, max_dur_s=max(0.4, D - LAND), mono=True)
+LOCAL_LOCK = FILM / 'audio.lock.json'
+CUE_LOCK = None if (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip() else (LOCAL_LOCK if (LOCAL_LOCK.is_file() or LOCAL_LOCK.is_symlink()) else None)
+real_title = load_template_cue('title', 'glass bell chime ring', sr=dsp.SR, max_dur_s=max(0.4, D - LAND), mono=True, lock_path=CUE_LOCK)
 if real_title is not None:
     title_w, title_anc = real_title
     dsp.place(y, dsp.norm(title_w, 1.0), LAND - title_anc, .05, -.25)             # 铃在左：片名在画左（实录优先）

@@ -80,10 +80,13 @@ def build(film_dir):
     dip_lock = 1.0 - 0.85 * smoothstep(t_lock - 6 / fps, t_lock - 1.5 / fps, t) * (1.0 - smoothstep(t_lock + 0.08, t_lock + 0.45, t))
     bed = bed * (dip_sweep * dip_lock)[:, None]
 
+    local_lock = os.path.join(film_dir, 'audio.lock.json')
+    cue_lock = None if (os.environ.get('BEIMING_AUDIO_LOCK') or '').strip() else (local_lock if (os.path.isfile(local_lock) or os.path.islink(local_lock)) else None)
+
     # 2. 第 12 帧 sweep-strike：优先实录（audio.lock / BYO），否则回落掠射灯刃金属谐波瞬态
     d_sw = min(0.75, max(0.12, dur - t_sweep))
     sweep_stem = np.zeros((n, 2))
-    real_sw = load_template_cue('sweep-strike', 'metallic blade glint sweep transient', sr=SR, max_dur_s=d_sw, mono=True)
+    real_sw = load_template_cue('sweep-strike', 'metallic blade glint sweep transient', sr=SR, max_dur_s=d_sw, mono=True, lock_path=cue_lock)
     if real_sw is not None:
         sw_w, sw_anc = real_sw
         place(sweep_stem, sw_w, t_sweep - sw_anc, 1.0, -0.18)
@@ -105,7 +108,7 @@ def build(film_dir):
     # 3. 第 40 帧 reveal-lock：优先实录（audio.lock / BYO），否则回落黑曜石锻砧落锁 + 微晶铭牌瞬态 + D 大调余韵
     d_lk = max(0.2, dur - t_lock)
     lock_stem = np.zeros((n, 2))
-    real_lk = load_template_cue('reveal-lock', 'heavy anvil lock mechanical impact', sr=SR, max_dur_s=d_lk, mono=True)
+    real_lk = load_template_cue('reveal-lock', 'heavy anvil lock mechanical impact', sr=SR, max_dur_s=d_lk, mono=True, lock_path=cue_lock)
     if real_lk is not None:
         lk_w, lk_anc = real_lk
         place(lock_stem, lk_w, t_lock - lk_anc, 1.0, 0.08)
