@@ -26,7 +26,8 @@ export const CODE2VIDEO_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 export const CODE2VIDEO_CANCEL_TIMEOUT_MS = 2000;
 export const CODE2VIDEO_PROBE_TIMEOUT_MS = 5000;
 export const CODE2VIDEO_LEDGER_FORMAT = 'job-ledger/0.2';
-export const CODE2VIDEO_USAGE_POOL = 'external-infer';
+export const CODE2VIDEO_USAGE_POOL = 'infer';
+export const CODE2VIDEO_DEFAULT_ACCEL_CLASS = 'remote-async';
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 const isInt = (v, min, max) => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
@@ -42,31 +43,30 @@ function validateRemoteJobId(remoteJobId, label = 'remoteJobId') {
   return remoteJobId;
 }
 
-/** 构造兼容 job-ledger/0.2 的结构化外部推理用量回执（Fail-Closed 校验 unit/amount/remoteJobId/reattached）。 */
+/** 构造可被 job-ledger/0.2 checkPoolUsage 原样接受的严格六键 poolUsage 条目（Fail-Closed 校验）。 */
 export function toLedgerUsage(raw) {
-  need(isPlain(raw), 'usageReceipt 入参必须是普通对象。');
-  const { unit, amount: rawAmount, quantity: rawQuantity, remoteJobId, reattached, pool = CODE2VIDEO_USAGE_POOL, wallMs } = raw;
-  need(pool === CODE2VIDEO_USAGE_POOL, `usageReceipt.pool 必须等于 "${CODE2VIDEO_USAGE_POOL}"。`);
-  need(typeof unit === 'string' && INFER_USAGE_UNITS.includes(unit), `usageReceipt.unit 必须是 ${INFER_USAGE_UNITS.join('、')} 之一。`);
-  const hasAmount = rawAmount !== undefined;
-  const hasQuantity = rawQuantity !== undefined;
-  need(hasAmount || hasQuantity, 'usageReceipt 必须提供有限非负数 amount。');
-  if (hasAmount && hasQuantity) need(rawAmount === rawQuantity, 'usageReceipt.amount 与 quantity 不一致。');
-  const value = hasAmount ? rawAmount : rawQuantity;
-  need(isAmount(value), 'usageReceipt.amount 必须是大于等于 0 的有限数（非 NaN / Infinity）。');
-  validateRemoteJobId(remoteJobId, 'usageReceipt.remoteJobId');
-  need(typeof reattached === 'boolean', 'usageReceipt.reattached 必须是布尔值。');
-  need(wallMs === undefined || isAmount(wallMs), 'usageReceipt.wallMs 必须是大于等于 0 的有限数。');
-  const amount = value === 0 ? 0 : value;
-  return Object.freeze({
-    format: CODE2VIDEO_LEDGER_FORMAT,
-    pool: CODE2VIDEO_USAGE_POOL,
+  need(isPlain(raw), 'poolUsage 入参必须是普通对象。');
+  const {
+    pool = CODE2VIDEO_USAGE_POOL,
+    accelClass = CODE2VIDEO_DEFAULT_ACCEL_CLASS,
     unit,
-    amount,
-    quantity: amount,
-    remoteJobId,
-    reattached,
-    ...(wallMs !== undefined ? { wallMs: wallMs === 0 ? 0 : wallMs } : {}),
+    quantity,
+    wallMs = 0,
+    cacheHit = false,
+  } = raw;
+  need(pool === CODE2VIDEO_USAGE_POOL, `poolUsage.pool 必须等于 "${CODE2VIDEO_USAGE_POOL}"。`);
+  need(typeof accelClass === 'string' && accelClass !== '', 'poolUsage.accelClass 必须是非空字符串。');
+  need(typeof unit === 'string' && INFER_USAGE_UNITS.includes(unit), `poolUsage.unit 必须是 ${INFER_USAGE_UNITS.join('、')} 之一。`);
+  need(isAmount(quantity), 'poolUsage.quantity 必须是大于等于 0 的有限数（非 NaN / Infinity）。');
+  need(isAmount(wallMs), 'poolUsage.wallMs 必须是大于等于 0 的有限数（非 NaN / Infinity）。');
+  need(typeof cacheHit === 'boolean', 'poolUsage.cacheHit 必须是布尔值。');
+  return Object.freeze({
+    pool: CODE2VIDEO_USAGE_POOL,
+    accelClass,
+    unit,
+    quantity: quantity === 0 ? 0 : quantity,
+    wallMs: wallMs === 0 ? 0 : wallMs,
+    cacheHit,
   });
 }
 
@@ -207,7 +207,20 @@ async function materialize(adapter, record, idempotencyKey, signal, { reattached
     roles.add(output.role);
     outputs.push({ role: output.role, bytes, ...(mime ? { mime } : {}) });
   }
-  const usageReceipt = toLedgerUsage({ unit: usage.unit, amount: usage.quantity, remoteJobId: record.jobId, reattached, ...(wallMs !== undefined ? { wallMs } : {}) });
+  const ledgerEntry = toLedgerUsage({
+    pool: CODE2VIDEO_USAGE_POOL,
+    accelClass: adapter.accelClass,
+    unit: usage.unit,
+    quantity: usage.quantity,
+    wallMs: wallMs ?? 0,
+    cacheHit: false,
+  });
+  const usageReceipt = Object.freeze({
+    format: CODE2VIDEO_LEDGER_FORMAT,
+    poolUsage: Object.freeze([ledgerEntry]),
+    remoteJobId: validateRemoteJobId(record.jobId, 'usageReceipt.remoteJobId'),
+    reattached,
+  });
   const detail = reattached
     ? { jobId: record.jobId, idempotencyKey, requestDigest, filmSchema: manifest.schema, shotCount: manifest.shots.length, reattached: true }
     : { jobId: record.jobId, idempotencyKey, filmSchema: manifest.schema, shotCount: manifest.shots.length };
@@ -290,7 +303,7 @@ async function executeProbe(adapter, { timeoutMs = CODE2VIDEO_PROBE_TIMEOUT_MS, 
 
 /** Code2Video 异步长任务适配器：兼容 createInferClient，严格校验 film/3.0 manifest，支持断点续接与健康探针。 */
 export function createCode2VideoAsyncAdapter({
-  baseUrl, apiKey, id = 'code2video-async', accelClass = 'remote-async', driverFingerprint = 'code2video-async/0.1',
+  baseUrl, apiKey, id = 'code2video-async', accelClass = CODE2VIDEO_DEFAULT_ACCEL_CLASS, driverFingerprint = 'code2video-async/0.1',
   pollIntervalMs = 1000, maxPollMs = 4 * 3600 * 1000, maxResponseBytes = CODE2VIDEO_MAX_RESPONSE_BYTES,
   cancelTimeoutMs = CODE2VIDEO_CANCEL_TIMEOUT_MS, allowedOrigins = [], fetchImpl = globalThis.fetch,
 } = {}) {
@@ -307,7 +320,7 @@ export function createCode2VideoAsyncAdapter({
     return p.origin;
   }));
   need(typeof fetchImpl === 'function', 'fetchImpl 必须是函数。');
-  const adapter = { baseUrl: normalizedBaseUrl, baseOrigin: new URL(normalizedBaseUrl).origin, headers: jsonHeaders(apiKey), allowedOrigins: originSet, fetchImpl, maxResponseBytes, pollIntervalMs, maxPollMs, cancelTimeoutMs };
+  const adapter = { baseUrl: normalizedBaseUrl, baseOrigin: new URL(normalizedBaseUrl).origin, headers: jsonHeaders(apiKey), allowedOrigins: originSet, fetchImpl, maxResponseBytes, pollIntervalMs, maxPollMs, cancelTimeoutMs, accelClass };
   return Object.freeze({
     id, tasks: TASKS, accelClass, driverFingerprint,
     async run(job, { signal, readInput } = {}) {

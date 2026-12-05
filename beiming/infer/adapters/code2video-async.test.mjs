@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { checkPoolUsage, POOL_USAGE_UNITS } from '../../jobs/ledger.mjs';
 import { openInferCas } from '../cache.mjs';
 import { createCode2VideoAsyncAdapter, createInferClient, probeEndpoint, reattachJob, toLedgerUsage, validateCode2VideoManifest } from '../index.mjs';
 import { computeInferKey, INFER_USAGE_UNITS, validateInferLock } from '../protocol.mjs';
 import { closedPort, digest, listen, makeJob, sendJson, sendRaw } from '../test-support.mjs';
-import { assertCode2VideoManifest, CODE2VIDEO_LEDGER_FORMAT, CODE2VIDEO_USAGE_POOL } from './code2video-async.mjs';
+import { assertCode2VideoManifest, CODE2VIDEO_DEFAULT_ACCEL_CLASS, CODE2VIDEO_LEDGER_FORMAT, CODE2VIDEO_USAGE_POOL } from './code2video-async.mjs';
 
 const badValue = (re) => (e) => e.code === 'contract.bad-value' && re.test(e.message);
 const unreachable = (re) => (e) => e.code === 'env.infer-backend-unreachable' && re.test(e.message);
@@ -253,12 +254,19 @@ test('reattach / reattachJob：断点续接跳过 POST 提交直入 Poll→Mater
     assert.deepEqual(res.outputs[1].bytes, videoBytes);
     assert.equal(res.outputs[1].mime, 'video/mp4');
     assert.deepEqual(res.detail, { jobId: 'c2v-re.01', idempotencyKey: 'idem-re-01', requestDigest: validDigest, filmSchema: 'film/3.0', shotCount: 2, reattached: true });
+    assert.equal(res.usageReceipt.format, CODE2VIDEO_LEDGER_FORMAT);
+    assert.equal(res.usageReceipt.remoteJobId, 'c2v-re.01');
+    assert.equal(res.usageReceipt.reattached, true);
+    assert.equal(res.usageReceipt.poolUsage.length, 1);
+    assert.deepEqual(checkPoolUsage(res.usageReceipt.poolUsage), res.usageReceipt.poolUsage);
+    const [entry] = res.usageReceipt.poolUsage;
+    assert.deepEqual(Object.keys(entry), ['pool', 'accelClass', 'unit', 'quantity', 'wallMs', 'cacheHit']);
     assert.deepEqual(
-      { format: res.usageReceipt.format, pool: res.usageReceipt.pool, unit: res.usageReceipt.unit, amount: res.usageReceipt.amount, quantity: res.usageReceipt.quantity, remoteJobId: res.usageReceipt.remoteJobId, reattached: res.usageReceipt.reattached },
-      { format: CODE2VIDEO_LEDGER_FORMAT, pool: CODE2VIDEO_USAGE_POOL, unit: 'video-sec', amount: 12, quantity: 12, remoteJobId: 'c2v-re.01', reattached: true },
+      { pool: entry.pool, accelClass: entry.accelClass, unit: entry.unit, quantity: entry.quantity, cacheHit: entry.cacheHit },
+      { pool: CODE2VIDEO_USAGE_POOL, accelClass: CODE2VIDEO_DEFAULT_ACCEL_CLASS, unit: 'video-sec', quantity: 12, cacheHit: false },
     );
-    assert.equal(typeof res.usageReceipt.wallMs === 'number' && Number.isFinite(res.usageReceipt.wallMs) && res.usageReceipt.wallMs >= 0, true);
-    assert.equal(Object.isFrozen(res.usageReceipt), true);
+    assert.equal(typeof entry.wallMs === 'number' && Number.isFinite(entry.wallMs) && entry.wallMs >= 0, true);
+    assert.equal(Object.isFrozen(res.usageReceipt) && Object.isFrozen(res.usageReceipt.poolUsage) && Object.isFrozen(entry), true);
   }
 });
 
@@ -447,10 +455,15 @@ test('probeEndpoint：只读 GET /v1/code2video/health 核查能力与延迟；�
   const hangingFetch = (_, init = {}) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true }));
   await assert.rejects(probeEndpoint({ baseUrl: 'http://code2video.test', fetchImpl: hangingFetch, timeoutMs: 20 }), (e) => e.code === 'timeout.budget');
 
-  const runRes = await createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, fetchImpl: async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, body: [Buffer.from(JSON.stringify(succeededRecord({ jobId: 'c2v-run-r' })))] }) }).run(videoJob(), {});
+  const runRes = await createCode2VideoAsyncAdapter({ baseUrl: server.baseUrl, accelClass: 'external-async', fetchImpl: async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, body: [Buffer.from(JSON.stringify(succeededRecord({ jobId: 'c2v-run-r' })))] }) }).run(videoJob(), {});
+  assert.deepEqual(checkPoolUsage(runRes.usageReceipt.poolUsage), runRes.usageReceipt.poolUsage);
   assert.deepEqual(
-    { format: runRes.usageReceipt.format, pool: runRes.usageReceipt.pool, unit: runRes.usageReceipt.unit, amount: runRes.usageReceipt.amount, remoteJobId: runRes.usageReceipt.remoteJobId, reattached: runRes.usageReceipt.reattached },
-    { format: 'job-ledger/0.2', pool: 'external-infer', unit: 'video-sec', amount: 6, remoteJobId: 'c2v-run-r', reattached: false },
+    { format: runRes.usageReceipt.format, remoteJobId: runRes.usageReceipt.remoteJobId, reattached: runRes.usageReceipt.reattached },
+    { format: 'job-ledger/0.2', remoteJobId: 'c2v-run-r', reattached: false },
+  );
+  assert.deepEqual(
+    { pool: runRes.usageReceipt.poolUsage[0].pool, accelClass: runRes.usageReceipt.poolUsage[0].accelClass, unit: runRes.usageReceipt.poolUsage[0].unit, quantity: runRes.usageReceipt.poolUsage[0].quantity, cacheHit: runRes.usageReceipt.poolUsage[0].cacheHit },
+    { pool: 'infer', accelClass: 'external-async', unit: 'video-sec', quantity: 6, cacheHit: false },
   );
 
   await assert.rejects(adapter.probeEndpoint({ timeoutMs: 0 }), badValue(/timeoutMs/));
@@ -459,34 +472,46 @@ test('probeEndpoint：只读 GET /v1/code2video/health 核查能力与延迟；�
   await assert.rejects(probeEndpoint(null), badValue(/适配器实例或配置对象/));
 });
 
-test('toLedgerUsage：输出 job-ledger/0.2 兼容 usageReceipt，负值/NaN/Infinity/非法 unit/坏 jobId 一律拒收', () => {
+test('toLedgerUsage：输出 job-ledger/0.2 严格六键 poolUsage 条目并过 checkPoolUsage 验真，坏入参一律拒收', () => {
+  assert.deepEqual(INFER_USAGE_UNITS, POOL_USAGE_UNITS);
   for (const unit of INFER_USAGE_UNITS) {
-    const receipt = toLedgerUsage({ unit, amount: 0, remoteJobId: 'c2v-u1', reattached: false });
-    assert.deepEqual(receipt, { format: 'job-ledger/0.2', pool: 'external-infer', unit, amount: 0, quantity: 0, remoteJobId: 'c2v-u1', reattached: false });
-    assert.equal(Object.isFrozen(receipt), true);
+    const entry = toLedgerUsage({ unit, quantity: 0 });
+    assert.deepEqual(Object.keys(entry), ['pool', 'accelClass', 'unit', 'quantity', 'wallMs', 'cacheHit']);
+    assert.deepEqual(entry, { pool: 'infer', accelClass: CODE2VIDEO_DEFAULT_ACCEL_CLASS, unit, quantity: 0, wallMs: 0, cacheHit: false });
+    assert.deepEqual(checkPoolUsage([entry]), [entry]);
+    assert.equal(Object.isFrozen(entry), true);
   }
-  const normZero = toLedgerUsage({ unit: 'video-sec', amount: -0, remoteJobId: 'c2v-z', reattached: true, wallMs: -0 });
-  assert.equal(Object.is(normZero.amount, 0) && Object.is(normZero.wallMs, 0), true);
-  assert.equal(toLedgerUsage({ unit: 'video-sec', quantity: 18.5, remoteJobId: 'c2v-q', reattached: true }).amount, 18.5);
+  const custom = toLedgerUsage({ pool: 'infer', accelClass: 'external-async', unit: 'video-sec', quantity: 18.5, wallMs: 420.5, cacheHit: true, remoteJobId: 'c2v-meta', reattached: true });
+  assert.deepEqual(custom, { pool: 'infer', accelClass: 'external-async', unit: 'video-sec', quantity: 18.5, wallMs: 420.5, cacheHit: true });
+  assert.deepEqual(Object.keys(custom), ['pool', 'accelClass', 'unit', 'quantity', 'wallMs', 'cacheHit']);
+  assert.deepEqual(checkPoolUsage([custom]), [custom]);
+
+  const normZero = toLedgerUsage({ unit: 'video-sec', quantity: -0, wallMs: -0 });
+  assert.equal(Object.is(normZero.quantity, 0) && Object.is(normZero.wallMs, 0), true);
+  assert.deepEqual(checkPoolUsage([normZero]), [normZero]);
 
   const badInputs = [
     [null, /普通对象/], [[], /普通对象/],
-    [{ unit: 'video-sec', amount: -0.001, remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: -10, remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: Number.NaN, remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: Number.POSITIVE_INFINITY, remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: Number.NEGATIVE_INFINITY, remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: '6', remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', remoteJobId: 'c2v-1', reattached: false }, /amount/],
-    [{ unit: 'video-sec', amount: 5, quantity: 6, remoteJobId: 'c2v-1', reattached: false }, /不一致/],
-    [{ unit: 'credits', amount: 5, remoteJobId: 'c2v-1', reattached: false }, /unit/],
-    [{ unit: '', amount: 5, remoteJobId: 'c2v-1', reattached: false }, /unit/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: '../evil', reattached: false }, /remoteJobId/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: 'job%2f1', reattached: false }, /remoteJobId/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: 'yes' }, /reattached/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, pool: 'infer' }, /pool/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, wallMs: -1 }, /wallMs/],
-    [{ unit: 'video-sec', amount: 5, remoteJobId: 'c2v-1', reattached: false, wallMs: Number.NaN }, /wallMs/],
+    [{ unit: 'video-sec', quantity: -0.001 }, /quantity/],
+    [{ unit: 'video-sec', quantity: -10 }, /quantity/],
+    [{ unit: 'video-sec', quantity: Number.NaN }, /quantity/],
+    [{ unit: 'video-sec', quantity: Number.POSITIVE_INFINITY }, /quantity/],
+    [{ unit: 'video-sec', quantity: Number.NEGATIVE_INFINITY }, /quantity/],
+    [{ unit: 'video-sec', quantity: '6' }, /quantity/],
+    [{ unit: 'video-sec' }, /quantity/],
+    [{ unit: 'video-sec', amount: 5 }, /quantity/],
+    [{ unit: 'credits', quantity: 5 }, /unit/],
+    [{ unit: '', quantity: 5 }, /unit/],
+    [{ unit: 'video-sec', quantity: 5, pool: 'external-infer' }, /pool/],
+    [{ unit: 'video-sec', quantity: 5, pool: 'graphics' }, /pool/],
+    [{ unit: 'video-sec', quantity: 5, accelClass: '' }, /accelClass/],
+    [{ unit: 'video-sec', quantity: 5, accelClass: 123 }, /accelClass/],
+    [{ unit: 'video-sec', quantity: 5, wallMs: -1 }, /wallMs/],
+    [{ unit: 'video-sec', quantity: 5, wallMs: Number.NaN }, /wallMs/],
+    [{ unit: 'video-sec', quantity: 5, wallMs: Number.POSITIVE_INFINITY }, /wallMs/],
+    [{ unit: 'video-sec', quantity: 5, wallMs: null }, /wallMs/],
+    [{ unit: 'video-sec', quantity: 5, cacheHit: 'false' }, /cacheHit/],
+    [{ unit: 'video-sec', quantity: 5, cacheHit: 0 }, /cacheHit/],
   ];
   for (const [sample, re] of badInputs) assert.throws(() => toLedgerUsage(sample), badValue(re));
 });
