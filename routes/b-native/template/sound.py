@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from engine.audio import ambience, dsp, mixing, synth
+from engine.audio import ambience, dsp, load_template_cue, mixing, synth
 
 FILM = Path(os.environ.get('BNE_FILM', Path(__file__).resolve().parent))
 SPEC = json.loads((FILM / 'film.json').read_text(encoding='utf-8'))
@@ -27,7 +27,12 @@ y += ambience.water(D, 12, 'far') * .004
 t = dsp.T(D)
 drone = sum(np.sin(2 * np.pi * f * t) * g for f, g in [(98.0, 1), (147.0, .5), (196.0, .25)])
 dsp.place(y, drone * np.minimum(1, t / 1.2) * .01, 0, 1, 0)
-dsp.place(y, synth.glass_tone(880, 1.8, decay=.35, octave=.2), LAND, .05, -.25)   # 铃在左：片名在画左
+real_title = load_template_cue('title', 'glass bell chime ring', sr=dsp.SR, max_dur_s=max(0.4, D - LAND), mono=True)
+if real_title is not None:
+    title_w, title_anc = real_title
+    dsp.place(y, dsp.norm(title_w, 1.0), LAND - title_anc, .05, -.25)             # 铃在左：片名在画左（实录优先）
+else:
+    dsp.place(y, synth.glass_tone(880, 1.8, decay=.35, octave=.2), LAND, .05, -.25)   # 铃在左：片名在画左
 
 y = dsp.fade(y, .2, .6)
 y, gain, _ = mixing.loudness_to(y, -14.0, -1.5)

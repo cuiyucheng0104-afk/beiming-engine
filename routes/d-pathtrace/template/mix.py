@@ -49,6 +49,7 @@ def build(film_dir):
         import numpy as np
         from engine.audio.dsp import SR, N, T, fade, place, make_ir, reverb, rng, pink, white, bp, lp, hp, smoothstep
         from engine.audio.mixing import loudness_to, match_level
+        from engine.audio.resolve_sfx import load_template_cue
     except ImportError as e:
         die(3, f'缺 Python 依赖：{e}', '在仓库根目录运行 npm run setup，再用 node tools/env/py.mjs 启动')
 
@@ -79,39 +80,49 @@ def build(film_dir):
     dip_lock = 1.0 - 0.85 * smoothstep(t_lock - 6 / fps, t_lock - 1.5 / fps, t) * (1.0 - smoothstep(t_lock + 0.08, t_lock + 0.45, t))
     bed = bed * (dip_sweep * dip_lock)[:, None]
 
-    # 2. 第 12 帧 sweep-strike：掠射灯刃金属谐波瞬态（2 ms 锐利起音 + 钨钢高频泛音簇）
-    r_sw = rng(37)
+    # 2. 第 12 帧 sweep-strike：优先实录（audio.lock / BYO），否则回落掠射灯刃金属谐波瞬态
     d_sw = min(0.75, max(0.12, dur - t_sweep))
-    tt_sw = T(d_sw)
-    sw_atk = smoothstep(0.0, 0.002, tt_sw)
-    sw_body = (
-        0.90 * np.sin(2 * np.pi * 587.33 * tt_sw) * np.exp(-tt_sw / 0.16)
-        + 0.62 * np.sin(2 * np.pi * 1174.66 * tt_sw + 0.4) * np.exp(-tt_sw / 0.11)
-        + 0.44 * np.sin(2 * np.pi * 1760.00 * tt_sw + 1.1) * np.exp(-tt_sw / 0.07)
-        + 0.32 * np.sin(2 * np.pi * 2637.02 * tt_sw + 2.0) * np.exp(-tt_sw / 0.045)
-    ) * sw_atk
-    sw_spark = bp(white(N(d_sw), r_sw), 2400, 9200, 2) * sw_atk * np.exp(-tt_sw / 0.018) * 0.85
     sweep_stem = np.zeros((n, 2))
-    place(sweep_stem, sw_body + sw_spark, t_sweep, 1.0, -0.18)
+    real_sw = load_template_cue('sweep-strike', 'metallic blade glint sweep transient', sr=SR, max_dur_s=d_sw, mono=True)
+    if real_sw is not None:
+        sw_w, sw_anc = real_sw
+        place(sweep_stem, sw_w, t_sweep - sw_anc, 1.0, -0.18)
+    else:
+        r_sw = rng(37)
+        tt_sw = T(d_sw)
+        sw_atk = smoothstep(0.0, 0.002, tt_sw)
+        sw_body = (
+            0.90 * np.sin(2 * np.pi * 587.33 * tt_sw) * np.exp(-tt_sw / 0.16)
+            + 0.62 * np.sin(2 * np.pi * 1174.66 * tt_sw + 0.4) * np.exp(-tt_sw / 0.11)
+            + 0.44 * np.sin(2 * np.pi * 1760.00 * tt_sw + 1.1) * np.exp(-tt_sw / 0.07)
+            + 0.32 * np.sin(2 * np.pi * 2637.02 * tt_sw + 2.0) * np.exp(-tt_sw / 0.045)
+        ) * sw_atk
+        sw_spark = bp(white(N(d_sw), r_sw), 2400, 9200, 2) * sw_atk * np.exp(-tt_sw / 0.018) * 0.85
+        place(sweep_stem, sw_body + sw_spark, t_sweep, 1.0, -0.18)
     sweep_stem = reverb(sweep_stem, make_ir(rt=1.3, pre=0.012, seed=11, length=min(1.6, dur)), wet=0.28, dry=1.0)
     sweep_stem, _, _ = match_level(sweep_stem, -16.5, 'mom', t_sweep, min(dur, t_sweep + 0.5))
 
-    # 3. 第 40 帧 reveal-lock：重型黑曜石锻砧落锁 + 微晶铭牌锁定高频泛音 + D 大调金属余韵
-    r_lk = rng(73)
+    # 3. 第 40 帧 reveal-lock：优先实录（audio.lock / BYO），否则回落黑曜石锻砧落锁 + 微晶铭牌瞬态 + D 大调余韵
     d_lk = max(0.2, dur - t_lock)
-    tt_lk = T(d_lk)
-    lk_atk = smoothstep(0.0, 0.002, tt_lk)
-    pitch_drop = 112.0 - 48.0 * smoothstep(0.0, 0.055, tt_lk)
-    thump = np.sin(2 * np.pi * np.cumsum(pitch_drop) / SR) * lk_atk * np.exp(-tt_lk / 0.14) * 0.95
-    click = bp(white(N(d_lk), r_lk), 2800, 10500, 2) * lk_atk * np.exp(-tt_lk / 0.014) * 0.95
-    chime = (
-        0.75 * np.sin(2 * np.pi * 293.66 * tt_lk) * np.exp(-tt_lk / 0.85)
-        + 0.52 * np.sin(2 * np.pi * 440.00 * tt_lk + 0.5) * np.exp(-tt_lk / 0.72)
-        + 0.38 * np.sin(2 * np.pi * 739.99 * tt_lk + 1.2) * np.exp(-tt_lk / 0.55)
-        + 0.28 * np.sin(2 * np.pi * 1174.66 * tt_lk + 1.9) * np.exp(-tt_lk / 0.35)
-    ) * lk_atk
     lock_stem = np.zeros((n, 2))
-    place(lock_stem, thump + click + chime, t_lock, 1.0, 0.08)
+    real_lk = load_template_cue('reveal-lock', 'heavy anvil lock mechanical impact', sr=SR, max_dur_s=d_lk, mono=True)
+    if real_lk is not None:
+        lk_w, lk_anc = real_lk
+        place(lock_stem, lk_w, t_lock - lk_anc, 1.0, 0.08)
+    else:
+        r_lk = rng(73)
+        tt_lk = T(d_lk)
+        lk_atk = smoothstep(0.0, 0.002, tt_lk)
+        pitch_drop = 112.0 - 48.0 * smoothstep(0.0, 0.055, tt_lk)
+        thump = np.sin(2 * np.pi * np.cumsum(pitch_drop) / SR) * lk_atk * np.exp(-tt_lk / 0.14) * 0.95
+        click = bp(white(N(d_lk), r_lk), 2800, 10500, 2) * lk_atk * np.exp(-tt_lk / 0.014) * 0.95
+        chime = (
+            0.75 * np.sin(2 * np.pi * 293.66 * tt_lk) * np.exp(-tt_lk / 0.85)
+            + 0.52 * np.sin(2 * np.pi * 440.00 * tt_lk + 0.5) * np.exp(-tt_lk / 0.72)
+            + 0.38 * np.sin(2 * np.pi * 739.99 * tt_lk + 1.2) * np.exp(-tt_lk / 0.55)
+            + 0.28 * np.sin(2 * np.pi * 1174.66 * tt_lk + 1.9) * np.exp(-tt_lk / 0.35)
+        ) * lk_atk
+        place(lock_stem, thump + click + chime, t_lock, 1.0, 0.08)
     lock_stem = reverb(lock_stem, make_ir(rt=2.1, pre=0.018, seed=19, length=min(2.2, dur)), wet=0.36, dry=1.0)
     lock_stem, _, _ = match_level(lock_stem, -14.8, 'mom', t_lock, min(dur, t_lock + 0.9))
 

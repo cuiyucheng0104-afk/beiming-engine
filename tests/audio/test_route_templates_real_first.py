@@ -1,0 +1,195 @@
+# -*- coding: utf-8 -*-
+"""四条路线声音模板（A/B/C/D）实录优先（BEIMING_AUDIO_LOCK / 本地 BYO）+ CI/离线程序化兜底端到端单测。"""
+from __future__ import annotations
+
+import hashlib, importlib, json, os, subprocess, sys, tempfile, unittest  # noqa: E401
+from pathlib import Path
+from unittest import mock
+
+import numpy as np, soundfile as sf  # noqa: E401
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
+
+from engine.audio import AudioLock, AudioLockError, dsp, load_template_cue, meter, sfx_library  # noqa: E402
+rmod = importlib.import_module('engine.audio.resolve_sfx')
+SR = dsp.SR
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    drop = {
+        'BEIMING_AUDIO_LOCK', 'BEIMING_AUDIO_OUT', 'BEIMING_AUDIO_STEMS', 'BEIMING_FPS', 'BEIMING_FRAMES',
+        'BEIMING_SFX_CONFIG', 'BEIMING_SFX_ROOT', 'BEIMING_SFX_CACHE', 'BEIMING_SFX_POLICY', 'BEIMING_SFX_OFFLINE',
+        'BNE_FILM', 'BNE_DUR', 'BNE_OUT',
+    }
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env['PYTHONPATH'] = str(REPO_ROOT) + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    env['PYTHONUTF8'] = '1'
+    if extra: env.update(extra)
+    return env
+
+
+def _make_signature_wav(path: Path, freq_hz: float, *, dur_s: float = 0.45, lead_s: float = 0.0, sr: int = SR) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t = np.arange(int(round(dur_s * sr)), dtype=np.float64) / sr
+    atk = np.minimum(1.0, t / 0.0015)
+    body = (0.55 * np.sin(2.0 * np.pi * freq_hz * t) * np.exp(-t / 0.16)
+            + 0.35 * np.sin(2.0 * np.pi * min(freq_hz * 2.0, 9000.0) * t) * np.exp(-t / 0.025)) * atk
+    if lead_s > 0: body = np.concatenate([np.zeros(int(round(lead_s * sr)), dtype=np.float64), body])
+    st = dsp.fade(dsp.stereo(body, 0.0), 0.0, 0.015)
+    st[-1] = 0.0
+    sf.write(str(path), st, sr, subtype='PCM_24')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_lock(lock_path: Path, cache_dir: Path, cue_specs: dict[str, tuple[str, float, float]]) -> dict[str, Path]:
+    entries, wav_paths = {}, {}
+    for cid, (fname, freq_hz, dur_s) in cue_specs.items():
+        rel = f'tier1_byo/{fname}'
+        dst = cache_dir / rel
+        entries[cid] = {
+            'cache_path': rel, 'sha256': _make_signature_wav(dst, freq_hz, dur_s=dur_s), 'tier': 'tier1_byo',
+            'source_id': f'byo:{cid}', 'license': 'cc0', 'policy': 'real_first', 'duration_s': dur_s, 'meta': {'title': cid},
+        }
+        wav_paths[cid] = dst
+    AudioLock.save_lock(lock_path, {'schema': 'beiming.audio-lock/1', 'policy': 'real_first', 'entries': entries})
+    return wav_paths
+
+
+def _instantiate_route(route: str, base_dir: Path) -> tuple[Path, Path]:
+    tpl_rel, script_name = {
+        'a': ('routes/a-webgl/template', 'sound.py'), 'b': ('routes/b-native/template', 'sound.py'),
+        'c': ('routes/c-style/template', 'mix.py'), 'd': ('routes/d-pathtrace/template', 'mix.py'),
+    }[route]
+    tpl_dir, film_dir = REPO_ROOT / tpl_rel, base_dir / f'film_{route}'
+    film_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ('film.json', script_name):
+        text = (tpl_dir / fname).read_text(encoding='utf-8').replace('{{NAME}}', f'demo-{route}').replace('{{TITLE}}', '实录样片')
+        (film_dir / fname).write_text(text, encoding='utf-8')
+    if route == 'c':
+        (film_dir / 'timeline.json').write_text(json.dumps({
+            'fps': 24, 'dur': 8, 'secs': [{'id': 'A', 't0': 0, 'bpm': 90, 'meter': 4}],
+            'cues': {'touch': ['A', 1, 1], 's1': ['A', 1, 3], 's2': ['A', 1, 4], 's3': ['A', 2, 1], 'title': ['A', 3, 1], 'seal': ['A', 3, 2]},
+            't': {'touch': 0, 's1': 1.333333, 's2': 2, 's3': 2.666667, 'title': 5.333333, 'seal': 6},
+        }), encoding='utf-8')
+        (film_dir / 'events.json').write_text(json.dumps({'dur': 8, 'ev': [
+            {'t': 0, 'type': 'room', 't1': 8}, {'t': 0, 'type': 'touch', 'cue': 'touch', 'pan': -0.2},
+            {'t': 0, 'type': 'stroke', 'id': 's1', 'dur': 1.333333, 'pan0': -0.2, 'pan1': -0.1, 'wet': 0},
+            {'t': 1.333333, 'type': 'land', 'cue': 's1', 'pan': -0.1},
+            {'t': 1.5, 'type': 'stroke', 'id': 's2', 'dur': 0.5, 'pan0': 0.0, 'pan1': 0.1, 'wet': 0},
+            {'t': 2.0, 'type': 'land', 'cue': 's2', 'pan': 0.1},
+            {'t': 2.166667, 'type': 'stroke', 'id': 's3', 'dur': 0.5, 'pan0': 0.0, 'pan1': 0.0, 'wet': 1},
+            {'t': 2.666667, 'type': 'land', 'cue': 's3', 'pan': 0.0},
+            {'t': 2.666667, 'type': 'mist', 't1': 4.0}, {'t': 4.0, 'type': 'breath', 't1': 4.666667},
+            {'t': 4.666667, 'type': 'write', 'dur': 0.333333, 'pan': -0.1},
+            {'t': 5.333333, 'type': 'title', 'cue': 'title', 'pan': -0.1},
+            {'t': 6.0, 'type': 'seal', 'cue': 'seal', 'pan': 0.25},
+        ]}), encoding='utf-8')
+    return film_dir, film_dir / script_name
+
+
+def _run_route_script(route: str, film_dir: Path, script_path: Path, out_wav: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env_over = dict(extra_env or {})
+    if route == 'b':
+        env_over.update({'BNE_FILM': str(film_dir), 'BNE_OUT': str(out_wav)})
+        cmd = [sys.executable, str(script_path)]
+    elif route == 'c':
+        env_over['BEIMING_AUDIO_OUT'] = str(out_wav)
+        cmd = [sys.executable, str(script_path)]
+    else:
+        cmd = [sys.executable, str(script_path), str(film_dir), '--out', str(out_wav)]
+    return subprocess.run(cmd, cwd=str(film_dir), env=_clean_env(env_over), capture_output=True, text=True, timeout=60)
+
+
+class RouteTemplatesRealFirstTest(unittest.TestCase):
+    def test_load_template_cue_three_states_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 态 3：无锁无 BYO -> 立即返回 None，零扫盘/零 resolve_sfx 调用
+            with mock.patch.dict(os.environ, _clean_env(), clear=True), \
+                    mock.patch.object(rmod, 'resolve_sfx', side_effect=AssertionError('CI 兜底态不得调用 resolve_sfx')):
+                self.assertIsNone(load_template_cue('sun-break', 'bronze bell'))
+
+            # 态 1：锁文件命中 tier1_byo、截尾淡出、未声明/tier3 回落且篡改必 Fail-Closed
+            lock_p, cache_d = root / 'audio.lock.json', root / 'audio_cache'
+            wavs = _write_lock(lock_p, cache_d, {'sun-break': ('bell.wav', 1850.0, 0.9)})
+            proc_rel = 'tier3_procedural/proc_fallback.wav'
+            lock_data = AudioLock.load_lock(lock_p).to_dict()
+            lock_data['entries']['proc-cue'] = {
+                'cache_path': proc_rel, 'sha256': _make_signature_wav(cache_d / proc_rel, 440.0, dur_s=0.3),
+                'tier': 'tier3_procedural', 'source_id': 'proc:test', 'license': 'procedural-generated', 'policy': 'real_first', 'duration_s': 0.3,
+            }
+            AudioLock.save_lock(lock_p, lock_data)
+
+            with mock.patch.dict(os.environ, _clean_env({'BEIMING_AUDIO_LOCK': str(lock_p)}), clear=True):
+                w_m, anc_m = load_template_cue('sun-break', 'bronze bell', sr=SR, max_dur_s=0.25, mono=True)
+                self.assertEqual((w_m.ndim, len(w_m)), (1, int(round(0.25 * SR))))
+                self.assertTrue(0.0 <= anc_m < 0.05 and abs(float(w_m[-1])) < 1e-4)
+                w_s, _ = load_template_cue('sun-break', 'bronze bell', sr=SR, mono=False)
+                self.assertEqual((w_s.ndim, w_s.shape[1]), (2, 2))
+                self.assertIsNone(load_template_cue('undeclared-cue', 'anything'))
+                self.assertIsNone(load_template_cue('proc-cue', 'anything'))
+                (cache_d / proc_rel).write_bytes(b'corrupted')
+                with self.assertRaises(AudioLockError): load_template_cue('proc-cue', 'anything')
+                wavs['sun-break'].write_bytes(wavs['sun-break'].read_bytes() + b'x')
+                with self.assertRaises(AudioLockError): load_template_cue('sun-break', 'bronze bell')
+
+            with self.assertRaises(AudioLockError): load_template_cue('sun-break', 'bronze bell', lock_path=root / 'missing.lock.json')
+            bad_lock = root / 'broken.lock.json'; bad_lock.write_text('{invalid json', encoding='utf-8')
+            with self.assertRaises(AudioLockError): load_template_cue('sun-break', 'bronze bell', lock_path=bad_lock)
+
+            # 态 2：本地 BYO 检索（BEIMING_SFX_ROOT）且 BEIMING_SFX_OFFLINE=1 时跳过
+            byo_dir, byo_cache = root / 'byo_lib', root / 'byo_cache'
+            _make_signature_wav(byo_dir / 'Bells' / 'bronze_bell_gong_strike.wav', 1420.0, dur_s=0.4, lead_s=0.02)
+            with mock.patch.dict(os.environ, _clean_env({'BEIMING_SFX_ROOT': str(byo_dir), 'BEIMING_SFX_CACHE': str(byo_cache)}), clear=True), \
+                    mock.patch.object(sfx_library, 'default_config_path', return_value=root / 'no_cfg.json'):
+                byo_hit = load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, mono=True)
+                self.assertIsNotNone(byo_hit); self.assertGreater(byo_hit[1], 0.015)
+            with mock.patch.dict(os.environ, _clean_env({'BEIMING_SFX_ROOT': str(byo_dir), 'BEIMING_SFX_CACHE': str(byo_cache), 'BEIMING_SFX_OFFLINE': '1'}), clear=True):
+                self.assertIsNone(load_template_cue('sun-break', 'bronze bell gong strike', sr=SR, mono=True))
+
+    def test_four_route_templates_fallback_real_first_and_fail_closed(self):
+        route_cues = {
+            'a': {'sun-break': ('a_bell.wav', 3100.0, 0.8), 'title-in': ('a_brush.wav', 4300.0, 0.3)},
+            'b': {'title': ('b_glass.wav', 2750.0, 0.8)},
+            'c': {'seal': ('c_seal.wav', 2900.0, 0.45)},
+            'd': {'sweep-strike': ('d_sweep.wav', 3600.0, 0.45), 'reveal-lock': ('d_lock.wav', 3200.0, 0.65)},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for route, cue_specs in route_cues.items():
+                with self.subTest(route=route):
+                    film_dir, script_path = _instantiate_route(route, root)
+                    wav_proc, wav_real = film_dir / 'out_proc' / 'mix.wav', film_dir / 'out_real' / 'mix.wav'
+                    # 1. CI / 离线程序化兜底态
+                    r_proc = _run_route_script(route, film_dir, script_path, wav_proc)
+                    self.assertEqual(r_proc.returncode, 0, f'route={route} fallback: {r_proc.stderr}')
+                    y_proc, sr_p = sf.read(str(wav_proc), dtype='float64', always_2d=True)
+                    self.assertEqual((sr_p, y_proc.shape[1]), (SR, 2))
+                    self.assertTrue(-15.5 <= float(meter.integrated(y_proc)) <= -12.5)
+                    self.assertLessEqual(float(20.0 * np.log10(meter.true_peak(y_proc) + 1e-12)), -1.0)
+                    # 2. BEIMING_AUDIO_LOCK 实录优先态
+                    lock_p, cache_d = film_dir / 'audio.lock.json', film_dir / 'audio_cache'
+                    wavs = _write_lock(lock_p, cache_d, cue_specs)
+                    r_real = _run_route_script(route, film_dir, script_path, wav_real, {'BEIMING_AUDIO_LOCK': str(lock_p)})
+                    self.assertEqual(r_real.returncode, 0, f'route={route} real_first: {r_real.stderr}')
+                    y_real, sr_r = sf.read(str(wav_real), dtype='float64', always_2d=True)
+                    self.assertEqual((sr_r, y_real.shape), (SR, y_proc.shape))
+                    self.assertTrue(-15.5 <= float(meter.integrated(y_real)) <= -12.5)
+                    self.assertLessEqual(float(20.0 * np.log10(meter.true_peak(y_real) + 1e-12)), -1.0)
+                    self.assertGreater(float(np.max(np.abs(y_real - y_proc))), 1e-3)
+                    if route in ('a', 'd'):
+                        info = json.loads(r_real.stdout.strip().splitlines()[-1])
+                        for ev_info in info['events'].values(): self.assertLessEqual(abs(ev_info['errFrames']), 1.0)
+                    # 3. Fail-Closed 负向态（哈希篡改 + 锁 JSON 损坏）
+                    first_wav = next(iter(wavs.values()))
+                    first_wav.write_bytes(first_wav.read_bytes() + b'TAMPER')
+                    r_t = _run_route_script(route, film_dir, script_path, film_dir / 'out_b1' / 'mix.wav', {'BEIMING_AUDIO_LOCK': str(lock_p)})
+                    self.assertNotEqual(r_t.returncode, 0); self.assertIn('AudioLockError', r_t.stderr)
+                    bad_lock = film_dir / 'corrupt.lock.json'; bad_lock.write_text('{not-json', encoding='utf-8')
+                    r_c = _run_route_script(route, film_dir, script_path, film_dir / 'out_b2' / 'mix.wav', {'BEIMING_AUDIO_LOCK': str(bad_lock)})
+                    self.assertNotEqual(r_c.returncode, 0); self.assertIn('AudioLockError', r_c.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

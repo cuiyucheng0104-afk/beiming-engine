@@ -23,8 +23,8 @@ import soundfile as sf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, '..', '..')))   # 仓库根：engine/ 在这里
-from engine.audio import cues as CU
-from engine.audio.dsp import SR, N, T, rng, bp, lp, hp, peq, shelf, fade, pink, place, smoothstep, make_ir, reverb, rms, db, undb
+from engine.audio import cues as CU, load_template_cue
+from engine.audio.dsp import SR, N, T, rng, bp, lp, hp, peq, shelf, fade, pink, place, smoothstep, make_ir, reverb, rms, db, undb, norm
 from engine.audio.editorial import sculpt_stem_eq, volume_curve
 from engine.audio.meter import integrated, true_peak
 from engine.audio.mixing import master_chain
@@ -145,16 +145,21 @@ def title(e):
 
 def seal(e):
     t0 = ON.mark(e['t'], e['cue'])
-    t = T(0.6)
-    f = 95 - 30 * smoothstep(0, 0.08, t)
-    thump = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.09) * 0.62
-    tap = bp(R.standard_normal(len(t)), 200, 1800) * np.exp(-t / 0.012) * 0.42
-    crackle = np.zeros(len(t))
-    for _ in range(14):
-        i = int(R.uniform(0.004, 0.05) * SR)
-        crackle[i] += R.uniform(-1, 1)
     p = float(cap_pan(e['pan']))
-    place(foley, thump + tap + bp(crackle, 2000, 6500) * 0.68, t0, pan=p)
+    real_seal = load_template_cue('seal', 'wooden stamp seal thud paper', sr=SR, max_dur_s=0.8, mono=True)
+    if real_seal is not None:
+        seal_w, seal_anc = real_seal
+        place(foley, norm(seal_w, 0.85), t0 - seal_anc, pan=p)
+    else:
+        t = T(0.6)
+        f = 95 - 30 * smoothstep(0, 0.08, t)
+        thump = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.09) * 0.62
+        tap = bp(R.standard_normal(len(t)), 200, 1800) * np.exp(-t / 0.012) * 0.42
+        crackle = np.zeros(len(t))
+        for _ in range(14):
+            i = int(R.uniform(0.004, 0.05) * SR)
+            crackle[i] += R.uniform(-1, 1)
+        place(foley, thump + tap + bp(crackle, 2000, 6500) * 0.68, t0, pan=p)
     place(music, glass_tone(HZ['D6'], 2.8, 0.9, bright=0.5) * 0.1, t0 + 0.005, pan=p)
 
 
