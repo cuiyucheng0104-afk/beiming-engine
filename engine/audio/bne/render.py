@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
 """北冥引擎 · .bne 参数拟合音效包的确定性解码回放（纯 numpy + scipy + 标准库，严禁 torch）。
 
-与冻结试验脚本逐位等价的回放核：单层（fitlib.npz_render，含 shape 峰整形与 am 周期调幅）
-与两层+前景（c7lib.full_render：纹理去周期铺满 + 事件层 + 前景原子层 + 静态 EQ + 侧声道 + 整形 + 门控）。
+与冻结试验脚本逐位等价的回放核：单层（宽带与调性 ton_f 谱线合成、细频率雕刻 fq_apply、shape 峰整形与 am 周期调幅）
+与两层+前景（纹理去周期铺满 + 事件层 + 前景原子层 + 静态 EQ + 侧声道 + 整形 + 门控）。
 中间量一律 float64，输出 float32；8 个 default_rng 种子偏移与冻结实现一致（见各函数注释）。
 
 接口：
-    render_layer(z, seed=None, shape=True) -> (y, side|None)   单层资产 dict → (M, S) float32
+    render_layer(z, seed=None, shape=True) -> (y, side|None)   单层资产 dict → (M, S) float32（含宽带与调性 ton_f）
     full_render(zt, ze, n, seed=None, shape=True) -> (y, s)    纹理/事件两资产 → (M, S|None) float64
     evt_solo(zt, ze, n, seed=None) -> ev                       事件层 solo（float64）
     ms_to_lr(y, s) -> (n, 2) float32                           M/S 组装立体声（s=None 时复制 M）
     side_render2(y, z) -> side                                 由 mid 与 side_c/side_r 生成侧声道
-    am_pack/am_unpack/am_gains/am_apply                        周期调幅（宽带资产）
+    am_pack/am_unpack/am_gains/am_apply                        周期调幅（宽带与调性噪声底）
+    deq_amp/deq_phase/tonal_synth/fq_apply/swell_conv          调性谱线合成、细频率雕刻与柔和峰收敛整形
 """
 import json
 import math
@@ -284,11 +285,33 @@ def _sh_count(m, s, d3, rms0, w=96, margin=0.03):
     return m, s
 
 
+def _sh_swell(m, s, crest_db, rms0, w=4800, iters=40):
+    """调性包柔和峰整形：在最高峰处施加 100 ms（w=4800）汉宁局部增益，使峰/rms0 逼近 crest_db。"""
+    if len(m) == 0 or rms0 <= 0.0:
+        return m, s
+    thr = rms0 * 10 ** (crest_db / 20)
+    if thr <= 0.0:
+        return m, s
+    hw = np.hanning(w)
+    for _ in range(iters):
+        pk = float(np.abs(m).max())
+        if pk <= 0.0 or abs(pk / thr - 1.0) < 0.005:
+            break
+        i = int(np.argmax(np.abs(m)))
+        g = float(np.clip(thr / pk, 0.5, 2.0))
+        lo, hi = max(0, i - w // 2), min(len(m), i + w // 2)
+        b = np.ones(len(m))
+        b[lo:hi] = 1.0 + (g - 1.0) * hw[(lo - i + w // 2):(hi - i + w // 2)]
+        m = m * b
+        s = None if s is None else s * b
+    return m, s
+
+
 def shape_apply(m, s, z, stages=None):
     """m: 单声道 M（float64），s: S 或 None；z: 含 shape_gamma / shape_crest_db 的资产。
-    stages 逐字符执行：a=分频段凸起对比度 c=限幅/抬峰 e=频响还原 n=3×RMS 尖峰个数校准（需 shape_d3，没有则跳过）。"""
+    stages 逐字符执行：a=分频段凸起对比度 c=限幅/抬峰 e=频响还原 n=3×RMS 尖峰个数校准（需 shape_d3，没有则跳过）t=柔和峰整形（调性包）。"""
     if stages is None:
-        stages = "acencne" if "shape_d3" in z else "acecece"
+        stages = "t" if "shape_tonal" in z else ("acencne" if "shape_d3" in z else "acecece")
     m = m.astype(np.float64)
     s = None if s is None else s.astype(np.float64)
     rms0 = float(np.sqrt(np.mean(m ** 2)))
@@ -304,10 +327,179 @@ def shape_apply(m, s, z, stages=None):
             m, s = _sh_crest(m, s, float(z["shape_crest_db"]), rms0)
         elif ch == "n" and "shape_d3" in z:
             m, s = _sh_count(m, s, float(z["shape_d3"]), rms0)
+        elif ch == "t":
+            m, s = _sh_swell(m, s, _check_real_scalar(z["shape_crest_db"], "shape_crest_db"), rms0)
     return m, s
 
 
-# ---------------- am 周期调幅（宽带噪声层，冻结 v3mod/am.py 同口径；调性 ton_f 资产超出运行时范围） ----------------
+def swell_conv(y, side, crest_db, passes=8, tol_db=0.05):
+    """调性 + am 路径的峰因子迭代收敛整形：重复执行 _sh_swell 直至峰/RMS 落入 crest_db ± tol_db，末段恢复原始 RMS。"""
+    y = np.asarray(y, np.float64)
+    side = None if side is None else np.asarray(side, np.float64)
+    crest_db = _check_real_scalar(crest_db, "shape_crest_db")
+    if len(y) == 0:
+        return y, side
+    r0 = float(np.sqrt(np.mean(y ** 2)))
+    if r0 == 0.0:
+        return y, side
+    for _ in range(passes):
+        rc = float(np.sqrt(np.mean(y ** 2)))
+        if rc == 0.0:
+            break
+        y, side = _sh_swell(y, side, crest_db, rc)
+        rc2 = float(np.sqrt(np.mean(y ** 2)))
+        pk = float(np.abs(y).max())
+        if rc2 == 0.0 or pk == 0.0:
+            break
+        if abs(20.0 * np.log10(pk / rc2) - crest_db) < tol_db:
+            break
+    rc_end = float(np.sqrt(np.mean(y ** 2)))
+    if rc_end == 0.0:
+        return y, side
+    k = r0 / rc_end
+    return y * k, (None if side is None else side * k)
+
+
+# ---------------- 调性谱线合成与细频率雕刻（ton_f / fq_apply） ----------------
+QA_STEP = 0.5
+QA_OFF = 127.0
+FQ_DF = SR / 16384.0
+FQ_FINE = 683
+FQ_STEP = 0.5
+FQ_FREQS = np.concatenate([
+    np.arange(FQ_FINE, dtype=np.float64) * FQ_DF,
+    FQ_FINE * FQ_DF + np.arange(1, 428, dtype=np.float64) * 16.0 * FQ_DF,
+])  # 长度 1110（683 + 427）
+
+
+def _check_real_scalar(val, name):
+    """校验有限实数标量（拒绝 bool、复数、字符串、NaN/inf 与非标量）。"""
+    a = np.asarray(val)
+    if a.ndim != 0 or a.dtype.kind not in "iuf":
+        raise ValueError(f"{name} 必须为有限实数标量：{val!r}")
+    v = float(a.item())
+    if not math.isfinite(v):
+        raise ValueError(f"{name} 必须为有限实数标量：{val!r}")
+    return v
+
+
+def _check_int_scalar(val, name):
+    """校验有限整数标量（拒绝 bool、NaN/inf、分数与非标量）。"""
+    a = np.asarray(val)
+    if a.ndim != 0 or a.dtype.kind not in "iuf":
+        raise ValueError(f"{name} 必须为有限整数标量：{val!r}")
+    if a.dtype.kind in "iu":
+        return int(a.item())
+    v = float(a.item())
+    if not math.isfinite(v) or not v.is_integer():
+        raise ValueError(f"{name} 必须为有限整数标量：{val!r}")
+    return int(v)
+
+
+def _check_tonal_q(val, name, expected_len):
+    """校验调性谱线量化码（ton_qa/ton_qp/ton_sqa/ton_sqp）：1D、与 ton_f 等长、值域 [0, 255] 有限整数。"""
+    a = np.asarray(val)
+    if a.ndim != 1 or len(a) != expected_len or a.dtype.kind not in "iuf":
+        raise ValueError(f"{name} 必须为长度 {expected_len} 的一维整型/量化数组：shape={a.shape}, dtype={a.dtype}")
+    if a.size == 0:
+        return a
+    if a.dtype.kind in "iu":
+        if int(a.min()) < 0 or int(a.max()) > 255:
+            raise ValueError(f"{name} 超出量化范围 [0, 255]")
+        return a
+    af = a.astype(np.float64)
+    if not np.isfinite(af).all() or not np.equal(af, np.floor(af)).all():
+        raise ValueError(f"{name} 必须为有限整数数组")
+    if float(af.min()) < 0.0 or float(af.max()) > 255.0:
+        raise ValueError(f"{name} 超出量化范围 [0, 255]")
+    return af
+
+
+def _check_fq_gain(g, name="fq_g"):
+    """校验细频率雕刻增益数组：1D、长度 len(FQ_FREQS)（1110）、有限数值。"""
+    a = np.asarray(g)
+    if a.ndim != 1 or len(a) != len(FQ_FREQS) or a.dtype.kind not in "iuf":
+        raise ValueError(f"{name} 必须为长度 {len(FQ_FREQS)} 的一维有限数值数组：shape={a.shape}, dtype={a.dtype}")
+    af = a.astype(np.float64)
+    if not np.isfinite(af).all():
+        raise ValueError(f"{name} 包含非有限值（NaN/inf）")
+    return af
+
+
+def _validate_tonal(z, sr):
+    """Fail-Closed 校验调性包字段契约；任何畸形键一律抛 ValueError。"""
+    tf = np.asarray(z["ton_f"])
+    if tf.ndim != 1 or tf.dtype.kind not in "iuf":
+        raise ValueError(f"ton_f 必须为一维有限非负实数数组：shape={tf.shape}, dtype={tf.dtype}")
+    tf64 = tf.astype(np.float64)
+    if not np.isfinite(tf64).all() or (tf64 < 0.0).any() or (tf64 > sr / 2.0).any():
+        raise ValueError("ton_f 包含非有限、负值或超奈奎斯特频率元素")
+    if "ton_qa" not in z or "ton_qp" not in z:
+        raise ValueError("调性资产必须同时包含 ton_qa 与 ton_qp")
+    n_lines = len(tf64)
+    _check_tonal_q(z["ton_qa"], "ton_qa", n_lines)
+    _check_tonal_q(z["ton_qp"], "ton_qp", n_lines)
+    has_sqa, has_sqp = "ton_sqa" in z, "ton_sqp" in z
+    if has_sqa != has_sqp:
+        raise ValueError("ton_sqa 与 ton_sqp 必须成对出现")
+    if has_sqa:
+        _check_tonal_q(z["ton_sqa"], "ton_sqa", n_lines)
+        _check_tonal_q(z["ton_sqp"], "ton_sqp", n_lines)
+    if "ton_dc" in z:
+        _check_real_scalar(z["ton_dc"], "ton_dc")
+    if "ton_sdc" in z:
+        _check_real_scalar(z["ton_sdc"], "ton_sdc")
+    if "fq_gm" in z:
+        _check_fq_gain(z["fq_gm"], "fq_gm")
+    if "fq_gs" in z:
+        _check_fq_gain(z["fq_gs"], "fq_gs")
+    if "am" in z and ("clk_dpos" in z or "gate_a" in z):
+        raise ValueError("调性 am 路径不支持点击层（clk_dpos）或门控（gate_a）")
+
+
+def deq_amp(q):
+    """量化谱线幅度码（0..255）→ 线性幅度（float64）；0 映射为 0.0，其余 10^((q*0.5 - 127)/20)。"""
+    q = np.asarray(q, np.float64)
+    return np.where(q > 0, 10.0 ** ((q * QA_STEP - QA_OFF) / 20.0), 0.0)
+
+
+def deq_phase(q):
+    """量化谱线相位码（0..255）→ 弧度（float64，2π/256 均匀网格）。"""
+    return np.asarray(q, np.float64) * (2.0 * np.pi / 256.0)
+
+
+def tonal_synth(f, A, ph, n, t0=0):
+    """纯 numpy float64 谱线合成：固定 32 条一组顺序累加，保证与冻结实现逐位一致。"""
+    f = np.asarray(f, np.float64)
+    A = np.asarray(A, np.float64)
+    ph = np.asarray(ph, np.float64)
+    if f.ndim != 1 or A.ndim != 1 or ph.ndim != 1 or not (len(f) == len(A) == len(ph)):
+        raise ValueError(f"tonal_synth 输入必须为等长一维数组：{f.shape}, {A.shape}, {ph.shape}")
+    t0_f = _check_real_scalar(t0, "t0")
+    t = (np.arange(n, dtype=np.float64) + t0_f) / SR
+    y = np.zeros(n, dtype=np.float64)
+    if len(f) == 0 or n == 0 or not np.any(A):
+        return y
+    for s in range(0, len(f), 32):
+        y += (A[s:s + 32, None] * np.cos(2.0 * np.pi * f[s:s + 32, None] * t[None, :] + ph[s:s + 32, None])).sum(0)
+    return y
+
+
+def fq_apply(x, g):
+    """细频率静态雕刻（1110 点非均匀频率网格 FQ_FREQS，步长 0.5 dB，反射延拓防边界振铃）。"""
+    x = np.asarray(x, np.float64)
+    gf = _check_fq_gain(g, "fq_g")
+    if len(x) == 0:
+        return x.copy()
+    P = min(16384, max(0, len(x) - 1))
+    xp = np.pad(x, (P, P), mode="reflect")
+    X = np.fft.rfft(xp)
+    fr = np.fft.rfftfreq(len(xp), 1.0 / SR)
+    gdb = np.interp(fr, FQ_FREQS, gf * FQ_STEP)
+    return np.fft.irfft(X * 10.0 ** (gdb / 20.0), len(xp))[P:P + len(x)]
+
+
+# ---------------- am 周期调幅（宽带与调性噪声层） ----------------
 AM_EDGES = (150.0, 600.0, 2000.0, 6000.0)
 AM_NB = len(AM_EDGES) + 1
 AM_XW = 1.15       # 交叉区 e/1.15–e·1.15，cos² 过渡（对数频率）；各带掩码和恒为 1
@@ -381,9 +573,11 @@ def am_apply(x, am, t0=0):
 # ---------------- 单层回放（fitlib.npz_render 等价） ----------------
 
 def _render_base(z, shape=True):
-    """单层资产 dict → (M, S|None) float32。中间量 float64；clk 点击层、gate 门控、side_c/side_A 侧声道、shape 峰整形。"""
+    """单层资产 dict → (M, S|None) float32。中间量 float64；支持模态、调性谱线、细频率雕刻、点击层、门控、侧声道、峰整形。"""
     sr, n = int(z["sr"]), int(z["n"])
     nfft, hop = int(z["nfft"]), int(z["hop"])
+    if "ton_f" in z:
+        _validate_tonal(z, sr)
     t = np.arange(n) / sr
     y = np.zeros(n, dtype=np.float64)
     if int(z["use_modal"]):
@@ -398,6 +592,12 @@ def _render_base(z, shape=True):
         mod = (A[:, None] * np.exp(-al[:, None] * tm)
                * np.cos(2 * np.pi * f[:, None] * tm + ph[:, None]) * gate).sum(0)
         y += mod
+    ton_m = None
+    if "ton_f" in z:
+        ton_m = tonal_synth(z["ton_f"], deq_amp(z["ton_qa"]), deq_phase(z["ton_qp"]), n)
+        if "ton_dc" in z:
+            ton_m = ton_m + float(z["ton_dc"])
+        y = y + ton_m
     mask = band_masks(sr, nfft, int(z["nb"]))
     win = np.hanning(nfft)
     n_frames = 1 + n // hop
@@ -428,7 +628,10 @@ def _render_base(z, shape=True):
     if "noise_EQ" in z:
         EQ = z["noise_EQ"].astype(np.float64)
         Y = Y * EQ[:, None]
-    y += _istft(Y, n, nfft, hop, win)
+    yn = _istft(Y, n, nfft, hop, win)
+    if "fq_gm" in z:
+        yn = fq_apply(yn, z["fq_gm"])
+    y += yn
     if "clk_dpos" in z:
         pos = np.cumsum(z["clk_dpos"].astype(np.int64))
         amp = z["clk_amp"].astype(np.float64)
@@ -453,7 +656,17 @@ def _render_base(z, shape=True):
             y[gb:] = 0.0
     side = None
     if "side_c" in z:
-        side = side_render2(y, z)
+        if ton_m is not None and "ton_sqa" in z:
+            side = side_render2(y - ton_m, z)
+            if "fq_gs" in z:
+                side = fq_apply(side, z["fq_gs"])
+            side = side + tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n)
+            if "ton_sdc" in z:
+                side = side + float(z["ton_sdc"])
+        else:
+            side = side_render2(y, z)
+            if "fq_gs" in z:
+                side = fq_apply(side, z["fq_gs"])
     elif "side_A" in z:
         gain_side = z["side_A"].astype(np.float64) @ mask
         N2 = _stft(make_excitation({"kind": "white"}, n, z["seed"], offset=99), nfft, hop, win)
@@ -466,7 +679,11 @@ def _render_base(z, shape=True):
         env_m = np.convolve(env_m, np.ones(k) / k, mode="same") + 1e-6
         side = s * (env_m / (np.mean(env_m) + 1e-9))
     if shape and "shape_gamma" in z:
-        y, side = shape_apply(y, side, z)
+        if "ton_f" in z:
+            stages = "t" if "shape_tonal" in z else "acecece"
+            y, side = shape_apply(y, side, z, stages=stages)
+        else:
+            y, side = shape_apply(y, side, z)
     return y.astype(np.float32), (side.astype(np.float32) if side is not None else None)
 
 
@@ -484,15 +701,49 @@ def _check_seed(seed):
 
 def render_layer(z, seed=None, shape=True):
     """单层资产 dict（或 NpzFile）→ (M, S|None) float32；seed 覆盖噪声种子。
-    带 am 键的资产（宽带）：未整形回放 → am 调幅（M 与 S）→ 整形链 acecece；调性资产（ton_f）抛 ValueError。"""
+    宽带带 am：未整形回放 → am 调幅（M 与 S）→ 整形链 acecece。
+    调性（ton_f）无 am：谱线 M + 模态 + 可选 fq_gm 噪声 → 侧声道 + 谱线 S → shape_tonal 时 stages='t' 否则 acecece。
+    调性（ton_f）带 am：纯噪声底 → 先 am_apply(am_t0) 再 fq_gm → 叠加 t0=0 谱线 M → 侧声道继承 am + fq_gs + 谱线 S → swell_conv。"""
     z = {k: np.asarray(v) for k, v in dict(z).items()}
     if seed is not None:
         z["seed"] = np.int32(_check_seed(seed))
     if "ton_f" in z:
-        raise ValueError("调性资产（ton_f）需要谱线合成，超出 .bne 运行时回放范围")
+        sr = int(z["sr"])
+        _validate_tonal(z, sr)
+        if "am" in z:
+            am = z["am"]
+            t0 = _check_int_scalar(z["am_t0"], "am_t0") if "am_t0" in z else 0
+            drop = {"am", "am_t0", "fq_gm", "fq_gs", "side_c", "side_r", "side_A"}
+            zn = {k: v for k, v in z.items() if k not in drop}
+            for k in ("ton_qa", "ton_sqa", "ton_dc", "ton_sdc"):
+                if k in zn:
+                    zn[k] = np.zeros_like(zn[k])
+            yn0, _ = _render_base(zn, shape=False)
+            yn = am_apply(yn0.astype(np.float64), am, t0)
+            if "fq_gm" in z:
+                yn = fq_apply(yn, z["fq_gm"])
+            n = len(yn)
+            LM = tonal_synth(z["ton_f"], deq_amp(z["ton_qa"]), deq_phase(z["ton_qp"]), n)
+            if "ton_dc" in z:
+                LM = LM + float(z["ton_dc"])
+            y = yn + LM
+            side = None
+            if "side_c" in z:
+                side = side_render2(yn, z)
+                if "fq_gs" in z:
+                    side = fq_apply(side, z["fq_gs"])
+                if "ton_sqa" in z:
+                    side = side + tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), n)
+                    if "ton_sdc" in z:
+                        side = side + float(z["ton_sdc"])
+            if shape and "shape_gamma" in z:
+                crest_db = _check_real_scalar(z["shape_crest_db"], "shape_crest_db")
+                y, side = swell_conv(y, side, crest_db, passes=8, tol_db=0.05)
+            return y.astype(np.float32), (side.astype(np.float32) if side is not None else None)
+        return _render_base(z, shape=shape)
     if "am" in z:
         am = z.pop("am")
-        t0 = int(z.pop("am_t0", 0))
+        t0 = _check_int_scalar(z.pop("am_t0"), "am_t0") if "am_t0" in z else 0
         y, side = _render_base(z, shape=False)
         y = am_apply(y.astype(np.float64), am, t0)
         side = None if side is None else am_apply(side.astype(np.float64), am, t0)

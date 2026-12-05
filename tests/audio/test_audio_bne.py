@@ -22,6 +22,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 from engine.audio.bne import codec, render  # noqa: E402
+from engine.audio.bne import (deq_amp, deq_phase, fq_apply, swell_conv, tonal_synth)  # noqa: E402
 from engine.audio.bne.codec import MAGIC, pack_bne, unpack_bne, load_bne  # noqa: E402
 from engine.audio.bne.render import am_pack, full_render, ms_to_lr, render_layer  # noqa: E402
 import _audiotest as H  # noqa: E402
@@ -95,6 +96,43 @@ def fg_packed(version, trains, knock=False, partner=-1, dtype=np.int16):
     head = [version, 1, 12, len(rows), int(knock)] + [0] * (version - 1)
     atom = [0] * 22 + [0, 20, 0, 0, 0, 0] if knock else []              # 敲击原子：kb×22、kp、kd(20 ms)、ks×4
     return np.array(head + table + sum(rows, []) + atom, dtype=dtype)
+
+
+def tonal_asset(n=14400, seed=19, side=True, side_tonal=True, fq=True, shape=True,
+                shape_tonal=True, with_am=False, am_t0=None, dc=True, n_lines=40):
+    """合成调性单层资产（ton_f 谱线 + 可选侧声道谱线 + 细频率雕刻 + 柔和峰整形 + 可选 am）。"""
+    z = single_asset(n=n, seed=seed, modal=False, clicks=False, side=side, shape=shape)
+    g = np.random.default_rng(seed + 101)
+    # 故意乱序并含相邻频点，检验 pack_bne 稳定升序排序与差分编码精度
+    freqs = np.linspace(110.0, 4400.0, n_lines, dtype=np.float64)
+    perm = g.permutation(n_lines)
+    z["ton_f"] = freqs[perm]
+    z["ton_qa"] = g.integers(150, 215, size=n_lines, dtype=np.uint8)
+    z["ton_qp"] = g.integers(0, 256, size=n_lines, dtype=np.uint8)
+    if side and side_tonal:
+        z["ton_sqa"] = g.integers(140, 200, size=n_lines, dtype=np.uint8)
+        z["ton_sqp"] = g.integers(0, 256, size=n_lines, dtype=np.uint8)
+    if dc:
+        z["ton_dc"] = np.float32(0.0025)
+        if side and side_tonal:
+            z["ton_sdc"] = np.float32(-0.0015)
+    if fq:
+        # 细频率梳状雕刻（跨 AM 频带边界与边带剧烈起伏，确保 am->fq 与 fq->am 顺序差异显著可观测）
+        idx = np.arange(len(render.FQ_FREQS), dtype=np.float64)
+        z["fq_gm"] = np.round(24.0 * np.cos(idx * 0.35)).astype(np.int8)
+        z["fq_gs"] = np.round(-12.0 * np.sin(idx * 0.25)).astype(np.int8)
+    if shape:
+        z["shape_crest_db"] = np.float32(10.5)
+        if shape_tonal:
+            z["shape_tonal"] = np.int32(1)
+    if with_am:
+        A = np.zeros((render.AM_NB, 2), dtype=np.complex128)
+        A[:, 0] = np.array([0.55 + 0.1j, -0.45 + 0.3j, 0.6 - 0.15j, -0.5 - 0.25j, 0.4 + 0.35j])
+        A[:, 1] = np.array([0.2 - 0.15j, 0.25 + 0.05j, -0.15 + 0.25j, 0.2 - 0.2j, -0.25 + 0.15j])
+        z["am"] = am_pack(29.0, A)
+        if am_t0 is not None:
+            z["am_t0"] = np.int64(am_t0)
+    return z
 
 
 def pack_file(d, name, z):
@@ -183,6 +221,37 @@ class CodecTest(unittest.TestCase):
         z2 = unpack_bne(pack_bne(z))
         self.assertNotIn("mod_phi", z2)
         np.testing.assert_allclose(z2["mod_f"], np.sort(z["mod_f"]), rtol=0, atol=0.01)
+
+    def test_pack_tonal_sort_and_roundtrip(self):
+        # 故意放两个相同频率 220.0 Hz，但联动量化码不同，验证 kind="stable" 稳定重排
+        z = single_asset(modal=False, clicks=False)
+        ton_f = np.array([1760.1234, 220.001, 440.5678, 220.001, 880.9999, 12345.6789], np.float64)
+        ton_qa = np.array([180, 190, 200, 175, 210, 160], np.uint8)
+        ton_qp = np.array([10, 20, 30, 40, 50, 60], np.uint8)
+        ton_sqa = np.array([150, 165, 170, 155, 185, 140], np.uint8)
+        ton_sqp = np.array([11, 22, 33, 44, 55, 66], np.uint8)
+        z.update(ton_f=ton_f, ton_qa=ton_qa, ton_qp=ton_qp, ton_sqa=ton_sqa, ton_sqp=ton_sqp)
+        order = np.argsort(ton_f, kind="stable")
+        for qscale in (0.1, 0.5):
+            z2 = unpack_bne(pack_bne(z, qscale=qscale))
+            self.assertEqual(z2["ton_f"].dtype, np.float64)
+            np.testing.assert_allclose(z2["ton_f"], ton_f[order], rtol=0, atol=0.004 * qscale)
+            for k, orig in (("ton_qa", ton_qa), ("ton_qp", ton_qp), ("ton_sqa", ton_sqa), ("ton_sqp", ton_sqp)):
+                np.testing.assert_array_equal(z2[k], orig[order])
+        # 仅含 M 谱线（无 ton_sqa/ton_sqp）与空谱线均可正常打包解包
+        z_m_only = {k: v for k, v in z.items() if k not in ("ton_sqa", "ton_sqp")}
+        z_m2 = unpack_bne(pack_bne(z_m_only))
+        self.assertNotIn("ton_sqa", z_m2)
+        np.testing.assert_array_equal(z_m2["ton_qa"], ton_qa[order])
+        z_empty = {**z_m_only, "ton_f": np.array([], np.float64),
+                   "ton_qa": np.array([], np.uint8), "ton_qp": np.array([], np.uint8)}
+        z_e2 = unpack_bne(pack_bne(z_empty))
+        self.assertEqual(len(z_e2["ton_f"]), 0)
+        # 畸形维度或长度不匹配在 pack_bne 即被拦下，防截断
+        with self.assertRaises(ValueError):
+            pack_bne({**z_m_only, "ton_f": np.zeros((2, 3), np.float64)})
+        with self.assertRaises(ValueError):
+            pack_bne({**z_m_only, "ton_qa": ton_qa[:-1]})
 
 
 class RenderTest(unittest.TestCase):
@@ -561,6 +630,231 @@ class RenderTest(unittest.TestCase):
         r = H.run(['python', '-m', 'engine.audio.bne', '--in', os.path.join(self.tmp, 'none.bne'),
                    '--out', os.path.join(self.tmp, 'x.wav'), '--json'])
         self.assertEqual(r.returncode, 3)                                 # 输入不存在
+
+    def test_tonal_helpers_exact(self):
+        self.assertEqual(len(render.FQ_FREQS), 1110)
+        # deq_amp / deq_phase 边界与量化点精确值
+        amps = deq_amp(np.array([0, 200, 254], np.uint8))
+        self.assertEqual(amps.dtype, np.float64)
+        self.assertEqual(amps[0], 0.0)
+        np.testing.assert_allclose(amps[1], 10.0 ** ((200 * 0.5 - 127.0) / 20.0), rtol=0, atol=1e-15)
+        np.testing.assert_allclose(amps[2], 1.0, rtol=0, atol=1e-15)
+        phs = deq_phase(np.array([0, 64, 128], np.uint8))
+        np.testing.assert_allclose(phs, [0.0, 0.5 * np.pi, np.pi], rtol=0, atol=1e-15)
+        # tonal_synth：跨 3 个 32 线分块（70 条谱线），与显式 32 线循环逐位等价
+        g = np.random.default_rng(2026)
+        f = g.uniform(80.0, 8000.0, 70)
+        A = deq_amp(g.integers(140, 220, 70))
+        ph = deq_phase(g.integers(0, 256, 70))
+        n = 1024
+        got = tonal_synth(f, A, ph, n, t0=37)
+        t = (np.arange(n, dtype=np.float64) + 37) / SR
+        ref = np.zeros(n, dtype=np.float64)
+        for s in range(0, 70, 32):
+            ref += (A[s:s + 32, None] * np.cos(2.0 * np.pi * f[s:s + 32, None] * t[None, :] + ph[s:s + 32, None])).sum(0)
+        np.testing.assert_array_equal(got, ref)
+        # 空谱线安全返回全零
+        np.testing.assert_array_equal(tonal_synth([], [], [], 256), np.zeros(256, np.float64))
+        # fq_apply：全零增益恒等、全 +6 dB（g=12 * 0.5 dB）幅度精确倍增，覆盖短信号与 >16384 长信号
+        for sig_n in (2048, 20000):
+            x = g.standard_normal(sig_n)
+            np.testing.assert_allclose(fq_apply(x, np.zeros(1110)), x, rtol=0, atol=1e-11)
+            y6 = fq_apply(x, np.full(1110, 12.0))
+            np.testing.assert_allclose(y6, x * (10.0 ** (6.0 / 20.0)), rtol=1e-5, atol=1e-6)
+
+    def test_tonal_no_am_playback(self):
+        raw = tonal_asset(n=14400, seed=19, side=True, side_tonal=True, fq=True, shape=True, shape_tonal=True)
+        z = unpack_bne(pack_bne(raw))
+        y, s = render_layer(z, shape=True)
+        self.assertEqual(y.shape, (14400,))
+        self.assertEqual(y.dtype, np.float32)
+        self.assertIsNotNone(s)
+        self.assertEqual(s.dtype, np.float32)
+        self.assertTrue(np.isfinite(y).all() and np.isfinite(s).all())
+        # 同包同种子重渲染逐位一致
+        y2, s2 = render_layer(z, shape=True)
+        np.testing.assert_array_equal(y, y2)
+        np.testing.assert_array_equal(s, s2)
+        # 无整形下验证：更换 seed 仅变噪声，谱线成分严格恒定
+        y_s1, s_s1 = render_layer(z, seed=19, shape=False)
+        y_s2, s_s2 = render_layer(z, seed=77, shape=False)
+        self.assertGreater(float(np.abs(y_s1 - y_s2).max()), 1e-4)
+        z_no_lines = dict(z, ton_qa=np.zeros_like(z["ton_qa"]), ton_sqa=np.zeros_like(z["ton_sqa"]),
+                          ton_dc=np.float32(0.0), ton_sdc=np.float32(0.0))
+        yn_s1, sn_s1 = render_layer(z_no_lines, seed=19, shape=False)
+        yn_s2, sn_s2 = render_layer(z_no_lines, seed=77, shape=False)
+        expected_m = tonal_synth(z["ton_f"], deq_amp(z["ton_qa"]), deq_phase(z["ton_qp"]), 14400) + float(z["ton_dc"])
+        expected_s = tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), 14400) + float(z["ton_sdc"])
+        np.testing.assert_allclose(y_s1.astype(np.float64) - yn_s1.astype(np.float64), expected_m, rtol=0, atol=2e-6)
+        np.testing.assert_allclose(y_s2.astype(np.float64) - yn_s2.astype(np.float64), expected_m, rtol=0, atol=2e-6)
+        np.testing.assert_allclose(s_s1.astype(np.float64) - sn_s1.astype(np.float64), expected_s, rtol=0, atol=2e-6)
+        np.testing.assert_allclose(s_s2.astype(np.float64) - sn_s2.astype(np.float64), expected_s, rtol=0, atol=2e-6)
+        # 验证 fq_gm 与 fq_gs 分别独立作用于噪声 M 与侧声道
+        z_no_fq = {k: v for k, v in z.items() if k not in ("fq_gm", "fq_gs")}
+        y_nofq, s_nofq = render_layer(z_no_fq, shape=False)
+        self.assertGreater(float(np.abs(y_s1 - y_nofq).max()), 1e-4)
+        self.assertGreater(float(np.abs(s_s1 - s_nofq).max()), 1e-4)
+        # 验证无 ton_sqa/ton_sqp 分支：侧声道由 y（含 M 谱线）生成，再走 fq_gs
+        z_no_st = {k: v for k, v in z.items() if k not in ("ton_sqa", "ton_sqp", "ton_sdc")}
+        y_nst, s_nst = render_layer(z_no_st, shape=False)
+        np.testing.assert_array_equal(y_nst, y_s1)
+        ref_s_nst = fq_apply(render.side_render2(y_s1.astype(np.float64), z_no_st), z_no_st["fq_gs"]).astype(np.float32)
+        np.testing.assert_allclose(s_nst, ref_s_nst, rtol=0, atol=2e-6)
+        self.assertGreater(float(np.abs(s_nst - s_s1).max()), 1e-4)
+        # 验证 shape_tonal -> stages="t" 与不含 shape_tonal -> stages="acecece" 差异及精确匹配
+        z_ace = {k: v for k, v in z.items() if k != "shape_tonal"}
+        y_ace, _ = render_layer(z_ace, shape=True)
+        self.assertGreater(float(np.abs(y - y_ace).max()), 1e-4)
+        y_t_ref, s_t_ref = render.shape_apply(y_s1.astype(np.float64), s_s1.astype(np.float64), z, stages="t")
+        np.testing.assert_allclose(y, y_t_ref.astype(np.float32), rtol=0, atol=2e-6)
+        np.testing.assert_allclose(s, s_t_ref.astype(np.float32), rtol=0, atol=2e-6)
+        # 验证 Python 与 Node CLI 均可直接渲染调性 .bne
+        p_ton = pack_file(self.tmp, 'tonal_no_am.bne', raw)
+        out_py = os.path.join(self.tmp, 'tonal_no_am_py.wav')
+        out_js = os.path.join(self.tmp, 'tonal_no_am_js.wav')
+        for cmd, out in ((['python', '-m', 'engine.audio.bne', '--in', p_ton, '--out', out_py, '--json'], out_py),
+                         (['node', 'tools/audio/bne.mjs', '--in', p_ton, '--out', out_js, '--json'], out_js)):
+            r = H.run(cmd, BEIMING_PYTHON=sys.executable)
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual(H.envelope(r)['exitCode'], 0)
+            self.assertTrue(os.path.isfile(out))
+
+    def test_tonal_am_playback(self):
+        raw = tonal_asset(n=14400, seed=29, side=True, side_tonal=True, fq=True, shape=True,
+                          shape_tonal=True, with_am=True, am_t0=321)
+        z = unpack_bne(pack_bne(raw))
+        y, s = render_layer(z, shape=True)
+        self.assertEqual(y.shape, (14400,))
+        self.assertEqual(y.dtype, np.float32)
+        self.assertIsNotNone(s)
+        self.assertTrue(np.isfinite(y).all() and np.isfinite(s).all())
+        # 同包同种子逐位一致
+        y2, s2 = render_layer(z, shape=True)
+        np.testing.assert_array_equal(y, y2)
+        np.testing.assert_array_equal(s, s2)
+        # 无整形下验证：1) 先 am 后 fq_gm；2) 谱线不经 am 且 t0=0；3) 侧声道由雕刻后噪声导出（继承 am）
+        y0, s0 = render_layer(z, shape=False)
+        drop = {"am", "am_t0", "fq_gm", "fq_gs", "side_c", "side_r", "side_A"}
+        zn = {k: v for k, v in z.items() if k not in drop}
+        for k in ("ton_qa", "ton_sqa", "ton_dc", "ton_sdc"):
+            zn[k] = np.zeros_like(zn[k])
+        yn0, _ = render._render_base(zn, shape=False)
+        yn_am_then_fq = fq_apply(render.am_apply(yn0.astype(np.float64), z["am"], 321), z["fq_gm"])
+        yn_fq_then_am = render.am_apply(fq_apply(yn0.astype(np.float64), z["fq_gm"]), z["am"], 321)
+        self.assertGreater(float(np.abs(yn_am_then_fq - yn_fq_then_am).max()), 1e-4)  # 顺序颠倒必然可观测
+        lm = tonal_synth(z["ton_f"], deq_amp(z["ton_qa"]), deq_phase(z["ton_qp"]), 14400, t0=0) + float(z["ton_dc"])
+        ls = tonal_synth(z["ton_f"], deq_amp(z["ton_sqa"]), deq_phase(z["ton_sqp"]), 14400, t0=0) + float(z["ton_sdc"])
+        ref_y0 = (yn_am_then_fq + lm).astype(np.float32)
+        ref_s0 = (fq_apply(render.side_render2(yn_am_then_fq, z), z["fq_gs"]) + ls).astype(np.float32)
+        np.testing.assert_array_equal(y0, ref_y0)
+        np.testing.assert_array_equal(s0, ref_s0)
+        # 验证谱线不受 am 调制（即使 am_t0=321，扣除噪声后严格等于 t0=0 谱线）
+        z_zero_lines = dict(z, ton_qa=np.zeros_like(z["ton_qa"]), ton_sqa=np.zeros_like(z["ton_sqa"]),
+                            ton_dc=np.float32(0.0), ton_sdc=np.float32(0.0))
+        yn_only, sn_only = render_layer(z_zero_lines, shape=False)
+        np.testing.assert_allclose(y0.astype(np.float64) - yn_only.astype(np.float64), lm, rtol=0, atol=2e-6)
+        np.testing.assert_allclose(s0.astype(np.float64) - sn_only.astype(np.float64), ls, rtol=0, atol=2e-6)
+        # 验证 am_t0 平移调幅相位，同时不改变谱线成分
+        z_t0_0 = dict(z, am_t0=np.int64(0))
+        y_t0_0, s_t0_0 = render_layer(z_t0_0, shape=False)
+        self.assertGreater(float(np.abs(y0 - y_t0_0).max()), 1e-4)
+        self.assertGreater(float(np.abs(s0 - s_t0_0).max()), 1e-4)
+        yn_t0_0, _ = render_layer(dict(z_zero_lines, am_t0=np.int64(0)), shape=False)
+        np.testing.assert_allclose(y_t0_0.astype(np.float64) - yn_t0_0.astype(np.float64), lm, rtol=0, atol=2e-6)
+        # 验证无 ton_sqa / 无 fq_gm / 无 fq_gs 组合分支与 side 继承 am
+        z_minimal_am = {k: v for k, v in z.items() if k not in ("ton_sqa", "ton_sqp", "ton_sdc", "fq_gm", "fq_gs")}
+        ym_min, sm_min = render_layer(z_minimal_am, shape=False)
+        yn_am_only = render.am_apply(yn0.astype(np.float64), z["am"], 321)
+        np.testing.assert_array_equal(ym_min, (yn_am_only + lm).astype(np.float32))
+        np.testing.assert_array_equal(sm_min, render.side_render2(yn_am_only, z_minimal_am).astype(np.float32))
+        # 验证 swell_conv 收敛峰因子并严格保持 RMS（同步缩放 side）
+        rng = np.random.default_rng(42)
+        sig = rng.standard_normal(24000) * 0.1
+        sig[12000] += 2.5
+        sig_s = rng.standard_normal(24000) * 0.05
+        r0 = float(np.sqrt(np.mean(sig ** 2)))
+        target_crest = 12.0
+        sy, ss = swell_conv(sig, sig_s, target_crest, passes=8, tol_db=0.05)
+        r_after = float(np.sqrt(np.mean(sy ** 2)))
+        crest_after = 20.0 * np.log10(float(np.abs(sy).max()) / r_after)
+        self.assertAlmostEqual(r_after, r0, places=12)
+        self.assertLess(abs(crest_after - target_crest), 0.05)
+        self.assertIsNotNone(ss)
+        # 端到端 shape=True 走 swell_conv：保 RMS 且与显式 swell_conv 一致
+        sy_ref, ss_ref = swell_conv(yn_am_then_fq + lm,
+                                    fq_apply(render.side_render2(yn_am_then_fq, z), z["fq_gs"]) + ls,
+                                    float(z["shape_crest_db"]), passes=8, tol_db=0.05)
+        np.testing.assert_array_equal(y, sy_ref.astype(np.float32))
+        np.testing.assert_array_equal(s, ss_ref.astype(np.float32))
+        self.assertAlmostEqual(float(np.sqrt(np.mean(y.astype(np.float64) ** 2))),
+                               float(np.sqrt(np.mean((yn_am_then_fq + lm) ** 2))), places=5)
+        # CLI 渲染带 am 调性包
+        p_am = pack_file(self.tmp, 'tonal_am.bne', raw)
+        out_am = os.path.join(self.tmp, 'tonal_am.wav')
+        r = H.run(['node', 'tools/audio/bne.mjs', '--in', p_am, '--out', out_am, '--json'], BEIMING_PYTHON=sys.executable)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertEqual(H.envelope(r)['exitCode'], 0)
+
+    def test_tonal_fail_closed_and_empty(self):
+        base = tonal_asset(n=4800, seed=31, side=True, side_tonal=True, fq=True, shape=True, with_am=False, n_lines=6)
+        base_am = tonal_asset(n=4800, seed=31, side=True, side_tonal=True, fq=True, shape=True, with_am=True, n_lines=6)
+        bad_cases = [
+            ("missing_ton_qa", {k: v for k, v in base.items() if k != "ton_qa"}),
+            ("missing_ton_qp", {k: v for k, v in base.items() if k != "ton_qp"}),
+            ("len_mismatch_qa", {**base, "ton_qa": base["ton_qa"][:-1]}),
+            ("len_mismatch_qp", {**base, "ton_qp": base["ton_qp"][:-1]}),
+            ("2d_ton_f", {**base, "ton_f": base["ton_f"].reshape(2, 3)}),
+            ("2d_ton_qa", {**base, "ton_qa": base["ton_qa"].reshape(2, 3)}),
+            ("ton_sqa_only", {k: v for k, v in base.items() if k != "ton_sqp"}),
+            ("ton_sqp_only", {k: v for k, v in base.items() if k != "ton_sqa"}),
+            ("ton_sqa_len_mismatch", {**base, "ton_sqa": base["ton_sqa"][:-1]}),
+            ("ton_f_neg", {**base, "ton_f": np.array([-1.0, 100.0, 200.0, 300.0, 400.0, 500.0])}),
+            ("ton_f_nan", {**base, "ton_f": np.array([np.nan, 100.0, 200.0, 300.0, 400.0, 500.0])}),
+            ("ton_f_inf", {**base, "ton_f": np.array([np.inf, 100.0, 200.0, 300.0, 400.0, 500.0])}),
+            ("ton_f_above_nyquist", {**base, "ton_f": np.array([25000.0, 100.0, 200.0, 300.0, 400.0, 500.0])}),
+            ("ton_f_bool", {**base, "ton_f": np.zeros(6, dtype=bool)}),
+            ("ton_qa_neg", {**base, "ton_qa": np.array([-1, 100, 100, 100, 100, 100], np.int16)}),
+            ("ton_qa_overflow", {**base, "ton_qa": np.array([256, 100, 100, 100, 100, 100], np.int16)}),
+            ("ton_qa_nan", {**base, "ton_qa": np.array([np.nan, 100, 100, 100, 100, 100], np.float32)}),
+            ("ton_qa_frac", {**base, "ton_qa": np.array([100.5, 100, 100, 100, 100, 100], np.float32)}),
+            ("ton_qp_bool", {**base, "ton_qp": np.zeros(6, dtype=bool)}),
+            ("ton_sqp_overflow", {**base, "ton_sqp": np.array([256, 0, 0, 0, 0, 0], np.int16)}),
+            ("ton_dc_nan", {**base, "ton_dc": np.float32(np.nan)}),
+            ("ton_dc_vec", {**base, "ton_dc": np.array([0.0, 0.1], np.float32)}),
+            ("ton_sdc_inf", {**base, "ton_sdc": np.float32(np.inf)}),
+            ("ton_dc_bool", {**base, "ton_dc": np.bool_(True)}),
+            ("fq_gm_bad_len", {**base, "fq_gm": np.zeros(1109, np.int8)}),
+            ("fq_gs_bad_len", {**base, "fq_gs": np.zeros(1111, np.int8)}),
+            ("fq_gm_nan", {**base, "fq_gm": np.concatenate([[np.nan], np.zeros(1109)])}),
+            ("fq_gm_bool", {**base, "fq_gm": np.zeros(1110, dtype=bool)}),
+            ("tonal_am_with_clicks", {**base_am, "clk_dpos": np.array([100], np.uint16),
+                                      "clk_grp": np.array([0], np.uint8), "clk_amp": np.array([0.1], np.float16),
+                                      "clk_ker": np.zeros((1, 16), np.float16), "clk_fc": np.float32(10000.0)}),
+            ("tonal_am_with_gate", {**base_am, "gate_a": np.int32(100), "gate_b": np.int32(4000)}),
+            ("tonal_am_t0_frac", {**base_am, "am_t0": np.float32(1.5)}),
+            ("tonal_am_t0_nan", {**base_am, "am_t0": np.float32(np.nan)}),
+            ("tonal_am_t0_bool", {**base_am, "am_t0": np.bool_(True)}),
+            ("tonal_am_t0_vec", {**base_am, "am_t0": np.array([0, 1], np.int32)}),
+        ]
+        for label, bad_z in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    render_layer(bad_z)
+        with self.assertRaises(ValueError):
+            fq_apply(np.zeros(256), np.zeros(100))
+        # 空谱线边界 len(ton_f) == 0：无 am 与有 am 均可安全回放
+        for label, tpl in (("empty_no_am", base), ("empty_with_am", base_am)):
+            with self.subTest(case=label):
+                ze = {**tpl,
+                      "ton_f": np.array([], np.float64),
+                      "ton_qa": np.array([], np.uint8),
+                      "ton_qp": np.array([], np.uint8),
+                      "ton_sqa": np.array([], np.uint8),
+                      "ton_sqp": np.array([], np.uint8)}
+                y_e, s_e = render_layer(ze, shape=True)
+                self.assertEqual(y_e.shape, (4800,))
+                self.assertIsNotNone(s_e)
+                self.assertTrue(np.isfinite(y_e).all() and np.isfinite(s_e).all())
 
 
 if __name__ == '__main__':

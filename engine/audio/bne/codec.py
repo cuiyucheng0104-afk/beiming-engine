@@ -14,7 +14,7 @@
     "s"  字符串     {"t":"s","v":str}（不占 blob）
     "r"  原始数组   {"t":"r","dt":dtype.str,"sh":shape,"n":nbytes}
     "q"  量化数组   {"t":"q","tf":"lin"|"log","st":步长,"dl":是否末轴差分,"dt":整型dtype,"sh":shape,"n":nbytes}
-                    解码 q = cumsum(blob)（dl 时）→ x = q*st → exp(x)（tf="log" 时）→ float32（mod_f 例外，保持 float64）
+                    解码 q = cumsum(blob)（dl 时）→ x = q*st → exp(x)（tf="log" 时）→ float32（mod_f、ton_f 例外，保持 float64）
 
 接口：
     pack_bne(z, qscale=0.1) → bytes            dict（numpy 数组/标量）→ .bne 字节；STEPS 里的浮点键按 步长×qscale 量化
@@ -34,6 +34,7 @@ STEPS = {
     "noise_A_all": ("log", 0.03, False), "noise_EQ": ("log", 0.02, True),  # 线性幅度，取对数后量化
     "mod_A": ("log", 0.02, False), "mod_alpha": ("log", 0.01, False),
     "mod_phi": ("lin", 0.02, False), "mod_tau": ("lin", 1e-4, False), "mod_f": ("lin", 0.01, True),
+    "ton_f": ("lin", 0.004, True),
 }
 _LZ = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 16, "lc": 0, "lp": 0, "pb": 0}]
 MAGIC = b"BNE1"
@@ -54,7 +55,7 @@ def _int_dtype(q):
 
 
 def pack_bne(z, qscale=0.1):
-    """dict → .bne 字节。z 的值先 np.asarray；mod_f 存在时按频率升序重排全部 mod_*（模态求和与顺序无关，排序后差分更可压）。"""
+    """dict → .bne 字节。z 的值先 np.asarray；mod_f/ton_f 存在时分别按频率升序重排联动数组（求和与顺序无关，排序后差分更可压）。"""
     z = {k: np.asarray(z[k]) for k in z.keys()}
     if "mod_f" in z:
         o = np.argsort(z["mod_f"])
@@ -63,6 +64,17 @@ def pack_bne(z, qscale=0.1):
                 z[k] = z[k][o]
         if "mod_phi" in z:
             z["mod_phi"] = np.angle(np.exp(1j * z["mod_phi"].astype(np.float64)))
+    if "ton_f" in z:
+        tf = z["ton_f"]
+        if tf.ndim != 1:
+            raise ValueError(f"ton_f 必须为一维数组：ndim={tf.ndim}")
+        o = np.argsort(tf, kind="stable")
+        for k in ("ton_f", "ton_qa", "ton_qp", "ton_sqa", "ton_sqp"):
+            if k in z:
+                a = z[k]
+                if a.ndim != 1 or len(a) != len(tf):
+                    raise ValueError(f"{k} 必须为一维且与 ton_f 等长：{a.shape} vs {tf.shape}")
+                z[k] = a[o]
     meta, blobs = {}, []
     for k, a in z.items():
         if k in STEPS and a.dtype.kind == "f" and a.size:
@@ -162,7 +174,7 @@ def unpack_bne(buf):
             if m.get("dl"):
                 q = np.cumsum(q, axis=-1)
             x = q * m["st"]
-            z[k] = (np.exp(x) if m["tf"] == "log" else x).astype(np.float32 if k != "mod_f" else np.float64)
+            z[k] = (np.exp(x) if m["tf"] == "log" else x).astype(np.float32 if k not in ("mod_f", "ton_f") else np.float64)
         elif m["t"] == "r":
             z[k] = a
         else:
