@@ -172,26 +172,70 @@ test('async-media 适配器：queued → running → succeeded 按 pollIntervalM
 });
 
 test('async-media 适配器：调用方中止或预算用完时先向端点发 cancel，再抛 AbortError 或 timeout.budget；cancel 失败只记不盖', async (t) => {
+  // 调用方中止分支：真实 HTTP 端点，收到首次 GET 轮询后经因果握手立即中止，消除盲等定时器竞态
+  let markFirstPoll;
+  const firstPollSeen = new Promise((resolve) => { markFirstPoll = resolve; });
   const server = await listen((req, res) => {
     if (req.url.endsWith('/cancel')) return sendJson(res, 202, { jobId: 'job-7', status: 'canceled' });
+    if (req.method === 'GET' && req.url === '/v1/infer/jobs/job-7') {
+      sendJson(res, 200, { jobId: 'job-7', status: 'running' });
+      markFirstPoll();
+      return;
+    }
     return sendJson(res, 200, { jobId: 'job-7', status: 'running' });
   });
   t.after(server.close);
   const adapter = createAsyncMediaAdapter({ baseUrl: server.baseUrl, pollIntervalMs: 5 });
   const controller = new AbortController();
   const pending = adapter.run(mediaJob(), { signal: controller.signal });
-  setTimeout(() => controller.abort(new Error('用户点了停')), 30);
+  const abortWhenPolled = firstPollSeen.then(() => controller.abort(new Error('用户点了停')));
   await assert.rejects(pending, (error) => error.name === 'AbortError' && error.code === 'infer.canceled' && error.cause?.message === '用户点了停' && error.cancel?.ok === true && error.cancel.status === 202);
-  await assert.rejects(adapter.run(mediaJob({ prompt: 'x' }, { budget: { maxWallMs: 40 } }), {}), (error) => error.code === 'timeout.budget' && error.cancel?.ok === true);
-  const cancels = server.requests.filter((req) => req.url === '/v1/infer/jobs/job-7/cancel');
-  assert.equal(cancels.length, 2);
-  assert.ok(cancels.every((req) => req.method === 'POST'));
-  assert.ok(server.requests.filter((req) => req.url === '/v1/infer/jobs/job-7').length >= 2, '中止前至少轮询过一次');
+  await abortWhenPolled;
+  const abortCancels = server.requests.filter((req) => req.url === '/v1/infer/jobs/job-7/cancel');
+  assert.equal(abortCancels.length, 1);
+  assert.equal(abortCancels[0].method, 'POST');
+  assert.ok(server.requests.filter((req) => req.method === 'GET' && req.url === '/v1/infer/jobs/job-7').length >= 1, '中止前至少轮询过一次');
+
+  // 墙钟预算耗尽分支：注入确定性内存 fetchImpl 消除 loopback 调度抖动，保持紧凑预算并验证 202 / 500 取消路径
+  const jsonResponse = (status, value) => {
+    const body = Buffer.from(JSON.stringify(value));
+    const headers = new Map([['content-type', 'application/json'], ['content-length', String(body.length)]]);
+    return { ok: status >= 200 && status < 300, status, headers: { get: (name) => headers.get(name.toLowerCase()) ?? null }, body: [body] };
+  };
+  const makeBudgetFetch = (jobId, cancelStatus, cancelBody) => {
+    const requests = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method ?? 'GET').toUpperCase();
+      const { pathname } = new URL(url);
+      if (init.signal?.aborted) throw init.signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' });
+      requests.push({ method, url: pathname });
+      if (method === 'POST' && pathname === '/v1/infer/jobs') return jsonResponse(200, { jobId, status: 'running' });
+      if (method === 'GET' && pathname === `/v1/infer/jobs/${jobId}`) return jsonResponse(200, { jobId, status: 'running' });
+      if (method === 'POST' && pathname === `/v1/infer/jobs/${jobId}/cancel`) return jsonResponse(cancelStatus, cancelBody);
+      return jsonResponse(404, {});
+    };
+    return { fetchImpl, requests };
+  };
+
+  const budgetOk = makeBudgetFetch('job-7', 202, { jobId: 'job-7', status: 'canceled' });
+  await assert.rejects(
+    createAsyncMediaAdapter({ baseUrl: 'http://async-media.test', pollIntervalMs: 5, fetchImpl: budgetOk.fetchImpl }).run(mediaJob({ prompt: 'x' }, { budget: { maxWallMs: 40 } }), {}),
+    (error) => error.code === 'timeout.budget' && error.cancel?.ok === true && error.cancel.status === 202,
+  );
+  const budgetCancels = budgetOk.requests.filter((req) => req.url === '/v1/infer/jobs/job-7/cancel');
+  assert.equal(budgetCancels.length, 1);
+  assert.equal(budgetCancels[0].method, 'POST');
+  assert.ok(budgetOk.requests.filter((req) => req.method === 'GET' && req.url === '/v1/infer/jobs/job-7').length >= 1, '预算耗尽前至少轮询过一次');
+
   // cancel 自己失败：原错误照抛，cancel.ok 为 false
-  const broken = await listen((req, res) => (req.url.endsWith('/cancel') ? sendJson(res, 500, {}) : sendJson(res, 200, { jobId: 'job-8', status: 'running' })));
-  t.after(broken.close);
-  await assert.rejects(createAsyncMediaAdapter({ baseUrl: broken.baseUrl, pollIntervalMs: 5 }).run(mediaJob({ prompt: 'y' }, { budget: { maxWallMs: 30 } }), {}),
-    (error) => error.code === 'timeout.budget' && error.cancel?.ok === false && /HTTP 500/.test(error.cancel.message));
+  const budgetBroken = makeBudgetFetch('job-8', 500, {});
+  await assert.rejects(
+    createAsyncMediaAdapter({ baseUrl: 'http://async-media.test', pollIntervalMs: 5, fetchImpl: budgetBroken.fetchImpl }).run(mediaJob({ prompt: 'y' }, { budget: { maxWallMs: 30 } }), {}),
+    (error) => error.code === 'timeout.budget' && error.cancel?.ok === false && /HTTP 500/.test(error.cancel.message),
+  );
+  const brokenCancels = budgetBroken.requests.filter((req) => req.url === '/v1/infer/jobs/job-8/cancel');
+  assert.equal(brokenCancels.length, 1);
+  assert.equal(brokenCancels[0].method, 'POST');
 });
 
 test('async-media 适配器：failed/canceled 报 failure.infer-backend，记录不合协议报 env.infer-backend-unreachable；已见终态就不 cancel', async (t) => {

@@ -1,7 +1,10 @@
 // CI 分片表：unit-matrix、render、windows-paths-matrix 三个矩阵各有哪几路、每路的参数，以及「测试域 → 分片」的归属。
 // ci.yml 的三个矩阵不手写，统一取 fromJSON(needs.filter.outputs.plan).<矩阵>，由 ci-filter.mjs 调 planCi 按改动给出；
 // workflows.test.mjs 守卫这张表不重不漏，shards.test.mjs 守卫 beiming 二分，ci-plan.test.mjs 守卫分流 0 漏检。增删分片、挪目录只改这里。
+import { fileURLToPath } from 'node:url';
 import { domainOf } from '../../tools/run-tests.mjs';
+import { PIXEL_PATHS } from '../../tools/baseline/lib/git.mjs';
+import { loadSets } from '../../tools/baseline/lib/sets.mjs';
 
 // 一路分片：only = 显式认领的测试域（--only）；skip = 兜底片的 --skip 清单（没被任何一片认领的域自动落进来，不会漏）。
 // setup_browser / require_caps / shard 只有 render 用。shard 的两片（beiming 域 a / b）的 tests_args 只说明认领的域，ci.yml 不展开它：
@@ -74,17 +77,51 @@ export function splitBeiming(files) {
 export const TEST_ALWAYS_FULL_RE = /selftest\.test\.mjs$/i;
 export const TESTS_READ_BY_OTHERS = ['beiming/api/api.test.mjs', 'beiming/bench/exam.test.mjs', 'beiming/cards/m1a-cards.test.mjs', 'engine/audio/test_audio.py', 'engine/look/look.test.mjs', 'lab/regress.test.mjs'];
 
-// 可分流区域：改到这里的代码文件（.mjs / .js / .cjs / .py）只跑受影响的测试域。domains 是保守上界；halves 是 beiming 域受影响的片
-// （缺省两片）。ci-plan.test.mjs 按仓库真实的引用图逐个区域核对，表里少一个域、少一片就红。
+// 金标准像素路径（单源读取 tools/baseline/lib/git.mjs 的 PIXEL_PATHS + tools/baseline/sets.json 全部页面与冻结页面路径）
+const SETS_FILE = fileURLToPath(new URL('../../tools/baseline/sets.json', import.meta.url));
+function loadGoldenPixelPaths() {
+  const sets = loadSets(SETS_FILE);
+  const out = new Set(PIXEL_PATHS);
+  const addPage = p => { for (const r of [p?.dir, p?.template, p?.requires]) if (r && r !== '.') out.add(r); };
+  for (const p of Object.values(sets.pages ?? {})) addPage(p);
+  for (const a of Object.values(sets.annotations ?? {})) for (const fp of Object.values(a?.frozenFor ?? {})) addPage(fp);
+  return Object.freeze([...out].sort());
+}
+export const GOLDEN_PIXEL_PATHS = loadGoldenPixelPaths();
+export function isGoldenPixelPath(p) {
+  if (typeof p !== 'string' || !p) return false;
+  const lower = p.toLowerCase();
+  return GOLDEN_PIXEL_PATHS.some(px => {
+    const k = px.replace(/\/+$/, '').toLowerCase();
+    return lower === k || lower.startsWith(`${k}/`);
+  });
+}
+
+// 可分流区域：改到这里受控扩展名的文件（默认 .mjs/.js/.cjs/.py，.claude/skills/ 限 .md）只跑受影响的测试域。domains 是保守上界；
+// halves 是 beiming 域受影响的片（缺省两片）；golden 缺省 true（Fail-Closed），仅零直达/传递触及 GOLDEN_PIXEL_PATHS 的区域允许标 false。
+// ci-plan.test.mjs 按仓库真实的静态引用图逐个区域核对 0 漏检，并守卫所有通向 pixelPaths 的路径绝不跳 golden。
 // 不在表里的代码路径一律全量：根配置、工作流、共享脚本、tests/ 下的非测试文件、未知目录，以及 engine/ 整个目录——有跨引用或不确定就 Fail-Closed。
 // engine/ 不进表有两个原因：页面在浏览器里加载这些模块，引用图看不到；engine/audio/ 还被出片链以 python -m engine.audio.voice / engine.audio.qa 调用，
 // tests/native、tests/offscreen、tests/style、beiming/jobs 的测试都会跑到它（ci-plan.test.mjs 按引用图算出来 12 个域）。
+const BEIMING_CORE_DOMAINS = ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'env', 'offscreen', 'style', 'tools'];
+const ROUTE_COMMON_DOMAINS = ['assets', 'audio', 'beiming', 'c-style', 'ci', 'cli', 'env', 'film', 'governance', 'offscreen', 'production', 'qa', 'render', 'routes', 'style'];
 export const ROUTABLE = {
-  'audio/': { domains: ['audio', 'env', 'film', 'production', 'render'] },
-  'beiming/api/': { domains: ['beiming', 'beiming-api', 'ci', 'env', 'style'] },
-  'beiming/jobs/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'env', 'offscreen', 'style', 'tools'] },
-  'beiming/calib/': { domains: ['beiming', 'ci'] },
-  'beiming/infer/': { domains: ['beiming'], halves: ['b'] },
+  'audio/': { domains: ['audio', 'env', 'film', 'production', 'render'], golden: true },
+  'beiming/api/': { domains: ['beiming', 'beiming-api', 'ci', 'env', 'style'], golden: false },
+  'beiming/jobs/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'beiming/calib/': { domains: ['beiming', 'ci'], golden: false },
+  'beiming/infer/': { domains: ['beiming'], halves: ['b'], golden: false },
+  'beiming/bench/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'offscreen', 'tools'], golden: false },
+  'beiming/cards/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'beiming/sources/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'beiming/verify/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'beiming/observe/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'tools/offscreen/': { domains: ['ci', 'offscreen'], golden: false },
+  'routes/a-webgl/': { domains: [...ROUTE_COMMON_DOMAINS, 'golden', 'native'].sort(), halves: ['b'], golden: true },
+  'routes/b-native/': { domains: [...ROUTE_COMMON_DOMAINS, 'native'].sort(), halves: ['b'], golden: false },
+  'routes/d-pathtrace/': { domains: [...ROUTE_COMMON_DOMAINS, 'golden', 'pathtrace'].sort(), halves: ['b'], golden: false },
+  '.claude/skills/': { domains: ['agent-layer'], fileRe: /\.md$/i, golden: false },
+  'tools/repo-check/rules/agent/': { domains: ['agent-layer', 'c-style', 'env', 'golden', 'governance', 'native', 'production', 'style'], golden: false },
 };
 
 // 测试域（domains）与 beiming 分片（halves：null = 两片都跑）→ 某个矩阵要跑的路：认领了这些域的每一片；有域没有任何一片认领、也不在兜底片的
@@ -102,13 +139,15 @@ const gateOf = (prefix, legs) => legs.map(l => `${prefix} (${l.part})`).join('\n
 const SMOKE_PARTS = new Set(['smoke', 'golden']);
 
 // 改动 → 三个矩阵的完整计划。full = 全量（push main、workflow_call、不可分流的改动、仓库变量 CI_FULL_ONLY）；
-// testOnly = 只改了测试文件：冒烟出片与金标准与它无关，同时跳过 smoke 与 golden。分流出空矩阵说明表配错了，退回全量
-export function planCi({ full = false, domains = [], halves = null, testOnly = false } = {}) {
+// testOnly = 只改了测试文件：冒烟出片与金标准与它无关，同时跳过 smoke 与 golden；
+// needGolden = false（仅直接 PR 命中可分流区域且零路径影响 GOLDEN_PIXEL_PATHS 时）：跳过 golden、保留 smoke。分流出空矩阵退回全量
+export function planCi({ full = false, domains = [], halves = null, testOnly = false, needGolden = true } = {}) {
   const pick = legs => (full ? legs : legsFor(legs, domains, halves));
-  const unit = pick(UNIT_LEGS), windows = pick(WINDOWS_LEGS), render = pick(RENDER_LEGS).filter(l => !(testOnly && SMOKE_PARTS.has(l.part)));
+  const unit = pick(UNIT_LEGS), windows = pick(WINDOWS_LEGS);
+  const render = pick(RENDER_LEGS).filter(l => full || (testOnly ? !SMOKE_PARTS.has(l.part) : (needGolden || l.part !== 'golden')));
   if (!(unit.length && render.length && windows.length)) return planCi({ full: true });
   return {
-    full, test_only: testOnly,
+    full, test_only: testOnly, need_golden: full ? true : (!testOnly && needGolden),
     unit: matrixOf(unit), render: matrixOf(render), windows: matrixOf(windows),
     unit_gate: gateOf('unit-shard', unit), render_gate: gateOf('render', render), windows_gate: gateOf('windows-paths', windows),
   };

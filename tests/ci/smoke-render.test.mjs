@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { notBlank, isBt709Tv, explainFailure, PHASES, DEFAULT_PARALLEL, DEFAULT_GOLDEN_JOBS, normalizeParallelArgv, buildExecutionUnits, runPhaseSchedule } from './smoke-render.mjs';
+import { notBlank, isBt709Tv, explainFailure, PHASES, DEFAULT_PARALLEL, DEFAULT_GOLDEN_JOBS, MAX_GOLDEN_JOBS, normalizeParallelArgv, buildExecutionUnits, runPhaseSchedule } from './smoke-render.mjs';
 import { runNode, REPO } from './helpers.mjs';
 
 const TOOL = path.join(REPO, 'tests/ci/smoke-render.mjs');
@@ -231,9 +231,15 @@ test('golden 阶段（I2）：缺失跳过、显式 capture、已有清单走 co
   }
 });
 
-test('--golden-jobs：默认 2、接受正整数，0 / 负数 / 小数 / 非数字 / 缺值均 Fail-Closed 退出 2', async () => {
+test('--golden-jobs：默认 2、仅接受 1..16 整数；0 / 负数 / 超上界 17 / 小数 / 非数字 / 缺值均 Fail-Closed 退出 2', async () => {
   assert.equal(DEFAULT_GOLDEN_JOBS, 2);
-  for (const bad of [['--golden-jobs', '0'], ['--golden-jobs', '-1'], ['--golden-jobs', 'abc'], ['--golden-jobs', '1.5'], ['--golden-jobs=0'], ['--golden-jobs']]) {
+  assert.equal(MAX_GOLDEN_JOBS, 16);
+  for (const ok of [1, 16]) {
+    const r = await runNode(TOOL, ['--golden-jobs', String(ok), '--plan', '--only', 'golden', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+    assert.equal(r.code, 0, `--golden-jobs ${ok} 应放行：${r.stderr}`);
+    assert.equal(r.json.goldenJobs, ok);
+  }
+  for (const bad of [['--golden-jobs', '0'], ['--golden-jobs', '-1'], ['--golden-jobs', '17'], ['--golden-jobs', '999'], ['--golden-jobs=17'], ['--golden-jobs', 'abc'], ['--golden-jobs', '1.5'], ['--golden-jobs=0'], ['--golden-jobs']]) {
     const r = await runNode(TOOL, [...bad, '--plan', '--only', 'golden', '--json']);
     assert.equal(r.code, 2, `${bad.join(' ')} 应 exit 2：${r.stderr}`);
     assert.match(r.json.error.code, /^usage\./);
