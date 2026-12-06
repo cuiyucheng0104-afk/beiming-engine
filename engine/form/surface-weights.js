@@ -1,4 +1,6 @@
 // 北冥引擎 · 按几何估算逐面重要度与贴图密度。RawMesh 使用米、Y 朝上，返回值沿用输入面序。
+//   面向人能走进去的场景：高度门槛按米写死，相距不到一毫米的顶点当成同一点（更细的网格先放大）。
+//   地面高度是全场一个数，坡地、多层地下室估不准时由调用方传 groundY。
 //   SURFACE_CLASS_NAMES：冻结的类别号到英文名称表。
 //   computeOpenness(mesh, {bvh, rays, radius}?) → Float32Array，近处余弦半球的可见份额。
 //   computeCurvature(mesh, {scale}?) → {value, raw, smooth}，归一化凸曲率、每米凸转角与圆滑份额。
@@ -28,7 +30,7 @@ function checkBvh(mesh, bvh) {
 
 function faceData({ verts, tris }) {
   const area = new Float64Array(tris.length / 3);
-  const center = new Float64Array(tris.length), normal = new Float32Array(tris.length);
+  const center = new Float64Array(tris.length), normal = new Float64Array(tris.length);
   for (let t = 0; t < area.length; t++) {
     const h = 3 * t, a = 3 * tris[h], b = 3 * tris[h + 1], c = 3 * tris[h + 2];
     const ux = verts[b] - verts[a], uy = verts[b+1] - verts[a+1], uz = verts[b+2] - verts[a+2];
@@ -147,17 +149,22 @@ function curvatureOf(mesh, { area, normal, center }, welded, scale) {
       if (other <= f) continue;
       const q = faces[other], j = 3*q;
       const d = normal[h]*normal[j] + normal[h+1]*normal[j+1] + normal[h+2]*normal[j+2];
-      if (d > 0.9999 || d < -0.985) continue;
+      if (d < -0.985) continue;
+      // 反余弦在零附近丢精度，切得很密的曲面相邻面只差零点几度：用叉积长度求角。
+      const angle = Math.atan2(Math.hypot(normal[h+1]*normal[j+2] - normal[h+2]*normal[j+1],
+        normal[h+2]*normal[j] - normal[h]*normal[j+2], normal[h]*normal[j+1] - normal[h+1]*normal[j]), d);
+      if (angle < 1e-6) continue;
       const a = 3*welded[h + edge], b = 3*welded[h + (edge+1)%3];
       // 面内两点焊到同格时，折回的同一条边只累计一次。
       if (a === b || (collapsed && edge !== (i0 === i1 ? 1 : 0))) continue;
-      let sigma = 0;
+      let sigma = 0, reach = 0;
       for (let axis = 0; axis < 3; axis++) {
         const mid = verts[a+axis] + (verts[b+axis] - verts[a+axis]) / 2;
         sigma += (center[j+axis] - mid) * normal[h+axis] + (center[h+axis] - mid) * normal[j+axis];
+        reach += Math.abs(center[j+axis] - mid) + Math.abs(center[h+axis] - mid);
       }
-      if (Math.abs(sigma) <= 1e-5) continue;
-      const angle = Math.acos(d);
+      // 凹凸按两面重心离棱的距离的比例判，面再小也分得出。
+      if (Math.abs(sigma) <= 1e-8 * reach) continue;
       const tau = 0.5 * angle * Math.hypot(verts[b]-verts[a], verts[b+1]-verts[a+1], verts[b+2]-verts[a+2]);
       const sum = sigma < 0 ? convex : concave;
       sum[t] += tau;
@@ -181,11 +188,20 @@ export function computeCurvature(mesh, { scale = 1.5 } = {}) {
   return curvatureOf(mesh, faceData(mesh), weldedCorners(mesh), scale);
 }
 
+const ORGANIC_WORDS = new Set(['tree', 'plant', 'bush', 'foliage', 'leaf', 'leaves', 'rock', 'statue', 'cloth', 'fabric', 'character', 'animal']);
+const HARD_WORDS = new Set(['machine', 'vehicle', 'car', 'crate', 'barrel', 'pipe', 'door', 'window', 'rail', 'ladder', 'lamp', 'chair', 'table']);
+const STRUCTURE_WORDS = new Set(['floor', 'ground', 'wall', 'ceiling']), ROOF_WORDS = new Set(['roof']);
+
 function partClass(name) {
-  // 下划线等分隔符在部件名里分词，英文词内的字母与数字保留。
-  if (/(?:^|[^a-z0-9])(?:tree|plant|bush|foliage|leaf|rock|statue|cloth|fabric|character|animal)(?:es|s)?(?:$|[^a-z0-9])|树|草|雕像|石像|布/i.test(name)) return ORGANIC;
-  if (/(?:^|[^a-z0-9])(?:machine|vehicle|car|crate|barrel|pipe|door|window|rail|ladder|lamp|chair|table)(?:es|s)?(?:$|[^a-z0-9])|箱|门|窗|管道|机器/i.test(name)) return HARD;
-  if (/(?:^|[^a-z0-9])roof(?:es|s)?(?:$|[^a-z0-9])|屋顶|屋面/i.test(name)) return ROOF;
+  // 驼峰、数字和符号处分词，复数去掉词尾再查；整词才算，carpet 不是 car。
+  const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/);
+  const has = set => words.some(w => set.has(w) || (w.endsWith('s') && (set.has(w.slice(0, -1)) || set.has(w.slice(0, -2)))));
+  // 名字里带地面、墙这类结构词的（草坪地面、门厅地面）按几何归类，不让里面的单字抢先。
+  if (!has(STRUCTURE_WORDS) && !/地面|地板|地坪|楼板|墙|天花|顶棚|吊顶/.test(name)) {
+    if (has(ORGANIC_WORDS) || /树|灌木|草丛|植物|植被|雕像|石像|岩石|布料|窗帘|织物/.test(name)) return ORGANIC;
+    if (has(HARD_WORDS) || /箱|门|窗|管道|机器/.test(name)) return HARD;
+  }
+  if (has(ROOF_WORDS) || /屋顶|屋面/.test(name)) return ROOF;
 }
 
 function estimateGround({ area, center, normal }, { min, max }) {
@@ -259,7 +275,7 @@ export function classifyFaces(mesh, { bvh, curvature, groundY } = {}) {
       category = count[r] >= 20 && rounded[r] > 0.6 * curvedArea[r] ? ORGANIC : HARD;
     } else if (ny < -0.7 && y > groundY + 1.8) category = CEILING;
     else if (ny > 0.7 && Math.abs(y - groundY) < 1.2) category = FLOOR;
-    else if (ny > 0.35 && y > groundY + 3.5) {
+    else if (ny > 0.35 && y > groundY + 2) {
       category = occluded(bvh, [center[h], y + 0.05, center[h+2]], UP, range) ? FLOOR : ROOF;
     } else if (ny > 0.7) category = FLOOR;
     else if (curvature.value[t] > 0.65 && size[r] < 30) category = HARD;

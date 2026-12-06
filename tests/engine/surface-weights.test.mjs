@@ -383,3 +383,27 @@ test('面数不符的树、预计算通道和片号均报 RangeError', () => {
     assert.throws(() => computeSurfaceWeights(mesh,{ ...facts, classes: { ...facts.classes,[key]: empty } }), RangeError);
   }
 });
+
+test('切得很密的圆柱曲率仍是半径的倒数，不因相邻面夹角太小而归零', () => {
+  const { raw, value, smooth } = computeCurvature(cylinder(5, 1024));
+  for (let t = 0; t < raw.length; t++) {
+    near(raw[t], 0.2, 0.004);
+    near(value[t], raw[t]/(raw[t]+1.5), 1e-6);
+    assert.equal(smooth[t], 1);
+  }
+});
+
+test('高过人头、上方露天的平顶算屋顶，上面还有一层的算楼板', () => {
+  const mesh = mergeMeshes([floor(-20,0,-20,40,40), floor(0,2.6,0,4,4), floor(10,2.6,10,4,4), floor(10,5.2,10,4,4)]);
+  const { cls, groundY } = classifyFaces(mesh);
+  assert.equal(groundY, 0);
+  assert.deepEqual(Array.from(cls, c => SURFACE_CLASS_NAMES[c]),
+    ['floor','floor','roof','roof','floor','floor','roof','roof']);
+});
+
+test('部件名按驼峰、数字和不规则复数分词，中文只认整词，带结构词的名字按几何归类', () => {
+  const names = ['草坪地面','门厅地面','布局墙','瀑布','leaves','tree01','TreeTrunk','oldTree','窗帘','carpet','灌木丛','DoorFrame2','lawn_floor_plant'];
+  const mesh = mergeMeshes(names.map((_,i) => floor(3*i,0,0,1,1)), { partNames: names });
+  const result = classifyFaces(mesh).cls, expected = [0,0,0,0,4,4,4,4,4,0,4,5,0];
+  result.forEach((c,t) => assert.equal(c, expected[mesh.triPart[t]], names[mesh.triPart[t]]));
+});
