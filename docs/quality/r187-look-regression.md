@@ -2,7 +2,7 @@
 
 本页由 `node engine/look/r187-look-regression.mjs --write` 生成，数据在同名的 `.json` 里；不要手改，重跑即可。卡通着色层那一半见 [r187-toon-regression.md](r187-toon-regression.md)。
 
-结论：**过门**。`engine/look`（ID 图与整条后期链）在 three r187 下实渲的结果对 r170 金标准：版本门（按两张渲染页实际发出的模块请求）过；ID 图的离散编号 0 个像素不同（要 0；低段 0、高段 0，各比各的），非有限数（NaN / Infinity）的像素 0 个（要 0），线宽 / 可见度通道最大差 0（容差 0.001）；逐级与整帧 18 / 18 项过门（PSNR ≥ 50 dB、差 > 1 级的像素 ≤ 0.1%、差 > 5 级的像素 ≤ 0.1%），其中 18 项逐字节相同；负对照 3 / 3 组跌破 35 dB；逐道消融 20 / 20 组被门拦住；r170 对冻结的金标准（基线 `1a7295e3`）没变；两版页面控制台告警 0 条。
+结论：**过门**。`engine/look`（ID 图与整条后期链）在 three r187 下实渲的结果对 r170 金标准：版本门（按两张渲染页实际发出的模块请求）过；ID 图的离散编号 0 个像素不同（要 0；低段 0、高段 0，各比各的），非有限数（NaN / Infinity）的像素 0 个（要 0），线宽 / 可见度通道最大差 0（容差 0.001）；逐级与整帧 18 / 18 项过门（PSNR ≥ 50 dB、差 > 1 级的像素 ≤ 0.1%、差 > 5 级的像素 ≤ 0.1%），其中 18 项逐字节相同；负对照 3 / 3 组跌破 35 dB；逐道消融 20 / 20 组被门拦住；r170 对冻结的金标准（基线 `d538decf`）没变；两版页面控制台告警 0 条。
 
 - 实际运行平台：linux-x64，Node v26.13.1，无头 Chrome 153.0.8010.12，ANGLE 后端 default
 - WebGL 渲染器：ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 5090/PCIe/SSE2, OpenGL ES 3.2)
@@ -71,7 +71,7 @@
 
 ## r170 对冻结的金标准
 
-上面的 r170 与 r187 跑的是同一份 `engine/look`，两版一起改坏时互比照样全等。所以 r170 这边另外对一份冻结的金标准（`engine/look/r187-look-regression.golden.json`，基线 `1a7295e3`，冻结于 default：ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 5090/PCIe/SSE2, OpenGL ES 3.2)），它不随待测代码重生：
+上面的 r170 与 r187 跑的是同一份 `engine/look`，两版一起改坏时互比照样全等。所以 r170 这边另外对一份冻结的金标准（`engine/look/r187-look-regression.golden.json`，基线 `d538decf`，冻结于 default：ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 5090/PCIe/SSE2, OpenGL ES 3.2)），它不随待测代码重生：
 
 - 着色器摘要：标定场景这一趟在 r170 下交给 WebGL 编译的全部着色器源码（three 展开 `#include`、加完前缀之后的最终文本，共 49 段）各自的 SHA-256，逐字节比。没有变化。
 - 缩略图：逐级画面各一张 16 × 12 的缩略图，每块 40 × 40 像素，存 RGB 均值与粗糙度（块内绿色通道相邻像素差的平均值 × 8；均值看不出的颗粒、纸纹、笔触靠它）。均值差最大不超过 4 级、平均不超过 0.6 级（按 RGB 里最差的通道），粗糙度差最大不超过 8、平均不超过 0.6。容差是给不同显卡 / 软件渲染留的：macOS Metal 对 SwiftShader 实测均值最大差 1 级、平均不到 0.28 级，粗糙度最大差 3、平均不到 0.22；只关一道后期时至少有一项远超容差（关颗粒：粗糙度平均 5；关 Kuwahara：粗糙度最大 32；关 bloom：均值最大 24）。离散的 ID / 深度 / 边缘视图（`view-id`、`view-depth`、`view-edge`）不存缩略图：物体边缘差一个像素块差就很大，ID 由下一条的编号像素数管，深度与边缘的结果落在墨线里。

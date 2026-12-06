@@ -279,7 +279,7 @@
     }
   ],
   "goldenAnchor": {
-    "baseline": "1a7295e3",
+    "baseline": "d538decf",
     "backend": "default：ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 5090/PCIe/SSE2, OpenGL ES 3.2)",
     "gate": {
       "maxBlockDiff": 4,
