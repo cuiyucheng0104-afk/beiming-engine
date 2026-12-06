@@ -683,7 +683,8 @@ window.RESULT = {
   half: shot({ aoMap: tex(K, Wh), aoIntensity: 1 }),
   off: shot({ aoMap: tex(K, K), aoIntensity: 0 }),
   orm: shot({ ormMap: tex([0, 255, 255], [255, 0, 0]), aoIntensity: 1 }),
-  ormMid: shot({ ormMap: tex([140, 0, 255], [140, 255, 0]), aoIntensity: 1 }),
+  ormMid: shot({ ormMap: tex([140, 255, 0], [140, 0, 255]), aoIntensity: 1 }),
+  ormRef: shot({ ormMap: tex([140, 0, 0], [140, 0, 0]), aoIntensity: 1 }),
   hook: shot({ aoMap: tex(K, Wh), aoIntensity: 1 }, toonKind({ name: 'gpuAoHook', glsl: 'float gpuAoGain() { return 1.0; }' })),
   flat: shot({ normalMap: tex(UP, UP) }),
   tilt: shot({ normalMap: tex(UP, [255, 128, 128]) }),
@@ -697,9 +698,9 @@ window.RESULT = {
   assert.deepEqual(r.white, r.base, '遮蔽贴图全白：与不给贴图逐像素相同');
   assert.deepEqual(r.off, r.base, 'aoIntensity = 0：给了全黑的遮蔽也不压');
   assert.deepEqual(r.orm, [shade, lit], 'ormMap 只读 R 通道：R = 0 压暗，R = 255 时 G、B 是 0 也不压');
-  // R = 140/255 正落在亮 / 一影的羽化带里（step1 0.55 ± feather1 0.02 的一半），G、B 哪怕只掺进一点，两边颜色就会不同
-  assert.deepEqual(r.ormMid[0], r.ormMid[1], `R 相同、G 与 B 相反的两半颜色相同：${r.ormMid}`);
-  assert.ok(lit.every((v, i) => v - r.ormMid[0][i] >= 1 && r.ormMid[0][i] - shade[i] >= 1), `这个 R 值确实在羽化带里（颜色在亮档与阴影档之间）：${r.ormMid[0]}`);
+  // R = 140/255 正落在亮 / 一影的羽化带里（step1 0.55 ± feather1 0.02 的一半），G 或 B 哪怕只掺进一点，颜色就会和只有 R 的读数不同
+  assert.deepEqual(r.ormMid, r.ormRef, `R 相同时，单独把 G 拉满、单独把 B 拉满，都与 G、B 为 0 的读数相同：${r.ormMid} / ${r.ormRef}`);
+  assert.ok(lit.every((v, i) => v - r.ormRef[0][i] >= 1 && r.ormRef[0][i] - shade[i] >= 1), `这个 R 值确实在羽化带里（颜色在亮档与阴影档之间）：${r.ormRef[0]}`);
   assert.deepEqual(r.hook, r.half, '材质族的 glsl 钩子末尾没有换行，和遮蔽贴图一起用也编得过、画面相同');
   assert.ok(near(r.flat[0], lit) && near(r.flat[1], lit), `中性法线贴图不改画面：${r.flat}`);
   assert.ok(near(r.tilt[0], lit) && near(r.tilt[1], shade), `法线贴图把法线压到侧面的一半掉进阴影档：${r.tilt}`);
