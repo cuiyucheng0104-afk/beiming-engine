@@ -225,7 +225,7 @@ out = col × uExposure + 自发光                                          toon
 | 描边权重 / 实例 ID | `outlineW`、`instanceId` | `toon.js:68`、`toon.js:267-276` | `outlineW` 经 `bind` → `outlineWeight` → `wireOutlines` → `outlineWidth`（`patch.js:69`、`engine/stage/outline.js:21`） |
 | CPU 形变的纹样固定 | `rest: true` + `aRest` 属性 | `toon.js:70`、`toon.js:73-77` | GPU 形变不需要：`vToonObj` 取未变形的 `position` |
 | 遮蔽贴图 | `aoMap` 或 `ormMap`（读 R 通道）、`aoIntensity` | `shadeGlsl` 里紧跟 `float hlS`（`#ifdef USE_AOMAP`） | 只压第一道分档：遮蔽暗处从亮档掉进一影，二影位置不动；`aoIntensity` 默认 0，给了贴图也要调它才生效；网格要有 `uv`；离屏 TSL 版不支持（抛 `unsupported.toon`） |
-| 法线贴图 | `normalMap` | three 自带的 `normal_fragment_maps`，在 `fragmentNormal` 钩子之前 | 分档、边缘光、补光、`uToonPass=1` 的法线都按扰动后的法线；强度用 `material.normalScale`；正片 `ids.js` 的描边不看它；离屏 TSL 版不支持 |
+| 法线贴图 | `normalMap` | three 自带的 `normal_fragment_maps`，在 `fragmentNormal` 钩子之前 | 默认分档、边缘光、补光、`uToonPass=1` 的法线都按扰动后的法线（材质族用 `shade.rimNormal`、`shade.passNormal` 另指法线的，边缘光与法线通道以钩子为准）；强度用 `material.normalScale`；正片 `ids.js` 的描边不看它；离屏 TSL 版不支持 |
 | 半透明 / 不进 ID 通道 | `translucent`、`noId` | `toon.js:176-178`、`toon.js:247-256` | 只影响 `uToonPass=1` 通道；正片 `ids.js` 看 `userData.outline` |
 
 材质族（`toonKind(spec)`，`engine/shade/toon.js:9-14`、`engine/shade/toon.js:186-191`）：`name / shared / firstId / featherMin / bandAA / skyStepUniform / rimCore / depth / layers / pars / glsl / uniforms / vars / shade{rimNormal, bands, skyMask, afterSky, flatMask, afterFill, rimScale, rimLitColor, afterRim, final, passPre, passNormal}`。新光照函数一律写在这些钩子里，不要改引擎公式。

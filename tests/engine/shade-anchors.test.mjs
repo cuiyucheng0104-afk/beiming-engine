@@ -78,6 +78,8 @@ test('卡通材质的遮蔽 / 法线贴图：压暗只进给了遮蔽贴图的�
     '压暗紧跟 float hlS、在第一道分档之前（只压含投影的 hl，第二道分档用的原始 hl 不动）');
   assert.ok(shAo.indexOf('#include <aomap_fragment>') > 0 && shAo.indexOf('#include <aomap_fragment>') < shAo.indexOf('float hlS'), 'three 在 aomap_fragment 里声明 ambientOcclusion，要排在用它之前');
   assert.notEqual(m.customProgramCacheKey(), plain.customProgramCacheKey(), '两版着色器的程序缓存键不同');
+  const hooked = toonKind({ name: 'a5hook', glsl: 'float a5Gain() { return 1.0; }' }).make({ aoMap: ao, aoIntensity: 1, fragmentPars: 'float a5Par;' });
+  assert.doesNotMatch(compile(hooked, 'toon').fragmentShader, /\S[ \t]*#/, '钩子末尾没有换行时，预处理指令也各占一行的开头');
 });
 
 test('弯曲钩子：四种形式 × 四种模式在 r170 的卡通与深度材质上都能注入', () => {

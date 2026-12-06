@@ -247,7 +247,8 @@ ${join(L, 'surface')}${o.fragmentAlbedo || ''}${join(L, 'post')}`;
       sh.vertexShader = patchVertex(sh.vertexShader, o, OWN_VERTEX(o.rest), who);
       // 片元：参数 → 量化投影 → 反照率（斑块 + 钩子）→ 法线钩子 → 卡通合成 → 输出模式
       let f = sh.fragmentShader;
-      f = inject(f, '#include <common>', PARS + (ao ? AO_PARS : '') + (o.fragmentPars || ''), 'after', who);
+      // 遮蔽的声明排在最前：PARS 以材质族的 glsl 钩子结尾，钩子不一定以换行收尾，预处理指令接在它后面会连成一行
+      f = inject(f, '#include <common>', (ao ? AO_PARS : '') + PARS + (o.fragmentPars || ''), 'after', who);
       f = quantizeShadow(f, 'uShadowLo', 'uShadowHi', who);
       f = inject(f, '#include <color_fragment>', albedo(o), 'after', who);
       f = inject(f, '#include <normal_fragment_maps>', o.fragmentNormal || '', 'after', who);
