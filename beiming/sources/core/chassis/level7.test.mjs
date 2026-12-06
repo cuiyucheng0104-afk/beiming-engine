@@ -9,8 +9,8 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import {
-  FORMAL, GATE, LogHist, MASK, MOVED_SHIFT, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
-  renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats,
+  FORMAL, GATE, LogHist, MASK, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
+  renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats, zeroMotion,
 } from './level7.mjs';
 import { MATCH } from './level3.mjs';
 import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
@@ -44,12 +44,13 @@ test('对数直方图的分位与排序求的差在 2% 以内，0 单独计', ()
 const W = 48, H = 32, V = [0.6, -0.35];
 // 起伏放缓（每像素约 0.2 弧度）：双线性取样的误差比噪声小得多，读数主要是噪声
 const texture = (x, y) => 1 + 0.5 * Math.sin(0.2 * x + 0.1 * y) + 0.25 * Math.cos(0.15 * y - 0.07 * x);
-function frameAt(t, sigma, r, { v = V, id = () => 1, depth = () => 2, alpha = () => 1 } = {}) {
-  const n = W * H, out = { y: new Float32Array(n), alpha: new Float32Array(n), id: new Uint32Array(n), depth: new Float32Array(n), motion: new Float32Array(2 * n) };
+function frameAt(t, sigma, r, { v = V, tex = texture, id = () => 1, depth = () => 2, alpha = () => 1, pinned = null } = {}) {
+  const n = W * H, out = { y: new Float32Array(n), base: new Float32Array(n), alpha: new Float32Array(n), id: new Uint32Array(n), depth: new Float32Array(n), motion: new Float32Array(2 * n) };
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      out.y[i] = texture(x - v[0] * t, y - v[1] * t) + sigma * r.n();
+      out.base[i] = tex(x - v[0] * t, y - v[1] * t);
+      out.y[i] = out.base[i] + sigma * (pinned ? pinned[i] : r.n());
       out.alpha[i] = alpha(x, y, t); out.id[i] = id(x, y, t); out.depth[i] = depth(x, y, t);
       out.motion[2 * i] = v[0]; out.motion[2 * i + 1] = v[1];
     }
@@ -57,19 +58,21 @@ function frameAt(t, sigma, r, { v = V, id = () => 1, depth = () => 2, alpha = ()
   return out;
 }
 /**
- * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时照第 7 级的位移置零负对照：
- * 只看总位移 ≥ MOVED_SHIFT 的窗口，核心一侧照常沿位移取一份（base）、原地取一份，参考一侧沿位移取；bump 是 [帧, 倍数] 时核心那一帧
- * 的亮度乘上去
+ * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时照第 7 级的位移置零负对照
+ * （zeroMotion）：只看总位移 ≥ MOVED_SHIFT、没有噪声的那一份（当参考收敛图）原地亮度变化够大的窗口，核心一侧照常沿位移取一份（base）、
+ * 原地取一份，参考一侧沿位移取；contrast 为假时不要求亮度变化（改之前的取法）。bump 是 [帧, 倍数] 时核心那一帧的亮度乘上去。pinned 为真时
+ * 噪声钉在屏幕上（每帧同一个种子）：两边各一张固定的噪声，每帧都加同一张
  */
-function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, bump = null, layers = {} } = {}) {
+function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, contrast = true, bump = null, layers = {}, pinned = false } = {}) {
   const rc = rng(11), rr = rng(22), seq = [];
+  const field = (r) => Float32Array.from({ length: W * H }, () => r.n()), pinC = pinned ? field(rng(33)) : null, pinR = pinned ? field(rng(44)) : null;
   for (let t = 0; t < frames; t++) {
-    const c = frameAt(t, coreSigma, rc, layers), r = frameAt(t, refSigma, rr, layers);
-    seq.push({ ...c, coreY: bump && bump[0] === t ? c.y.map((v) => v * bump[1]) : c.y, refY: r.y });
+    const c = frameAt(t, coreSigma, rc, { ...layers, pinned: pinC }), r = frameAt(t, refSigma, rr, { ...layers, pinned: pinR });
+    seq.push({ ...c, coreY: bump && bump[0] === t ? c.y.map((v) => v * bump[1]) : c.y, refY: r.y, baseY: c.base });
   }
   const ch = new LogHist(), rh = new LogHist(), at = (j) => seq[j];
   if (zero) {
-    const ah = new LogHist(), moved = { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: ah }, { key: 'coreY', hist: ch, fixed: true }, { key: 'refY', hist: rh }] };
+    const ah = new LogHist(), moved = { ...zeroMotion({ aligned: ah, fixed: ch, ref: rh }), ...(contrast ? {} : { minContrast: 0 }) };
     const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: new LogHist() }, { key: 'refY', hist: new LogHist() }], moved });
     return { base: flickerVerdict(ah, rh), ...flickerVerdict(ch, rh), validWindows: s.moved, all: s.valid };
   }
@@ -89,9 +92,9 @@ test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍
   assert.ok(same.pass && Math.abs(same.medianRatio - 1) < 0.1 && Math.abs(same.p95Ratio - 1) < 0.1, JSON.stringify(same));
   const noisy = verdict(0.04, 0.02);
   assert.ok(!noisy.pass && noisy.medianRatio > 1.6 && noisy.p95Ratio > 1.6, JSON.stringify(noisy));
-  // 位移 (0.6, −0.35)，推 4 步总位移 2.8 像素：窗口都算动态的
+  // 位移 (0.6, −0.35)，推 4 步总位移 2.8 像素：窗口都算动态的，其中纹理起伏够大（收敛图原地变化 ≥ MOVED_CONTRAST）的约一半算进负对照
   const zero = verdict(0.02, 0.02, { zero: true });
-  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5 && zero.validWindows === zero.all, `位移置零后中位数比 ${zero.medianRatio}，动态窗口 ${zero.validWindows}/${zero.all}`);
+  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5 && zero.validWindows > 0.3 * zero.all && zero.validWindows < zero.all, `位移置零后中位数比 ${zero.medianRatio}，算进的窗口 ${zero.validWindows}/${zero.all}`);
   // 一帧挪 0.2 像素、推 4 步总位移 0.8 像素：没有动态的窗口，负对照判不出（这样的段量不了位移置零）
   const slow = verdict(0.02, 0.02, { zero: true, layers: { v: [0.2, 0] } });
   assert.ok(slow.all > 0 && slow.validWindows === 0 && !negativeCaught(slow), JSON.stringify(slow));
@@ -108,6 +111,21 @@ test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍
   // 没有噪声、motion 对的时候只剩双线性取样的误差，比噪声小得多
   const exact = verdict(0, 0);
   assert.ok(exact.core.median < 0.2 * same.core.median, `没有噪声时的中位数 ${exact.core.median}，有噪声时 ${same.core.median}`);
+});
+
+test('位移置零：噪声钉在屏幕上、画面多是平滑的面时，只看有纹理或边缘的窗口才判得出（缓推段的情形）', () => {
+  // 每帧同一个种子：原地取的那一份只剩内容的变化，平滑的面推 4 步挪 2.8 像素亮度只变 0.3%，比沿位移双线性取的噪声还稳
+  const smooth = (x, y) => 1 + 0.002 * x + 0.001 * y;
+  const ramp = (d) => Math.min(1, Math.max(0, 0.5 + d / 1.5));
+  // 平滑的面上一块 6 × 6 像素、边缘过渡 1.5 像素的亮块，占不到一成的窗口
+  const square = (x, y) => smooth(x, y) + 0.5 * ramp(3 - Math.abs(x - 24)) * ramp(3 - Math.abs(y - 16));
+  const flat = verdict(0.02, 0.02, { zero: true, pinned: true, layers: { tex: smooth } });
+  assert.ok(flat.all > 0 && flat.validWindows === 0 && !negativeCaught(flat), JSON.stringify(flat));
+  // 改之前的取法（动态的窗口全算）：平滑的面占多数，置零反而更稳，判不出
+  const old = verdict(0.02, 0.02, { zero: true, pinned: true, contrast: false, layers: { tex: square } });
+  assert.ok(old.validWindows === old.all && !negativeCaught(old), JSON.stringify(old));
+  const edges = verdict(0.02, 0.02, { zero: true, pinned: true, layers: { tex: square } });
+  assert.ok(edges.validWindows > 0 && edges.validWindows < 0.1 * edges.all && edges.base.pass && negativeCaught(edges), JSON.stringify(edges));
 });
 
 test('负对照没有有效窗口、比值不是有限数、照常就不过门时不算判得出', () => {
