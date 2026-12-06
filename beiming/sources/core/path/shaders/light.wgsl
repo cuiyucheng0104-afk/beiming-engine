@@ -344,7 +344,7 @@ fn bm_rect_sample(li: Light, x: vec3<f32>, u: vec2<f32>) -> LS {
 // 补偿乘挑中概率的倒数；这个概率同时乘进两侧多重重要性采样的权重：光源一侧的密度乘它，材质一侧的射线打中这盏灯时灯一侧的密度同样
 // 乘它（Cycles 把选灯概率并进光源一侧的密度，light/sample.h 的 light_sample_mis_weight_nee 与 _forward_lamp），两侧权重之和仍是 1。
 // 上游顶替的闭包光源一侧不挑灯（local_lights），它的权重同样乘这个概率，材质一侧就不用分辨上一个着色点走的哪一路。
-// 功率全相同（或盏数不多）时 x.w 全是 0：均匀挑，两侧的密度都不乘，与按功率挑之前逐位相同。
+// 功率全相同、盏数不多等情形（lib.rs `lamp_pick_cdf`）x.w 全是 0：均匀挑，两侧的密度都不乘，与按功率挑之前逐位相同。
 fn lamp_pick_on() -> bool {
     return has(F_MANY_LOCAL) && light_at(P.counts.x - 1u).x.w > 0.0;
 }
