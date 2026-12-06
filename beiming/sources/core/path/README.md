@@ -32,7 +32,7 @@ cargo test --locked                # 库测试，部分用例要能跑 wgpu 的�
 
 ```sh
 node beiming/sources/core/chassis/level2.mjs
-node beiming/sources/core/chassis/imaging.mjs    # 成像一路：像素滤波的刀口剖面、Cycles 口径的夹取、滤光泽对 Cycles、负对照（不要上游仓库）
+node beiming/sources/core/chassis/imaging.mjs    # 成像一路：像素滤波的刀口剖面、Cycles 口径的夹取、滤光泽与关焦散对 Cycles、负对照（不要上游仓库）
 ```
 
 退出码 0 全部过，4 有一项不过，3 缺工具链。场景仍用上游的场景库与打包工具，脚本第一次跑会按固定提交把上游仓库取到 `out/` 下（要网络），细节见 [PROVENANCE.md](PROVENANCE.md)。
@@ -92,7 +92,7 @@ core-render pack-info <包目录> [--frame k | --frames a,b,c] [--record 核对�
 core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录 [--light-paths]]
                        [--denoise-device cpu|cuda|metal|default]
                        [--pixel-filter box|gaussian|blackman-harris] [--filter-width 像素] [--clamp-direct 上限] [--clamp-indirect 上限] [--filter-glossy 模糊]
-                       [--shutter-angle 度 [--shutter-samples N]]
+                       [--shutter-angle 度 [--shutter-samples N]] [--no-caustics-reflective] [--no-caustics-refractive]
 ```
 
 `core-render serve --presets <预设目录>` 启动后先输出一行 `ready`，之后每读一行 JSON 就按原样的 `id` 回一行。场景包请求示例（帧号从 0 起）：
@@ -102,7 +102,7 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 {"id":2,"op":"render-pack","pack":"scene","frame":0,"width":640,"height":360,"spp":8,"out":"preview.png","passes":"layers","denoise":false,"seed":7}
 ```
 
-`pack-info` 可给 `width`、`height`，成功时 `info` 按请求顺序列出每帧的命令行统计。`render-pack` 成功时 `stats` 与命令行的对象相同，可选的 `hdr`、`signals`、`preset`、`override`、`lightPaths`、`pixelFilter`、`filterWidth`、`clampDirect`、`clampIndirect`、`filterGlossy`、`shutterAngle`、`shutterSamples`、`shutterPosition`（`start`、`center`、`end`）与命令行共用默认值和范围。`seed` 只对这次渲染生效，省略时读 `THREERT_SEED`。内核使用 32 位种子，超过 32 位的无符号整数与冷启环境变量给同一个数一样使用默认种子。第一帧计入 `timings_ms.gpu_init_ms`，后续帧这一项为 0。
+`pack-info` 可给 `width`、`height`，成功时 `info` 按请求顺序列出每帧的命令行统计。`render-pack` 成功时 `stats` 与命令行的对象相同，可选的 `hdr`、`signals`、`preset`、`override`、`lightPaths`、`pixelFilter`、`filterWidth`、`clampDirect`、`clampIndirect`、`filterGlossy`、`causticsReflective`、`causticsRefractive`、`shutterAngle`、`shutterSamples`、`shutterPosition`（`start`、`center`、`end`）与命令行共用默认值和范围。`seed` 只对这次渲染生效，省略时读 `THREERT_SEED`。内核使用 32 位种子，超过 32 位的无符号整数与冷启环境变量给同一个数一样使用默认种子。第一帧计入 `timings_ms.gpu_init_ms`，后续帧这一项为 0。
 
 成功应答带 `ok: true`。失败应答带 `ok: false`，场景包错误的 `error` 包含 `code`、`at`、`message`，其他错误是文本。进程继续读下一行。每个请求都重新读盘校验场景包，能看到在同一目录重新导出的数据。显卡设备与其缓存保留。没有 `op` 的行沿用游戏作业协议。
 
@@ -110,10 +110,12 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
   - `--pixel-filter`、`--filter-width`（0.01 到 10 像素）：像素滤波，默认盒式宽 1。不是盒式宽 1 时宿主一侧照 Cycles `scene/film.cpp` 建一张重要性采样表（`src/pixel_filter.rs`），相机射线的像素内偏移拿一个随机数查它（编译开关 `pixel_filter`），每个样本的权重是 1。盒式宽 1 不查表，与不加参数逐位相同。Blender 同步到 Cycles 时盒式强制宽 1（界面上的默认宽度 1.5 只对高斯、Blackman-Harris 起作用），所以参考包的 `pixelFilter: "box"` 就是这里的默认。
   - `--clamp-direct`、`--clamp-indirect`（0 到 1e8）：Cycles 的直接光、间接光夹取上限。写进全局参数时乘 3（Cycles 比的是一次贡献三个分量绝对值之和），0 是不夹（默认）。有一个不是 0 时内核用编译开关 `sample_clamp` 的变体。背景与路上找到的发光按「弹射数减 1」选上限：相机直接看到的、经一次反射看到的天空走直接光的上限，两次反射以上才走间接光的。
   - `--filter-glossy`（0 到 10）：滤光泽，写进全局参数的是 1 / 用户值，0 是不滤（默认）。
+  - `--no-caustics-reflective`、`--no-caustics-refractive`（请求里是 `causticsReflective`、`causticsRefractive` 给 `false`）：关掉 Cycles 的「反射焦散」「折射焦散」（Render > Light Paths > Caustics）。不给时照场景包的 `integrator`（场景包契约 3.12，从 Blender 导出时照场景的设置写），都没有是开着，与不加参数逐位相同。语义照 Cycles `kernel/svm/closure.h` 的 `__CAUSTICS_TRICKS__`：射线上一次散射是漫反射（漫透射也算）时，关掉的那一类光泽、折射闭包不建；照到哪几样、没照到的那一路见 [STRUCTURES.md](STRUCTURES.md) 差异第 71 条与编译开关登记表。
   - 要对 Blender 的 Cycles：场景包默认开能量补偿（照原理化 BSDF 默认的多重散射 GGX，`src/pack.rs` 的 `world_at` 写进场景设置），弹射上限照预设（cinematic）是 8；对拍时加 `--override '{"native":{"maxBounces":128}}'`。`--override` 在场景设置之后合并，`{"native":{"energyCompensation":0}}` 改回单次散射。
   - `render-pack` 一路不用上游的亮度夹取（场景预设的 `clampIndirect` 换算出的 `misc.x`，电影预设是 64）：物理参考是不夹的。从场景脚本进来的渲染照旧用它。
-  - 第 2 级判据与负对照在 `../chassis/imaging.mjs`（刀口剖面、经奇异镜子看天空的夹取、焦散场景的滤光泽对 Cycles 的读数 `../chassis/cycles-filter-glossy.json`），测试 `../chassis/imaging.test.mjs`。
+  - 第 2 级判据与负对照在 `../chassis/imaging.mjs`（刀口剖面、经奇异镜子看天空的夹取、焦散场景的滤光泽对 Cycles 的读数 `../chassis/cycles-filter-glossy.json`、同一场景换板与灯的关焦散对 Cycles 的读数 `../chassis/cycles-caustics.json`），测试 `../chassis/imaging.test.mjs`。
 
+- 清单里同一个对象出现两个同名的键（转义解码以后比）整份拒，报在 `pack.json` 上（契约通则「重复的键」）。
 - 场景包本身的毛病（清单、文件、帧号）读不对时，stderr 最后一行是 `{"error":{"code","at","message"}}`：`at` 是出错字段的路径（如 `lights[2].watts`），码取错误码表里已有的（结构不对 `contract.bad-value`、没定义的键 `contract.unknown-key`、未知的图案节点 `contract.unknown-node`、契约允许但这里装不了的 `contract.unsupported-input`、帧号出界 `usage.bad-argument`），退出码照码的前缀。命令行参数本身的错（如 `--override` 不是合法的 JSON）不走这一行。
 - 文件整个读进内存，所以读之前先查大小：单个文件不超过 1 GiB，三张每帧状态表与网格的变形表照 shape 合计不超过 2 GiB，超了报 `contract.bad-value`（`at` 是那张表的 shape，或几何文件的 `geometry.file`）。
 - 网格的变形表（场景包契约 3.3 `deform`、5.13）：第 k 帧第 i 行是几何文件里这个网格第 i 个顶点在第 k 帧的位置与每角法线，第二维对几何文件里的顶点数（对不上报 `contract.bad-value`，`at` 是那张表的 `shape`）；每角法线长度要是 1（与 1 差超过 1e-4 的，零向量也算，报 `contract.bad-value`，`at` 是那张表的 `file`，说是第几帧第几个顶点）。画第 k 帧时这个网格的位置与法线取这一行，下标照几何文件；法线照旧过 Cycles 的存储精度（`kernel_geometry`）。它在内核里标成变形（`InstMesh::deforms`）：池里排在最前，BLAS 快建（`PREFER_FAST_BUILD`）。拓扑会变的动态网格（清单的 `dynamic`）照旧不收。
@@ -345,13 +347,13 @@ node beiming/sources/core/chassis/level7.mjs --root <参考根目录> --packs <�
 
 - 闪烁：窗口逐像素时间标准差。运动段 5 帧一窗：每一帧当一次锚，锚帧的像素沿核心的真值位移一帧一帧推到后 4 帧（第二步起在上一步的落点上双线性取位移），各帧在落点上双线性取降噪后的 Rec.709 亮度；位移取相邻两整帧之间的，开快门的帧另出一张不开快门、每像素一个样本的辅助层取它的 motion（开快门那一份是快门两端的平均位移，只拿来比确定性）。静止段整段 48 帧一窗（阶梯对静止镜头的算法）。两边共用核心的掩码（任一步四个邻点出画、编号对不上、相对深度变化超过 5%、透明度低于 0.99 的窗口剔掉），样本标准差除以窗口帧数减 1，一段的中位数与 95 分位核心对参考取比值：中位数 ≤ 1.20、95 分位 ≤ 1.50。参考收敛图降噪后照样算一遍，记作对齐的地板（只记）：双线性取样和逐帧变化的运动模糊在两边都有，读数贴近地板时比值主要由它定。
 - 单帧：每段第 0、24、47 帧，核心降噪前对参考 seed00 的 HDR-FLIP 平均 ≤ k × 地板（参考 seed00 对 seed01），同第 3、5 级的门。
-- 负对照：同一份窗口上照常算要过门、换成负对照要越过阈值（还要有有效的窗口、比值是有限数），由过变不过才算判出。运动段位移置零：只看动态的窗口（沿真值位移推出去的总位移不小于 2 像素，终点双线性的四个邻点都不是锚点那一个），核心一侧照常沿位移取一份、改在锚点像素上原地取一份，参考一侧沿位移取。静止段：照常的那一份就是正式读数，扰动是核心降噪后第 24 帧的亮度乘 1.05。运动段只看动态窗口的原因：每帧同一个种子时噪声钉在屏幕上，缓推镜头大部分像素一帧挪不到 1 像素，整帧都算时原地取反而比沿位移双线性取更稳（窗口算法第一轮实测，缓推段整帧置零的中位数比是 0.33、95 分位比 0.79，判不出）；端到端测试的板做成明暗交替的竖条，也是为了让位移置零量得出。
+- 负对照：同一份窗口上照常算要过门、换成负对照要越过阈值（还要有有效的窗口、比值是有限数），由过变不过才算判出。运动段位移置零：只看动态、有纹理或边缘的窗口（沿真值位移推出去的总位移不小于 2 像素，终点双线性的四个邻点都不是锚点那一个；参考收敛图降噪后在锚点像素上原地取的 5 帧亮度，最大减最小不小于平均的 10%），核心一侧照常沿位移取一份、改在锚点像素上原地取一份，参考一侧沿位移取。静止段：照常的那一份就是正式读数，扰动是核心降噪后第 24 帧的亮度乘 1.05。运动段只看动态窗口的原因：每帧同一个种子时噪声钉在屏幕上，缓推镜头大部分像素一帧挪不到 1 像素，整帧都算时原地取反而比沿位移双线性取更稳（窗口算法第一轮实测，缓推段整帧置零的中位数比是 0.33、95 分位比 0.79，判不出）；端到端测试的板做成明暗交替的竖条，也是为了让位移置零量得出。再要求有纹理或边缘，是因为只看动态窗口在缓推段还是判不出（下面的读数）：画面多是平滑的面，挪几像素亮度几乎不变，噪声又钉在屏幕上，原地取反倒更稳；不对齐时亮度本该变的窗口，才量得出对齐错误。单元测试照这种情形造了一张平滑的面加一小块亮块、噪声钉在屏幕上的序列：动态窗口全算判不出，只看有纹理或边缘的窗口判得出。
 - 确定性：点名的帧另起一个 `serve` 进程再渲一遍，逐帧比 `color.f32` 与 `motion.f32` 的 SHA-256。
 - 段首窗口：场景包前后各多导一帧（照段首、段尾所在镜次把时间夹住，和参考渲这两帧时快门两端取到的状态相同）。开快门的段另渲两帧：场景包第一行开快门必须被拒；第一行换成第二行之后段首那一帧必须变（两行本来一样时只记下）。核心直接对场景包出帧，出片链在镜头第一帧截窗口的那条规矩碰不到这里。
 - 渲染之前的核对：先读齐各段的参考帧，哪一帧的第一个种子不是 32 位无符号整数就报错，不拿缺省种子顶；再核对各段是不是登记的那一段（`FORMAL.segments`：缓推段源帧从 720 起逐帧加 1、爆炸段从 192 起，两段快门 180 度；静止段每帧都是源帧 720、不开快门），对不上的这一轮只当诊断。
 - 齐：三段各 48 帧且都对得上登记、帧号从 0 起连续、抽检帧都在，静止段各帧种子都不同，确定性比够静止段 48 帧与缓推段前 8 帧，才出正式结论；不齐的一轮报告里 `formal` 是 false，只当诊断。中间层写在 `out/chassis/level7/` 下这一轮自己建的目录里，跑完只删它。
 - 参考序列与场景包不进仓库，只在 5090 上；仓库里的端到端测试（`level7.test.mjs`，`BEIMING_CHASSIS_E2E=1`）用程序生成的会动的板与不动的板，参考由核心自己出。
-- **读数（RTX 5090，Vulkan，2026-12-06，快门里取 64 个时刻，当前量法）**【实测】：三段闪烁都过；缓推段单帧过，位移置零的负对照没判出；爆炸段单帧不过，负对照判出；静止段全过。照上面的阈值判，整体没过，差两项：爆炸段的单帧、缓推段的负对照。表里闪烁是中位数与 95 分位两个统计量，各自对门；负对照写「照常 → 换上之后」的中位数比与 95 分位比。
+- **读数（RTX 5090，Vulkan，2026-12-06，快门里取 64 个时刻；核心还没有关焦散的开关，运动段负对照还是动态窗口全算）**【实测】：三段闪烁都过；缓推段单帧过，位移置零的负对照没判出；爆炸段单帧不过，负对照判出；静止段全过。照上面的阈值判，整体没过，差两项：爆炸段的单帧、缓推段的负对照。表里闪烁是中位数与 95 分位两个统计量，各自对门；负对照写「照常 → 换上之后」的中位数比与 95 分位比。
 
 | 段 | 窗口 | 有效窗口 | 闪烁中位数（核心 / 参考 = 比值） | 95 分位 | 对齐地板（只记） | 单帧 HDR-FLIP ÷ 地板（第 0、24、47 帧） | 负对照 |
 |---|---|---|---|---|---|---|---|
@@ -362,11 +364,11 @@ node beiming/sources/core/chassis/level7.mjs --root <参考根目录> --packs <�
   闪烁与单帧的读数和 2026-12-04 那一轮（负对照改之前）逐位相同。这一轮跑的版本还没有渲染之前的两项核对，读数不受影响（三段都对得上登记、种子都有效）。缓推段的负对照：镜头推进让 78% 的窗口 4 帧内挪过 2 像素，算成动态，可画面多是平滑的面，挪几像素亮度几乎不变，原地取和沿位移取差不多（整帧都算时置零是 0.33/0.79，只看动态窗口是 1.04/0.97），这一段证明不了闪烁量得出对齐错误；爆炸段零件挪得多、边多，置零后 5.66/9.17。
   确定性：静止段 48/48、缓推段前 8 帧 8/8，`color` 与 `motion` 两遍逐位相同。段首窗口：两段开快门的场景包第一行都被拒；缓推段第一行换掉后段首那一帧变了；爆炸段的镜次从段首那一帧开始，前一行本来就和段首同一状态（参考在这里把时间夹住）。
   运动段两边的闪烁读数贴着对齐地板（缓推段中位数 2.19e-3 对地板 2.03e-3），比值主要由双线性取样与逐帧变化的运动模糊定，对降噪后噪声的区分力有限；静止段读数在地板之上，比值说的是降噪后的噪声。
-  爆炸段单帧不过的原因：参考关了反射与折射焦散（Cycles 的 Filter Caustics），核心没有这一项。同一帧（第 24 帧）逐通道能量核心对参考：`diffuseIndirect` 2.49、`glossyIndirect` 1.18、`color` 1.016；Cycles 同一帧把焦散打开再渲一张对关着的参考：2.52、1.18、1.015，核心就是开着焦散的 Cycles。爆炸段零件之间互相反射多，这一项占得大；另两段 `diffuseIndirect` 也高约 1.7 倍，但占整帧不到 4%，`color` 只差 0.1%–0.2%。要过这一项，核心得加上照 Cycles 关焦散的开关。
+  爆炸段单帧不过的原因：参考关了反射与折射焦散（Cycles 的 Filter Caustics），核心没有这一项。同一帧（第 24 帧）逐通道能量核心对参考：`diffuseIndirect` 2.49、`glossyIndirect` 1.18、`color` 1.016；Cycles 同一帧把焦散打开再渲一张对关着的参考：2.52、1.18、1.015，核心就是开着焦散的 Cycles。爆炸段零件之间互相反射多，这一项占得大；另两段 `diffuseIndirect` 也高约 1.7 倍，但占整帧不到 4%，`color` 只差 0.1%–0.2%。要过这一项，核心得加上照 Cycles 关焦散的开关：已经加上（见上面的 `--no-caustics-reflective`、`--no-caustics-refractive`），第 7 级照参考 `ref.json` 记的设置关。
 
 登记成门槛之前要补的：
-- 爆炸段：要在核心里照 Cycles 加关焦散的开关，或者换一套开着焦散的参考；
-- 推镜段：负对照要换一种对平滑表面也敏感的做法；
+- 爆炸段：要在核心里照 Cycles 加关焦散的开关，或者换一套开着焦散的参考——开关已加，还要在 5090 上整段重跑，看单帧过不过；
+- 推镜段：负对照要换一种对平滑表面也敏感的做法——已改成只看有纹理或边缘的窗口，还要在 5090 上整段重跑，看判不判得出；
 - 修完后走一次签字审查。
 
 ### 光路通道对拍

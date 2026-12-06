@@ -46,6 +46,10 @@
 //                         （records.wgsl `TriAttrCompact`），内核经 `tri_attr` 读
 //   toon_closure          北冥：场景有卡通材质（`FEAT & F_TOON != 0`，场景包的 closure: "toon"）：卡通参数表的读法、外观脸
 //                         （shader.wgsl `toon_camera_face`）与 CLOSURE_BSDF_TOON；别的场景源码逐字不变
+//   caustics_reflective_off, caustics_refractive_off
+//                         北冥：这次渲染照 Cycles 关反射焦散、关折射焦散（gpu.rs `KernelVariant` 的同名两项，`Params.n2.caustics_off`
+//                         的两位）：射线上一次散射是漫反射时，光泽反射一类、折射一类的闭包不建（shader.wgsl `caustics_diffuse_ray`）。
+//                         两样都开着（缺省）时源码逐字不变
 //   adaptive_sampling     北冥：这次渲染开了自适应采样（gpu.rs `KernelVariant::adaptive_sampling`，照 Cycles）：全局参数多一块
 //                         `adaptive`，film 每个像素多两格，颜色样本先看收敛标记，另有三个入口 adaptive_check、adaptive_filter_x、
 //                         adaptive_filter_y（film.wgsl）；没开时内核里一样都没有
@@ -203,7 +207,8 @@ struct KernelN2Ext {
     has_object_volumes: u32,
     has_transparent_shadow: u32,
     cam_near_bits: u32,
-    reserved2: u32,
+    caustics_off: u32,              // 关焦散：位 0 反射焦散关、位 1 折射焦散关，0 两样都开（Cycles 的缺省）。宿主照请求填，按它选
+                                    // 编译开关 caustics_reflective_off、caustics_refractive_off；内核不读
     reserved3: u32,
 };
 
