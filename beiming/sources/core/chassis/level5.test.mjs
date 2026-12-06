@@ -1,4 +1,4 @@
-// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包。
+// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包、自适应采样对照的判法。
 // 实跑要标准答案机的参考包（1920 × 1080、16 个种子），由命令行跑，不进测试。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -52,16 +52,54 @@ test('核心照清单出图：夹取、滤光泽照清单，像素滤镜盒式�
   assert.deepEqual(judgedChannels({ channels: ['color', 'denoiseAlbedo', 'depth', 'emission', 'lightgroup:key', 'objectId'] }), ['color', 'emission', 'lightgroup:key']);
 });
 
-test('自适应采样的对照：阈值 0.01、最少样本数取参考采样数的四分之三；负对照阈值 0.5、最少 16 个；开与不开每一层、每个分位的判定都一致而且都过才算过', () => {
+test('自适应采样的对照：阈值 0.01、最少样本数取参考采样数的四分之三；负对照阈值 0.5、最少 16 个', () => {
   assert.deepEqual([ADAPTIVE.threshold, ADAPTIVE.minShare], [0.01, 0.75]);
   assert.deepEqual(adaptiveArgs({ threshold: ADAPTIVE.threshold, minSamples: 1024 * ADAPTIVE.minShare }), ['--adaptive-threshold', '0.01', '--adaptive-min-samples', '768']);
   assert.deepEqual(adaptiveArgs({ threshold: 0.01 }), ['--adaptive-threshold', '0.01']);
   assert.deepEqual(adaptiveArgs(ADAPTIVE.negative), ['--adaptive-threshold', '0.5', '--adaptive-min-samples', '16']);
-  const profile = (ok, colorOk = ok, p99 = true) => ({ ok, channels: [{ name: 'color', ok: colorOk }, { name: 'emission', ok: true }], percentiles: [{ p: 1, pass: true }, { p: 99, pass: p99 }] });
-  assert.deepEqual([compareAdaptive(profile(true), profile(true)).same, compareAdaptive(profile(true), profile(true)).ok], [true, true]);
-  assert.deepEqual([compareAdaptive(profile(true), profile(false)).same, compareAdaptive(profile(true), profile(false)).ok], [false, false], '开了不过');
-  assert.deepEqual([compareAdaptive(profile(false), profile(false)).same, compareAdaptive(profile(false), profile(false)).ok], [true, false], '一致但都不过不算');
-  assert.equal(compareAdaptive(profile(false, true, false), profile(false, false, true)).same, false, '整套都不过，但不过的层不同，判定不一致');
+});
+
+test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门只记不判、对照照样过；color 的 HDR-FLIP 超门、任一层能量出门、亮度分位不过都不过；不开的那一轮全判', () => {
+  const w = 32, h = 32, n = 3 * w * h;
+  let x = 5;
+  const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
+  // 左暗右亮的渐变是收敛图；参考包各种子与核心各种子是它加上均值为 0 的噪声。核心「噪声超门」的那一份噪声大三倍，「亮」的那一份整幅乘 1.1
+  const conv = Float32Array.from({ length: n }, (_, i) => 0.1 + 0.8 * ((Math.floor(i / 3) % w) / (w - 1)));
+  const noisy = (amp, gain = 1) => conv.map((v) => gain * (v + amp * (rnd() - 0.5)));
+  const seeds = Array.from({ length: 16 }, () => noisy(0.05));
+  const clean = seeds.map((_, k) => seeds[(k + 1) % 16]), loud = seeds.map(() => noisy(0.15)), bright = seeds.map(() => noisy(0.05, 1.1));
+  const sub = (cores, flipRecordOnly = false) => judgeChannel('diffuseDirect', w, h, { cores, seeds, converged: conv, ref: {}, welch: false, flipRecordOnly });
+  const ref = { floor: { rerunBitExact: true, seedVsSeedPsnr: 30, seedVsSeedFlipMean: sub(clean).floor.floor } };
+  const color = (cores) => judgeChannel('color', w, h, { cores, seeds, converged: conv, ref, packFloor: true, welch: false });
+  const PASS = [1, 50, 99].map((p) => ({ p, pass: true }));
+  const profile = (channels, percentiles = PASS) => ({ channels, percentiles, ok: channels.every((c) => c.ok) && percentiles.every((q) => q.pass) });
+  const off = profile([color(clean), sub(clean)]);
+  assert.ok(off.ok, '不开的那一轮：核心与参考包的噪声一样大，全过');
+
+  const quiet = sub(loud, true);
+  assert.ok(quiet.floor.status === 'fail' && quiet.floor.recordOnly && quiet.floor.value > quiet.floor.threshold && quiet.energyOk && quiet.ok, '子层 HDR-FLIP 超门：照算、记 floor.recordOnly，不判');
+  assert.equal(sub(loud).ok, false, '同样的读数在全判时判不过');
+  const r1 = compareAdaptive(off, profile([color(clean), quiet]));
+  assert.deepEqual([r1.same, r1.ok, r1.off.ok, r1.on.ok], [true, true, true, true], '子层噪声超门、能量过：对照过');
+
+  const r2 = compareAdaptive(off, profile([color(loud), sub(clean, true)]));
+  assert.deepEqual([r2.same, r2.ok, r2.on.flip], [false, false, [['color', false]]], 'color 噪声超门：不过');
+
+  const r3 = compareAdaptive(off, profile([color(clean), sub(bright, true)]));
+  assert.deepEqual([r3.same, r3.ok, r3.on.energy], [false, false, [['color', true], ['diffuseDirect', false]]], '子层能量出门：HDR-FLIP 只记也照样不过');
+  const r4 = compareAdaptive(off, profile([color(bright), sub(clean, true)]));
+  assert.deepEqual([r4.ok, r4.on.energy[0]], [false, ['color', false]], 'color 能量出门：不过');
+
+  const r5 = compareAdaptive(off, profile([color(clean), sub(clean, true)], [...PASS.slice(0, 2), { p: 99, pass: false }]));
+  assert.deepEqual([r5.same, r5.ok], [false, false], '亮度分位不过：不过');
+
+  const r6 = compareAdaptive(profile([color(clean), sub(loud)]), profile([color(clean), sub(loud, true)]));
+  assert.deepEqual([r6.same, r6.ok, r6.off.ok, r6.on.ok], [true, false, false, true], '不开的那一轮全判：子层 HDR-FLIP 不过就不过，被判的几项一致也不算');
+
+  // 负对照照开了的那一轮判：子层只是 HDR-FLIP 从过变成超门不算判出，能量出门或 color 的 HDR-FLIP 超门才算
+  assert.equal(lightNegativeCaught(sub(clean), quiet).caught, false);
+  assert.equal(lightNegativeCaught(sub(clean), sub(bright, true)).caught, true);
+  assert.equal(lightNegativeCaught(color(clean), color(loud)).caught, true);
 });
 
 test('分位数照 numpy 的线性插值', () => {
