@@ -453,12 +453,13 @@ test('重复构建得到相同哈希，旧 UV 及输入的其余通道保持原�
 
 test('没被任何面引用的顶点不进输出，输入原样保留', () => {
   const colors = [1,0,0, 0,1,0, 0,0,1, 1,1,1];
-  const m = makeMesh({ ...square(), tris: [0,1,2], colors });
-  for (const out of [unwrapCharts(m,segmentCharts(m).triChart).mesh, buildAtlas(m).mesh]) {
+  const m = makeMesh({ ...square(), tris: [0,1,2], colors }), before = hashMesh(m);
+  for (const build of [() => unwrapCharts(m,segmentCharts(m).triChart).mesh, () => buildAtlas(m).mesh]) {
+    const out = build();
     assert.equal(out.verts.length,9); assert.equal(out.uvs.length,6);
     assert.deepEqual(Array.from(out.colors),colors.slice(0,9));
+    assert.equal(hashMesh(m),before);
   }
-  assert.equal(m.verts.length,12); assert.deepEqual(Array.from(m.colors),colors);
 });
 
 test('长宽互换的两片转四分之一圈后装得更满，转过的片不镜像、面积比例不变', () => {
