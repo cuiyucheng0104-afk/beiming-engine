@@ -44,6 +44,8 @@
 //   compact_attrs         北冥：场景没有贴图、材质函数、不透明粒子（`FEAT & (F_TEX | F_FUNC | F_PEMIT) == 0`，gpu.rs `compact_attrs`），
 //                         也没有拼进内核的体积函数、几何函数（gpu.rs `Kernel::compact_attrs`）：三角形属性用紧凑的存法
 //                         （records.wgsl `TriAttrCompact`），内核经 `tri_attr` 读
+//   toon_closure          北冥：场景有卡通材质（`FEAT & F_TOON != 0`，场景包的 closure: "toon"）：卡通参数表的读法、外观脸
+//                         （shader.wgsl `toon_camera_face`）与 CLOSURE_BSDF_TOON；别的场景源码逐字不变
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -243,7 +245,8 @@ struct Params {
     // 只许用这里的 8 格，取用前要登记。现在登记的六个去向：
     //   [0].x 物体扩展表（object_ext_at，已落地，全 0）   [0].y 图案节点表（pattern_node_at，已落地）
     //   [0].z、[0].w 广义 Schlick 的两张能量表（已落地）   [1].x 玻璃能量补偿 4 表（已落地）
-    //   [1].y 均质体积表（cycles_volume_at，已落地）       [1].zw 空闲
+    //   [1].y 均质体积表（cycles_volume_at，已落地）       [1].z 卡通参数表（toon_material_at，已落地）
+    //   [1].w 空闲
     table_first_ext: array<vec4<u32>, 2>,
     filter_table: KernelFilterTable, // 北冥：像素滤波的表（成像一路）
     n2: KernelN2Ext,                 // 北冥：扩展参数块（薄壁阴影 + 均质体积弹射与世界/物体体积标记）
@@ -437,6 +440,25 @@ fn object_ext_at(object: u32) -> ObjectExt {
     fn cycles_volume_at(i: u32) -> CyclesVolume {
         let b = P.table_first_ext[1].y + i * CYCLES_VOLUME_VEC4;
         return CyclesVolume(table_f(b), table_f(b + 1u), table_f(b + 2u));
+    }
+}
+// 北冥：卡通参数表（每个材质记录一项，同材质号；不是卡通的材质那一项全 0），每项 TOON_MATERIAL_VEC4 个 vec4，首地址在
+// P.table_first_ext[1].z。Rust 一侧镜像为 scene::GpuToonMaterial，由场景包读入器写（pack.rs 的 toon_record）。只在有卡通材质的
+// 场景的内核里（编译开关 toon_closure）。各格都是 vec4，三维向量后面不紧跟标量（见 ../STRUCTURES.md 总则）
+@if(toon_closure) {
+    struct ToonMaterial {
+        lit: vec4<f32>,       // rgb 亮面色，a step1
+        shade1: vec4<f32>,    // rgb 一档暗面色，a feather1（不小于 0.015）
+        shade2: vec4<f32>,    // rgb 二档暗面色，a step2
+        rim: vec4<f32>,       // rgb 边缘光色，a feather2（不小于 0.015）
+        shape: vec4<f32>,     // shadowDepth、castShade、rimAmt、rimPower
+        more: vec4<u32>,      // rimInside、rimDirK、indirectGain 的位，主光在灯表里的下标（TOON_NO_KEY：没有主光）
+    };
+    const TOON_MATERIAL_VEC4: u32 = 6u;
+    const TOON_NO_KEY: u32 = 0xffffffffu;
+    fn toon_material_at(i: u32) -> ToonMaterial {
+        let b = P.table_first_ext[1].z + i * TOON_MATERIAL_VEC4;
+        return ToonMaterial(table_f(b), table_f(b + 1u), table_f(b + 2u), table_f(b + 3u), table_f(b + 4u), tables[b + 5u]);
     }
 }
 // An emitter's triangle (lib.rs `GpuEmitterTri`): in world space, the light list's own copy, so a light sample reads

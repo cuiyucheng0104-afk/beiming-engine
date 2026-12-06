@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.16，2026-12-04）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.17，2026-12-04）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -104,6 +104,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 - 第 19 格在着色器里声明成四个标量，不用向量再做位转换。
 - 图案节点（倒角、环境光遮蔽等）的参数不放进材质记录。材质记录只带 `pattern_first`、`pattern_count` 指向一张单独的节点表（首地址的格子见登记表）；节点表的格式归做图案节点的人。上游的 `mp`、`mt` 继续只归上游的材质函数。
 - **图案节点表**（1.2.6 落地）：每个节点 2 个 vec4（`PATTERN_NODE_VEC4`），首地址在 `table_first_ext[0].y`，读法 `pathtrace.wgsl` 的 `pattern_node_at`；只有场景包读入器（`src/pack.rs` 的 `pattern_table`）写，别的入口是空表。第一个 vec4 按 u32 读，`x` 是种类：`PATTERN_BEVEL`（1）`[1, 采样数, 0, 0]`、`PATTERN_AO`（2）`[2, 采样数, 输出, onlyLocal]`、`PATTERN_SMOOTHSTEP`（3）`[3, 输入, 输出, 0]`、`PATTERN_MIX`（4）`[4, 系数, 设了哪几个, 粗糙度的位]`；第二个按 f32 读：倒角 `[半径]`、遮蔽 `[探测距离]`、平滑阶梯 `[e0, e1]`、混合 `[底色 r, g, b, 金属度]`。「设了哪几个」第 0 位底色、第 1 位金属度、第 2 位粗糙度。值名编成材质内的下标，一个材质最多 `PATTERN_VALUES`（8）个，超过时读入器报 `contract.unsupported-input`。两侧的常数由库测试 `pattern_nodes_compile_to_the_kernels_table` 对。
+- **卡通参数表**（1.2.17 落地）：卡通闭包（场景包的 `closure: "toon"`，闭包大类 `MATERIAL_CLASS_TOON`）的材质记录是代理脸（底色是代理反照率、金属度 0、高光等级 0，`shader_setup_closures` 照原理化 BSDF 给它建一个漫反射闭包）；外观脸的参数不占材质记录，放在一张每个材质一项的表里（`Table::ToonMaterials`，首地址在 `table_first_ext[1].z`，与材质记录同下标，不是卡通的材质那一项全 0）。每项 `TOON_MATERIAL_VEC4`（6）个 vec4（`pathtrace.wgsl` 的 `ToonMaterial`，Rust 一侧 `scene::GpuToonMaterial`）：`lit`（rgb 亮面色，a step1）、`shade1`（rgb 一档暗面色，a feather1）、`shade2`（rgb 二档暗面色，a step2）、`rim`（rgb 边缘光色，a feather2）、`shape`（shadowDepth、castShade、rimAmt、rimPower）、`more`（按 u32 读：rimInside、rimDirK、indirectGain 三个浮点数的位，主光在灯表里的下标，`TOON_NO_KEY` 表示没有主光）。只有场景包读入器写（`pack.rs` 的 `toon_record`，没写的参数取 engine/shade/toon.js 的默认值，两道羽化不小于 0.015，直接给的暗面色照 toon.js 的 `tintFrom` 换成色调再乘底色），主光的下标在渲染准备重排灯表时跟着换（`lib.rs` 的 `prepare_inner`），只有编译开关 `toon_closure` 的内核读（`shader.wgsl` 的 `toon_camera_face`）。两侧的长度、常数与逐字段的名字和偏移由库测试 `the_parameters_are_the_kernels` 对，结构的定义钉在冻结标记里。
 - **材质节点图**不占材质记录，也不加表：带节点图的材质由生成的代码按材质记录的下标分发（`src/nodegraph.rs` 的 `kernel_code`，拼在 `shader_eval_inputs` 的两对 `node-graph-` 标记之间），函数体里只读着色点、只改材质输入值。没有节点图的场景内核文本不变，所以没有特性位，冻结标记也不用动。
 - **默认值**在 Rust 一侧手写（`GpuMaterial::default`）：边缘色白、高光等级 0.5，其余全 0；每个构造处都以它收尾。`scene::build_material` 另按场景描述的 `specularIntensity` 填高光等级（等级 = 强度的一半：three.js 的强度乘在 F0 上，Blender 的等级乘 2 之后乘在 F0 上），所以 `specularIntensity: 0` 的材质没有电介质高光。
 - **能量补偿那一位**（`MATERIAL_FLAG_MULTISCATTER`）不在各构造处填：上传前由 `scene::with_energy_compensation` 一处按全局开关 `energyCompensation` 统一写。移植的闭包（金属、电介质高光）读这一位；上游顶替仍读全局的 `P.misc.z`。
@@ -196,6 +197,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
   3. 漫反射：`CLOSURE_BSDF_DIFFUSE`，权重是底色乘剩下的权重。
   每个闭包照 Cycles 的 `bsdf_alloc`：权重的平均小于 1e-5 就不建（纯金属因此只有一个闭包）。alpha 取粗糙度的平方，**不带上游的 0.02 下限**：粗糙度 0 时微表面闭包是奇异的一瓣，求值为 0，采样的求值与概率密度乘 1e6，积分主循环照 Cycles 把它当普通的一次弹射（见「与 Cycles、与上游不一样的地方」）。能量补偿读材质记录的 `MATERIAL_FLAG_MULTISCATTER`（Cycles 的多重散射 GGX，原理化 BSDF 节点的默认分布）。
 - 别的（带清漆或透射的、漫反射粗糙度不为 0 的、不透明度小于 1 的）：一个 `CLOSURE_LEGACY`，求值与采样转给上游。一个材质要么全走移植的闭包、要么全走上游，不混。
+- 卡通（`MATERIAL_CLASS_TOON`，1.2.17）：材质记录是代理脸，按上面第一条建出一个漫反射闭包，漫反射与经过漫反射之后的射线、阴影射线看到的都是它。相机射线与路上没有漫反射的射线（`diffuse_bounce` 为 0、弹射不超过 3 次；光泽、透射与介质里的散射都不加 `diffuse_bounce`）打到时，积分主循环在降噪特征与光路通道的表面颜色取完之后调 `toon_camera_face` 换成外观脸：照 engine/shade/toon.js 的三档分档与背光侧边缘光算出颜色（主光的方向与可见性来自卡通参数表登记的那盏灯，可见性真投一条阴影射线，透过率照写实的直接光取（移植闭包的变体经 `tr3_cycles`）；不取灯的亮度），加进 `sd.emission`；第 0 格换成 `CLOSURE_BSDF_TOON`（权重是代理反照率乘 indirectGain），权重为 0 时不建、路径在这一点结束。见「与 Cycles、与上游不一样的地方」第 69 条。
 - 发光卡片（上游的 `card`：只发光、不散射）：没有闭包。所有闭包的权重都太小（比如无光照材质：底色、高光都是 0）时也没有闭包，路径到这里结束。
 - `CLOSURE_BSDF_TRANSPARENT` 只占了种类号。
 - 金属与电介质高光的闭包法线照 Cycles 取 `valid_reflection_N`（`maybe_ensure_valid_specular_reflection`：着色法线让镜面反射方向落到几何面以下时往几何法线拧），漫反射用原来的法线（1.2.1 起）。Cycles 只在材质带凹凸校正标志 `SD_USE_BUMP_MAP_CORRECTION` 时这样做，但这个标志由材质属性 `use_bump_map_correction` 决定、Blender 里默认开着，场景包里又没有这个参数，所以这里视为开：没有法线贴图的光滑球在轮廓附近也会拧。求值与采样的入口照 Cycles 乘凹凸阴影项（见「积分器碰材质只经这一组函数」）。
@@ -722,6 +724,10 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 67. 透明底（镜头没设背景，或场景包的 `world.visibleToCamera` 是 `false`）上，相机射线直接看到的可见矩形灯（场景包里 `visibleToCamera` 的矩形灯）不进任何一路输出：颜色、灯组、光路通道、`--signals` 的发光信号都不加它，只打到灯的样本颜色与不透明度都是 0（`integrator.wgsl` 在这种镜头里不调 `light.wgsl` 的 `bm_rect_camera`）。灯对相机射线照旧透明，灯后面的几何照常算、照常有不透明度；灯对场景的照明、材质采样的射线在反射里打到的灯都不受影响。有不透明背景时照 Cycles，直视的灯进颜色与各路。Cycles 在透明底上输出不透明度 0、颜色是灯面的辐亮度（Blender 5.2.3 实测：透明底、正对相机的矩形灯辐亮度 2，灯面像素 RGBA 是 2、2、2、0），按预乘叠加时是在底图上加光。这里照输出通道契约 5.2：透明底「只算几何」，什么都没打到的样本 `A` 与 `R`、`G`、`B` 都记 0、颜色预乘 `A`，交付的预乘图可以安全地转成直通透明度（不透明度 0 的像素颜色也是 0，不会在半覆盖的边上留下亮边）。以后要与 Cycles 对齐，先修订输出通道契约：把直视的灯作为单独的加光层交付，颜色层仍守预乘。守它的测试：`../chassis/physics.test.mjs` 里透明底直视灯的几条（颜色、不透明度、灯组、发光信号都是 0；灯后面的几何与没有这盏灯时一样；全幅没有不透明度 0 而颜色非 0 的像素）；对 Cycles 的实渲对照里这一格标成已知差异。
 68. **透明底穿透透明层逃逸背景的不透明度与前景累加自发光**（1.2.15 加，与 1.2.14 均质体积透明底口径统一）：透明底（`background_transparent != 0`）下，相机射线若经由透明闭包穿透（`has(F_CLOSURE_GRAPH) && state.transparent_bounce > 0`）或均质体积边界后逃逸至背景，照 Cycles v5.2.3 `kernel/integrator/shade_background.h:103-114` 保留沿途已累加的前景辐射 `L`（保证 `add_closure(emission, transparent_bsdf)` 等叠加材质在保留前景自发光的同时按透过率给出准确透明度），单样本不透明度记 `alpha = 1.0 - (throughput.x + throughput.y + throughput.z) / 3.0`（非有限通量记 0；单样本不提前夹取，使多闭包轮盘采样保持无偏，像素均值在宿主读回时统一夹取到 `[0, 1]`）。相机射线未穿透任何透明层或体积即直接打空背景时，仍按第 67 条清零 `L` 与 `alpha`。
 
+**卡通闭包**
+
+69. Cycles 没有卡通闭包，这里照北冥自己的 engine/shade/toon.js（WebGL 三渲二那一路的卡通着色）做成内核里的一种闭包（1.2.17），两张脸：相机与镜面看到外观脸、别的射线看到代理脸（代理反照率的朗伯漫反射）。外观脸的颜色按参数绝对给定，不随灯的亮度变，同材质的自发光一样不进任何灯组；降噪反照率与光路通道的三类表面颜色取的是代理脸；主光的阴影是路径追踪真投的阴影射线，写实与卡通的物体都挡。与 toon.js 的不同：没有按 fwidth 加宽羽化的那一项（逐样本分档再在像素里平均就是抗锯齿）、没有边缘噪声（edgeNoise）、受光侧边缘光、下方补光与天空冷光（它们在 toon.js 里默认关着）；toon.js 只认第一盏投影的平行光当主光，这里由灯的 `toonRole` 标（没标时取第一盏平行光，再没有取功率最大的本地灯，主光可以是点光与矩形面光：方向取灯的中心，阴影射线打到灯的中心为止）。indirectGain 大于 0 时外观脸另接间接光：`CLOSURE_BSDF_TOON` 照漫反射采样、求值为 0；采出来的射线在别处真的散射之前（穿过透明面、跨过纯体积的边界不算），路上直接看到的灯、天空、太阳盘、矩形纯光、表面的自发光与介质的自发光都不收（积分主循环的 `toon_gather`，`film_add_forward` 也认它），只收在别的表面上或介质里散射过的光；拆漫反射、高光两层（`--signals`）时这部分归漫反射（这次采样的高光份额 `split_frac` 记 0）。
+
 ## 编号登记表
 
 **要新号向核心帧源的负责人要；改登记表不算变更。** 拿到号之后：在这里登记，在着色器（与 Rust 一侧）加常数，运行 `freeze.mjs --update` 把新常数补进冻结标记。
@@ -744,7 +750,8 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 9 | `CLOSURE_BSSRDF_BURLEY` | 已落地（1.2.13，Christensen-Burley 三轴 MIS 磁盘次表面散射） | 移植闭包 |
 | 10 | `CLOSURE_BSSRDF_RANDOM_WALK` | 已落地（1.2.13，Van de Hulst 映射 + Dwivedi 双向引导随机游走次表面散射） | 移植闭包 |
 | 11 | `CLOSURE_BSSRDF_RANDOM_WALK_SKIN` | 已落地（1.2.13，Chiang 映射 + 独立 IOR 随机游走皮肤次表面散射） | 移植闭包 |
-| 12 起 | | 空闲 | |
+| 12 | `CLOSURE_BSDF_TOON` | 已落地（1.2.17，只在编译开关 `toon_closure` 的内核里声明） | 卡通闭包：外观脸接间接光的那一个（采样同漫反射，求值为 0），见第 69 条 |
+| 13 起 | | 空闲 | |
 
 ### 材质 `flags` 的位（`Material.flags`）
 
@@ -760,7 +767,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 5 | `MATERIAL_FLAG_SUBSURFACE` | 已落地（1.2.13） | 原理化 BSDF 或独立闭包启用次表面散射（读 slot 21–22，触发 `F_SUBSURFACE`） |
 | 6 | `MATERIAL_FLAG_VOLUME_ONLY` | 已落地（1.2.14） | 纯体积材质（无表面着色，命中后仅更新体积堆栈并穿透边界） |
 | 7 | `MATERIAL_FLAG_HAS_VOLUME` | 已落地（1.2.14） | 材质挂有均质体积槽位（读 slot 20.w `volume_index`，触发 `F_VOL_HOMO`） |
-| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13、1.2.14、1.2.15） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1，1.2.15）、`MATERIAL_CLASS_TRANSPARENT`（2，1.2.15）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）、`MATERIAL_CLASS_VOLUME_ONLY`（7，1.2.14，纯体积材质）、`MATERIAL_CLASS_CLOSURE_GRAPH`（8，1.2.15，多闭包组合图 `closure: "graph"`）；9 到 15 空闲 |
+| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13、1.2.14、1.2.15、1.2.17） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1，1.2.15）、`MATERIAL_CLASS_TRANSPARENT`（2，1.2.15）、`MATERIAL_CLASS_TOON`（3，1.2.17，卡通闭包：记录是代理脸，参数在卡通参数表）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）、`MATERIAL_CLASS_VOLUME_ONLY`（7，1.2.14，纯体积材质）、`MATERIAL_CLASS_CLOSURE_GRAPH`（8，1.2.15，多闭包组合图 `closure: "graph"`）；9 到 15 空闲 |
 | 12 到 13 | `MATERIAL_FLAG_SSS_METHOD_SHIFT`、`MATERIAL_FLAG_SSS_METHOD_MASK` | 已落地（1.2.13） | 次表面散射方法：`MATERIAL_SSS_RANDOM_WALK`（0）、`MATERIAL_SSS_BURLEY`（1）、`MATERIAL_SSS_RANDOM_WALK_SKIN`（2） |
 | 14 | `MATERIAL_FLAG_HAS_TRANSPARENT` | 已落地（1.2.15） | 材质含独立透明闭包、或闭包组合图含透明/薄壁阴影透传分支，供阴影求值快速判别并置 `KernelN2Ext.has_transparent_shadow` |
 | 15 | `MATERIAL_FLAG_HAS_EMISSION` | 已落地（1.2.15） | 材质含自发光（静态自发光、节点图驱动自发光、独立 `emission` 或含 `emission` 的闭包组合图），供场景包宿主统一关闭发光三角采样并保持实例矩阵不摊平 |
@@ -828,7 +835,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `[0].z`、`[0].w` | 广义 Schlick 的两张反照率表（`table_ggx_gen_schlick_ior_s`、`table_ggx_gen_schlick_s`） | 已落地（`lookup_table_read_3D` 读） |
 | `[1].x` | Cycles GGX 玻璃多散射能量补偿 4 表合并（`Table::GgxGlassTables`，8704 float：`table_ggx_glass_E`、`table_ggx_glass_Eavg`、`table_ggx_glass_inv_E`、`table_ggx_glass_inv_Eavg`） | 已落地（1.2.12） |
 | `[1].y` | 均质体积表（`Table::CyclesVolumes`，每项 `CYCLES_VOLUME_VEC4 = 3u` 个 `vec4`：`sigma_t_g`、`sigma_s_f`、`emission_p`；配合常数 `VOLUME_NONE`、`VOLUME_STACK_SIZE`、`VOLUME_BOUNDS_MAX`、`VOLUME_THROUGHPUT_EPSILON`、`VOLUME_SAMPLE_PDF_CUTOFF`） | 已落地（1.2.14） |
-| `[1].z` 到 `[1].w` | | 空闲 |
+| `[1].z` | 卡通参数表（`Table::ToonMaterials`，每个材质一项，每项 `TOON_MATERIAL_VEC4 = 6u` 个 vec4；配合常数 `TOON_NO_KEY`），见「材质记录」 | 已落地（1.2.17） |
+| `[1].w` | | 空闲 |
 
 ### 输出缓冲的各格（`film` 每个像素的固定部分）
 
@@ -861,6 +869,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面；1.2.15 扩展至多闭包组合图） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、透明与薄壁穿透、次表面散射及多闭包组合图（闭包追加辅助函数仅在场景含闭包组合图时按需拼入），关着时非此类场景着色器源码逐字不变 |
 | `compact_attrs` | 开关 | 已落地（1.2.15 加） | 三角形属性的存法：仅 `FEAT & (F_TEX | F_FUNC | F_PEMIT) == 0`（没有贴图、材质函数、不透明粒子，`src/gpu.rs` 的 `compact_attrs`），而且场景没有拼进内核的体积函数、几何函数（游戏自己写的 WGSL 可能直接读 `attrs`；`Kernel::compact_attrs`，内核变体的 `full_attrs`）时打开，三角形属性用紧凑的存法（`records.wgsl` 的 `TriAttrCompact`：三个角的法线，w 依次是材质号、物体号、发光表的号加 1），内核经 `pathtrace.wgsl` 的 `tri_attr` 读，省掉的贴图坐标、切线、贴图取级常数与粒子面积补 0（这样的内核不读它们）；关着时 `tri_attr` 原样读完整的 `TriAttr`。三样特性因此进 `F_SOURCE`。库测试 `compact_attrs_leave_out_only_what_the_kernel_does_not_read` 守着：把补的 0 换成 NaN 渲出来逐位相同；`scenes_with_their_own_wgsl_keep_the_full_attrs` 守着带自己的 WGSL 的场景照完整的存法 |
 | `n2_vol_homo` | 开关 | 已落地（1.2.14 加） | 均质体积独立变体：仅 `FEAT & F_VOL_HOMO != 0` 时打开，启用 `CyclesVolume` 表读法、`PathState` 体积堆栈与计数、均质体积解析自发光/直接光 MIS/相函数散射及分段 RGB Beer-Lambert 阴影透射；关着时非均质体积场景着色器源码逐字不变、零额外寄存器与分支开销 |
+| `toon_closure` | 开关 | 已落地（1.2.17 加） | 卡通闭包：仅 `FEAT & F_TOON != 0` 时打开，编进卡通参数表的读法（`toon_material_at`）、外观脸（`toon_camera_face`）、`CLOSURE_BSDF_TOON` 与接间接光的几处（`toon_gather`：积分主循环与 `light.wgsl` 的 `film_add_forward`）；关着时没有卡通材质的场景着色器源码逐字不变。库测试 `the_toon_switch_is_only_the_toon_closure` 守着 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
 
@@ -868,7 +877,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的九位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，普通场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，普通场景编译期完全剔除；`F_VOL_HOMO`（第 3 位，1.2.14，进 `F_SOURCE` 开启 `n2_vol_homo`）：场景存在物体均质体积或世界均质体积时打开，与上游 `F_MEDIA` 物理隔离，无均质体积场景编译期完全剔除；`F_CLOSURE_GRAPH`（第 4 位 = `16u`，1.2.15，进 `F_SOURCE` 开启 `n2_closures`）：场景存在独立 `emission` / `transparent` 材质、带透明标志材质或多闭包组合图 `closure: "graph"` 时打开，普通场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上挑一盏本地灯（功率不全相同时按功率挑，见「与 Cycles、与上游不一样的地方」第 11 条），别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的十位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，普通场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，普通场景编译期完全剔除；`F_VOL_HOMO`（第 3 位，1.2.14，进 `F_SOURCE` 开启 `n2_vol_homo`）：场景存在物体均质体积或世界均质体积时打开，与上游 `F_MEDIA` 物理隔离，无均质体积场景编译期完全剔除；`F_CLOSURE_GRAPH`（第 4 位 = `16u`，1.2.15，进 `F_SOURCE` 开启 `n2_closures`）：场景存在独立 `emission` / `transparent` 材质、带透明标志材质或多闭包组合图 `closure: "graph"` 时打开，普通场景编译期完全剔除；`F_TOON`（第 5 位 = `32u`，1.2.17，进 `F_SOURCE` 开启 `toon_closure`）：场景存在卡通材质（闭包大类 `MATERIAL_CLASS_TOON`）时打开，只有 Rust 一侧有这个常数（内核里的卡通代码全在编译开关之下，不读这一位），没有卡通材质的场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上挑一盏本地灯（功率不全相同时按功率挑，见「与 Cycles、与上游不一样的地方」第 11 条），别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 
@@ -897,6 +906,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `volume_stack_is_indexed_by_constants` | `src/merged.rs` | 均质体积堆栈与对象去重集合的数组 `.entries[` 没有按变量下标的读写（防 Metal / SPIR-V 局部栈溢出） |
 | `every_kernel_variant_generates_spirv_and_msl` | `src/gpu.rs` | 内核的 120 个变体都过 SPIR-V 与 MSL 两个后端的代码生成（每个入口都生成）。120 个是：8 组编译开关（默认、六个取值各单开一个、全开）乘缓冲布局（软件求交 9 种、硬件求交 6 种，其中要辅助层的 `aux` 软件求交 3 种、硬件求交 2 种；成像的 `pixel_filter`、`sample_clamp` 与 `aux` 一起开的一种，软件、硬件各一）。**不是开关的全部组合** |
 | `the_aux_switch_is_only_the_aux_layers` | `src/gpu.rs` | 编译开关 `aux` 管的东西：开了入口是 `aux_sample` 与 `main` 两个，关着只有 `main`；关着的变体里没有辅助样本、首次命中物体的写入、读辅助那一格；两种变体都不读 `pass_kind` |
+| `the_toon_switch_is_only_the_toon_closure` | `src/gpu.rs` | 编译开关 `toon_closure` 管的东西：没有卡通材质的内核（各种特性、开不开光路通道与辅助层）里没有卡通参数表的读法、外观脸、`CLOSURE_BSDF_TOON` 与 `toon_gather`；开了的变体过校验与两个后端的代码生成 |
 | `path_state_is_written` | `src/gpu.rs` | `PathState`、`Ray` 的字段名单；路径状态里「已写未读」各项的写入语句都在，先去掉注释再按出现次数查（同一句有两处的，删掉一处也红；注释掉不算在） |
 | `shading_point_is_written` | `src/gpu.rs` | `ShadingPoint`、`Closure`、`ShaderInputs` 的字段名单；它们与 `Ray` 里「已写未读」各项的写入语句都在，先去掉注释再按出现次数查 |
 | `the_dimension_ids_are_distinct` | `src/sample.rs` | 随机编号在登记的区段里互不相同（范围见上） |

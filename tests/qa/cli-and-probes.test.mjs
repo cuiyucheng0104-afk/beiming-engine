@@ -18,6 +18,14 @@ function preloadFor(hookFile) {
   return '--import=data:text/javascript;base64,' + Buffer.from(register).toString('base64');
 }
 
+// chromeArgs 按真实的 process.platform 与 /.dockerenv 判容器：测试自己跑在 Linux 容器里时，宿主测试进程算出来的
+// gpuChromeArgs('metal') 会多出沙盒参数，而子进程把 platform 换成 darwin 后不会。期望值同样放在指定平台下算，不依赖宿主环境。
+function chromeArgsOn(platform, angle) {
+  const desc = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try { return gpuChromeArgs(angle); } finally { Object.defineProperty(process, 'platform', desc); }
+}
+
 test('page.mjs：Windows 默认 vulkan 并禁用加速 2D 画布，Linux 容器补沙盒参数，非法 BEIMING_ANGLE 报用法错误', () => {
   const pageDir = path.join(dir, 'fake-page');
   fs.mkdirSync(pageDir, { recursive: true });
@@ -106,7 +114,10 @@ export async function resolve(specifier, context, next) {
   assert.equal(res.darwinBadAngle.launched, 0, '非法 ANGLE 不应调用 chromium.launch');
 
   assert.equal(res.darwinDefault.ok, true, JSON.stringify(res.darwinDefault));
-  assert.deepEqual(res.darwinDefault.args, gpuChromeArgs('metal'));
+  assert.deepEqual(res.darwinDefault.args, chromeArgsOn('darwin', 'metal'));
+  for (const flag of ['--no-sandbox', '--disable-dev-shm-usage']) {
+    assert.ok(!res.darwinDefault.args.includes(flag), `macOS 不补容器沙盒参数 ${flag}，实际：${JSON.stringify(res.darwinDefault.args)}`);
+  }
 });
 
 test('proc.mjs：git 构建按 libavcodec 主版本拦截低版本 FFmpeg 并放行 7+ 且不误报警告', () => {

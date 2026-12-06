@@ -298,6 +298,34 @@ test('场景包自发光、透明闭包与闭包组合树：正例通过、非�
   }
 });
 
+test('场景包卡通闭包：正例（含灯的 toonRole）通过；缺必填、值域、别的闭包的参数、卡通参数写在 surface 上、带图案节点 / 节点图 / 体积、两盏主光被拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/toon.json', import.meta.url), 'utf8');
+  assert.deepEqual(loaded.validate(JSON.parse(text)).schemaErrors, []);
+  const minimal = JSON.parse(text);
+  minimal.materials[0].params = { baseColor: [1, 1, 1], shade1Color: [0.5, 0.5, 0.5] };
+  delete minimal.lights[0].toonRole;
+  assert.deepEqual(loaded.validate(minimal).schemaErrors, [], '只写两个色、灯不标角色也是合法的');
+  for (const mutate of [
+    (p) => { delete p.materials[0].params.shade1Color; },
+    (p) => { p.materials[0].params.step1 = 1.2; },
+    (p) => { p.materials[0].params.indirectGain = -0.1; },
+    (p) => { p.materials[0].params.rimColor = [1, 1.5, 1]; },
+    (p) => { p.materials[0].params.metallic = 0; },
+    (p) => { p.materials[0].params.color = [1, 1, 1]; },
+    (p) => { p.materials[0].pattern = [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }]; },
+    (p) => { p.materials[0].graph = { nodes: [], outputs: {} }; },
+    (p) => { p.materials[0].volume = { homogeneous: true, kind: 'absorption', color: [1, 1, 1], density: 1 }; },
+    (p) => { p.materials[1].params.rimAmt = 0.5; },
+    (p) => { p.lights[0].toonRole = 'rim'; },
+    (p) => { p.lights[1].toonRole = 'key'; },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+});
+
 test('锁文件的算子链：空数组是结构非法', async () => {
   const { readFile } = await import('node:fs/promises');
   const lock = JSON.parse(await readFile(new URL('./lock/examples/view-chain.json', import.meta.url), 'utf8'));

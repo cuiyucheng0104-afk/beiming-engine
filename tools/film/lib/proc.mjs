@@ -182,12 +182,21 @@ export function isolatedEnv(base, tmpDir) {
   return { ...base, TMPDIR: tmpDir, TMP: tmpDir, TEMP: tmpDir, PYTHONDONTWRITEBYTECODE: '1' };
 }
 
+function abortError(signal, label) {
+  const r = signal?.reason;
+  if (r instanceof Error) return r;
+  const err = new FilmError(EXIT.RUN, 'aborted', typeof r === 'string' && r ? r : `${label} 已中止（AbortSignal）`);
+  err.name = 'AbortError';
+  return err;
+}
+
 export function exec(cmd, args, o = {}) {
   const {
     cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null,
     okCodes = [0], sweep = true, ipcStop = false, stopGraceMs = STOP_GRACE_MS, killGraceMs = 2500, forceWaitMs = 2000, killTree: killTreeFn = killTree,
-    onStdoutLine = null, onStop = null, onStopped = null,
+    onStdoutLine = null, onStop = null, onStopped = null, signal = null,
   } = o;
+  if (signal?.aborted) return Promise.reject(abortError(signal, label));
   const resolved = which(cmd);
   if (!resolved) {
     return Promise.reject(new FilmError(EXIT.ENV, 'missing-tool', `找不到可执行文件「${cmd}」（${label}）`,
@@ -211,11 +220,13 @@ export function exec(cmd, args, o = {}) {
       if (done || why) return;
       why = reason;
       stopEntry(entry).then(res => {
-        if (!res.exited) finish(null, null, null, res);
+        finish(null, child.exitCode, child.signalCode, res);
       }, () => {
-        finish(null, null, null, { label: entry.label, pid: child.pid ?? null, graceful: false, exited: false });
+        finish(null, child.exitCode, child.signalCode, { label: entry.label, pid: child.pid ?? null, graceful: false, exited: false });
       });
     };
+    const onAbort = () => stop('abort');
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const onData = (buf, isErr) => {
       last = performance.now();
       const s = buf.toString();
@@ -237,9 +248,10 @@ export function exec(cmd, args, o = {}) {
     const timers = [];
     if (timeoutSec > 0) timers.push(setTimeout(() => stop('timeout'), timeoutSec * 1000));
     if (stallSec > 0) timers.push(setInterval(() => { if (performance.now() - last > stallSec * 1000) stop('stall'); }, 1000));
-    const finish = (err, code, signal, stopRes = null) => {
+    const finish = (err, code, sig, stopRes = null) => {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       if (onStdoutLine && stdoutCarry) { const rem = stdoutCarry; stdoutCarry = ''; onStdoutLine(rem, () => stop('abort')); }
       timers.forEach(t => { clearTimeout(t); clearInterval(t); });
       const seconds = Math.max(0, (performance.now() - t0) / 1000);
@@ -247,6 +259,7 @@ export function exec(cmd, args, o = {}) {
         let res = stopRes;
         if (!res && entry.stopping) res = await entry.stopping.catch(() => ({ exited: false }));
         else if (!res && sweep && !WIN && child.pid) res = await killTreeFn(child.pid, { graceMs: 1500, forceWaitMs }).catch(() => ({ exited: false }));
+        if (why) { child.stdout?.destroy(); child.stderr?.destroy(); }
         const exited = err ? true : res ? Boolean(res.exited) && childDone(child) : childDone(child);
         if (exited || childDone(child)) active.delete(entry);
         else child.once('close', () => active.delete(entry));
@@ -254,9 +267,14 @@ export function exec(cmd, args, o = {}) {
           if (err) return reject(new FilmError(EXIT.ENV, 'spawn-failed', `无法启动 ${label}：${err.message}`, '检查命令是否已安装、PATH 与权限'));
           if (why === 'timeout') return reject(new FilmError(EXIT.TIMEOUT, 'timeout', `${label} 超过 ${timeoutSec} 秒未完成，已结束它的整棵进程树`, '加大 --timeout，或先用 --size 小画幅 / --frames 少量帧确认页面能正常出帧', { stdout, stderr, seconds, exited }));
           if (why === 'stall') return reject(new FilmError(EXIT.TIMEOUT, 'stalled', `${label} 连续 ${stallSec} 秒没有任何输出，判为挂住，已结束它的整棵进程树`, '多半是页面 render(t) 抛错或 READY 一直不置；先 node tools/film/cli.mjs check <作品目录> 看页面契约', { stdout, stderr, seconds, exited }));
+          if (why === 'abort' && signal?.aborted) {
+            const ae = abortError(signal, label);
+            if (ae && typeof ae === 'object' && !ae.details) ae.details = { stdout, stderr, seconds, exited };
+            return reject(ae);
+          }
           if (!okCodes.includes(code)) {
             const lastLine = (stderr.trim() || stdout.trim()).split('\n').filter(Boolean).slice(-1)[0] || '';
-            return reject(new FilmError(EXIT.RUN, 'step-failed', `${label} 失败（退出码 ${code ?? signal}）${lastLine ? `：${lastLine.slice(0, 300)}` : ''}`, logFile ? `完整输出见 ${logFile}` : null, { code, signal, stdout, stderr, seconds, exited }));
+            return reject(new FilmError(EXIT.RUN, 'step-failed', `${label} 失败（退出码 ${code ?? sig}）${lastLine ? `：${lastLine.slice(0, 300)}` : ''}`, logFile ? `完整输出见 ${logFile}` : null, { code, signal: sig, stdout, stderr, seconds, exited }));
           }
           resolve({ code, stdout, stderr, seconds, exited });
         };

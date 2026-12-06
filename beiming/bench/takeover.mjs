@@ -581,6 +581,19 @@ function parseJsonText(text) {
   } catch { /* 解析器的原始错误可能含私有内容。 */ }
   reject('输入文件须为无重复键的有效 JSON');
 }
+// 读预登记只读本地已有的对象：不提示输凭据、不许任何传输协议。--no-lazy-fetch 要 Git 2.46 起，更早的版本不认识这个选项。
+const GIT_OFFLINE_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' });
+const PARTIAL_CLONE = /^(?:extensions\.partialclone|remote\..*\.(?:promisor|partialclonefilter))$/i;
+let lazyFetchFlag;
+function noLazyFetchFlag() {
+  if (lazyFetchFlag === undefined) {
+    try {
+      execFileSync('git', ['--no-lazy-fetch', '--version'], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'ignore'], env: { ...process.env, ...GIT_OFFLINE_ENV }, timeout: 10_000 });
+      lazyFetchFlag = ['--no-lazy-fetch'];
+    } catch { lazyFetchFlag = []; }
+  }
+  return lazyFetchFlag;
+}
 function gitPrereg(ref) {
   const separator = ref.indexOf(':');
   const commit = ref.slice(0, separator), file = ref.slice(separator + 1);
@@ -589,11 +602,21 @@ function gitPrereg(ref) {
   }
   const git = (...args) => {
     try {
-      return execFileSync('git', ['--no-replace-objects', '--no-lazy-fetch', ...args], {
-        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      return execFileSync('git', ['--no-replace-objects', ...noLazyFetchFlag(), ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, ...GIT_OFFLINE_ENV },
       });
     } catch { reject('无法从指定 Git 提交读取预登记'); }
   };
+  // 没有 --no-lazy-fetch 时缺的对象会触发从 promisor 远端补取：部分克隆的仓库一律拒读，不靠网络失败来兜底。
+  if (!noLazyFetchFlag().length) {
+    let local = '';
+    try {
+      local = execFileSync('git', ['config', '--local', '--name-only', '--list'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, ...GIT_OFFLINE_ENV },
+      });
+    } catch (e) { if (e.status !== 1) reject('无法从指定 Git 提交读取预登记'); }
+    if (local.split('\n').some(key => PARTIAL_CLONE.test(key.trim()))) reject('当前 Git 版本无法禁止懒拉取，而仓库启用了部分克隆，拒绝从中读取预登记');
+  }
   const oid = git('rev-parse', '--verify', commit + '^{commit}').trim();
   if (!oid.startsWith(commit.toLowerCase())) reject('预登记引用与实际 Git 提交不符');
   const source = oid + ':' + file;

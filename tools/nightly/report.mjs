@@ -51,6 +51,9 @@ export function redactLocalPaths(value) {
   return value.replace(LOCAL_PATH_RE, '<路径已隐去>');
 }
 
+// report.md 的一行就是一条告警或一个表格单元格：多行诊断折成空格，竖线转义（与 tools/run-tests.mjs 的 mdCell 同口径）。
+export const mdText = value => redactLocalPaths(String(value ?? '')).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+
 // 治理说明里的空格、标点和换行都可能属于路径，命中后整段隐去（同时识别反斜杠与正斜杠 UNC，保留 https:// 与斜杠分数）。
 const GOVERNANCE_PATH_RE = /^\s*[\\/]|file:\/\/|~[\\/]|\\\\|(?<![a-z\d+.-]:)\/\/(?=[^\s/])|(?<![a-z\d])[a-z]:[\\/]|(?<![a-z\d_./-])\/(?=[^\s/])/iu;
 // eslint-disable-next-line no-control-regex
@@ -610,7 +613,7 @@ export function renderNightlyMarkdownReport(report) {
     lines.push(`> **阻断告警（共 ${report.alerts.length} 项）—— 本轮夜间流水线红灯（exit ${report.exitCode}）**`);
     lines.push('');
     for (const alert of report.alerts) {
-      lines.push(`- **[${alert.source}]** \`${alert.code}\`：${redactLocalPaths(alert.message)}`);
+      lines.push(`- **[${alert.source}]** \`${alert.code}\`：${mdText(alert.message)}`);
     }
     lines.push('');
   }
@@ -636,7 +639,7 @@ export function renderNightlyMarkdownReport(report) {
     lines.push('| 顺序 | 阶段 | 阻断项 | 状态 | 耗时 | 摘要 |');
     lines.push('| --- | --- | --- | --- | --- | --- |');
     for (const st of report.pipeline.stages) {
-      const summary = redactLocalPaths(String(st.summary || st.error?.message || '—')).replace(/\|/g, '\\|');
+      const summary = mdText(st.summary || st.error?.message || '—');
       lines.push(`| ${st.order} | ${st.label} (\`${st.id}\`) | ${st.blocking ? '是' : '否'} | ${statusBadge(st.status)} | ${fmtSec(st.wallMs)} | ${summary} |`);
     }
     lines.push('');

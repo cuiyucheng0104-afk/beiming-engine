@@ -51,6 +51,7 @@ const CLOSURE_BSDF_TRANSLUCENT: u32 = 8u;                // 半透漫射（bsdf_
 const CLOSURE_BSSRDF_BURLEY: u32 = 9u;                   // Christensen-Burley 圆盘次表面散射
 const CLOSURE_BSSRDF_RANDOM_WALK: u32 = 10u;             // Random Walk 次表面散射（Van de Hulst 映射）
 const CLOSURE_BSSRDF_RANDOM_WALK_SKIN: u32 = 11u;        // Random Walk Skin 次表面散射（偶极子半径 + 50% 漫射入口）
+@if(toon_closure) const CLOSURE_BSDF_TOON: u32 = 12u;    // 卡通外观脸接间接光的那一个闭包（toon_camera_face）：采样同漫反射，求值为 0
 
 // 菲涅耳种类，数值照 Cycles 的 MicrofacetFresnel。F82_TINT、GENERALIZED_SCHLICK 已落地，其余已定义。
 // （CONDUCTOR 要一个复数折射率，Closure 里还没有放它的字段：种类号先占着，用到时加两个字段。）
@@ -923,6 +924,70 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         }
     }
     (*sd).num_closure = n;
+}
+
+// 北冥：卡通闭包（场景包的 closure: "toon"，场景包契约 5.14）的外观脸。材质记录是代理脸：底色是代理反照率、高光等级 0，
+// shader_setup_closures 照原理化 BSDF 给它建一个朗伯漫反射闭包（第 0 格）；漫反射、经过漫反射之后的射线与阴影射线看到的
+// 都是它，写实的物体照常从它那里得到投影、溢色与遮蔽。相机射线与路上没有漫反射的射线（不超过 3 次弹射；光泽、透射与介质里的散射不算）看到的是外观脸：
+// 颜色照 engine/shade/toon.js 的三档分档与背光侧边缘光逐样本算，主光的方向与阴影（真投一条阴影射线，写实与卡通的物体都挡）由
+// 卡通参数表里登记的那盏灯给，只取方向与可见性、不取灯的亮度（toon.js 的颜色按参数绝对给定），算出来的颜色加进这一点的自发光，
+// 不做直接光。toon.js 里按 fwidth 加宽羽化的那一项这里没有：逐样本分档再在像素里平均就是抗锯齿。indirect_gain 大于 0 时
+// 第 0 格换成 CLOSURE_BSDF_TOON（权重是代理反照率乘它），接在别处散射过来的光（积分主循环的 toon_gather）；否则没有闭包，
+// 路径到这里结束。返回这一点是不是外观脸。`N`：闭包用的法线（材质输入值的 N）。
+@if(toon_closure) fn toon_camera_face(sd: ptr<function, ShadingPoint>, flags: u32, N: vec3<f32>) -> bool {
+    if (((flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) != MATERIAL_CLASS_TOON) { return false; }
+    // （过程几何没有三角形属性：卡通材质只从场景包来，场景包里没有过程几何，这一句只防读出界）
+    if (state.diffuse_bounce != 0u || state.bounce > 3u || (has(F_PROC) && ((*sd).prim & PROC_BIT) != 0u)) { return false; }
+    let t = toon_material_at(bitcast<u32>(tri_attr((*sd).prim).uv.w));
+    // 主光的方向（指向灯）与它照不照得到这一点；没有主光时照 toon.js 取固定的方向、不投影
+    var L = normalize(vec3<f32>(0.3, 0.8, 0.5));
+    var att = 1.0;
+    if (t.more.w != TOON_NO_KEY) {
+        let li = light_at(t.more.w);
+        let sun = t.more.w < P.counts2.x;
+        L = select(safe_normalize_fallback(li.pos.xyz - (*sd).P, L), -li.dir.xyz, sun);
+        att = 0.0;
+        // 矩形面光只朝 dir 那一侧发光；灯光链接不照这个物体时也算照不到
+        if ((sun || u32(li.pos.w) != 3u || dot(li.dir.xyz, (*sd).P - li.pos.xyz) > 0.0) && light_linked(li, light_receiver_set((*sd).object))) {
+            let tri = shadow_tri((*sd).object, (*sd).prim, (*sd).inst, (*sd).u, (*sd).v);
+            let sr = shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, L, li.pos.xyz, sun);
+            // （rd 只给上游有界介质的阴影取随机数，场景包里没有那种介质：卡通的阴影不取随机数）
+            @if(!n2_vol_homo) let vis = shadow_ray_vis(tri, sr, li.ext.w >= 0.5, 0u);
+            @if(n2_vol_homo) var vis = vec3<f32>(0.0);
+            @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                vis = shadow_ray_vis_vol(tri, sr, li.ext.w >= 0.5, 0u, shadow_volume_stack_for_surface((*sd).object, (*sd).prim, (*sd).inst, (*sd).flag, (*sd).Ng, sr.D));
+            } else {
+                vis = shadow_ray_vis(tri, sr, li.ext.w >= 0.5, 0u);
+            }
+            // （透过率照写实的直接光取：移植闭包的变体经 tr3_cycles，透明面、薄壁挡着时的部分透过不丢）
+            @if(!n2_closures) let tr = tr3(vis);
+            @if(n2_closures) let tr = tr3_cycles(vis);
+            att = select(0.0, dot(tr, vec3<f32>(1.0 / 3.0)), any(vis > vec3<f32>(0.0)));
+        }
+    }
+    // 三档：半兰伯特 hl 定亮面与一档暗面（投影把 hl 压低 shadowDepth，并按 castShade 压进暗面），原始 hl 定一档与二档暗面
+    let hl = 0.5 * dot(N, L) + 0.5;
+    let hl_s = hl * mix(1.0 - t.shape.x, 1.0, att);
+    let m1 = max(clamp((t.lit.w - hl_s) / t.shade1.w + 0.5, 0.0, 1.0), t.shape.y * (1.0 - att));
+    let m2 = clamp((t.shade2.w - hl) / t.rim.w + 0.5, 0.0, 1.0);
+    var col = mix(t.lit.rgb, mix(t.shade1.rgb, t.shade2.rgb, m2), m1);
+    // 背光侧的边缘光（toon.js 的 Ap）：视线越斜越亮，阈值随主光的半兰伯特抬高，受光的一侧要更斜才亮
+    let ndv = clamp(dot(N, (*sd).wi), 0.0, 1.0);
+    let rp = pow(1.0 - ndv, exp2(3.0 * (1.0 - t.shape.w)));
+    let t_ap = bitcast<f32>(t.more.x) + bitcast<f32>(t.more.y) * clamp(hl, 0.0, 1.0);
+    let ap = smoothstep(t_ap - 0.012, t_ap + 0.012, rp) * t.shape.z;
+    let lum = luminance(t.lit.rgb);
+    col = mix(col, t.rim.rgb * mix(1.0, clamp(lum / max(lum, 1e-4), 0.0, 1.4), 0.35), clamp(ap, 0.0, 1.0));
+    (*sd).emission += col;
+    var c = (*sd).closure[0];
+    c.kind = CLOSURE_BSDF_TOON;
+    c.weight *= bitcast<f32>(t.more.z);
+    c.sample_weight = closure_sample_weight(c.weight);
+    c.alpha_x = 1.0;
+    c.alpha_y = 1.0;
+    closure_store(sd, 0u, c);
+    (*sd).num_closure = select(0u, 1u, (*sd).num_closure > 0u && c.sample_weight > 0.0);
+    return true;
 }
 
 // 北冥：多闭包组合图（closure: "graph"）分发器与代码拼接点（仅在 n2_closures 变体编入；闭包追加辅助函数按需由宿主拼入）。

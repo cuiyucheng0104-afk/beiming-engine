@@ -5,9 +5,18 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WEBGPU_ARGS } from '../../tools/offscreen/compare.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const run = args => spawnSync(process.execPath, [join(ROOT, 'tools/offscreen/compare.mjs'), ...args, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 180000 });
+
+test('WEBGPU_ARGS：Linux 带 --disable-vulkan-surface（否则无头容器里 Chrome 静默落 SwiftShader）与 Vulkan，其余平台不带；始终开 WebGPU', () => {
+  const linux = process.platform === 'linux';
+  assert.ok(WEBGPU_ARGS.includes('--enable-unsafe-webgpu'));
+  assert.equal(WEBGPU_ARGS.includes('--disable-vulkan-surface'), linux);
+  assert.equal(WEBGPU_ARGS.includes('--enable-features=Vulkan'), linux);
+  assert.ok(WEBGPU_ARGS.length === (linux ? 3 : 1), WEBGPU_ARGS.join(' '));
+});
 
 test('演示作品：预览与出片同帧过质量门（PSNR ≥ 50 dB，大差像素 ≤ 0.1%）', { timeout: 200000 }, t => {
   const r = run(['lab/offscreen/ink.mjs', '--frames', '0,5', '--size', '320x180']);

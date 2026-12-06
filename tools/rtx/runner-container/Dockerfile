@@ -5,6 +5,43 @@
 # for RTX 5090 conformance and headless Chromium (Vulkan/EGL) verification.
 
 ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04@sha256:6e43a6b02e5f16e4a715953be8b29c40acbe84aed11a61357ef0fc899967fbd9
+
+# 0. Build pinned Git >= 2.45 from official kernel.org source tarball
+#    (beiming/bench/takeover.mjs requires `git --no-lazy-fetch`, introduced in Git 2.45.0;
+#     Ubuntu 24.04 apt only provides Git 2.43.0).
+FROM ${BASE_IMAGE} AS git-builder
+ARG GIT_VERSION=2.56.1
+ARG GIT_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+ENV DEBIAN_FRONTEND=noninteractive
+RUN set -eux; \
+  apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gcc \
+    libc6-dev \
+    libcurl4-openssl-dev \
+    libexpat1-dev \
+    libpcre2-dev \
+    libssl-dev \
+    make \
+    perl \
+    xz-utils \
+    zlib1g-dev \
+  && rm -rf /var/lib/apt/lists/*; \
+  curl -fsSL --retry 3 "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
+  echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
+  mkdir -p /tmp/git-src /tmp/git-root; \
+  tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
+  make -C /tmp/git-src -j8 \
+    prefix=/usr/local \
+    USE_LIBPCRE2=YesPlease \
+    NO_RUST=YesPlease \
+    NO_TCLTK=YesPlease \
+    NO_GETTEXT=YesPlease \
+    INSTALL_SYMLINKS=1 \
+    all install DESTDIR=/tmp/git-root; \
+  rm -rf /tmp/git.tar.xz /tmp/git-src
+
 FROM ${BASE_IMAGE}
 
 ARG NODE_VERSION=24.23.0
@@ -20,6 +57,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Base utilities, Vulkan/EGL/GLVND runtime, Python 3 (for PTY registration and pure-stdlib tests).
 #    Intentionally omits Blender and mesa-vulkan-drivers (avoiding software Lavapipe ICD).
+#    python3-venv 是必需的：全量集成测试（node tools/run-tests.mjs --json）里的 audio / cli / tools 三组 Python 测试
+#    要 import numpy、scipy、numba、soundfile、soxr、PIL，缺了只会整组报 DEPS_MISSING（exit 3）；npm run setup
+#    没有 uv 时用 `python3 -m venv` 建仓库 .venv，Ubuntu 的 python3 不带 ensurepip，必须显式装 python3-venv。
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -37,6 +77,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     locales \
     procps \
     python3 \
+    python3-venv \
     tar \
     tzdata \
     unzip \
@@ -45,6 +86,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
   && locale-gen en_US.UTF-8 \
   && rm -rf /var/lib/apt/lists/*
+
+# 1b. FFmpeg 8.1（与 .github/workflows/ci.yml 的 FFMPEG_URL / FFMPEG_SHA256 同一个锁定压缩包）。
+#     全量集成测试里 render / offscreen / film / qa 的用例要真的调 ffmpeg 与 ffprobe，缺了它们只会静默跳过；
+#     Ubuntu 24.04 自带的 6.1 低于 tools/env/spec.json 的 ffmpeg.minMajor 7，所以不用 apt 源。
+ARG FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n8.1.3-9-g29e619e767-linux64-gpl-8.1.tar.xz
+ARG FFMPEG_SHA256=97ce978979194b5cf7e06a5e68020dbdaa7a4f3294c5452b6a1bc347100dbb79
+RUN set -eux; \
+  curl -fsSL --retry 3 "${FFMPEG_URL}" -o /tmp/ffmpeg.tar.xz; \
+  echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c -; \
+  mkdir -p /opt/beiming-ffmpeg; \
+  tar -xJf /tmp/ffmpeg.tar.xz -C /opt/beiming-ffmpeg --strip-components=1; \
+  rm -f /tmp/ffmpeg.tar.xz; \
+  ln -sf /opt/beiming-ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg; \
+  ln -sf /opt/beiming-ffmpeg/bin/ffprobe /usr/local/bin/ffprobe; \
+  ffmpeg -hide_banner -version | head -n 1; \
+  ffprobe -hide_banner -version | head -n 1
 
 # 2. Dedicated non-root runner user matching host UID/GID for bind-mounted state/work dirs.
 RUN set -eux; \
@@ -101,6 +158,22 @@ RUN set -eux; \
   chown -R runner:runner /opt/actions-runner /opt/hostedtoolcache /runner-state /runner-work /home/runner
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint.sh
+
+# 5b. Replace Ubuntu 24.04 apt Git 2.43.0 with pinned Git >= 2.45 built in git-builder.
+COPY --from=git-builder /tmp/git-root/usr/local/ /usr/local/
+RUN set -eux; \
+  apt-get purge -y git git-man; \
+  ln -sf /usr/local/bin/git /usr/bin/git; \
+  test "$(command -v git)" = "/usr/local/bin/git"; \
+  git --version; \
+  /usr/bin/git --version; \
+  ! ldd /usr/local/bin/git /usr/local/libexec/git-core/git-remote-https | grep -q "not found"; \
+  test -z "$(find /usr/local/bin /usr/local/libexec/git-core -xtype l)"; \
+  tmp_repo="$(mktemp -d)"; \
+  git -C "${tmp_repo}" init -q; \
+  git -C "${tmp_repo}" -c user.name=ci -c user.email=ci@example.invalid commit --allow-empty -q -m init; \
+  git -C "${tmp_repo}" --no-replace-objects --no-lazy-fetch rev-parse --verify HEAD^{commit} >/dev/null; \
+  rm -rf "${tmp_repo}"
 
 # 6. Anti-cheat build-time assertion: resolved executable regular Blender binaries MUST NOT exist.
 RUN bash -euo pipefail -c ' \

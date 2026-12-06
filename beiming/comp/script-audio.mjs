@@ -1,9 +1,10 @@
 // 事件表驱动的 Python+numpy 程序化声音脚本工序：
 // 自包含解析 Python 解释器，不经 shell 启动未修改的 .py 声音脚本（传 --events / --out 与 BEIMING_* 环境变量），
 // 校验产出的 48 kHz WAV（声道、有限样本、与片长帧数一致）及可选伴随产物（report.json、stems/*.wav）。
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -121,17 +122,8 @@ function repoVenvCandidates(root = REPO_ROOT) {
 const probeCache = new Map();
 
 const CANONICAL_ENV_KEYS = new Set([
-  'PATH',
-  'PATHEXT',
-  'PYTHONPATH',
-  'PYTHONHOME',
-  'VIRTUAL_ENV',
-  'BEIMING_PYTHON',
-  'BEIMING_PY',
-  'PYTHON',
-  'PYTHONUTF8',
-  'PYTHONIOENCODING',
-  'PYTHONDONTWRITEBYTECODE',
+  'PATH', 'PATHEXT', 'PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'BEIMING_PYTHON', 'BEIMING_PY',
+  'PYTHON', 'PYTHONUTF8', 'PYTHONIOENCODING', 'PYTHONDONTWRITEBYTECODE', 'BEIMING_AUDIO_LOCK', 'BEIMING_SFX_POLICY',
 ]);
 
 function mergeEnv(base, override) {
@@ -217,26 +209,13 @@ function probeInterpreter(cmd, prefixArgs, env, requireNumpy) {
   });
   const envPart = (name) => (Object.hasOwn(effectiveEnv, name) ? `=${effectiveEnv[name]}` : '');
   const cacheKey = [
-    cmd,
-    prefixArgs.join(' '),
-    requireNumpy ? 'np' : 'sys',
-    envPart('PATH'),
-    process.platform === 'win32' ? envPart('PATHEXT') : '',
-    envPart('PYTHONPATH'),
-    envPart('PYTHONHOME'),
-    envPart('VIRTUAL_ENV'),
+    cmd, prefixArgs.join(' '), requireNumpy ? 'np' : 'sys', envPart('PATH'),
+    process.platform === 'win32' ? envPart('PATHEXT') : '', envPart('PYTHONPATH'), envPart('PYTHONHOME'), envPart('VIRTUAL_ENV'),
   ].join('\0');
   const resolvedCmd = resolveCommandPath(cmd, effectiveEnv);
   if (probeCache.has(cacheKey)) {
     const cached = probeCache.get(cacheKey);
-    if (
-      cached.resolvedCmd
-      && resolvedCmd === cached.resolvedCmd
-      && cached.executable
-      && existsSync(cached.executable)
-    ) {
-      return cached;
-    }
+    if (cached.resolvedCmd && resolvedCmd === cached.resolvedCmd && cached.executable && existsSync(cached.executable)) return cached;
     probeCache.delete(cacheKey);
   }
   const code = requireNumpy ? 'import sys, numpy; print(sys.executable)' : 'import sys; print(sys.executable)';
@@ -410,6 +389,7 @@ export function runAudioScript(opts) {
       customEnv[k] = v;
     }
   }
+  const explicitLock = opts.audioLock !== undefined ? resolve(assertNonEmptyString(opts.audioLock, 'audioLock')) : null;
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
@@ -512,22 +492,23 @@ export function runAudioScript(opts) {
     }
     const stagedOutWav = join(stagingDir, basename(outWavPath));
     const spawnArgs = [scriptPath, '--events', eventsPath, '--out', stagedOutWav, ...extraArgs];
-    const recordedArgs = [
-      scriptPath,
-      '--events',
-      publishedEventsPath,
-      '--out',
-      outWavPath,
-      ...extraArgs,
-    ];
-    const childEnv = mergeEnv(mergeEnv(process.env, customEnv), {
-      PYTHONUTF8: '1',
-      PYTHONIOENCODING: 'utf-8',
-      PYTHONDONTWRITEBYTECODE: '1',
-      BEIMING_EVENTS: eventsPath,
-      BEIMING_AUDIO_OUT: stagedOutWav,
+    const recordedArgs = [scriptPath, '--events', publishedEventsPath, '--out', outWavPath, ...extraArgs];
+    const baseEnv = mergeEnv(process.env, customEnv);
+    const siblingLock = join(dirname(scriptPath), 'audio.lock.json');
+    const hasCustomLock = Object.keys(customEnv).some((k) => (process.platform === 'win32' ? k.toUpperCase() : k) === 'BEIMING_AUDIO_LOCK');
+    const hasCustomPolicy = Object.keys(customEnv).some((k) => (process.platform === 'win32' ? k.toUpperCase() : k) === 'BEIMING_SFX_POLICY');
+    let autoLock = null;
+    if (!explicitLock && !baseEnv.BEIMING_AUDIO_LOCK && !hasCustomLock) {
+      try { const st = lstatSync(siblingLock); if (st.isFile() || st.isSymbolicLink()) autoLock = siblingLock; }
+      catch (err) { if (err?.code !== 'ENOENT') throw bad(`无法探测同目录 audio.lock.json：${err?.code ?? err?.message}`); }
+    }
+    const childEnv = mergeEnv(baseEnv, {
+      PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1',
+      BEIMING_EVENTS: eventsPath, BEIMING_AUDIO_OUT: stagedOutWav,
       ...(framesForEnv !== undefined ? { BEIMING_FRAMES: String(framesForEnv) } : {}),
       ...(fpsForEnv !== undefined ? { BEIMING_FPS: String(fpsForEnv) } : {}),
+      ...((explicitLock || autoLock) ? { BEIMING_AUDIO_LOCK: explicitLock ?? autoLock } : {}),
+      ...(!baseEnv.BEIMING_SFX_POLICY && !hasCustomPolicy ? { BEIMING_SFX_POLICY: 'real_first' } : {}),
     });
 
     const r = spawnSync(python, spawnArgs, {
@@ -572,10 +553,7 @@ export function runAudioScript(opts) {
       throw new CompError('failure.audio-script', '声音脚本产出的 WAV 样本数为 0');
     }
     if (expectedSamples !== null && Math.abs(samples - expectedSamples) > sampleTolerance) {
-      throw new CompError(
-        'failure.audio-script',
-        `声音脚本产出的 WAV 样本数 ${samples} 与片长预期 ${expectedSamples} 不符（帧数 ${expectedFrames}）`,
-      );
+      throw new CompError('failure.audio-script', `声音脚本产出的 WAV 样本数 ${samples} 与片长预期 ${expectedSamples} 不符（帧数 ${expectedFrames}）`);
     }
 
     let report = null;
@@ -605,46 +583,24 @@ export function runAudioScript(opts) {
     const stagedStemsDir = join(stagingDir, 'stems');
     const stagedStemEntries = [];
     if (existsSync(stagedStemsDir)) {
-      if (!statSync(stagedStemsDir).isDirectory()) {
-        throw new CompError('failure.audio-script', '声音脚本产出的 stems 不是目录');
-      }
-      const stemFiles = readdirSync(stagedStemsDir)
-        .filter((f) => f.toLowerCase().endsWith('.wav'))
-        .sort();
-      for (const f of stemFiles) {
+      if (!statSync(stagedStemsDir).isDirectory()) throw new CompError('failure.audio-script', '声音脚本产出的 stems 不是目录');
+      for (const f of readdirSync(stagedStemsDir).filter((n) => n.toLowerCase().endsWith('.wav')).sort()) {
         const stemFile = join(stagedStemsDir, f);
-        if (statSync(stemFile).isFile()) {
-          stagedStemEntries.push({ name: f, bytes: readFileSync(stemFile) });
-        }
+        if (statSync(stemFile).isFile()) stagedStemEntries.push({ name: f, bytes: readFileSync(stemFile) });
       }
     }
 
-    const targetReportPath = join(outDir, 'report.json');
-    const stemsRootDir = join(outDir, 'stems');
-    const targetStemsDir = join(stemsRootDir, outBase);
-
+    const targetReportPath = join(outDir, 'report.json'), stemsRootDir = join(outDir, 'stems'), targetStemsDir = join(stemsRootDir, outBase);
     // 事务性发布前先核验所有目标路径合法性（不提前改写旧 WAV，也不残留临时文件）
-    if (existsSync(outWavPath) && statSync(outWavPath).isDirectory()) {
-      throw new CompError('failure.audio-script', `输出 WAV 目标路径是目录：${outWavPath}`);
-    }
-    if (reportBytesToPublish !== null && existsSync(targetReportPath) && statSync(targetReportPath).isDirectory()) {
-      throw new CompError('failure.audio-script', `伴随报告目标路径是目录：${targetReportPath}`);
-    }
-    if (!externalEventsPath && existsSync(publishedEventsPath) && statSync(publishedEventsPath).isDirectory()) {
-      throw new CompError('failure.audio-script', `事件表目标路径是目录：${publishedEventsPath}`);
-    }
+    if (existsSync(outWavPath) && statSync(outWavPath).isDirectory()) throw new CompError('failure.audio-script', `输出 WAV 目标路径是目录：${outWavPath}`);
+    if (reportBytesToPublish !== null && existsSync(targetReportPath) && statSync(targetReportPath).isDirectory()) throw new CompError('failure.audio-script', `伴随报告目标路径是目录：${targetReportPath}`);
+    if (!externalEventsPath && existsSync(publishedEventsPath) && statSync(publishedEventsPath).isDirectory()) throw new CompError('failure.audio-script', `事件表目标路径是目录：${publishedEventsPath}`);
     if (stagedStemEntries.length > 0) {
-      if (existsSync(stemsRootDir) && !statSync(stemsRootDir).isDirectory()) {
-        throw new CompError('failure.audio-script', `分轨目录路径已存在且不是目录：${stemsRootDir}`);
-      }
-      if (existsSync(targetStemsDir) && !statSync(targetStemsDir).isDirectory()) {
-        throw new CompError('failure.audio-script', `分轨子目录路径已存在且不是目录：${targetStemsDir}`);
-      }
+      if (existsSync(stemsRootDir) && !statSync(stemsRootDir).isDirectory()) throw new CompError('failure.audio-script', `分轨目录路径已存在且不是目录：${stemsRootDir}`);
+      if (existsSync(targetStemsDir) && !statSync(targetStemsDir).isDirectory()) throw new CompError('failure.audio-script', `分轨子目录路径已存在且不是目录：${targetStemsDir}`);
       for (const { name } of stagedStemEntries) {
         const destStem = join(targetStemsDir, name);
-        if (existsSync(destStem) && statSync(destStem).isDirectory()) {
-          throw new CompError('failure.audio-script', `分轨目标文件已存在且是目录：${destStem}`);
-        }
+        if (existsSync(destStem) && statSync(destStem).isDirectory()) throw new CompError('failure.audio-script', `分轨目标文件已存在且是目录：${destStem}`);
       }
     }
 
@@ -713,20 +669,8 @@ export function runAudioScript(opts) {
     }
 
     return {
-      path: outWavPath,
-      sha256: sha256(wavBytes),
-      bytes: wavBytes.length,
-      sampleRate: SAMPLE_RATE,
-      channels: fmt.channels,
-      samples,
-      durationSec: samples / SAMPLE_RATE,
-      wav,
-      report,
-      stems,
-      python,
-      scriptSha256,
-      eventsSha256,
-      args: recordedArgs,
+      path: outWavPath, sha256: sha256(wavBytes), bytes: wavBytes.length, sampleRate: SAMPLE_RATE, channels: fmt.channels,
+      samples, durationSec: samples / SAMPLE_RATE, wav, report, stems, python, scriptSha256, eventsSha256, args: recordedArgs,
     };
   } finally {
     rmSync(stagingDir, { recursive: true, force: true });

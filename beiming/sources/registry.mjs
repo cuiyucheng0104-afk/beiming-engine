@@ -7,11 +7,15 @@
 // 每个请求有单调时钟的时限，超时杀整棵进程树。
 // 每次 start() 起一个自己的插件进程、交回一个独立的句柄；一个句柄的 stop 只结束它自己那一个进程（别的池、别的代都不受影响）；
 // 同一个池里的并发去重由上层 sourcePool 按槽做。
+import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import process from 'node:process';
+import { clearTimeout, setTimeout } from 'node:timers';
+import { URL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { checks as contractChecks, isRequestableOutput, layerComponentsOf } from '../kernel/contracts/source/check.mjs';
 import { structureProblems } from '../kernel/contracts/source/structure.mjs';
@@ -134,6 +138,105 @@ export const descendantsOf = (table, root, { bornMs, spawnedMs, diedMs }) => {
   } while (born.size !== before);
   return table.filter((p) => born.has(p.id));
 };
+
+/**
+ * Windows 上枚举进程表的 PowerShell 脚本（sweepDescendants 用），每行交回 `pid|父pid|创建时刻的 epoch 毫秒`；查不到就交一行 `ERROR=…` 并以非零码退出（核实不了，Fail-Closed）。
+ * 用内置的 [wmisearcher] 直连 WMI、只要这三列：不加载 CimCmdlets 模块，也不 Add-Type；查完把集合和 searcher 都 Dispose 掉。
+ * CreationDate 是 WMI 的 DMTF 时间串，转成本地时间再换成 UTC；读不到创建时刻的进程认不了，不列。
+ */
+export const WINDOWS_PROCESS_LISTING = [
+  '$ErrorActionPreference = "Stop"',
+  '$epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
+  '$rows = $null',
+  '$searcher = $null',
+  'try {',
+  '  $searcher = [wmisearcher]"SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process"',
+  '  $rows = $searcher.Get()',
+  '  foreach ($p in $rows) {',
+  '    $cd = $p["CreationDate"]',
+  '    if ($cd -is [string]) { $cd = [System.Management.ManagementDateTimeConverter]::ToDateTime($cd) }',
+  '    if ($cd -isnot [datetime]) { continue }',
+  '    "{0}|{1}|{2}" -f $p["ProcessId"], $p["ParentProcessId"], [long](($cd.ToUniversalTime() - $epoch).TotalMilliseconds)',
+  '  }',
+  '} catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 } finally { if ($rows) { $rows.Dispose() }; if ($searcher) { $searcher.Dispose() } }',
+].join('\n');
+const listingServer = [
+  'function Get-ProcessRows {', WINDOWS_PROCESS_LISTING, '}',
+  'while ($null -ne ($request = [Console]::In.ReadLine())) {',
+  '  if ($request -ne "list") {',
+  '    if ($request -notmatch "^\\d+(,\\d+)*$") { exit 1 }',
+  '    foreach ($target in $request.Split(",")) { & taskkill.exe /PID $target /T /F | Out-Null }',
+  '    Start-Sleep -Milliseconds 150',
+  '  }',
+  '  Get-ProcessRows | ForEach-Object { [Console]::Out.WriteLine($_) }',
+  '  [Console]::Out.WriteLine("END")',
+  '}',
+].join('\n');
+
+/** Windows 上最近一次枚举进程表没成的原因（{ why, stderr }，stderr 只留最后一段），没有过就是 null；只作诊断，不进 stop() 的返回值 */
+let sweepFailure = null;
+export const windowsSweepFailure = () => sweepFailure;
+
+const listingProcesses = new Set();
+const closeListings = () => { for (const child of listingProcesses) child.kill('SIGKILL'); };
+
+function startWindowsListing() {
+  const encoded = Buffer.from(listingServer, 'utf16le').toString('base64');
+  const proc = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  if (!listingProcesses.size) process.once('exit', closeListings);
+  listingProcesses.add(proc);
+  let pending = null;
+  let stdout = '';
+  let stderr = '';
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    proc.stdin.destroy();
+    proc.kill('SIGKILL');
+    listingProcesses.delete(proc);
+    if (!listingProcesses.size) process.removeListener('exit', closeListings);
+    pending?.(null);
+  };
+  const fail = (why) => {
+    if (closed) return;
+    sweepFailure = { why, stderr };
+    close();
+  };
+  proc.once('error', () => fail('spawn-error'));
+  proc.once('close', (code) => fail(`exit ${code}`));
+  proc.stdin.on('error', () => fail('stdin-error'));
+  proc.stdout.on('error', () => fail('stdout-error'));
+  proc.stderr.on('error', () => fail('stderr-error'));
+  proc.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2048); });
+  proc.stdout.on('data', (chunk) => {
+    stdout += chunk;
+    if (stdout.endsWith('END\r\n') || stdout.endsWith('END\n')) {
+      pending?.(parseWindowsListing(stdout.replace(/(?:^|\n)END\r?\n$/, '')));
+      stdout = '';
+    }
+  });
+  const list = (ids, budgetMs) => new Promise((resolve) => {
+    if (closed) return resolve(null);
+    stdout = '';
+    const timer = setTimeout(() => fail('timeout'), Math.max(1, Math.ceil(budgetMs)));
+    pending = (table) => { clearTimeout(timer); pending = null; resolve(table); };
+    proc.stdin.write(`${ids.length ? ids.join(',') : 'list'}\n`);
+  });
+  return { list, close };
+}
+
+/**
+ * 解析 WINDOWS_PROCESS_LISTING 的回包（纯函数）：每行 `pid|父pid|创建时刻的 epoch 毫秒`，交回 { id, parent, born } 的数组。
+ * 报错行（`ERROR=`）、有一行解析不了、一个进程都没列出（正常至少有枚举进程自己）就是核实不了，返回 null，不把解析不了的回包当成进程表。
+ */
+export const parseWindowsListing = (out) => {
+  if (typeof out !== 'string' || out.includes('ERROR=')) return null;
+  const lines = out.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const table = lines.map((line) => line.match(/^(\d+)\|(\d+)\|(-?\d+)$/));
+  return table.some((m) => m === null) ? null : table.map((m) => ({ id: Number(m[1]), parent: Number(m[2]), born: Number(m[3]) }));
+}
 
 const checkLanes = (lanes) => {
   if (!Array.isArray(lanes) || !lanes.length || new Set(lanes).size !== lanes.length || lanes.some((lane) => !LANES.includes(lane))) {
@@ -608,7 +711,7 @@ export function createIpcSourceDriver(options) {
       }
     };
     return {
-      manifest: () => structuredClone(manifest),
+      manifest: () => globalThis.structuredClone(manifest),
       async render(frame, opts, want) {
         frameIn(frame);
         const plan = planFor(opts, want);
@@ -653,43 +756,20 @@ export function createIpcSourceDriver(options) {
       return !groupAlive();
     }
     // PowerShell 只枚举（pid、父 pid、创建时刻），认后代在 Node 这边做（descendantsOf），杀用 taskkill /T /F，最多三轮，每轮重新枚举核实。
-    // 枚举不到（Get-CimInstance 报错）、回包有一行解析不了、根认不出来，都是核实不了，返回 false，不把查不到进程当成没有进程。
+    // 枚举不到（脚本报错、超时）、回包有一行解析不了、根认不出来，都是核实不了，返回 false，不把查不到进程当成没有进程。
     // 进程的创建时刻和这边记的起进程窗口、退出时刻是同一个系统时钟：根 pid 上创建时刻落在 [起之前 100 毫秒, 起之后 100 毫秒] 的才是插件
-    const powershell = (script, ms) => new Promise((resolve) => {
-      let proc;
-      let out = '';
-      let settled = false;
-      const finish = (value) => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
-      const timer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* 已经退了 */ } finish(null); }, Math.max(1, Math.ceil(ms)));
-      try {
-        proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-      } catch {
-        return finish(null);
-      }
-      proc.stdout.on('data', (chunk) => { out += chunk; });
-      proc.once('error', () => finish(null));
-      proc.once('close', (code) => finish(code === 0 && !out.includes('ERROR=') ? out : null));
-    });
-    // 没有创建时刻的行（读不到的进程）认不了，直接不列
-    const listing = [
-      '$ErrorActionPreference = "Stop"',
-      '$epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
-      'try { Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CreationDate -is [datetime] } | ForEach-Object { "{0}|{1}|{2}" -f $_.ProcessId, $_.ParentProcessId, [long](($_.CreationDate.ToUniversalTime() - $epoch).TotalMilliseconds) } } catch { Write-Output "ERROR=$($_.Exception.Message)"; exit 1 }',
-    ].join('\n');
-    const killThenList = (ids) => [`foreach ($id in ${ids.join(', ')}) { & taskkill.exe /PID $id /T /F | Out-Null }`, 'Start-Sleep -Milliseconds 150', listing].join('\n');
     const deadline = performance.now() + budget;
-    let script = listing;
+    let targets = [];
     for (let round = 0; round < 3; round++) {
       const left = deadline - performance.now();
       if (left <= 0) return false;
-      const out = await powershell(script, left);
-      if (out === null) return false;
-      const table = out.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => line.match(/^(\d+)\|(\d+)\|(-?\d+)$/));
-      if (table.some((m) => m === null)) return false;
-      const mine = descendantsOf(table.map((m) => ({ id: Number(m[1]), parent: Number(m[2]), born: Number(m[3]) })), pid, ctl);
+      try { ctl.listing ??= startWindowsListing(); } catch { sweepFailure = { why: 'spawn', stderr: '' }; return false; }
+      const table = await ctl.listing.list(targets, left);
+      if (table === null) return false;
+      const mine = descendantsOf(table, pid, ctl);
       if (mine === null) return false;
       if (mine.length === 0) return true;
-      script = killThenList(mine.map((p) => p.id));
+      targets = mine.map((p) => p.id);
     }
     return false;
   }
@@ -704,6 +784,7 @@ export function createIpcSourceDriver(options) {
   async function stopOnce(ctl, timeoutMs = stopTimeoutMs, { graceful = true } = {}) {
     // 参数不对就什么都不动：进程照常起着，调用方可以带着对的参数再停
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw bad(`stop 的 timeoutMs 必须是正数，给的是 ${show(timeoutMs)}`);
+    ctl.stopping = true;
     const t0 = performance.now();
     const until = (share) => t0 + timeoutMs * share - performance.now();
     let exited = ['exited', 'failed'].includes(ctl.phase);
@@ -725,7 +806,14 @@ export function createIpcSourceDriver(options) {
     }
     const timedOut = !exited;
     // 发过强杀、进程自己退了，都不代表它起的后代也退了：不管走的哪条路，退出之后照样把整组/整棵树清一遍并核实
-    const swept = await sweepDescendants(ctl, until(1));
+    let swept;
+    try {
+      swept = await sweepDescendants(ctl, until(1));
+    } finally {
+      ctl.listing?.close();
+      ctl.listing = null;
+      ctl.stopping = false;
+    }
     const errors = [];
     if (timedOut) errors.push('source-stop-timeout');
     if (!swept) errors.push('source-stop-descendants');
@@ -745,12 +833,26 @@ export function createIpcSourceDriver(options) {
       );
       return stopping;
     };
-    return Object.freeze({ caps: () => structuredClone(caps), open: (input, env) => openWith(ctl, caps, input, env), stop });
+    return Object.freeze({ caps: () => globalThis.structuredClone(caps), open: (input, env) => openWith(ctl, caps, input, env), stop });
   }
 
   /** 起一个自己的进程、握手、给出帧源句柄。握手不过或起不来：进程树不能留着，清理核实不了就在错误上带 cleanupIncomplete */
   async function launch() {
+    let listing;
+    if (process.platform === 'win32') {
+      try {
+        listing = startWindowsListing();
+        if (!await listing.list([], 30_000)) throw new Error('WMI 未就绪');
+      } catch (error) {
+        listing?.close();
+        throw broken(`帧源 ${name} 的 Windows 进程枚举起不来：${error.message}`);
+      }
+    }
     const ctl = boot();
+    ctl.listing = listing;
+    if (listing) void ctl.done.then(() => {
+      if (!ctl.stopping) { ctl.listing?.close(); ctl.listing = null; }
+    });
     try {
       const caps = await ctl.request('caps');
       const problems = capsProblems(caps, name);
@@ -776,7 +878,7 @@ export function createIpcSourceDriver(options) {
     ...(isValidExecutorDigest(declared?.executorDigest) && { executorDigest: declared.executorDigest }),
     caps: () => {
       if (declared === undefined) throw bad(`帧源 ${name} 没有登记能力声明：起进程之前拿不到 caps，建驱动时给 caps`);
-      return structuredClone(declared);
+      return globalThis.structuredClone(declared);
     },
     planRender,
     start: () => launch(),
