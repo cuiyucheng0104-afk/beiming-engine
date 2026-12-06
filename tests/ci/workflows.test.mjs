@@ -187,17 +187,18 @@ test('工作流里状态检查函数（cancelled / always / success / failure）
 test('ci.yml：十二个 job 都在（含路径过滤 filter、Node 22 分片 unit-matrix 与汇总门 unit、轻量纯单测 unit-node24 与 smoke-render、env-smoke、windows-paths 非矩阵汇总门，以及实跑 Blender 测试的独立检查 blender），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
   assert.deepEqual(Object.keys(jobs), ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths', 'blender']);
-  // blender：取锁定的 Blender 实跑 beiming/sources/blender 测试；独立检查，不进四个汇总门，不跟 filter 分流
+  const ciJobs = parseYaml(text, { strict: true, uniqueKeys: true }).jobs;
+  // blender：取锁定的 Blender 实跑 beiming/sources/blender 测试；独立检查，不进四个汇总门，不跟 filter 分流；release.yml 复用时不跑
   assert.match(jobs.blender, /node tools\/env\/fetch-blender\.mjs --dir /);
   assert.match(jobs.blender, /key: blender-linux-x64-\$\{\{ steps\.blender-lock\.outputs\.package_sha256 \}\}/);
   assert.match(jobs.blender, /echo "BEIMING_BLENDER=\$bin" >> "\$GITHUB_ENV"/);
   assert.match(jobs.blender, /BLENDER_USER_RESOURCES=\$RUNNER_TEMP\//);
   assert.match(jobs.blender, /c\?\.status !== "pass"/, 'blender.runtime 要判成通过，提示或告警都不算');
   assert.match(jobs.blender, /node --test [^\n]*\\\n[^\n]*--test-reporter=tap[^\n]*\\\n\s*'beiming\/sources\/blender\/\*\.test\.mjs'/);
-  assert.match(jobs.blender, /\/# SKIP \.\*Blender\/\.test\(l\)/, '有测试因找不到 Blender 跳过时要判失败');
-  assert.match(jobs.blender, /if \(total === 0 \|\| skipped\.length\) process\.exit\(1\)/, 'TAP 读不到或没有用例也要判失败');
-  assert.doesNotMatch(jobs.blender, /if grep/, '文件读不了时 if grep 会放行，要用 Node 读回判');
-  assert.doesNotMatch(jobs.blender, /needs:|if: needs\./, 'blender 不依赖 filter、不按路径跳过');
+  assert.match(jobs.blender, /\n {10}node tests\/ci\/blender-skips\.mjs "\$RUNNER_TEMP\/blender\.tap"\n/, '跳过判定交给可测试的 tests/ci/blender-skips.mjs');
+  assert.doesNotMatch(jobs.blender, /grep/, '文件读不了时 grep 放进 if 会放行，要用 Node 读回判');
+  assert.equal(ciJobs.blender.if, "toJSON(inputs.from_call) == 'null'", 'blender 只在直接触发时跑：release.yml 经 workflow_call 复用（from_call 非空，false 也算）时跳过');
+  assert.equal(ciJobs.blender.needs, undefined, 'blender 不依赖 filter、不按路径跳过');
   for (const gate of ['unit', 'smoke-render', 'env-smoke', 'windows-paths']) assert.doesNotMatch(jobs[gate], /needs: [^\n]*\bblender\b/, `blender 不并进汇总门 ${gate}`);
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
   assert.match(jobs.filter, /fetch-depth: 0\b/);

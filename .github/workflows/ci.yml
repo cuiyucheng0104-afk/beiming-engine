@@ -43,9 +43,9 @@
 #                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按 LPT 耗时降序分九片（tests-audio-py-a/b 二分 38 个 audio:python 文件、tests-audio-node 跑 audio:node、tests-api-prod 承接 beiming-api/production/qa/governance/native/lab/assets/pathtrace/routes、tests-core-media 承接 engine/film/render/env/cli/c-style/comp/style/site、tests-offscreen 与 tests-api-prod 显式 needs_python: false 跳过 pip/字体），core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
 #                  矩阵取自 filter.outputs.plan，直接 PR 至少跑 core 与命中改动域的测试片，其余情况十路全跑。
 #   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
-#   blender        独立检查（不进四个汇总门，不按路径分流，每个 PR 与推 main 都跑），固定托管 ubuntu-24.04：tools/env/fetch-blender.mjs 取 spec.json 锁定的官方
+#   blender        独立检查（不进四个汇总门，不按路径分流，每个 PR 与推 main 都跑；release.yml 经 workflow_call 复用时不跑），固定托管 ubuntu-24.04：tools/env/fetch-blender.mjs 取 spec.json 锁定的官方
 #                  Blender linux-x64 包（核对包与主程序两个 SHA-256，解包结果按包哈希缓存）→ BEIMING_BLENDER → doctor 的 blender.runtime 必须 pass →
-#                  实跑 node --test 'beiming/sources/blender/*.test.mjs'，有测试因找不到 Blender 跳过即失败；任务汇总写冷/热缓存下取包与测试的耗时。
+#                  实跑 node --test 'beiming/sources/blender/*.test.mjs'，tests/ci/blender-skips.mjs 读回 TAP：没写原因或原因不在名单里的跳过即失败；任务汇总写冷/热缓存下取包与测试的耗时。
 # 四个汇总门（unit、smoke-render、env-smoke、windows-paths）共用 tests/ci/gate-legs.mjs 逐路核对各路结果（按最新一次尝试判定；接口 5xx、429、网络错误有上限地重试，4xx 不重试）。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
 # 每个 job 在本机怎么复现、金标准首次采集后怎么提交清单、已知问题与隔离项：见 tests/ci/README.md。
@@ -1062,7 +1062,10 @@ jobs:
 
   blender:
     name: blender
-    # 独立检查，不并进四个汇总门；固定托管 ubuntu-24.04，不走自托管运行器（conformance-5090 要求那边没有 Blender）
+    # 独立检查，不并进四个汇总门；固定托管 ubuntu-24.04，不走自托管运行器（conformance-5090 要求那边没有 Blender）。
+    # 只在直接触发的 CI 里跑：被 release.yml 经 workflow_call 复用时 inputs.from_call 非空（与 filter 判 FROM_CALL 同一口径，false 也算），
+    # 跳过，免得给早于本任务的旧标签发布时检出的旧代码里没有 fetch-blender.mjs，挡住后面的建草稿 Release
+    if: toJSON(inputs.from_call) == 'null'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1137,7 +1140,7 @@ jobs:
             console.log(`blender.runtime: ${c?.status}（${c?.found}）`);
             if (c?.status !== "pass" || c?.data?.verified !== true) { console.log("::error::blender.runtime 没有通过核对"); process.exit(1); }
           ' "$RUNNER_TEMP/doctor.json"
-      - name: 实跑 beiming/sources/blender 测试（有测试因找不到 Blender 跳过即失败）
+      - name: 实跑 beiming/sources/blender 测试（有不放行的跳过即失败）
         run: |
           set -euo pipefail
           start=$(date +%s)
@@ -1146,16 +1149,8 @@ jobs:
             --test-reporter=tap --test-reporter-destination="$RUNNER_TEMP/blender.tap" \
             'beiming/sources/blender/*.test.mjs' || code=$?
           echo "TEST_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
-          # 用 Node 读回 TAP 判：读不到文件、没有用例、或有跳过理由带「Blender」（本机没有 Blender / 本机没有 Blender 5.2）都失败。
-          # 不用 grep 判：文件读不了时 grep 退出 2，放进 if 会当成没有跳过而放行
-          node -e '
-            const tap = require("node:fs").readFileSync(process.argv[1], "utf8");
-            const total = Number(/^# tests (\d+)$/m.exec(tap)?.[1] ?? 0);
-            const skipped = tap.split("\n").filter(l => /# SKIP .*Blender/.test(l));
-            console.log(`共 ${total} 个用例，因找不到 Blender 跳过 ${skipped.length} 个`);
-            for (const l of skipped) console.log(`::error::${l.trim()}`);
-            if (total === 0 || skipped.length) process.exit(1);
-          ' "$RUNNER_TEMP/blender.tap"
+          # 读回 TAP 判跳过：没写原因、或原因不在 tests/ci/blender-skips.mjs 的名单里都不过；报告读不到或零用例也不过
+          node tests/ci/blender-skips.mjs "$RUNNER_TEMP/blender.tap"
           exit "$code"
       - name: 汇总耗时
         if: always()
