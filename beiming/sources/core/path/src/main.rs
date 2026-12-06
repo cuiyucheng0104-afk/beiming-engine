@@ -753,6 +753,12 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
     let num = |name: &str| flag(name).map(|s| integer(name, &s)).transpose();
     let (max_bounces, max_glossy_bounces) = parse_bounce_flags(argv)?;
     let real = |name: &str| flag(name).map(|s| s.parse::<f32>().map_err(|_| usage(name, format!("{s:?} 不是数")))).transpose();
+    // 北冥：自适应采样的两个开关写在末尾、没跟值时报错，不当成没给（没给就是不开自适应采样）
+    for name in ["--adaptive-threshold", "--adaptive-min-samples"] {
+        if argv.iter().any(|a| a == name) && flag(name).is_none() {
+            return Err(usage(name, "要跟一个数".into()));
+        }
+    }
     let args = PackOptions {
         pack: PathBuf::from(argv.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?),
         frame: num("--frame")?, width: num("--width")?, height: num("--height")?, spp: num("--spp")?,
@@ -837,6 +843,9 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     let film = args.film()?;
     let denoise_device = args.denoise_device()?;
     let shutter = args.shutter()?;
+    if film.adaptive.is_some() && shutter.is_some() {
+        return Err(usage("--adaptive-threshold", "自适应采样还不能与运动模糊（--shutter-angle）一起用".into()));
+    }
     let overrides = merge_bounce_overrides(args.overrides, args.max_bounces, args.max_glossy_bounces)?;
     let frame = args.frame.unwrap_or(0) as usize;
     let t_total = Instant::now();
@@ -1263,7 +1272,8 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": flat_triangles, "bvh_nodes": bvh_nodes, "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
         "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt,
         "ev100": ev100, "denoise": denoiser, "preset": preset.name,
-        "samples_per_sec": (w * h) as f64 * spp as f64 / (trace_ms / 1000.0).max(1e-9),
+        // 北冥：按实际采了的样本数（开了自适应采样时比 spp 少；没开时 samples_mean 就是 spp）
+        "samples_per_sec": (w * h) as f64 * frame.samples_mean / (trace_ms / 1000.0).max(1e-9),
         "timings_ms": timings.iter().map(|(k, v)| {
             let scale = if k == "gpu_trace_ms" { 1000.0 } else { 10.0 };
             (k.clone(), serde_json::json!((v * scale).round() / scale))

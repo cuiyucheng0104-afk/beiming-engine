@@ -514,7 +514,7 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 ## 自适应采样（issue #287）
 
-1.2.18 起照 Cycles 原样做了：`render-pack --adaptive-threshold X`（界面上的噪声阈值，0 到 1，0 是自动）开，`--adaptive-min-samples N` 给最少样本数（0 或不给是自动）。算法、缓冲里的两格、三个入口与调度见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「自适应采样」一条，与 Cycles 的差见那里第 70 条；判据、样本分类与两趟扩张逐个对 Cycles 的真函数做了函数级比对（`../fncheck/registry.mjs`）。没开时内核与之前逐字相同。第 5 级的 `--compare-adaptive`（`../chassis/level5.mjs`）同一帧开、关各判一遍，判定要完全一致、都过，过松阈值（0.5）的负对照要判得出。还不能与运动模糊的快门分几步一起开。
+1.2.18 起照 Cycles 原样做了：`render-pack --adaptive-threshold X`（界面上的噪声阈值，0 到 1，0 是自动）开，`--adaptive-min-samples N` 给最少样本数（0 或不给是自动）。算法、缓冲里的两格、三个入口与调度见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「自适应采样」一条，与 Cycles 的差见那里第 70 条；判据、样本分类与两趟扩张逐个对 Cycles 的真函数做了函数级比对（`../fncheck/registry.mjs`）。没开时内核与之前逐字相同。第 5 级的 `--compare-adaptive`（`../chassis/level5.mjs`）同一帧开、关各判一遍，判定要完全一致、都过，过松阈值（0.5）的负对照要判得出。注意第 5 级的门（种子 0 对参考的 HDR-FLIP 不超过参考两个种子之间的 1.25 倍）是照满采样的参考定的：阈值 0.01、最少样本数自动时大半像素采八十来个就停，color 是地板的 2 倍上下，判不过；对照里最少样本数取参考采样数的四分之三（读数见 `ADAPTIVE` 的注释）。还不能与运动模糊的快门分几步一起开。
 
 下面是当初决定先不做时的离线评估，留作记录。
 

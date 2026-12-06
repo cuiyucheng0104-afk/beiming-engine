@@ -823,8 +823,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let tr = max(exp(-od), 1.0 - P.fog_color.w);
                 // Interleaved over 8x4 tiles (one SIMD group each, so skipped tiles really idle), rotating per sample:
                 // a quarter of the pixels at 4x weight; the low-frequency fog converges in the accumulation.
-                if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
+                @if(!adaptive_sampling) if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
                     // Firefly clamp: a fog point next to a bright sign is rare and huge; haze is a few nits.
+                    var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(ray.P, ray.D, t0, max(tv, t0), trv, rng_legacy(D_FOG));
+                    let fl = luminance(fs);
+                    let fmax = 0.02 * clamp_v;
+                    if (fl > fmax) { fs *= fmax / fl; }
+                    @if(!sample_clamp) film_add_light(state.throughput * fs, depth, LIGHTGROUP_NONE);
+                    @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * fs, i32(depth)), depth, LIGHTGROUP_NONE);
+                }
+                // 北冥：自适应采样：轮转照这个像素自己的样本号（state.sample，见 main 开头），被扩张拉回来的像素与不开自适应、采同样多样本的
+                // 那张逐位相同。这一段与上面那段只差这一处：条件翻译只能整条语句取舍，没开时内核逐字不变
+                @if(adaptive_sampling) if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(state.sample)) & VOL_RATE_MASK) == 0u) {
                     var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(ray.P, ray.D, t0, max(tv, t0), trv, rng_legacy(D_FOG));
                     let fl = luminance(fs);
                     let fmax = 0.02 * clamp_v;

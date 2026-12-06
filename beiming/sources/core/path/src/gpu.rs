@@ -379,7 +379,7 @@ impl KernelAdaptive {
         let threshold = if spp > 0 && threshold == 0.0 { (1.0 / spp as f32).max(0.001) } else { threshold };
         let min_samples = if threshold > 0.0 && min_samples == 0 { ((16.0 / threshold.powf(0.3)).ceil() as u32).max(4) } else { min_samples.max(4) };
         let first = film.film_lightgroup_first + film.num_lightgroups;
-        film.film_stride = (first + FILM_ADAPTIVE).next_multiple_of(FILM_STRIDE_ALIGN);
+        film.film_stride = film.film_stride.max((first + FILM_ADAPTIVE).next_multiple_of(FILM_STRIDE_ALIGN));
         KernelAdaptive { threshold: threshold * 5.0, min_samples, film_adaptive_first: first, reserved: 0 }
     }
 
@@ -3037,6 +3037,10 @@ impl Gpu {
             if shutter.is_some() {
                 return Err(anyhow!("自适应采样还不能与运动模糊（快门分几步）一起用"));
             }
+            // 输出缓冲是按别的形状建的（调用方换了 film、复用了上传的场景）时，新的步长会写出界
+            if film_bytes(w, h, &f, u64::MAX)? > up.film.size() {
+                return Err(anyhow!("输出缓冲放不下自适应采样那两格（{f:?}）：按定好的 film 重建输出缓冲（Gpu::film_buffer）"));
+            }
         }
         let b_film = up.film.clone();
         let (b_params, bg) = (&up.params, &up.bg);
@@ -3772,8 +3776,8 @@ mod tests {
     }
 
     /// 北冥：开了自适应采样，收敛的像素停采，没停的像素的样本序列不受影响：每个像素采了 n 个样本，它的颜色就与不开自适应采样、
-    /// 采 n 个样本的那一张逐位相同（样本号取像素自己的样本数，被扩张拉回来的像素也不跳号），n 只能是检查点之后的样本数；同一种子两遍
-    /// 逐位相同；灯组改了自适应那两格的位置，颜色不变；与快门一起开时报错。
+    /// 采 n 个样本的那一张逐位相同（样本号取像素自己的样本数，被扩张拉回来的像素也不跳号；带受光高度雾的场景里雾散射的轮转也照这个
+    /// 样本号），n 只能是检查点之后的样本数；同一种子两遍逐位相同；灯组改了自适应那两格的位置，颜色不变；与快门一起开时报错。
     #[cfg(feature = "script-runtime")]
     #[test]
     fn adaptive_sampling_stops_converged_pixels_and_keeps_their_sequences() {
@@ -3781,7 +3785,16 @@ mod tests {
             Ok(g) => g,
             Err(e) => return eprintln!("skipped: {e}"),
         };
-        let host = crate::script::ScriptHost::new(LIGHTGROUPS_GAME).unwrap();
+        let foggy = LIGHTGROUPS_GAME.replace("skyLightIntensity: 1 } });", "skyLightIntensity: 1 }, fog: { density: 0.15, heightFalloff: 0, color: [0.05, 0.05, 0.05], volumetric: { scattering: 0.8 } } });");
+        assert_ne!(foggy, LIGHTGROUPS_GAME);
+        for game in [LIGHTGROUPS_GAME, foggy.as_str()] {
+            adaptive_sampling_keeps_sequences_in(&g, game);
+        }
+    }
+
+    #[cfg(feature = "script-runtime")]
+    fn adaptive_sampling_keeps_sequences_in(g: &Gpu, game: &str) {
+        let host = crate::script::ScriptHost::new(game).unwrap();
         host.setup("room", None).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();

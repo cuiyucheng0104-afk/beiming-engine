@@ -52,8 +52,10 @@ test('核心照清单出图：夹取、滤光泽照清单，像素滤镜盒式�
   assert.deepEqual(judgedChannels({ channels: ['color', 'denoiseAlbedo', 'depth', 'emission', 'lightgroup:key', 'objectId'] }), ['color', 'emission', 'lightgroup:key']);
 });
 
-test('自适应采样的对照：阈值 0.01、最少样本数自动；负对照阈值 0.5、最少 16 个；开与不开每一层、每个分位的判定都一致而且都过才算过', () => {
-  assert.deepEqual(adaptiveArgs(ADAPTIVE), ['--adaptive-threshold', '0.01']);
+test('自适应采样的对照：阈值 0.01、最少样本数取参考采样数的四分之三；负对照阈值 0.5、最少 16 个；开与不开每一层、每个分位的判定都一致而且都过才算过', () => {
+  assert.deepEqual([ADAPTIVE.threshold, ADAPTIVE.minShare], [0.01, 0.75]);
+  assert.deepEqual(adaptiveArgs({ threshold: ADAPTIVE.threshold, minSamples: 1024 * ADAPTIVE.minShare }), ['--adaptive-threshold', '0.01', '--adaptive-min-samples', '768']);
+  assert.deepEqual(adaptiveArgs({ threshold: 0.01 }), ['--adaptive-threshold', '0.01']);
   assert.deepEqual(adaptiveArgs(ADAPTIVE.negative), ['--adaptive-threshold', '0.5', '--adaptive-min-samples', '16']);
   const profile = (ok, colorOk = ok, p99 = true) => ({ ok, channels: [{ name: 'color', ok: colorOk }, { name: 'emission', ok: true }], percentiles: [{ p: 1, pass: true }, { p: 99, pass: p99 }] });
   assert.deepEqual([compareAdaptive(profile(true), profile(true)).same, compareAdaptive(profile(true), profile(true)).ok], [true, true]);

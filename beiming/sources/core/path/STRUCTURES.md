@@ -563,7 +563,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 **自适应采样**（1.2.18 加；照 Cycles 的 `kernel/film/adaptive_sampling.h`、`integrator/adaptive_sampling.cpp`）：
 
-- 只在开了自适应采样时有：`Params.adaptive = KernelAdaptive::new(…, &mut film)` 在定好的 `film` 之后（灯组后面）接两格，`film_adaptive_first` 是它们的起点，步长跟着放大（照旧取到 4 的倍数；不请求灯组时落在固定部分之后原本空着的第 10、11 格，步长仍是 12）。两格的位置两侧各一份（着色器 `FILM_ADAPTIVE_AUX`、`FILM_ADAPTIVE_FILTER`，Rust 一侧只有总长 `FILM_ADAPTIVE`）。
+- 只在开了自适应采样时有：`Params.adaptive = KernelAdaptive::new(…, &mut film)` 在定好的 `film` 之后（灯组后面）接两格，`film_adaptive_first` 是它们的起点，步长跟着放大（照旧取到 4 的倍数；既不请求灯组、也不请求光路通道时落在固定部分之后原本空着的第 10、11 格，步长仍是 12；只请求光路通道时是第 21、22 格，步长 24）。两格的位置两侧各一份（着色器 `FILM_ADAPTIVE_AUX`、`FILM_ADAPTIVE_FILTER`，Rust 一侧只有总长 `FILM_ADAPTIVE`）。
 - `FILM_ADAPTIVE_AUX`：xyz 是 A 类样本（`../shaders/adaptive.wgsl` 的 `sample_is_class_A`，Cycles `kernel/sample/pattern.h`）颜色累加和的 2 倍，加的是与颜色同一个值（`film_write_sample` 里，Cycles 的 `film_write_adaptive_buffer`）；w 是收敛标记，0 还要采、1 已收敛（Cycles 的 `pass_adaptive_aux_buffer`）。样本数就是 `FILM_COMBINED` 的 w（Cycles 的 `pass_sample_count`）。
 - `FILM_ADAPTIVE_FILTER`：x 是横向扩张那一趟的结果（`adaptive_filter_x` 写、`adaptive_filter_y` 读），yzw 不用。Cycles 的两趟扩张是一条线程顺着一行（一列）原地改，改出来的不往后传，等于每个像素看改之前的三个；这里一个像素一条线程，读一格、写另一格，结果相同（函数级比对拿 16 个像素的一行对 Cycles 的真函数，见「与 Cycles、与上游不一样的地方」第 70 条）。
 - 调度（`Gpu::render_uploaded`）：样本号 s（从 0 数）渲完、`KernelAdaptive::need_filter(s)` 为真（s 大于最少样本数，又是 16 的倍数减 1）时，在同一个命令编码器里接着依次调度入口 `adaptive_check`（没收敛的像素算误差 `film_adaptive_sampling_error`，小于阈值就标 1；已收敛的不再判）、`adaptive_filter_x`、`adaptive_filter_y`。颜色样本的入口 `main` 先看收敛标记，是 1 就不采（`film_need_sample_pixel`）；样本号取这个像素已经采了的样本数（`film_adaptive_sample`，Cycles 的 `film_write_sample` 交回的计数），所以被扩张拉回来的像素接着自己的序列采，不跳号：每个像素采了 n 个样本，颜色就与不开自适应采样、采 n 个样本的那一张逐位相同（库测试 `adaptive_sampling_stops_converged_pixels_and_keeps_their_sequences`）。

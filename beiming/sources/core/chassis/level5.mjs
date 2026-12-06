@@ -26,8 +26,9 @@
 //     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE，每一个分灯组层都必须从过变成不过：同一批种子（正式那一轮生产参考的前
 //     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。
 //   自适应采样（--compare-adaptive）：同一（场景包, 帧）每一套另开自适应采样（render-pack --adaptive-threshold ADAPTIVE.threshold，
-//   最少样本数自动）再出 16 个种子判一遍，开与不开的判定（每一层过不过、亮度分位过不过、整套过不过）要完全一致、都过；另有一条负对照：
-//   生产参考那一套用过松的阈值（ADAPTIVE.negative）出 4 个种子，至少一层要从过变成不过（同一批种子不开自适应时要过，判法同分灯组的负对照）。
+//   最少样本数取参考包采样数的四分之三，见 ADAPTIVE）再出 16 个种子判一遍，开与不开的判定（每一层过不过、亮度分位过不过、整套过不过）要完全一致、都过；另有一条负对照：
+//   生产参考那一套用过松的阈值（ADAPTIVE.negative）出 4 个种子，至少一层要从过变成不过（同一批种子不开自适应时要过，判法同分灯组的负对照；
+//   --no-negative 时与别的负对照一起不跑）。开了的那一轮不算 Welch（只记不判）。
 //   各套记每个像素实际采了的样本数的均值（render-pack 统计的 adaptive.samplesMean，种子间取平均）与墙钟秒数。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--compare-adaptive] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
@@ -56,9 +57,12 @@ export const REF_FILTER = ['--pixel-filter', 'box', '--filter-width', '1'];
 export const NEGATIVE_SEEDS = SEEDS.slice(0, 4);
 /** 分灯组的负对照：每盏灯的功率乘这个数（原 1.05 贴着能量比上限 1.05，4 种子随机抖动易擦边误报负对照失效；升至 1.10，floor-gate.json 中 level5.energy [0.95, 1.05] 门限不动） */
 export const LIGHT_NEGATIVE = 1.1;
-/** 自适应采样的对照（--compare-adaptive）：正式那一轮的噪声阈值取 Cycles 界面的缺省 0.01、最少样本数自动；负对照用过松的阈值 0.5、最少
- *  16 个样本（第一次检查在第 32 个样本之后，几乎全部像素在那里停采） */
-export const ADAPTIVE = { threshold: 0.01, negative: { threshold: 0.5, minSamples: 16 } };
+/** 自适应采样的对照（--compare-adaptive）：噪声阈值取 Cycles 界面的缺省 0.01，最少样本数取参考包采样数的 minShare（四分之三）。最少样本数
+ *  不能照 Cycles 自动取（阈值 0.01 时 64）：第 5 级拿种子 0 对参考包 seed00 的 HDR-FLIP 比参考包两个种子之间的地板，门是 k = 1.25 倍，参考包是
+ *  满采样（1024）的。【实测】RTX 5090、种子 0、color 一层，HDR-FLIP 是地板的几倍：塑料件生产参考不开 0.968；阈值 0.01、最少样本数自动（平均
+ *  82 个样本）2.01，0.005 是 1.74，0.003 是 1.65，0.002 是 1.54，都判不过；最少取一半（512，平均 529 个样本）1.115，头部场景生产参考 1.227，
+ *  离门太近，取四分之三。负对照用过松的阈值 0.5、最少 16 个样本（第一次检查在第 32 个样本之后，几乎全部像素在那里停采）：塑料件 2.78、头部 2.35 */
+export const ADAPTIVE = { threshold: 0.01, minShare: 0.75, negative: { threshold: 0.5, minSamples: 16 } };
 /** 开自适应采样的出图参数（接在 coreArgs 后面） */
 export const adaptiveArgs = ({ threshold, minSamples = 0 }) => ['--adaptive-threshold', String(threshold), ...(minSamples ? ['--adaptive-min-samples', String(minSamples)] : [])];
 /** 一套参考的判定：每一层过不过、亮度各分位过不过、整套过不过（--compare-adaptive 拿开与不开的这一份比） */
@@ -398,25 +402,27 @@ export function lampPowerNegative(root, bin, g, base, log) {
   return { ...control, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) };
 }
 
-/** 自适应采样的对照（--compare-adaptive）：rows 是正式那一轮（不开）。每一套开了再判一遍，判定要与不开的完全一致、都过；负对照见文件头 */
-export function adaptiveComparison(root, bin, points, rows, lost, log) {
+/** 自适应采样的对照（--compare-adaptive）：rows 是正式那一轮（不开）。每一套开了再判一遍，判定要与不开的完全一致、都过（Welch 只记不判，
+ *  这一轮不算它）；negative 为真时另跑负对照，见文件头 */
+export function adaptiveComparison(root, bin, points, rows, lost, log, negative = true) {
   const usable = (g, p) => g.refs[p] && !lost.some((m) => m.pack === g.pack && m.frame === g.frame && m.profile === p);
   const compared = [], negatives = [];
   for (const g of points) {
     const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles;
     for (const p of PROFILES.filter((x) => usable(g, x))) {
-      log(`自适应采样 ${g.pack} 第 ${g.frame} 帧 ${p}：噪声阈值 ${ADAPTIVE.threshold}，${SEEDS.length} 个种子`);
-      const on = judgeProfile(root, bin, g, p, { extra: adaptiveArgs(ADAPTIVE), log });
-      compared.push({ pack: g.pack, frame: g.frame, profile: p, ...compareAdaptive(base[p], on), seconds: { off: base[p].seconds, on: on.seconds }, samplesMean: { off: base[p].samplesMean ?? base[p].spp, on: on.samplesMean }, channels: on.channels.map(brief) });
+      const minSamples = Math.floor(base[p].spp * ADAPTIVE.minShare);
+      log(`自适应采样 ${g.pack} 第 ${g.frame} 帧 ${p}：噪声阈值 ${ADAPTIVE.threshold}、最少 ${minSamples} 个样本，${SEEDS.length} 个种子`);
+      const on = judgeProfile(root, bin, g, p, { extra: adaptiveArgs({ threshold: ADAPTIVE.threshold, minSamples }), welch: false, log });
+      compared.push({ pack: g.pack, frame: g.frame, profile: p, minSamples, ...compareAdaptive(base[p], on), seconds: { off: base[p].seconds, on: on.seconds }, samplesMean: { off: base[p].samplesMean ?? base[p].spp, on: on.samplesMean }, channels: on.channels.map(brief) });
     }
-    if (usable(g, 'production')) {
+    if (negative && usable(g, 'production')) {
       log(`负对照：${g.pack} 生产参考开自适应采样、噪声阈值 ${ADAPTIVE.negative.threshold}、最少 ${ADAPTIVE.negative.minSamples} 个样本，${NEGATIVE_SEEDS.length} 个种子`);
       const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, extra: adaptiveArgs(ADAPTIVE.negative), welch: false, log });
       const lit = r.channels.map((c) => ({ c, ...lightNegativeCaught(base.production.channels.find((b) => b.name === c.name), c) }));
       negatives.push({ name: `自适应采样噪声阈值 ${ADAPTIVE.negative.threshold}`, pack: g.pack, frame: g.frame, caught: lit.some((x) => x.caught), samplesMean: r.samplesMean, channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) });
     }
   }
-  return { threshold: ADAPTIVE.threshold, negative: ADAPTIVE.negative, rows: compared, negatives, ok: compared.length > 0 && compared.every((x) => x.ok) && negatives.length > 0 && negatives.every((x) => x.caught) };
+  return { threshold: ADAPTIVE.threshold, negative: ADAPTIVE.negative, rows: compared, negatives, ok: compared.length > 0 && compared.every((x) => x.ok) && (!negative || (negatives.length > 0 && negatives.every((x) => x.caught))) };
 }
 
 export async function runLevel5({ root, only, negative = true, compareAdaptive: adaptive = false, log = () => {} }) {
@@ -446,7 +452,7 @@ export async function runLevel5({ root, only, negative = true, compareAdaptive: 
       negatives.push(lampPowerNegative(root, bin, g, base, log));
     }
   }
-  const compared = adaptive && points.length ? adaptiveComparison(root, bin, points, rows, lost, log) : null;
+  const compared = adaptive && points.length ? adaptiveComparison(root, bin, points, rows, lost, log, negative) : null;
   return {
     format: 'beiming.core.level5/2', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
