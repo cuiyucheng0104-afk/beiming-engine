@@ -1545,7 +1545,7 @@ pub struct Kernel {
     /// 函数前面带节点的数学（`SVM`）。场景里没有节点图时都是空的。
     pub graph_functions: String,
     pub graph_dispatch: String,
-    /// 北冥：同一组节点图函数给薄壁玻璃阴影的分发（shader.wgsl `shader_eval_inputs_thin`），只含光滑薄壁透射材质的图。
+    /// 北冥：同一组节点图函数给薄壁玻璃阴影的分发（shader.wgsl `shader_eval_inputs_thin`），只含同时带薄壁与 Cycles 透射标志的材质的图。
     pub thin_shadow_graph_dispatch: String,
     /// 北冥：多闭包组合图与精简阴影求值函数体及分发代码，拼进 shader.wgsl 的 `closure-graph-` 与 `shadow-graph-` 标记之间。
     pub closure_graph_functions: String,

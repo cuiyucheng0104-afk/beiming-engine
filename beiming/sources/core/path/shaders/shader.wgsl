@@ -1055,7 +1055,7 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
 }
 
 // 北冥：下面薄壁玻璃阴影用的 shader_eval_inputs，除了标记名逐字相同（pack.rs 的测试 `node_graphs_inline_once_and_thin_glass_graphs_also_into_shadows` 守着）。
-// 标记之间拼的分发（gpu.rs `Kernel::new`）只含光滑薄壁透射材质的节点图：只有它们走得到这里。阴影求值在内核里内联十来处，
+// 标记之间拼的分发（gpu.rs `Kernel::new`）只含同时带薄壁与 Cycles 透射标志的材质的节点图：只有它们走得到这里（光滑与否求值之后才判）。阴影求值在内核里内联十来处，
 // 整张分发跟着复制十来份，驱动编译的时间与内存跟着翻几倍（二十张节点图的场景，Windows 上编到十几 GB 还没编完）。
 @if(n2_closures) fn shader_eval_inputs_thin(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> ShaderInputs {
     let r = surface(o, d, h, width);

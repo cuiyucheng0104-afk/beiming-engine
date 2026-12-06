@@ -4081,7 +4081,7 @@ mod tests {
         }
     }
 
-    /// 北冥：节点图的代码在内核里只内联一份，光滑薄壁透射材质的图另外进阴影求值（shader.wgsl `shader_eval_inputs_thin`）。
+    /// 北冥：节点图的代码在内核里只内联一份，同时带薄壁与 Cycles 透射标志的材质的图另外进阴影求值（shader.wgsl `shader_eval_inputs_thin`）。
     /// 阴影求值在内核里内联十来处，别的材质的图走不到那里，拼进去却让整张分发复制十来份：二十张图的场景，驱动编译的时间与内存
     /// 翻了几倍（Windows 上编到十几 GB 还没编完）。不用显卡：照拼好的内核（naga 读进来）的调用图数每张图被内联几份。
     /// 顺带查那一份与 `shader_eval_inputs` 除了标记（注释）逐字相同。
@@ -4096,7 +4096,7 @@ mod tests {
         p.materials[0].pattern.clear();
         p.materials[0].graph = Some(graph(0.25));
         let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
-        // 再加两个带图的材质（函数体不同，各编一个 node_graph_<k>，k 按材质号排），后一个是光滑薄壁透射的
+        // 再加两个带图的材质（函数体不同，各编一个 node_graph_<k>，k 按材质号排），后一个带薄壁与 Cycles 透射标志
         let m = sc.materials[sc.graphs[0].0 as usize];
         for (c, flags) in [(0.375, 0), (0.5, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED)] {
             sc.materials.push(scene::GpuMaterial { flags: m.flags | flags, ..m });

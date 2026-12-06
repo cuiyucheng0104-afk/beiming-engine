@@ -1505,7 +1505,7 @@ pub fn kernel_code(graphs: &[(u32, String)]) -> (String, String) {
 }
 
 /// 北冥：`kernel_code` 的那段分发，只留 `keep` 收下的材质号（函数编号与 `kernel_code` 的一样）；一个都没留下时是空的。
-/// 薄壁玻璃的阴影求值（shader.wgsl `shader_eval_inputs_thin`）拼的是只留光滑薄壁透射材质的一份：别的材质走不到那里。
+/// 薄壁玻璃的阴影求值（shader.wgsl `shader_eval_inputs_thin`）拼的是只留同时带薄壁与 Cycles 透射标志的材质的一份：别的材质走不到那里。
 pub fn graph_dispatch(graphs: &[(u32, String)], keep: impl Fn(u32) -> bool) -> String {
     let mut cases = String::new();
     for (k, (slots, _)) in group_graphs(graphs).iter().enumerate() {
