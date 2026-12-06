@@ -2189,6 +2189,14 @@ test('conformance-5090.yml：nightly-rebuild 先补齐全量集成测试环境�
   assert.match(prepEnv.run, /--require ffmpeg/, 'ffmpeg / ffprobe 缺了会让 render / offscreen / film / qa 的用例静默跳过，必须前置拦截');
   assert.match(prepEnv.run, /--require browser/);
   assert.match(prepEnv.run, /--require sh/);
+  // style 等域的用例要演示作品的字体子集：与 ci.yml 同口径先取锁定字体、再按仓库 .venv 子集化，缺字或缺 fontTools 同样直接红灯
+  assert.deepEqual(prepEnv.run.split('\n').map(line => line.trim()).filter(line => /node tools\/fonts\//.test(line)), [
+    'node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc',
+    'node tools/fonts/subset.mjs films/wonderx-m0',
+    'node tools/fonts/subset.mjs films/wonderx',
+  ], '字体子集：先取锁定的四款原始字体，再生成 films/wonderx-m0 与 films/wonderx 的子集');
+  assert.ok(prepEnv.run.indexOf('node tools/env/setup.mjs') < prepEnv.run.indexOf('node tools/fonts/subset.mjs'), '子集化要用 setup.mjs 建好的仓库 .venv，必须排在其后');
+  assert.ok(prepEnv.run.indexOf('--require sh --list') < prepEnv.run.indexOf('node tools/fonts/'), '先核对必需能力，缺依赖按环境问题报，不落到字体子集化上');
   const order = steps.map(s => s.id ?? s.uses ?? s.name);
   assert.ok(order.indexOf('prep-integration-env') < order.indexOf('nightly'), '环境准备必须在 id: nightly 之前完成');
   // 环境准备步骤不引入新的 actions，也不放宽任何时限

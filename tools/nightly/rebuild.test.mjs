@@ -14,6 +14,7 @@ import {
   prepareLockedProbeFilm,
   runNightlyRebuild,
 } from './rebuild.mjs';
+import { renderNightlyMarkdownReport } from './report.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -2957,4 +2958,21 @@ test('evaluateIntegrationTestJson：判红时必须带上经脱敏的真实诊�
   assert.equal(ok.ok, true);
   assert.equal(ok.code, null);
   assert.doesNotMatch(ok.message, /诊断：/);
+});
+
+test('report.md：多行诊断折成一行，告警与阶段清单表格不留残行', () => {
+  const multi = '第 1 行 CUDA_ERROR_OUT_OF_MEMORY\n第 2 行 | Nothing was written\r\n第 3 行';
+  const flat = '第 1 行 CUDA_ERROR_OUT_OF_MEMORY 第 2 行 \\| Nothing was written 第 3 行';
+  const md = renderNightlyMarkdownReport({
+    ok: false, exitCode: 4, date: '2026-12-06', createdAt: '2026-12-06T02:00:00Z',
+    alerts: [{ severity: 'blocking', source: 'style:node', code: 'TESTS_FAILED', message: multi }],
+    pipeline: { stages: [{ order: 1, id: 'tests', label: '全量测试', blocking: true, status: 'fail', wallMs: 1000, summary: multi }] },
+  });
+  assert.ok(md.includes(`\`TESTS_FAILED\`：${flat}\n`), md);
+  const table = md.slice(md.indexOf('| 顺序 | 阶段'));
+  const rows = table.slice(0, table.indexOf('\n\n')).trimEnd().split('\n');
+  assert.equal(rows.length, 3, rows.join('\n'));
+  assert.ok(rows[2].endsWith(`| ${flat} |`), rows[2]);
+  for (const row of rows) assert.match(row, /^\|.*\|$/, `表格残行：${row}`);
+  assert.equal(md.split('\n').filter(line => /^(?:第 \d 行|.*\r$)/.test(line)).length, 0, '多行诊断不得在 Markdown 里另起一行');
 });
