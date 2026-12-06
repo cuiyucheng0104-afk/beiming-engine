@@ -9,7 +9,6 @@ import { acquireLock, alive, lockPath } from '../../../engine/render/lib/lock.mj
 import { validateArgs } from '../../lib/schema.mjs';
 import { ROOT, rel } from './repo.mjs';
 import { EXIT, FilmError, usage } from './exit.mjs';
-import { writeAtomic } from './rundir.mjs';
 import { killTree } from './proc.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -20,43 +19,54 @@ const active = status => status === 'running' || status === 'queued';
 const escape = () => new FilmError(EXIT.USAGE, 'path-escape', '任务存储路径不能经过链接');
 
 // 作品内的任务文件也必须留在作品内，尤其是可以由外部工具查询的事件和取消标记。
-// 符号链接和多出来的硬链接都能把读写引到作品之外：文件只认「普通文件、只有这一个名字」。
+// 符号链接和多出来的硬链接都能把读写引到作品之外，管道之类会让读取卡住：只认目录，和「只有这一个名字」的普通文件。
 export function entry(parent, name) {
   const file = path.join(parent, name);
   const st = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (st && (st.isSymbolicLink() || (st.isFile() && st.nlink > 1))) throw escape();
+  if (st && !st.isDirectory() && !(st.isFile() && st.nlink <= 1)) throw escape();
   return file;
 }
 
-// 检查和读取用同一个已打开的文件，两步之间换不了文件。
-export function readInside(parent, name) {
+// 检查和读写用同一个已打开的文件：之后目录里的这个名字被换成别的，也读写不到别处。
+export function openInside(parent, name, flags = fs.constants.O_RDONLY) {
   let fd;
-  try { fd = fs.openSync(entry(parent, name), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); } catch (e) {
+  try { fd = fs.openSync(entry(parent, name), flags | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0), 0o644); } catch (e) {
     throw e.code === 'ELOOP' ? escape() : e;
   }
-  try {
-    const st = fs.fstatSync(fd);
-    // 链接数为 0 是正常的：写入方刚用改名换掉了这个文件。
-    if (!st.isFile() || st.nlink > 1) throw escape();
-    return fs.readFileSync(fd, 'utf8');
-  } finally { fs.closeSync(fd); }
+  const st = fs.fstatSync(fd);
+  // 链接数为 0 是正常的：写入方刚用改名换掉了这个文件。
+  if (st.isFile() && st.nlink <= 1) return fd;
+  fs.closeSync(fd);
+  throw escape();
+}
+
+export function readInside(parent, name) {
+  const fd = openInside(parent, name);
+  try { return fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
 }
 const readJson = (parent, name) => JSON.parse(readInside(parent, name));
 
-// 进程号会被系统再分给别的进程。占着这个号的进程在锁建出来之前就在跑，才是当初建锁的那个。
-// 返回 true / false；查不到返回 null。
-function startedBefore(pid, iso) {
+// 先写进一个独占新建、名字猜不到的临时文件，再改名过去：事先摆在目录里的链接接不到这次写入。
+export function writeInside(parent, name, text) {
+  const tmp = path.join(parent, `${name}.${randomUUID()}.tmp`);
+  fs.writeFileSync(tmp, text, { flag: 'wx' });
+  fs.renameSync(tmp, path.join(parent, name));
+}
+
+// 系统记的进程启动时刻（毫秒）。进程号会被再分给别的进程，「进程号 + 启动时刻」才认得出是不是同一个。查不到返回 null。
+export function processStart(pid) {
   // shortcut: Windows 上不查进程启动时间，失联但还活着的工作进程要人工确认后结束；要自动接管时改用 Get-Process 的 StartTime
   if (process.platform === 'win32') return null;
   try {
-    const out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-    const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(out.trim());
-    const at = Date.parse(iso);
-    if (!m || !Number.isFinite(at)) return null;
-    const elapsed = ((+(m[1] ?? 0) * 24 + +(m[2] ?? 0)) * 60 + +m[3]) * 60 + +m[4];
-    return Date.now() - elapsed * 1000 <= at + 2000; // ps 只报到整秒
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    });
+    const at = Date.parse(out.trim() + ' UTC');
+    return Number.isFinite(at) ? at : null;
   } catch { return null; }
 }
+// 系统时钟被校过时，同一个进程两次查到的启动时刻会差一点；差在两秒内算同一个。
+const sameStart = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 2000;
 
 export const jobsRoot = filmDir => entry(entry(path.resolve(filmDir), 'out'), 'jobs');
 
@@ -93,9 +103,8 @@ async function withLaunchLock(root, launch) {
 }
 
 async function launchWorker(dir, attempt) {
-  const file = path.join(dir, 'state.json');
   const state = queued(attempt);
-  writeAtomic(file, JSON.stringify(state));
+  writeInside(dir, 'state.json', JSON.stringify(state));
   let child;
   try {
     child = spawn(process.execPath, [path.join(ROOT, 'tools', 'film', 'lib', 'worker.mjs'), dir], {
@@ -120,7 +129,7 @@ async function launchWorker(dir, attempt) {
     if (e.exitCode === EXIT.BUSY) throw e;
     if (child?.pid && alive(child.pid)) await killTree(child.pid);
     if (readJson(dir, 'state.json').status === 'queued') {
-      writeAtomic(file, JSON.stringify({ ...state, status: 'failed', endedAt: new Date().toISOString(), error: { code: e.code || 'failure.job-start', message: e.message } }));
+      writeInside(dir, 'state.json', JSON.stringify({ ...state, status: 'failed', endedAt: new Date().toISOString(), error: { code: e.code || 'failure.job-start', message: e.message } }));
     }
     throw e;
   }
@@ -153,21 +162,27 @@ export async function resumeJob(filmDir, jobId) {
   return withLaunchLock(root, async () => {
     const current = readJob(filmDir, jobId);
     if (!['failed', 'cancelled', 'stale'].includes(current.status)) throw usage('只能续跑失败、已取消或失联的任务');
+    const here = current.host === os.hostname();
+    // 记下的进程号还活着、启动时刻又没对不上，就当它还是上一次留下的那个。
+    const left = !here ? [] : (current.orphans ?? []).filter(o => {
+      const now = alive(o.pid) ? processStart(o.pid) : NaN;
+      return alive(o.pid) && !(Number.isFinite(o.start) && Number.isFinite(now) && !sameStart(now, o.start));
+    }).map(o => o.pid);
+    if (left.length) {
+      throw new FilmError(EXIT.BUSY, 'job-active', `上一次尝试留下的进程还在跑：${left.join('、')}`, '它们可能还在写这个任务的文件，结束它们之后再续跑');
+    }
     const owner = activeOwner(root);
     // 别的机器建的锁，这里的进程号对不上号：不碰进程，交给工作进程按锁的新旧决定能不能接管。
     if (owner?.host === os.hostname() && alive(owner.pid)) {
       // 心跳失联的进程可能仍活着。确认它持有本任务的锁，退出后才能交接检查点。
       if (!current.stale || owner.pid === process.pid || owner.pid !== current.pid || owner.argv?.[0] !== dir) throw busy();
-      const ours = startedBefore(owner.pid, owner.started);
-      if (ours === null) {
+      // 只有「进程号和启动时刻都对得上工作进程自己记下的」才结束它。对不上或查不到，都可能是这个号换了主人：不动它，也不接管。
+      if (!here || !sameStart(processStart(owner.pid), current.pidStart)) {
         throw new FilmError(EXIT.BUSY, 'job-active', `确认不了进程 ${owner.pid} 还是不是这个任务的工作进程`,
           `是就先结束它；不是就删掉 ${lockPath(path.join(root, 'active'))}，再续跑`);
       }
-      // 这个号已经换了主人：当初的工作进程不在了，现在这个进程和任务无关，不能动它。
-      if (ours) {
-        if (!(await killTree(owner.pid)).exited) throw busy();
-        if (readJob(filmDir, jobId).status === 'done') throw usage('任务已经完成');
-      }
+      if (!(await killTree(owner.pid)).exited) throw busy();
+      if (readJob(filmDir, jobId).status === 'done') throw usage('任务已经完成');
     }
     fs.rmSync(entry(dir, 'cancel.json'), { force: true });
     return launchWorker(dir, current.attempt + 1);
@@ -191,8 +206,9 @@ export function readJob(filmDir, jobId) {
   const state = readJson(dir, 'state.json');
   const heartbeat = fs.statSync(entry(dir, 'heartbeat'), { throwIfNoEntry: false });
   const lastBeat = heartbeat?.mtimeMs ?? Date.parse(state.startedAt);
+  // 进程号只在工作进程所在的那台机器上有意义；别的机器上跑的任务只看心跳。
   // 排队超过启动期限还没人接手，是启动方中途退出了：同样算失联，可以续跑。
-  const stale = state.status === 'running' ? !alive(state.pid) || Date.now() - lastBeat > 15000
+  const stale = state.status === 'running' ? (state.host === os.hostname() && !alive(state.pid)) || Date.now() - lastBeat > 15000
     : state.status === 'queued' && Date.now() - fs.statSync(path.join(dir, 'state.json')).mtimeMs > 15000;
   return { jobId, kind, ...state, status: stale ? 'stale' : state.status, stale, createdAt,
     heartbeatAt: heartbeat?.mtime.toISOString() ?? null, events: eventLines(dir).length };

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { alive } from '../../engine/render/lib/lock.mjs';
 import { FilmError } from '../../tools/film/lib/exit.mjs';
-import { cancelJob, jobsRoot, listJobs, readEvents, readJob, resumeJob, startJob, waitJob } from '../../tools/film/lib/jobs.mjs';
+import { cancelJob, jobsRoot, listJobs, processStart, readEvents, readJob, resumeJob, startJob, waitJob } from '../../tools/film/lib/jobs.mjs';
 import { runWorker } from '../../tools/film/lib/worker.mjs';
 import { killTree } from '../../tools/film/lib/proc.mjs';
 import { runCli } from './helpers.mjs';
@@ -201,27 +201,28 @@ test('拒绝无效任务号、未知任务和仓库外的模块', async t => {
   assert.deepEqual(listJobs(film), []);
 });
 
-test('锁里的进程号已经换了主人时，续跑不动那个进程', async t => {
+test('确认不了锁里的进程还是不是工作进程时，续跑不动它也不接管', async t => {
   const w = work(t);
-  // 一个和任务无关、刚刚才启动的进程，正好占着旧锁里记的进程号
+  // 一个和任务无关的进程，正好占着旧锁里记的进程号；任务记下的启动时刻和它对不上
   const stranger = w.track(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }));
   const hourAgo = new Date(Date.now() - 3600000);
-  const { jobId, dir } = plant(w.film, 'count', { n: 2 }, { status: 'running', pid: stranger.pid, startedAt: hourAgo.toISOString() });
+  const { jobId, dir } = plant(w.film, 'count', { n: 2 }, {
+    status: 'running', pid: stranger.pid, pidStart: hourAgo.getTime(), host: os.hostname(), startedAt: hourAgo.toISOString(),
+  });
   fs.writeFileSync(path.join(dir, 'heartbeat'), '');
   fs.utimesSync(path.join(dir, 'heartbeat'), hourAgo, hourAgo);
   const lock = path.join(jobsRoot(w.film), 'active.lock');
   fs.writeFileSync(lock, JSON.stringify({ pid: stranger.pid, host: os.hostname(), started: hourAgo.toISOString(), argv: [dir], nonce: 'old' }));
-  fs.utimesSync(lock, hourAgo, hourAgo);
   assert.equal(readJob(w.film, jobId).status, 'stale');
-  if (process.platform === 'win32') {
-    // 这里查不到进程的启动时间：不接管，也不结束它
-    await assert.rejects(w.resume(jobId), isBusy);
-  } else {
-    await w.resume(jobId);
-    const state = await w.finish(jobId);
-    assert.equal(state.status, 'done');
-    assert.equal(state.attempt, 2);
-  }
+  await assert.rejects(w.resume(jobId), isBusy);
+  assert.equal(alive(stranger.pid), true);
+  assert.equal(readJob(w.film, jobId).attempt, 1);
+  // 人确认过那个进程和任务无关、删掉锁之后，才续得上
+  fs.rmSync(lock);
+  await w.resume(jobId);
+  const state = await w.finish(jobId);
+  assert.equal(state.status, 'done');
+  assert.equal(state.attempt, 2);
   assert.equal(alive(stranger.pid), true);
 });
 
@@ -309,4 +310,84 @@ test('任务文件是别处文件的另一个名字时，不读也不接着跑',
     fs.symlinkSync(vault, stateFile);
     assert.throws(() => readJob(w.film, j.jobId), { code: 'usage.path-escape' });
   }
+});
+
+test('别的机器上跑的任务只看心跳，不看这里的进程号', t => {
+  const w = work(t);
+  const { jobId, dir } = plant(w.film, 'count', { n: 2 }, { status: 'running', pid: 2 ** 30, host: `${os.hostname()}-elsewhere`, startedAt: new Date().toISOString() });
+  fs.writeFileSync(path.join(dir, 'heartbeat'), '');
+  assert.equal(readJob(w.film, jobId).status, 'running');
+  fs.utimesSync(path.join(dir, 'heartbeat'), 0, 0);
+  assert.equal(readJob(w.film, jobId).status, 'stale');
+});
+
+test('上一次留下的进程还在时不让续跑，它们没了才放行', async t => {
+  const w = work(t);
+  const left = w.track(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }));
+  const { jobId } = plant(w.film, 'count', { n: 2 }, { status: 'failed', host: os.hostname(), orphans: [{ pid: left.pid, start: processStart(left.pid) }] });
+  await assert.rejects(w.resume(jobId), isBusy);
+  assert.equal(readJob(w.film, jobId).attempt, 1);
+  assert.ok((await killTree(left.pid)).exited);
+  await w.resume(jobId);
+  const state = await w.finish(jobId);
+  assert.equal(state.status, 'done');
+  assert.deepEqual(state.orphans, []);
+});
+
+test('任务跑着时把任务目录里的名字换成别处文件的另一个名字，也写不到别处', async t => {
+  const w = work(t);
+  const vault = path.join(w.film, 'vault.txt');
+  fs.writeFileSync(vault, '别处的内容');
+  const before = fs.statSync(vault).mtimeMs;
+  const j = await w.start('stepped', { n: 2 });
+  await until(() => readJob(w.film, j.jobId).events === 1);
+  // 工作进程正开着的心跳和事件文件，加上「文件名.进程号.tmp」这种猜得到的临时文件名
+  const planted = ['heartbeat', 'events.ndjson', `checkpoint.json.${j.pid}.tmp`, `state.json.${j.pid}.tmp`].map(name => path.join(j.dir, name));
+  for (const file of planted.slice(0, 2)) fs.rmSync(file);
+  for (const file of planted) fs.linkSync(vault, file);
+  fs.writeFileSync(path.join(j.dir, 'go1'), '');
+  await until(() => JSON.parse(fs.readFileSync(path.join(j.dir, 'checkpoint.json'), 'utf8')).step === 2);
+  await sleep(700); // 心跳每半秒一次：等过至少一次
+  for (const file of planted) fs.rmSync(file);
+  fs.writeFileSync(path.join(j.dir, 'go2'), '');
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'done');
+  assert.deepEqual(state.result, { count: 2 });
+  assert.equal(fs.readFileSync(vault, 'utf8'), '别处的内容');
+  assert.equal(fs.statSync(vault).mtimeMs, before);
+});
+
+test('父进程先退出、留在工作进程组里的后台进程也一并结束', async t => {
+  const w = work(t);
+  const j = await w.start('adopted');
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'done');
+  w.track(state.result);
+  // Windows 上没有进程组，这样的进程找不到（见 worker.mjs 里的 shortcut）：记下现状，补上之后这里会提醒改。
+  assert.equal(alive(state.result.pid), process.platform === 'win32');
+});
+
+test('收尾清子进程时再收到结束信号，也清完、记下终态才退出', { skip: process.platform === 'win32' && 'Windows 上没有接得住的结束信号' }, async t => {
+  const w = work(t);
+  const j = await w.start('stubborn');
+  await until(() => readJob(w.film, j.jobId).events === 1);
+  const { pid } = readEvents(w.film, j.jobId).events[0].data;
+  w.track({ pid });
+  await sleep(300); // 子进程不理会结束信号，工作进程这时正等在两秒半的宽限期里
+  process.kill(j.pid, 'SIGTERM');
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.error.message, '留下子进程后失败');
+  assert.deepEqual(state.orphans, []);
+  assert.equal(alive(pid), false);
+});
+
+test('任务文件被换成管道时查询立刻报错，不会卡住', { skip: process.platform === 'win32' && 'Windows 的文件系统里没有管道文件', timeout: 20000 }, async t => {
+  const w = work(t);
+  const j = await w.start('count', { n: 1 });
+  assert.equal((await w.finish(j.jobId)).status, 'done');
+  const events = path.join(j.dir, 'events.ndjson');
+  fs.rmSync(events);
+  execFileSync('mkfifo', [events]);
+  assert.throws(() => readJob(w.film, j.jobId), { code: 'usage.path-escape' });
 });
