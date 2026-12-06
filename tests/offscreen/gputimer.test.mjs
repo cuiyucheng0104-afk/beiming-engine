@@ -193,6 +193,11 @@ test('offscreen profile：按帧输出各段 GPU 毫秒与中位数，第一帧�
   assert.ok(d.medianFrameMs > 0);
   assert.equal(JSON.parse(r.stdout).outputs.length, 0);
   // 出片链分段：默认 pro 档，渲染 / 读回 / 管道写入加收帧 / 编码四段，门槛合计 = 读回 + 管道
+  if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status !== 0) {   // 没有 FFmpeg：分段跳过并给出提示，显卡分段照常
+    assert.equal(d.chain, null);
+    assert.ok(JSON.parse(r.stdout).warnings.some(w => w.code === 'profile.chain-skipped'));
+    return;
+  }
   assert.equal(d.chain.frames, 3);
   assert.equal(d.chain.encoder, 'x264');
   assert.deepEqual(d.chain.segments.map(s => s.label), ['render', 'readback', 'pipe', 'encode']);

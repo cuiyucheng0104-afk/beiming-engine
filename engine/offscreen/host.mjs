@@ -136,8 +136,9 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
     pipelines.push(p);
     return p;
   };
-  const readRgba = work => {
-    const rt = targetFor(work);
+  // 读回一律读「画之前选定的那个目标」：作品可能在 render() 里改 depthBuffer，画完再重选会读到没画过的另一个目标
+  let stepped = null;
+  const readRgba = rt => {
     const gpuTex = renderer.backend?.get?.(rt.texture)?.texture;
     // 作品可以覆盖渲染器读回方法，自定义读回沿用原接口。
     if (renderer.readRenderTargetPixelsAsync === defaultReadback && gpuTex &&
@@ -148,9 +149,9 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
     }
     return renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, height).then(px => { check(); return px; });
   };
-  const readYuv = work => {
+  const readYuv = rt => {
     yuvPacker ??= createYuvPacker({ device: renderer.backend.device, width, height });
-    const gpuTex = renderer.backend.get(targetFor(work).texture)?.texture;
+    const gpuTex = renderer.backend.get(rt.texture)?.texture;
     if (!gpuTex) throw new CliError('failure.gpu', '渲染目标未分配 GPU 纹理（作品 render(f) 没有向目标绘制任何内容）', null);
     return yuvPacker.packTexture(gpuTex).then(px => { check(); return px; });
   };
@@ -175,22 +176,28 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       renderer.setRenderTarget(rt);
       work.render(f);
       check();
+      stepped = rt;
     },
     renderFrame(work, f) {
       check();
       clock.tick((f * 1000) / fps);
-      renderer.setRenderTarget(targetFor(work));
+      const rt = targetFor(work);
+      renderer.setRenderTarget(rt);
       work.render(f);
-      return readRgba(work);
+      return readRgba(rt);
     },
     renderFrameYuv(work, f) {
       check();
       clock.tick((f * 1000) / fps);
-      renderer.setRenderTarget(targetFor(work));
+      const rt = targetFor(work);
+      renderer.setRenderTarget(rt);
       work.render(f);
-      return readYuv(work);
+      return readYuv(rt);
     },
-    readFrame: (work, format) => (format === 'yuv420p' ? readYuv(work) : readRgba(work)),
+    readFrame: (work, format) => {
+      const rt = stepped ?? targetFor(work);   // stepFrame 实际画的那个目标
+      return format === 'yuv420p' ? readYuv(rt) : readRgba(rt);
+    },
     async dispose() {
       let firstErr;
       const run = fn => {

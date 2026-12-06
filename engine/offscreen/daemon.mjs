@@ -335,7 +335,11 @@ export async function executeOffscreenJob({
       }
       // 出片链分段：逐帧串行渲染 → 读回，再把读回的帧分别送进「只收帧」与「照出片参数编码」的 FFmpeg（都不落盘），各段不重叠
       let chain = null;
-      if (params.frameList.length < 2) {
+      // 读回的帧要整批留在内存里再送 FFmpeg（按 rgba 每像素 4 字节估上限）；超过 2 GiB 就不量，免得把机器内存吃光
+      const chainBytes = params.frameList.length * params.width * params.height * 4;
+      if (chainBytes > 2 ** 31) {
+        warnings.push({ code: 'profile.chain-skipped', message: `${params.frameList.length} 帧 ${params.width}x${params.height} 要占约 ${(chainBytes / 2 ** 30).toFixed(1)} GiB 内存，出片链分段跳过`, hint: '减少帧数，4K 建议 --frames 0:192:8' });
+      } else if (params.frameList.length < 2) {
         warnings.push({ code: 'profile.chain-skipped', message: '只有 1 帧，没法拆出管道与编码的每帧耗时，出片链分段跳过', hint: '给 ≥ 2 帧，4K 建议 --frames 0:192:8' });
       } else {
         const encPick = await resolveEncodeAsync({ mode: params.mode, encoder: params.encoder, pixFmt: params.pixFmt, width: params.width, height: params.height });
