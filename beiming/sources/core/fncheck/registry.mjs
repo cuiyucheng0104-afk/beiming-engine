@@ -407,6 +407,13 @@ function packDir(next) {
   if (next() < 0.1) { const k = Math.floor(next() * 3); v[k] = (next() < 0.5 ? -1 : 1) * 1e-7 * next(); const l = Math.hypot(...v); return { n: v.map(x => x / l) }; }
   return { n: v };
 }
+// 快门里变焦：fovY 先取 a（0.01 到 3 弧度，约 0.6° 到 172°），b 在 a 的 1/4 到 4 倍里对数均匀取（也落在 0.01 到 3 里）。相邻两帧之间的
+// 变焦远小于 4 倍；差得更多时插值的结果远小于两端，Cycles 那一侧 float32 的插值相减抵消，读数里是它自己的舍入。
+// s 取 2^-23 的整数倍：快门后半段的时刻 1/2 + s/2 在 float32 里不舍入，两支插值用的位置都正好是 s
+function zoomIn(next) {
+  const fov_a = linU(next, [0.01, 3]);
+  return { fov_a, fov_b: logU(next, [Math.max(0.01, fov_a / 4), Math.min(3, fov_a * 4)]), s: Math.floor(next() * 2 ** 23) / 2 ** 23 };
+}
 // 滤波函数只在建表用到的定义域上比：自变量 v 在 [0, 宽度/2]，宽度是建表时放大过的（高斯乘 3、Blackman-Harris 乘 2），
 // 界面上的宽度 0.01 到 10 像素，所以放大后取到 0.01 到 30
 const WIDTH = [0.01, 30];
@@ -437,6 +444,10 @@ FUNCTIONS.push(
   // 【实测】100 万组里 55% 的组差一个末位，最大 6e-8
   hostFn('packed_normal_decode', [['dx', 'f32'], ['dy', 'f32']], 3, 2 * ULP1, { file: NORMAL_PACK, wgsl: 'decode', gen: codeIn, rel: 0, call: ([dx, dy]) => `decode(${dx} | ${dy} << 16)` }),
   hostFn('packed_normal_decode_simd', [['dx', 'f32'], ['dy', 'f32']], 3, 0, { file: NORMAL_PACK, wgsl: 'decode_simd', gen: codeIn, rel: 0, call: ([dx, dy]) => `decode_simd(${dx} | ${dy} << 16)` }),
+  // 相机在快门里变焦（path/src/pack.rs，颜色样本的快门与 motion 层都用它）：相邻两个关键时刻的 fovY 与之间的位置 s 进，那一刻半视角的
+  // 正切出。标准答案调 Cycles 的透视运动（kernel/camera/camera.h 的 camera_sample_perspective），快门前半段、后半段两支各出一个
+  // （cycles/ref_imaging.h），被测一侧两个都是同一个数。输入见 zoomIn
+  hostFn('half_tan_between', [['fov_a', 'f32'], ['fov_b', 'f32'], ['s', 'f32']], 2, 0, { file: 'path/src/pack.rs', gen: zoomIn }),
   hostFn('filter_func_box', [['v', 'f32'], ['width', 'f32']], 1, 0, { gen: filterIn }),
   hostFn('filter_func_gaussian', [['v', 'f32'], ['width', 'f32']], 1, 0, { gen: filterIn }),
   hostFn('filter_func_blackman_harris', [['v', 'f32'], ['width', 'f32']], 1, BH_ABS, { gen: filterIn }),

@@ -1,9 +1,10 @@
 // 标准答案程序的成像一组（ref.cpp 包含它，表名 imaging_table）：像素滤波的三个滤波函数与建表、内核查滤波表、贡献的夹取、自适应采样的
-// 样本分类、误差与扩张。
+// 样本分类、误差与扩张，相机在快门里变焦。
 // 滤波函数与建表在宿主侧的 scene/film.cpp 里，是 static 函数：build.mjs 从源码缓存原样截出那一段，生成 cycles_film_filter.h；
 // 这里直接调那几个真函数，不抄函数体。查表与夹取调内核的真函数（kernel/util/lookup_table.h、kernel/film/light_passes.h）。
 #pragma once
 
+#include "kernel/camera/camera.h"
 #include "kernel/film/adaptive_sampling.h"
 #include "kernel/film/light_passes.h"
 #include "kernel/sample/pattern.h"
@@ -84,6 +85,36 @@ static void adaptive_filter(const float *i, float *o, const bool column)
   for (int k = 0; k < 16; k++) o[k] = buffer[k * ADAPTIVE_STRIDE + 7];
 }
 
+/* 相机在快门里变焦：Cycles 的透视运动。快门打开、正中、关上三个时刻的视角各编成一个光栅到相机的投影（scene/camera.cpp 第 251 到 265 行
+ * 与第 411 到 419 行），kernel/camera/camera.h 的 camera_sample_perspective 按射线的时刻在相邻两个之间插值。光栅到屏幕取恒等（视平面
+ * 与相机框都是 [0, 1]²、分辨率 1×1 时，scene/camera.cpp 第 235 到 247 行算出来就是它；三个时刻共用这一个），光栅点 (0, 1) 落在视场
+ * 上沿，那里射线方向的 y / z 就是那一刻半视角的正切。景深关着（光圈 0），相机不动；近、远裁剪取 0.1 与 100（读数与它们无关） */
+static float perspective_motion_half_tan(const float pre, const float center, const float post, const float time)
+{
+  ThreadKernelGlobalsCPU *g = reinterpret_cast<ThreadKernelGlobalsCPU *>(kg_storage);
+  const float nearclip = 0.1f, farclip = 100.0f;
+  KernelCamera &cam = g->data.cam;
+  cam = {};
+  cam.rastertocamera = projection_inverse(projection_perspective(center, nearclip, farclip));
+  cam.perspective_pre = projection_inverse(projection_perspective(pre, nearclip, farclip));
+  cam.perspective_post = projection_inverse(projection_perspective(post, nearclip, farclip));
+  cam.have_perspective_motion = 1;
+  cam.cameratoworld = transform_identity();
+  cam.differential_scale = 1.0f;
+  Ray ray = {};
+  ray.time = time;
+  camera_sample_perspective(kg, make_float2(0.0f, 1.0f), zero_float2(), &ray);
+  return ray.D.y / ray.D.z;
+}
+
+/* 输入是相邻两个关键时刻的视角 a、b 与之间的位置 s：o[0] 放在快门前半段（打开那一刻 a、正中 b，时刻 s / 2），o[1] 放在后半段
+ * （正中 a、关上那一刻 b，时刻 1/2 + s / 2），两支插值各比一次 */
+static void half_tan_between(const float *i, float *o)
+{
+  o[0] = perspective_motion_half_tan(i[0], i[1], i[1], i[2] * 0.5f);
+  o[1] = perspective_motion_half_tan(i[0], i[0], i[1], 0.5f + i[2] * 0.5f);
+}
+
 static_assert(FILTER_TABLE_SIZE == 1024, "filter_table 一项的输出个数照 kernel/types.h 写成 1024");
 
 static const Entry imaging_table[] = {
@@ -102,4 +133,5 @@ static const Entry imaging_table[] = {
     {"film_adaptive_sampling_error", 7, 1, adaptive_error},
     {"film_adaptive_sampling_filter_x", 16, 16, [](const float *i, float *o) { adaptive_filter(i, o, false); }},
     {"film_adaptive_sampling_filter_y", 16, 16, [](const float *i, float *o) { adaptive_filter(i, o, true); }},
+    {"half_tan_between", 3, 2, half_tan_between},
 };
