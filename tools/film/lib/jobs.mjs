@@ -1,7 +1,8 @@
 // 北冥仓库 · 作品后台任务的启动、续跑、查询、事件与取消。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLock, alive, lockPath } from '../../../engine/render/lib/lock.mjs';
@@ -16,15 +17,45 @@ const queued = attempt => ({ status: 'queued', pid: null, attempt, startedAt: nu
 const busy = () => new FilmError(EXIT.BUSY, 'job-active', '作品已有活动任务', '用 film job-status 查看，用 film job-cancel 请求停止');
 const noJob = () => new FilmError(EXIT.USAGE, 'no-such-job', '任务号无效或任务不存在');
 const active = status => status === 'running' || status === 'queued';
-const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const escape = () => new FilmError(EXIT.USAGE, 'path-escape', '任务存储路径不能经过链接');
 
 // 作品内的任务文件也必须留在作品内，尤其是可以由外部工具查询的事件和取消标记。
-function entry(parent, name) {
+// 符号链接和多出来的硬链接都能把读写引到作品之外：文件只认「普通文件、只有这一个名字」。
+export function entry(parent, name) {
   const file = path.join(parent, name);
-  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new FilmError(EXIT.USAGE, 'path-escape', '任务存储路径不能经过符号链接');
-  }
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && (st.isSymbolicLink() || (st.isFile() && st.nlink > 1))) throw escape();
   return file;
+}
+
+// 检查和读取用同一个已打开的文件，两步之间换不了文件。
+export function readInside(parent, name) {
+  let fd;
+  try { fd = fs.openSync(entry(parent, name), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); } catch (e) {
+    throw e.code === 'ELOOP' ? escape() : e;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    // 链接数为 0 是正常的：写入方刚用改名换掉了这个文件。
+    if (!st.isFile() || st.nlink > 1) throw escape();
+    return fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+}
+const readJson = (parent, name) => JSON.parse(readInside(parent, name));
+
+// 进程号会被系统再分给别的进程。占着这个号的进程在锁建出来之前就在跑，才是当初建锁的那个。
+// 返回 true / false；查不到返回 null。
+function startedBefore(pid, iso) {
+  // shortcut: Windows 上不查进程启动时间，失联但还活着的工作进程要人工确认后结束；要自动接管时改用 Get-Process 的 StartTime
+  if (process.platform === 'win32') return null;
+  try {
+    const out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(out.trim());
+    const at = Date.parse(iso);
+    if (!m || !Number.isFinite(at)) return null;
+    const elapsed = ((+(m[1] ?? 0) * 24 + +(m[2] ?? 0)) * 60 + +m[3]) * 60 + +m[4];
+    return Date.now() - elapsed * 1000 <= at + 2000; // ps 只报到整秒
+  } catch { return null; }
 }
 
 export const jobsRoot = filmDir => entry(entry(path.resolve(filmDir), 'out'), 'jobs');
@@ -44,8 +75,7 @@ export function resolveTaskModule(module) {
 }
 
 function activeOwner(root) {
-  const file = lockPath(path.join(root, 'active'));
-  try { return readJson(file); } catch (e) {
+  try { return readJson(root, path.basename(lockPath('active'))); } catch (e) {
     if (e.code === 'ENOENT' || e instanceof SyntaxError) return null;
     throw e;
   }
@@ -76,7 +106,7 @@ async function launchWorker(dir, attempt) {
     child.unref();
     const deadline = AbortSignal.timeout(10000);
     for (;;) {
-      const current = readJson(file);
+      const current = readJson(dir, 'state.json');
       if (current.status !== 'queued') {
         if (current.error?.code === 'busy.job-active') throw busy();
         return { jobId: path.basename(dir), dir, pid: child.pid, status: current.status };
@@ -89,7 +119,7 @@ async function launchWorker(dir, attempt) {
   } catch (e) {
     if (e.exitCode === EXIT.BUSY) throw e;
     if (child?.pid && alive(child.pid)) await killTree(child.pid);
-    if (readJson(file).status === 'queued') {
+    if (readJson(dir, 'state.json').status === 'queued') {
       writeAtomic(file, JSON.stringify({ ...state, status: 'failed', endedAt: new Date().toISOString(), error: { code: e.code || 'failure.job-start', message: e.message } }));
     }
     throw e;
@@ -124,11 +154,20 @@ export async function resumeJob(filmDir, jobId) {
     const current = readJob(filmDir, jobId);
     if (!['failed', 'cancelled', 'stale'].includes(current.status)) throw usage('只能续跑失败、已取消或失联的任务');
     const owner = activeOwner(root);
-    if (alive(owner?.pid)) {
+    // 别的机器建的锁，这里的进程号对不上号：不碰进程，交给工作进程按锁的新旧决定能不能接管。
+    if (owner?.host === os.hostname() && alive(owner.pid)) {
       // 心跳失联的进程可能仍活着。确认它持有本任务的锁，退出后才能交接检查点。
       if (!current.stale || owner.pid === process.pid || owner.pid !== current.pid || owner.argv?.[0] !== dir) throw busy();
-      if (!(await killTree(owner.pid)).exited) throw busy();
-      if (readJob(filmDir, jobId).status === 'done') throw usage('任务已经完成');
+      const ours = startedBefore(owner.pid, owner.started);
+      if (ours === null) {
+        throw new FilmError(EXIT.BUSY, 'job-active', `确认不了进程 ${owner.pid} 还是不是这个任务的工作进程`,
+          `是就先结束它；不是就删掉 ${lockPath(path.join(root, 'active'))}，再续跑`);
+      }
+      // 这个号已经换了主人：当初的工作进程不在了，现在这个进程和任务无关，不能动它。
+      if (ours) {
+        if (!(await killTree(owner.pid)).exited) throw busy();
+        if (readJob(filmDir, jobId).status === 'done') throw usage('任务已经完成');
+      }
     }
     fs.rmSync(entry(dir, 'cancel.json'), { force: true });
     return launchWorker(dir, current.attempt + 1);
@@ -136,9 +175,8 @@ export async function resumeJob(filmDir, jobId) {
 }
 
 function eventLines(dir) {
-  const file = entry(dir, 'events.ndjson');
   let body;
-  try { body = fs.readFileSync(file, 'utf8'); } catch (e) {
+  try { body = readInside(dir, 'events.ndjson'); } catch (e) {
     if (e.code === 'ENOENT') return [];
     throw e;
   }
@@ -149,11 +187,13 @@ function eventLines(dir) {
 
 export function readJob(filmDir, jobId) {
   const dir = jobDir(filmDir, jobId);
-  const { kind, createdAt } = readJson(entry(dir, 'job.json'));
-  const state = readJson(entry(dir, 'state.json'));
+  const { kind, createdAt } = readJson(dir, 'job.json');
+  const state = readJson(dir, 'state.json');
   const heartbeat = fs.statSync(entry(dir, 'heartbeat'), { throwIfNoEntry: false });
   const lastBeat = heartbeat?.mtimeMs ?? Date.parse(state.startedAt);
-  const stale = state.status === 'running' && (!alive(state.pid) || Date.now() - lastBeat > 15000);
+  // 排队超过启动期限还没人接手，是启动方中途退出了：同样算失联，可以续跑。
+  const stale = state.status === 'running' ? !alive(state.pid) || Date.now() - lastBeat > 15000
+    : state.status === 'queued' && Date.now() - fs.statSync(path.join(dir, 'state.json')).mtimeMs > 15000;
   return { jobId, kind, ...state, status: stale ? 'stale' : state.status, stale, createdAt,
     heartbeatAt: heartbeat?.mtime.toISOString() ?? null, events: eventLines(dir).length };
 }

@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { exec } from '../../../tools/film/lib/proc.mjs';
 
 export async function count({ args, attempt, signal, jobDir, emit, checkpoint }) {
   for (let step = (checkpoint.get()?.step ?? 0) + 1; step <= args.n; step++) {
@@ -31,4 +32,25 @@ export async function ignoreCancel({ emit }) {
 export function flood({ args, emit }) {
   for (let i = 0; i < args.n; i++) emit('item', args.data ?? i);
   return args.n;
+}
+
+// 第一次同步占住事件循环：心跳停了、进程还在。续跑的那一次直接返回。
+export function hang({ attempt, emit }) {
+  if (attempt > 1) return { resumed: true };
+  emit('ready', null);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);
+}
+
+// 起一个不会自己退出的子进程，报出它的进程号，然后失败。
+export async function orphan({ jobDir, emit }) {
+  const file = path.join(jobDir, 'child.pid');
+  const script = 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)';
+  exec(process.execPath, ['-e', script, file], { quiet: true }).catch(() => {});
+  let pid;
+  while (!pid) {
+    try { pid = Number(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    if (!pid) await sleep(25);
+  }
+  emit('child', { pid });
+  throw new Error('留下子进程后失败');
 }

@@ -61,10 +61,8 @@ test('路径可含待建目录，词法解析后必须在根内', t => {
 test('最近的已存在祖先经过目录链接时按真实路径校验', t => {
   const root = tempRoot(t);
   const link = path.join(root, 'link');
-  try { fs.symlinkSync(path.dirname(root), link, 'dir'); } catch (e) {
-    if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(e.code)) return t.skip('当前账户无权创建目录符号链接');
-    throw e;
-  }
+  // Windows 上用目录联接：不需要额外权限，同样是通往别处的目录链接
+  fs.symlinkSync(path.dirname(root), link, process.platform === 'win32' ? 'junction' : 'dir');
   const spec = { options: { '--output-dir': { type: 'string', path: true } } };
   assert.equal(commandSchema(spec).properties.outputDir.format, 'path');
   assert.throws(() => validateArgs(spec, { outputDir: path.join('link', 'new', 'file') }, { root }), schemaError('path-escape', 'outputDir'));

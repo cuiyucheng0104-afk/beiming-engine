@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { alive } from '../../engine/render/lib/lock.mjs';
@@ -27,8 +28,17 @@ function work(t) {
     } finally { fs.rmSync(film, { recursive: true, force: true }); }
   });
   const track = j => { pids.add(j.pid); return j; };
-  return { film, start: (name, args) => startJob(film, { kind: name, module, export: name, args }).then(track),
+  return { film, track, start: (name, args) => startJob(film, { kind: name, module, export: name, args }).then(track),
     resume: id => resumeJob(film, id).then(track), finish: (id, options) => waitJob(film, id, { ...wait, ...options }) };
+}
+
+// 手工摆出一条任务记录：不经启动流程，状态和时间都由用例决定。
+function plant(film, name, args, state) {
+  const jobId = randomUUID(), dir = path.join(jobsRoot(film), jobId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'job.json'), JSON.stringify({ jobId, module, kind: name, export: name, args, createdAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ pid: null, attempt: 1, startedAt: null, endedAt: null, error: null, result: null, ...state }));
+  return { jobId, dir };
 }
 
 async function until(test) {
@@ -189,4 +199,114 @@ test('拒绝无效任务号、未知任务和仓库外的模块', async t => {
   }
   await assert.rejects(startJob(film, { kind: 'test', module: path.join(film, 'outside.mjs'), export: 'count' }), { code: 'usage.path-escape' });
   assert.deepEqual(listJobs(film), []);
+});
+
+test('锁里的进程号已经换了主人时，续跑不动那个进程', async t => {
+  const w = work(t);
+  // 一个和任务无关、刚刚才启动的进程，正好占着旧锁里记的进程号
+  const stranger = w.track(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }));
+  const hourAgo = new Date(Date.now() - 3600000);
+  const { jobId, dir } = plant(w.film, 'count', { n: 2 }, { status: 'running', pid: stranger.pid, startedAt: hourAgo.toISOString() });
+  fs.writeFileSync(path.join(dir, 'heartbeat'), '');
+  fs.utimesSync(path.join(dir, 'heartbeat'), hourAgo, hourAgo);
+  const lock = path.join(jobsRoot(w.film), 'active.lock');
+  fs.writeFileSync(lock, JSON.stringify({ pid: stranger.pid, host: os.hostname(), started: hourAgo.toISOString(), argv: [dir], nonce: 'old' }));
+  fs.utimesSync(lock, hourAgo, hourAgo);
+  assert.equal(readJob(w.film, jobId).status, 'stale');
+  if (process.platform === 'win32') {
+    // 这里查不到进程的启动时间：不接管，也不结束它
+    await assert.rejects(w.resume(jobId), isBusy);
+  } else {
+    await w.resume(jobId);
+    const state = await w.finish(jobId);
+    assert.equal(state.status, 'done');
+    assert.equal(state.attempt, 2);
+  }
+  assert.equal(alive(stranger.pid), true);
+});
+
+test('卡死但还活着的工作进程：核对身份后结束它再续跑', async t => {
+  const w = work(t);
+  const j = await w.start('hang');
+  await until(() => readJob(w.film, j.jobId).events === 1);
+  fs.utimesSync(path.join(j.dir, 'heartbeat'), 0, 0);
+  assert.equal(readJob(w.film, j.jobId).status, 'stale');
+  assert.equal(alive(j.pid), true);
+  if (process.platform === 'win32') {
+    await assert.rejects(w.resume(j.jobId), isBusy);
+    return;
+  }
+  await w.resume(j.jobId);
+  assert.equal(alive(j.pid), false);
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'done');
+  assert.equal(state.attempt, 2);
+  assert.deepEqual(state.result, { resumed: true });
+});
+
+test('排队后没人接手的任务算失联，可以续跑', async t => {
+  const w = work(t);
+  const { jobId, dir } = plant(w.film, 'count', { n: 2 }, { status: 'queued' });
+  assert.equal(readJob(w.film, jobId).status, 'queued');
+  fs.utimesSync(path.join(dir, 'state.json'), 0, 0);
+  assert.equal(readJob(w.film, jobId).status, 'stale');
+  await w.resume(jobId);
+  const state = await w.finish(jobId);
+  assert.equal(state.status, 'done');
+  assert.equal(state.attempt, 2);
+});
+
+test('任务结束时它起的子进程一并结束，之后才放锁', async t => {
+  const w = work(t);
+  const j = await w.start('orphan');
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.error.message, '留下子进程后失败');
+  const { pid } = readEvents(w.film, j.jobId).events[0].data;
+  w.track({ pid });
+  assert.equal(alive(pid), false);
+});
+
+test('上一次尝试留下的半行事件不挡住后面的事件', async t => {
+  const w = work(t);
+  const j = await w.start('count', { n: 4, failAt: 2 });
+  assert.equal((await w.finish(j.jobId)).status, 'failed');
+  fs.appendFileSync(path.join(j.dir, 'events.ndjson'), '{"seq":3,"at":');
+  await w.resume(j.jobId);
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'done');
+  assert.deepEqual(readEvents(w.film, j.jobId).events.map(e => [e.seq, e.data.step]), [[1, 1], [2, 2], [3, 3], [4, 4]]);
+});
+
+test('任务文件是别处文件的另一个名字时，不读也不接着跑', async t => {
+  const w = work(t);
+  const vault = path.join(w.film, 'vault.json');
+  const secret = JSON.stringify({ status: 'done', attempt: 1, result: '别处的内容', step: 3 });
+  fs.writeFileSync(vault, secret);
+  const j = await w.start('count', { n: 4, failAt: 2 });
+  assert.equal((await w.finish(j.jobId)).status, 'failed');
+
+  const checkpoint = path.join(j.dir, 'checkpoint.json');
+  fs.rmSync(checkpoint);
+  fs.linkSync(vault, checkpoint);
+  await w.resume(j.jobId);
+  const state = await w.finish(j.jobId);
+  assert.equal(state.status, 'failed');
+  assert.equal(state.error.code, 'usage.path-escape');
+  assert.deepEqual(readEvents(w.film, j.jobId).events.map(e => e.data.step), [1, 2]);
+
+  fs.rmSync(checkpoint);
+  const stateFile = path.join(j.dir, 'state.json');
+  fs.rmSync(stateFile);
+  fs.linkSync(vault, stateFile);
+  for (const query of [readJob, readEvents, cancelJob]) assert.throws(() => query(w.film, j.jobId), { code: 'usage.path-escape', exitCode: 2 });
+  await assert.rejects(w.resume(j.jobId), { code: 'usage.path-escape' });
+  assert.equal(fs.readFileSync(vault, 'utf8'), secret);
+
+  if (process.platform !== 'win32') {
+    // 符号链接同样不跟随（Windows 上建文件符号链接要额外权限，这一段只在别的系统上跑）
+    fs.rmSync(stateFile);
+    fs.symlinkSync(vault, stateFile);
+    assert.throws(() => readJob(w.film, j.jobId), { code: 'usage.path-escape' });
+  }
 });
