@@ -237,6 +237,12 @@ jobs:
           npm ci
           node tools/env/setup.mjs --skip-npm --skip-browser --no-hooks
           node tools/run-tests.mjs --require python:numpy+scipy+numba+soundfile+soxr+PIL+fontTools+brotli --require ffmpeg --require browser --require sh --list
+          # 与 ci.yml 的「生成测试所需的演示字体」一致：wonderx / wonderx-m0 已入库但 fonts/fonts.json 是产物不入库，
+          # 缺子集时全量集成测试里 style:node 的 route-a 规则会报「还没生成本片的字体子集」。
+          # Python 沿用本步 setup 建的仓库 .venv（BEIMING_PY 只给上一步 run-tests 用；fontTools 与 brotli 已在上一步 require 里核过）。
+          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+          node tools/fonts/subset.mjs films/wonderx-m0
+          node tools/fonts/subset.mjs films/wonderx
       - id: nightly
         name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验、治理遥测采集与实验室状态汇总）
         env:
