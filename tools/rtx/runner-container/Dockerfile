@@ -6,16 +6,15 @@
 
 ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04@sha256:6e43a6b02e5f16e4a715953be8b29c40acbe84aed11a61357ef0fc899967fbd9
 
-# 0. Git builder stage: builds a pinned Git from the official kernel.org source tarball.
-#    Ubuntu 24.04 ships Git 2.43.0, but beiming/bench/takeover.mjs needs `--no-lazy-fetch` (Git >= 2.45).
+# 0. Build pinned Git >= 2.45 from official kernel.org source tarball
+#    (beiming/bench/takeover.mjs requires `git --no-lazy-fetch`, introduced in Git 2.45.0;
+#     Ubuntu 24.04 apt only provides Git 2.43.0).
 FROM ${BASE_IMAGE} AS git-builder
-
 ARG GIT_VERSION=2.56.1
 ARG GIT_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+ENV DEBIAN_FRONTEND=noninteractive
 RUN set -eux; \
-  export DEBIAN_FRONTEND=noninteractive; \
-  apt-get update; \
-  apt-get install -y --no-install-recommends \
+  apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     gcc \
@@ -27,14 +26,21 @@ RUN set -eux; \
     make \
     perl \
     xz-utils \
-    zlib1g-dev; \
-  curl -fsSL --retry 3 "https://kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
+    zlib1g-dev \
+  && rm -rf /var/lib/apt/lists/*; \
+  curl -fsSL --retry 3 "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
   echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
-  mkdir -p /tmp/git-src; \
+  mkdir -p /tmp/git-src /tmp/git-root; \
   tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
-  cd /tmp/git-src; \
-  make -j8 prefix=/usr/local USE_LIBPCRE2=YesPlease NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease INSTALL_SYMLINKS=1 all install DESTDIR=/tmp/git-root; \
-  rm -rf /tmp/git.tar.xz /tmp/git-src /var/lib/apt/lists/*
+  make -C /tmp/git-src -j8 \
+    prefix=/usr/local \
+    USE_LIBPCRE2=YesPlease \
+    NO_RUST=YesPlease \
+    NO_TCLTK=YesPlease \
+    NO_GETTEXT=YesPlease \
+    INSTALL_SYMLINKS=1 \
+    all install DESTDIR=/tmp/git-root; \
+  rm -rf /tmp/git.tar.xz /tmp/git-src
 
 FROM ${BASE_IMAGE}
 
@@ -153,7 +159,7 @@ RUN set -eux; \
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint.sh
 
-# 5b. Replace the distro Git (2.43.0 on Ubuntu 24.04) with the pinned build from the git-builder stage.
+# 5b. Replace Ubuntu 24.04 apt Git 2.43.0 with pinned Git >= 2.45 built in git-builder.
 COPY --from=git-builder /tmp/git-root/usr/local/ /usr/local/
 RUN set -eux; \
   apt-get purge -y git git-man; \
