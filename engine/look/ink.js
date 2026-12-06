@@ -124,7 +124,8 @@ void main(){
   ivec2 b0 = ivec2(floor(q)), mx = ivec2(uRes) - 1;
   // 粗格掩码预检：搜索窗每轴恰好跨 2·KH+1 个掩码块（KH 是编译期常量，见 strokeMat：floor(SR/2^MS) + 余数进位），
   // 全空 ⇒ 窗内每个 texel 都无边缘 ⇒ 直接出 0，跳过下面的全量取数。
-  // 静态循环 → 编译期展开，掩码取数并行发射；clamp 兜图像边框，与按 lo/hi 钳制的动态循环逐块等价。
+  // 静态循环 → 编译期展开，掩码取数并行发射；clamp 兜图像边框：越界方向钳到边缘块，
+  // 只可能多展开一次全量循环（假阳性、多干活），不会漏掉任何非空块。
   ivec2 mres = ivec2(uMaskRes) - 1;
   ivec2 b0m = b0 >> MS;
   float hit = 0.;
@@ -135,27 +136,16 @@ void main(){
   }
   if (hit <= 0.) { gl_FragColor = vec4(0., 0., 0., 1.); return; }
   float cov = 0.;
-  // 内部像素（搜索窗完整落在图内）跳过逐 texel 边界检查；贴边像素才走带检查的路径
-  if (b0.x >= SR && b0.x <= mx.x - SR && b0.y >= SR && b0.y <= mx.y - SR) {
-    for (int j = -SR; j <= SR; j++) {
-      for (int i = -SR; i <= SR; i++) {
-        ivec2 e = b0 + ivec2(i, j);
-        vec4 E = texelFetch(tEdge, e, 0);
-        if (E.x <= 0.) continue;
-        float d = length(q - (vec2(e) + .5));
-        cov = max(cov, clamp(E.y * pr + .5 - d, 0., 1.) * E.x);
-      }
-    }
-  } else {
-    for (int j = -SR; j <= SR; j++) {
-      for (int i = -SR; i <= SR; i++) {
-        ivec2 e = b0 + ivec2(i, j);
-        if (any(lessThan(e, ivec2(0))) || any(greaterThan(e, mx))) continue;
-        vec4 E = texelFetch(tEdge, e, 0);
-        if (E.x <= 0.) continue;
-        float d = length(q - (vec2(e) + .5));
-        cov = max(cov, clamp(E.y * pr + .5 - d, 0., 1.) * E.x);
-      }
+  // 单循环、与基线逐字一致（含逐 texel 边界检查）：所有像素共用同一循环体，
+  // ANGLE 对同一段源码生成同一套 FP 代码（FMA 收缩 / 展开顺序），cov 计算逐位相同。
+  for (int j = -SR; j <= SR; j++) {
+    for (int i = -SR; i <= SR; i++) {
+      ivec2 e = b0 + ivec2(i, j);
+      if (any(lessThan(e, ivec2(0))) || any(greaterThan(e, mx))) continue;
+      vec4 E = texelFetch(tEdge, e, 0);
+      if (E.x <= 0.) continue;
+      float d = length(q - (vec2(e) + .5));
+      cov = max(cov, clamp(E.y * pr + .5 - d, 0., 1.) * E.x);
     }
   }
   if (uBreakup > 0.) cov *= smoothstep(uBreakup - .1, uBreakup + .1, vnoise(q / (uWarp * .6), sd + 9u));
