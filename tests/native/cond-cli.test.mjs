@@ -3,13 +3,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { condArgs, loadLock, parseReport, resolveCond, runCond } from '../../engine/native/cond-cli.mjs';
 import { platformKey } from '../../engine/native/runtime.mjs';
 import { validateGLB } from '../../engine/native/bridge/validate.mjs';
+import { prepare as prepareStep } from '../../tools/film/lib/native-steps.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/native/cond-cli.mjs', import.meta.url));
 const PREPARE = join(dirname(ENTRY), 'prepare.mjs');
@@ -20,6 +21,9 @@ const quant = 'KHR_mesh_quantization';
 const withoutBin = () => { const env = { ...process.env }; delete env.BNE_COND_BIN; delete env.BNE_ALLOW_VERSION; return env; };
 const lockWith = (binarySha256, version = VERSION) => ({ version, platforms: { [platformKey()]: { binarySha256 } } });
 const cli = (args, env = withoutBin()) => spawnSync(process.execPath, args, { encoding: 'utf8', env, timeout: 30000 });
+// 工具被要求写到哪：--out 或 --glb 后面那一项，落在输出目录下本次运行独占的临时目录里。
+const target = args => args[args.findIndex(a => a === '--out' || a === '--glb') + 1];
+const leftovers = dir => readdirSync(dir).filter(n => n.startsWith('.cond-'));
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bne-cond-'));
@@ -62,7 +66,7 @@ function files(t) {
   mkdirSync(sources);
   const input = join(sources, 'cube.glb'), out = join(dir, 'mesh.glb');
   writeFileSync(input, cubeGlb());
-  return { input, out, part: out + '.part.glb', dir };
+  return { input, out, neighbor: out + '.part.glb', dir };
 }
 
 test('整备工具的锁有版本、来源、许可、取得说明和三个平台记录', async () => {
@@ -110,14 +114,17 @@ test('parseReport 取最后一个对象行，忽略空行、其他 JSON 值和�
 });
 
 test('整备成功后用校验过的 GLB 替换旧文件，子进程在输入目录使用完整路径', async t => {
-  const { input, out, part } = files(t), env = withoutBin();
+  const { input, out, neighbor, dir } = files(t), env = withoutBin();
   const old = '已有模型', bytes = cubeGlb();
-  writeFileSync(out, old); writeFileSync(part, '上次残留');
+  writeFileSync(out, old); writeFileSync(neighbor, '别人的文件');
   const spawn = async (exe, args, opts) => {
     assert.equal(exe, cond.exe);
+    const part = target(args);
+    assert.equal(dirname(dirname(part)), dir);
+    assert.match(basename(dirname(part)), /^\.cond-/);
+    assert.equal(basename(part), 'mesh.glb');
     assert.deepEqual(args, ['eval', '--in', input, '-e', pipe, '--no-strict', '--json', '--out', part]);
     assert.deepEqual(opts, { cwd: dirname(input), env, timeoutMs: 5000, label: '网格整备' });
-    assert.equal(existsSync(part), false);
     assert.equal(readFileSync(out, 'utf8'), old);
     writeFileSync(part, bytes);
     return { code: 0, stdout: '{"ok":true,"tris":12}', stderr: '' };
@@ -128,11 +135,12 @@ test('整备成功后用校验过的 GLB 替换旧文件，子进程在输入目
   assert.deepEqual(result.cond, { version: VERSION, verified: true, binarySha256: cond.binarySha256 });
   assert.equal(result.out, out);
   assert.deepEqual(readFileSync(out), bytes);
-  assert.equal(existsSync(part), false);
+  assert.equal(readFileSync(neighbor, 'utf8'), '别人的文件');
+  assert.deepEqual(leftovers(dir), []);
 });
 
 test('严格断言回滚映射为退出 4，保留候选指标与旧模型', async t => {
-  const { input, out, part } = files(t);
+  const { input, out, dir } = files(t);
   writeFileSync(out, '旧文件');
   const candidate = { ok: false, tris: 12, errors: ['assert tris failed: 12'] };
   for (const report of [candidate, null]) {
@@ -145,12 +153,12 @@ test('严格断言回滚映射为退出 4，保留候选指标与旧模型', asy
       return true;
     });
     assert.equal(readFileSync(out, 'utf8'), '旧文件');
-    assert.equal(existsSync(part), false);
+    assert.deepEqual(leftovers(dir), []);
   }
 });
 
 test('缺产物、坏 GLB、工具出错或抛出超时都清理临时文件并保留旧模型', async t => {
-  const { input, out, part } = files(t);
+  const { input, out, dir } = files(t);
   writeFileSync(out, '旧文件');
   for (const [code, bytes, exitCode, errorCode, message] of [
     [0, null, 4, 'contract.cond-no-output', /没有写出/],
@@ -160,34 +168,63 @@ test('缺产物、坏 GLB、工具出错或抛出超时都清理临时文件并�
     [7, '半成品', 1, 'failure.cond-run', /退出码 7/],
     [124, '半成品', 124, 'timeout.process', /超时/],
   ]) {
-    const spawn = async () => {
-      if (bytes !== null) writeFileSync(part, bytes);
+    const spawn = async (exe, args) => {
+      if (bytes !== null) writeFileSync(target(args), bytes);
       if (code === 124) throw Object.assign(new Error('超时'), { exitCode, code: errorCode });
       return { code, stdout: '{}', stderr: '第一行\n最后一行\n  \n' };
     };
     await assert.rejects(runCond({ input, out, pipe, cond, spawn }), { exitCode, code: errorCode, message });
     assert.equal(readFileSync(out, 'utf8'), '旧文件');
-    assert.equal(existsSync(part), false);
+    assert.deepEqual(leftovers(dir), []);
   }
 });
 
 test('runCond 只在量化放行时接收量化文件，并叠加调用方的结构期望', async t => {
-  const { input, out, part } = files(t);
-  const spawn = async () => { writeFileSync(part, cubeGlb(true)); return { code: 0, stdout: '{}', stderr: '' }; };
+  const { input, out, dir } = files(t);
+  const spawn = async (exe, args) => { writeFileSync(target(args), cubeGlb(true)); return { code: 0, stdout: '{}', stderr: '' }; };
   const opts = { input, out, pipe, cond, spawn };
   await assert.rejects(runCond(opts), { exitCode: 4, code: 'contract.cond-glb', message: /KHR_mesh_quantization/ });
+  // 调用方自带的扩展名单不算数：没有显式放行量化就照旧拒收。
+  await assert.rejects(runCond({ ...opts, validate: { allowExtensions: [quant] } }), { exitCode: 4, code: 'contract.cond-glb', message: /KHR_mesh_quantization/ });
   await assert.rejects(runCond({ ...opts, allowQuantized: true, validate: { animated: true } }), { exitCode: 4, message: /动画/ });
-  assert.ok(!existsSync(part) && !existsSync(out));
+  assert.ok(!existsSync(out));
+  assert.deepEqual(leftovers(dir), []);
   assert.equal((await runCond({ ...opts, allowQuantized: true })).glb.sceneTriangles, 12);
 });
 
-test('runCond 对无效目标及不存在的输入报用法错误', async t => {
-  const { input, out, part } = files(t);
-  await assert.rejects(runCond({ input, out: out + '.obj', pipe, cond }), { exitCode: 2 });
-  writeFileSync(part, '上次残留');
-  await assert.rejects(runCond({ input: input + '.missing', out, pipe, cond }), { exitCode: 2 });
-  assert.equal(existsSync(part), false);
-  assert.equal(existsSync(out), false);
+test('runCond 对无效目标、不存在的输入和坏管线报用法错误，不动目录里已有的文件，也不新建目录', async t => {
+  const { input, out, neighbor, dir } = files(t);
+  const spawn = async () => assert.fail('参数没验完就启动了工具');
+  writeFileSync(neighbor, '别人的文件');
+  await assert.rejects(runCond({ input, out: out + '.obj', pipe, cond, spawn }), { exitCode: 2, code: 'usage.cond-out' });
+  await assert.rejects(runCond({ input: input + '.missing', out, pipe, cond, spawn }), { exitCode: 2, code: 'usage.cond-input' });
+  await assert.rejects(runCond({ input, out: join(dir, 'new', 'mesh.glb'), pipe: 'weld()', cond, spawn }), { exitCode: 2, code: 'usage.cond-pipe' });
+  await assert.rejects(runCond({ input, out, pipe, cond, spawn, timeoutMs: 0 }), { exitCode: 2, code: 'usage.cond-timeout' });
+  assert.equal(readFileSync(neighbor, 'utf8'), '别人的文件');
+  assert.ok(!existsSync(out) && !existsSync(join(dir, 'new')));
+  assert.deepEqual(leftovers(dir), []);
+});
+
+test('runCond 拒绝把结果写回源文件，经目录链接指到同一个文件也算', async t => {
+  const { input, dir } = files(t), bytes = cubeGlb();
+  const spawn = async () => assert.fail('输出就是输入时不该启动工具');
+  const same = { exitCode: 2, code: 'usage.cond-same-file' };
+  await assert.rejects(runCond({ input, out: input, pipe, cond, spawn }), same);
+  await assert.rejects(runCond({ input: relative(process.cwd(), input), out: join(dirname(input), '..', 'source models', 'cube.glb'), pipe, cond, spawn }), same);
+  // 目录联接在三个平台都不需要额外权限。
+  symlinkSync(dirname(input), join(dir, 'alias'), 'junction');
+  await assert.rejects(runCond({ input, out: join(dir, 'alias', 'cube.glb'), pipe, cond, spawn }), same);
+  assert.deepEqual(readFileSync(input), bytes);
+  assert.deepEqual(leftovers(dirname(input)), []);
+});
+
+test('输出目录不存在时自动建好，两次运行各用各的临时目录', async t => {
+  const { input, dir } = files(t), seen = [];
+  const spawn = async (exe, args) => { seen.push(dirname(target(args))); writeFileSync(target(args), cubeGlb()); return { code: 0, stdout: '{}', stderr: '' }; };
+  const out = join(dir, 'new', 'deep', 'mesh.glb');
+  await Promise.all([runCond({ input, out, pipe, cond, spawn }), runCond({ input, out: join(dir, 'new', 'deep', 'other.glb'), pipe, cond, spawn })]);
+  assert.equal(new Set(seen).size, 2);
+  assert.deepEqual(readdirSync(dirname(out)).sort(), ['mesh.glb', 'other.glb']);
 });
 
 test('命令行帮助、参数缺失和环境状态', () => {
@@ -209,7 +246,7 @@ test('命令行帮助、参数缺失和环境状态', () => {
 });
 
 test('命令行回滚把候选指标写进 JSON 信封', t => {
-  const { input, out, part } = files(t);
+  const { input, out, dir } = files(t);
   const candidate = { ok: false, tris: 12, errors: ['assert tris failed: 12'] };
   // 当前可执行文件把 argv 的首项 eval 当作输入目录里的脚本，三个平台都可直接运行。
   writeFileSync(join(dirname(input), 'eval'), `console.log(${JSON.stringify(JSON.stringify(candidate))}); process.exitCode = 3;`);
@@ -219,7 +256,8 @@ test('命令行回滚把候选指标写进 JSON 信封', t => {
   const result = JSON.parse(r.stdout);
   assert.equal(result.error.code, 'contract.cond-rollback');
   assert.deepEqual(result.data.candidate, candidate);
-  assert.ok(!existsSync(part) && !existsSync(out));
+  assert.ok(!existsSync(out));
+  assert.deepEqual(leftovers(dir), []);
 });
 
 test('prepare 对带 condition 的外部模型检查目标、传播缺工具错误，成功后登记输入及工具版本', t => {
@@ -236,7 +274,8 @@ test('prepare 对带 condition 的外部模型检查目标、传播缺工具错�
   const missing = cli(prepare), out = join(dir, 'media', 'mesh.glb');
   assert.equal(missing.status, 3, missing.stderr);
   assert.equal(JSON.parse(missing.stdout).error.code, 'env.no-cond');
-  assert.ok(!existsSync(out) && !existsSync(out + '.part.glb'));
+  assert.ok(!existsSync(out));
+  assert.deepEqual(leftovers(dirname(out)), []);
   writeFileSync(join(dirname(input), 'eval'), `
     const args = process.argv.slice(2);
     require('node:fs').copyFileSync(args[args.indexOf('--in') + 1], args[args.indexOf('--out') + 1]);
@@ -258,6 +297,34 @@ test('prepare 对带 condition 的外部模型检查目标、传播缺工具错�
   assert.equal(record.tools.cond, VERSION);
   assert.equal(record.inputs['source models/cube.glb'], createHash('sha256').update(readFileSync(input)).digest('hex'));
   assert.deepEqual(readFileSync(out), readFileSync(input));
+  assert.deepEqual(leftovers(dirname(out)), []);
+  // 源件就放在 media/ 里、目标又是同名文件时，整备会写回源件：直接拒绝，源件与登记都不动。
+  writeFileSync(join(dir, 'film.json'), JSON.stringify({
+    route: 'b', dur: 1, fps: 24, size: [16, 16], native: { models: [{ from: 'media/mesh.glb', to: 'mesh.glb', condition: { pipe } }] },
+  }));
+  const before = readFileSync(out), recordBefore = readFileSync(join(dir, 'media', 'prepared.json'));
+  const clash = cli(prepare, env);
+  assert.equal(clash.status, 2, clash.stderr);
+  assert.equal(JSON.parse(clash.stdout).error.code, 'usage.cond-same-file');
+  assert.deepEqual(readFileSync(out), before);
+  assert.deepEqual(readFileSync(join(dir, 'media', 'prepared.json')), recordBefore);
+});
+
+test('出片的素材准备缓存：用了整备的作品换工具后键值改变，没用整备的作品键值不带工具指纹', t => {
+  const { dir, input } = files(t), bin = join(dir, 'tool');
+  const sha = f => createHash('sha256').update(readFileSync(f)).digest('hex');
+  const keyOf = (condition, env = { BNE_COND_BIN: bin }) => prepareStep.key({
+    film: { dir, native: { models: [{ from: relative(dir, input), to: 'mesh.glb', ...(condition ? { condition: { pipe } } : {}) }] } },
+    hashJson: v => v, hashTree: () => 'tree', rel: f => relative(dir, f), fileHash: sha, tools: {}, env,
+  });
+  writeFileSync(bin, '第一版');
+  const first = keyOf(true);
+  assert.equal(first.cond, sha(bin));
+  writeFileSync(bin, '第二版');
+  assert.notEqual(keyOf(true).cond, first.cond);
+  assert.ok(!Object.hasOwn(keyOf(false), 'cond'));
+  assert.ok(!Object.hasOwn(keyOf(true, {}), 'cond'));
+  assert.ok(!Object.hasOwn(keyOf(true, { BNE_COND_BIN: join(dir, 'missing') }), 'cond'));
 });
 
 test('真工具整备立方体，严格断言回滚时保留候选三角面数', { skip: !process.env.BNE_COND_BIN && '没有设置 BNE_COND_BIN' }, async t => {
@@ -268,5 +335,6 @@ test('真工具整备立方体，严格断言回滚时保留候选三角面数',
   const rejected = join(dir, 'rejected.glb');
   await assert.rejects(runCond({ input, out: rejected, pipe: '| assert(tris <= 3)' }), e =>
     e.exitCode === 4 && e.code === 'contract.cond-rollback' && e.candidate.tris > 3);
-  assert.ok(!existsSync(rejected) && !existsSync(rejected + '.part.glb'));
+  assert.ok(!existsSync(rejected));
+  assert.deepEqual(leftovers(dir), []);
 });

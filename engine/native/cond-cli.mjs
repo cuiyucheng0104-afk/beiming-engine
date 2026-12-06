@@ -11,12 +11,14 @@
 //   parseReport(stdout) → 最后一行可解析的 JSON 对象，没有则返回 null。
 //   runCond({ input, out, pipe, strict, allowQuantized, validate, timeoutMs, env, cond, spawn })
 //     → { out, report, glb, cond: { version, verified, binarySha256 } }。validate 是 GLB 结构期望，默认超时十分钟。
-//     可以传入已核对的 cond 与替身 spawn。临时 GLB 通过检查后才换名，严格断言回滚时错误的 candidate 保留候选指标。
+//     可以传入已核对的 cond 与替身 spawn。输出与输入是同一个文件时拒绝（不原地覆盖源文件）。
+//     工具写进输出目录下本次运行独占的临时目录，GLB 通过检查后才换名到 out，结束时只清理这个临时目录；
+//     严格断言回滚时错误的 candidate 保留候选指标。
 //   command → 供 runCli 使用的 status / run 命令声明。
 // 退出码：0 成功 · 1 工具运行失败 · 2 用法错误 · 3 工具缺失或核对失败 · 4 回滚或结构检查失败 · 124 超时。
 import { existsSync } from 'node:fs';
-import { readFile, rename, rm } from 'node:fs/promises';
-import { dirname, relative, resolve } from 'node:path';
+import { mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs';
 import { validateGLB } from './bridge/validate.mjs';
@@ -75,19 +77,28 @@ export function parseReport(stdout) {
   return null;
 }
 
+// 同一个文件按设备号与节点号认，经目录链接绕过去的路径也算。
+const fileId = p => stat(p, { bigint: true }).then(s => `${s.dev}:${s.ino}`, () => null);
+
 export async function runCond({ input, out, pipe, strict = true, allowQuantized = false, validate = {}, timeoutMs = 600000,
   env = process.env, cond, spawn: runTool = spawnStream }) {
+  // 参数全部验完才碰磁盘。
   if (typeof out !== 'string' || !/\.glb$/i.test(out)) throw fail(EXIT.USAGE, 'cond-out', 'out 必须是 .glb 文件');
-  const part = resolve(out + '.part.glb');
-  if (typeof input === 'string' && !relative(part, input)) throw fail(EXIT.USAGE, 'cond-input', '输入文件与输出临时路径相同');
-  await rm(part, { force: true });
   if (typeof input !== 'string' || !input || !existsSync(input)) throw fail(EXIT.USAGE, 'cond-input', `找不到输入文件：${input}`);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw fail(EXIT.USAGE, 'cond-timeout', '超时必须是正数');
   input = resolve(input);
-  const cleanup = onCleanup(() => rm(part, { force: true }));
+  condArgs({ input, out, pipe, strict, allowQuantized });
+  if (await fileId(out) === await fileId(input)) {
+    throw fail(EXIT.USAGE, 'cond-same-file', `输出与输入是同一个文件：${input}`, '整备不原地覆盖源文件，把输出（--out，或 film.json 里的 to）换成另一个文件');
+  }
+  cond ??= await resolveCond({ env });
+  const outDir = dirname(resolve(out));
+  await mkdir(outDir, { recursive: true });
+  const tmp = await mkdtemp(join(outDir, '.cond-')), part = join(tmp, basename(out));
+  const sweep = () => rm(tmp, { recursive: true, force: true });
+  const cleanup = onCleanup(sweep);
   try {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw fail(EXIT.USAGE, 'cond-timeout', '超时必须是正数');
     const args = condArgs({ input, out: part, pipe, strict, allowQuantized });
-    cond ??= await resolveCond({ env });
     const { code, stdout, stderr } = await runTool(cond.exe, args, { cwd: dirname(input), env, timeoutMs, label: '网格整备' });
     if (code === 2) throw fail(EXIT.FAIL, 'cond-usage', '工具不接受适配器传入的参数，工具版本的命令行可能已变更');
     if (code !== 0 && code !== 3) {
@@ -103,15 +114,16 @@ export async function runCond({ input, out, pipe, strict = true, allowQuantized 
     }
     if (!existsSync(part)) throw fail(EXIT.CONTRACT, 'cond-no-output', '网格整备成功退出，但没有写出 GLB');
     let glb;
-    try { glb = await validateGLB(part, { ...validate, ...(allowQuantized === true ? { allowExtensions: ['KHR_mesh_quantization'] } : {}) }); }
+    // 必需扩展的名单由这里定死，不沿用调用方的 allowExtensions。
+    try { glb = await validateGLB(part, { ...validate, allowExtensions: allowQuantized === true ? ['KHR_mesh_quantization'] : [] }); }
     catch (e) { throw fail(EXIT.CONTRACT, 'cond-glb', `整备后的 GLB 结构检查不通过：${e.message}`); }
     await rename(part, out);
     const { version, verified, binarySha256 } = cond;
     return { out, report, glb, cond: { version, verified, binarySha256 } };
-  } catch (e) {
-    await rm(part, { force: true });
-    throw e;
-  } finally { offCleanup(cleanup); }
+  } finally {
+    await sweep();
+    offCleanup(cleanup);
+  }
 }
 
 export const command = defineCommand({
