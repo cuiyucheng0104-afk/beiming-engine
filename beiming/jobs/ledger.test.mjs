@@ -974,11 +974,15 @@ test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免
   const breaker = `${lock}.break`;
   writeFileSync(lock, `${process.pid} live-holder\n`);
   let breakWrites = 0;
+  let breakFlushes = 0;
   let lockReads = 0;
   const realWrite = fs.writeFileSync;
   const realRead = fs.readFileSync;
   t.mock.method(fs, 'writeFileSync', (...args) => {
-    if (args[0] === breaker) breakWrites += 1;
+    if (args[0] === breaker) {
+      breakWrites += 1;
+      if (args[2]?.flush) breakFlushes += 1;
+    }
     return realWrite(...args);
   });
   t.mock.method(fs, 'readFileSync', (...args) => {
@@ -988,6 +992,7 @@ test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免
   assert.throws(() => withFileLock(file, assert.fail, 220), { code: 'ETIMEDOUT' });
   assert.equal(breakWrites, 1, `220 ms 内同一把活锁只应探测一次，实际建 .break ${breakWrites} 次`);
   assert.equal(lockReads, 1, `220 ms 内同一把活锁只应读一次 PID，实际读 .lock ${lockReads} 次`);
+  assert.equal(breakFlushes, 0, '建 .break 不得刷盘');
   rmSync(lock);
 });
 
@@ -1029,7 +1034,8 @@ test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不�
     }));
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
-  // 账本追加刷盘慢 25 ms，制造持续的锁竞争。拿锁路径（锁文件、暂存目录、.break）上的刷盘（以前每次建锁都刷，竞争下会饿死等待者）只计次，必须为 0。
+  // 账本追加刷盘慢 25 ms，制造持续的锁竞争。每次建锁都要写的锁文件（暂存目录里的 pending，硬链接成 .lock）上的刷盘只计次，必须为 0：
+  // 以前每次建锁都刷，竞争下会饿死等待者。探测陈旧锁时建的 .break 在这里走不到，由 A15-23 核对。
   // 不拿等了多久作判据：这把锁不保证先来后到，机器越慢每次持锁越久，等得久是正常的；
   // 生产里队列结算等锁超时，结算先存在作业记录里，经队列读账、汇总时补行（A15-20）。连抢时先让出由 A15-24b 确定性地核对
   const script = `
@@ -1037,18 +1043,27 @@ test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不�
     const sab = new Int32Array(new SharedArrayBuffer(4));
     const origWrite = fs.writeFileSync;
     const origAppend = fs.appendFileSync;
-    const origFsync = fs.fsyncSync;
+    const origOpen = fs.openSync;
     let inAppend = false;
     const counts = { appendFlushes: 0, lockFlushes: 0 };
     const onLockPath = p => typeof p === 'string' && /\\.lock|[\\\\/]\\.write-/.test(p);
+    const lockFds = new Set();
     fs.writeFileSync = (p, data, opts) => {
-      if (!inAppend && opts && opts.flush && onLockPath(p)) counts.lockFlushes += 1;
+      if (opts && opts.flush && onLockPath(p)) counts.lockFlushes += 1;
       return origWrite(p, data, opts);
     };
-    fs.fsyncSync = fd => {
-      if (!inAppend) counts.lockFlushes += 1;
-      return origFsync(fd);
+    fs.openSync = (p, ...rest) => {
+      const fd = origOpen(p, ...rest);
+      if (onLockPath(p)) lockFds.add(fd); else lockFds.delete(fd);
+      return fd;
     };
+    for (const name of ['fsyncSync', 'fdatasyncSync']) {
+      const orig = fs[name];
+      fs[name] = fd => {
+        if (lockFds.has(fd)) counts.lockFlushes += 1;
+        return orig(fd);
+      };
+    }
     fs.appendFileSync = (p, data, opts) => {
       if (opts && opts.flush) {
         counts.appendFlushes += 1;
@@ -1083,8 +1098,11 @@ test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不�
     // close 在输出流都关上之后才来，读到的输出是完整的
     return once(child, 'close').then(([code]) => [code, stderr, stdout]);
   });
-  // 四个进程都加载好了再一起开始，竞争程度不随启动先后变
-  await Promise.all(children.map(child => once(child, 'message')));
+  // 四个进程都加载好了再一起开始，竞争程度不随启动先后变；有进程在就绪前就退出，立即带上它的输出报错
+  await Promise.all(children.map((child, index) => Promise.race([
+    once(child, 'message'),
+    results[index].then(result => { throw new Error(`子进程在就绪前退出：${JSON.stringify(result)}`); }),
+  ])));
   children.forEach(child => child.send('start'));
   const done = { appendFlushes: 15, lockFlushes: 0 };
   // 每项：退出码、错误输出、带刷盘的账本追加次数与拿锁路径上的刷盘次数
@@ -1121,8 +1139,8 @@ test('A15-24b 刚在竞争中放了锁的进程紧接着再取同一把锁：先
   withFileLock(file, () => {}, 2000);
   const secondCall = events.slice(firstCall);
   const linkAt = secondCall.findIndex(event => event.type === 'link');
-  assert.ok(linkAt > 0 && secondCall.slice(0, linkAt).some(event => event.type === 'wait' && !event.lockHeld && event.ms >= 20),
-    `锁空着也应先让出至少 20 ms 再去建锁，留给别的等待者；实际 ${JSON.stringify(secondCall)}`);
+  const yielded = secondCall.slice(0, Math.max(0, linkAt)).filter(event => event.type === 'wait' && !event.lockHeld).reduce((sum, event) => sum + event.ms, 0);
+  assert.ok(linkAt > 0 && yielded >= 20, `锁空着也应先累计让出至少 20 ms 再去建锁，留给别的等待者；实际 ${JSON.stringify(secondCall)}`);
 });
 
 test('进程审计安全落地：严防符号链接越权写审计文件、严禁放进沙箱工作区', (t) => {
