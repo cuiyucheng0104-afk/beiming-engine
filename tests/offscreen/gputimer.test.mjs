@@ -192,4 +192,12 @@ test('offscreen profile：按帧输出各段 GPU 毫秒与中位数，第一帧�
   assert.ok(Math.abs(d.passes.reduce((a, p) => a + p.share, 0) - 1) < 0.02, '各段占比相加约为 1');
   assert.ok(d.medianFrameMs > 0);
   assert.equal(JSON.parse(r.stdout).outputs.length, 0);
+  // 出片链分段：默认 pro 档，渲染 / 读回 / 管道写入加收帧 / 编码四段，门槛合计 = 读回 + 管道
+  assert.equal(d.chain.frames, 3);
+  assert.equal(d.chain.encoder, 'x264');
+  assert.deepEqual(d.chain.segments.map(s => s.label), ['render', 'readback', 'pipe', 'encode']);
+  const seg = Object.fromEntries(d.chain.segments.map(s => [s.label, s.ms]));
+  assert.ok(seg.render > 0 && seg.readback > 0, JSON.stringify(seg));
+  assert.ok(Math.abs(d.chain.thresholdMs - (seg.readback + seg.pipe)) < 0.01);
+  assert.ok(Math.abs(d.chain.segments.reduce((a, s) => a + s.share, 0) - 1) < 0.01);
 });
