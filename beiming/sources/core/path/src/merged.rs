@@ -195,14 +195,21 @@ mod tests {
     }
 
     /// 北冥：全局参数两侧是同一个格式：着色器的 `Params` 与 `gpu::Params` 逐字段同名、同偏移，总长度相同；末尾
-    /// 追加的 `integrator`、`film`、`filter_table`、`n2` 各块的字段也逐个比。物体扩展表的一项同样。
+    /// 追加的 `integrator`、`film`、`filter_table`、`n2`、`adaptive` 各块的字段也逐个比。`adaptive` 一块只在编译开关 `adaptive_sampling`
+    /// 的变体里声明：没开的变体里全局参数少最后这 16 字节，其余逐字段相同。物体扩展表的一项同样。
     #[test]
     fn the_parameters_are_the_kernels() {
-        use crate::gpu::{KernelFilm, KernelFilterTable, KernelIntegrator, KernelN2Ext, Params, FILM_FIXED, SOBOL_INDEX_MASK};
+        use crate::gpu::{KernelAdaptive, KernelFilm, KernelFilterTable, KernelIntegrator, KernelN2Ext, Params, FILM_FIXED, SOBOL_INDEX_MASK};
         use crate::scene::GpuObjectExt;
         let (m, _) = parse(&variant(0, false));
-        let want = fields!(Params; cam_pos, cam_fwd, cam_right, cam_up, size, counts, env, misc, sky_color, counts2, time, fog, fog_color, vol, vol2, raster, cache, motion, group_first, light_lod, emit_power, lod_view, ltree, procs, aerial, background, ltile, ltile2, lt_cam, table_first, word_first, live_first, live_len, integrator, film, table_first_ext, filter_table, n2);
-        assert_eq!(members(&m, "Params"), (want, std::mem::size_of::<Params>()));
+        let mut want = fields!(Params; cam_pos, cam_fwd, cam_right, cam_up, size, counts, env, misc, sky_color, counts2, time, fog, fog_color, vol, vol2, raster, cache, motion, group_first, light_lod, emit_power, lod_view, ltree, procs, aerial, background, ltile, ltile2, lt_cam, table_first, word_first, live_first, live_len, integrator, film, table_first_ext, filter_table, n2, adaptive);
+        let adaptive = want.pop().unwrap();
+        assert_eq!((adaptive.1, std::mem::size_of::<KernelAdaptive>()), (std::mem::size_of::<Params>() - 16, 16));
+        assert_eq!(members(&m, "Params"), (want.clone(), adaptive.1));
+        let (on, _) = parse(&kernel_wgsl(&kernel_template(), &KernelVariant { adaptive_sampling: true, ..KernelVariant::new(false, Default::default(), 0) }));
+        want.push(adaptive);
+        assert_eq!(members(&on, "Params"), (want, std::mem::size_of::<Params>()));
+        assert_eq!(members(&on, "KernelAdaptive"), (fields!(KernelAdaptive; threshold, min_samples, film_adaptive_first, reserved), std::mem::size_of::<KernelAdaptive>()));
         let want = fields!(KernelIntegrator; max_bounce, max_diffuse_bounce, max_glossy_bounce, max_transmission_bounce, transparent_max_bounce, transparent_min_bounce, min_bounce, sampling_pattern, sample_clamp_direct, sample_clamp_indirect, filter_glossy, light_inv_rr_threshold, seed, sobol_index_mask, pass_kind, background_transparent);
         assert_eq!(members(&m, "KernelIntegrator"), (want, std::mem::size_of::<KernelIntegrator>()));
         let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, film_lightpath_first);

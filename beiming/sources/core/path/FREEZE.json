@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.17",
-  "frozen": "2026-12-04",
+  "version": "1.2.18",
+  "frozen": "2026-12-06",
   "structures": [
     "材质记录",
     "光线负载",
@@ -55,9 +55,10 @@
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
         "KernelN2Ext": "5b16389d3cbe99e2bf10319993f65bfb00ef0e035342449376db2735cbaf7890",
-        "Params": "8a8ba766a658ef3aff88a564ebc487ef63633d724d6bd276767c4e1c975616fd",
+        "Params": "05ef5b16892eb67d0278abe624bfbe3666b5c6211b7192c821ea61f9dc1370a8",
         "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026",
-        "ToonMaterial": "e187d6f205114f6678bb54354fdb36783029670d7fbb4e3b73a9bc409f8e9803"
+        "ToonMaterial": "e187d6f205114f6678bb54354fdb36783029670d7fbb4e3b73a9bc409f8e9803",
+        "KernelAdaptive": "4d646e87ab27d5de32d6d6e9740341f8eea3916add4b5e17539c0fd95a698000"
       },
       "constants": {
         "MATERIAL_VEC4": "u32 = 26u",
@@ -312,7 +313,9 @@
         "FILM_LP_GLOSSY_COLOR": "u32 = 9u",
         "FILM_LP_TRANSMISSION_COLOR": "u32 = 10u",
         "FILM_LIGHT_PATHS": "u32 = 11u",
-        "FILM_AUX_PRIM": "u32 = 9u"
+        "FILM_AUX_PRIM": "u32 = 9u",
+        "FILM_ADAPTIVE_AUX": "u32 = 0u",
+        "FILM_ADAPTIVE_FILTER": "u32 = 1u"
       },
       "functions": {
         "film_pixel_first": "() -> u32",

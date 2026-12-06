@@ -350,6 +350,46 @@ impl Default for KernelN2Ext {
     }
 }
 
+/// 北冥：自适应采样（pathtrace.wgsl `KernelAdaptive`，全局参数末尾追加的一块，1 个 vec4）。阈值与最少样本数照 Cycles 宿主一侧定
+/// （`new`），检查点照 Cycles 排（`need_filter`）：`render_uploaded` 在检查点的样本之后依次调度判收敛与两趟扩张（film.wgsl 的
+/// `adaptive_check`、`adaptive_filter_x`、`adaptive_filter_y`）。`film_adaptive_first` 是 0 时不开（`FilmSwitches::adaptive_sampling`），
+/// 内核与加这一块之前逐字相同。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct KernelAdaptive {
+    /// 收敛的阈值，Cycles 内核的口径：界面上的噪声阈值乘 5。
+    pub threshold: f32,
+    /// 最少样本数。
+    pub min_samples: u32,
+    /// 自适应那两格在像素里的位置（film.wgsl 的 `FILM_ADAPTIVE_*`）；0：不开自适应采样。
+    pub film_adaptive_first: u32,
+    pub reserved: u32,
+}
+
+/// 北冥：Cycles 的 adaptive_step：每 16 个样本查一次（2 的幂，`need_filter` 按位与）。
+pub const ADAPTIVE_STEP: u32 = 16;
+/// 北冥：自适应那一块在每个像素里占几格（film.wgsl 的 `FILM_ADAPTIVE_AUX`、`FILM_ADAPTIVE_FILTER`）。
+pub const FILM_ADAPTIVE: u32 = 2;
+
+impl KernelAdaptive {
+    /// 照 Cycles 的 `Integrator::get_adaptive_sampling`（scene/integrator.cpp:468-523；不分块、不放大降噪、不取样本子集）：`threshold` 是
+    /// 界面上的噪声阈值（0：自动，取 max(0.001, 1 / 采样数)），`min_samples` 是界面上的最少样本数（0：自动，max(4, ⌈16 / 阈值^0.3⌉)），
+    /// `spp` 是采样数。自适应那两格接在 `film` 的灯组后面，步长跟着放大（照旧取到 `FILM_STRIDE_ALIGN` 的倍数）。
+    pub fn new(threshold: f32, min_samples: u32, spp: u32, film: &mut KernelFilm) -> KernelAdaptive {
+        let threshold = if spp > 0 && threshold == 0.0 { (1.0 / spp as f32).max(0.001) } else { threshold };
+        let min_samples = if threshold > 0.0 && min_samples == 0 { ((16.0 / threshold.powf(0.3)).ceil() as u32).max(4) } else { min_samples.max(4) };
+        let first = film.film_lightgroup_first + film.num_lightgroups;
+        film.film_stride = film.film_stride.max((first + FILM_ADAPTIVE).next_multiple_of(FILM_STRIDE_ALIGN));
+        KernelAdaptive { threshold: threshold * 5.0, min_samples, film_adaptive_first: first, reserved: 0 }
+    }
+
+    /// Cycles 的 `AdaptiveSampling::need_filter`（integrator/adaptive_sampling.cpp:44-55）：样本号 `sample`（从 0 数）渲完之后要不要判收敛、
+    /// 扩张。没开自适应采样时恒为假。
+    pub fn need_filter(&self, sample: u32) -> bool {
+        self.film_adaptive_first != 0 && sample > self.min_samples && (sample & (ADAPTIVE_STEP - 1)) == ADAPTIVE_STEP - 1
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
 pub struct Params {
@@ -420,6 +460,8 @@ pub struct Params {
     pub filter_table: KernelFilterTable,
     /// 北冥：N2 扩展块（`KernelN2Ext`），归 N2 节点图线（N2a 薄壁阴影 + N2c 体积预留）。
     pub n2: KernelN2Ext,
+    /// 北冥：自适应采样（`KernelAdaptive`），归成像一路。着色器里这一格只在编译开关 `adaptive_sampling` 的变体里声明。
+    pub adaptive: KernelAdaptive,
 }
 
 /// The acceleration structure's binding in the scene's group (trace_hw.wgsl `acc`): the last, after every buffer.
@@ -721,6 +763,9 @@ const SSS: &str = include_str!("../../shaders/sss.wgsl");
 /// 北冥：照 Cycles 移植的材质节点数学。不在 `KERNEL_FILES` 里：只拼进带节点图的内核（`Kernel::graph_functions`）。
 const SVM: &str = include_str!("../../shaders/svm.wgsl");
 
+/// 北冥：照 Cycles 移植的自适应采样的判据与扩张。不在 `KERNEL_FILES` 里：只拼进 `adaptive_sampling` 的变体，没开的内核逐字不变。
+const ADAPTIVE: &str = include_str!("../../shaders/adaptive.wgsl");
+
 /// 把 `code` 换进 `src` 里一对 `// @<marker>-begin`、`// @<marker>-end` 标记之间（标记连同中间的原文一起换掉）；`code` 是空的就不动。
 fn splice(src: &str, marker: &str, code: &str) -> String {
     if code.is_empty() {
@@ -810,28 +855,40 @@ pub struct KernelVariant {
     pub light_passes: bool,
     /// 北冥：三角形属性按完整的存法读，不看特性（`Kernel::compact_attrs`：场景有拼进内核的体积函数、几何函数时）。
     pub full_attrs: bool,
+    /// 北冥：这次渲染开了自适应采样（编译开关 `adaptive_sampling`，`KernelAdaptive::film_adaptive_first` 不是 0）：拼进
+    /// `../../shaders/adaptive.wgsl`，多三个入口 `ADAPTIVE_ENTRIES`，颜色样本先看收敛标记。没有它时内核与没有这一项时逐字相同。
+    pub adaptive_sampling: bool,
 }
 
-/// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
-/// 管线与着色器按它分开缓存。请求了光路通道时在同一个管线里一趟同时写出颜色与光路通道（不再跑第二趟）。
+/// 北冥：一次渲染按全局参数决定的五个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`、
+/// `adaptive_sampling`）。不是显卡的开关：管线与着色器按它分开缓存。请求了光路通道时在同一个管线里一趟同时写出颜色与光路通道（不再跑第二趟）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilmSwitches {
     pub aux: bool,
     pub pixel_filter: bool,
     pub sample_clamp: bool,
     pub light_passes: bool,
+    pub adaptive_sampling: bool,
 }
 
 impl FilmSwitches {
     /// 这次渲染的参数要哪几个开关；`aux`：要不要辅助层
     pub fn of(p: &Params, aux: bool) -> FilmSwitches {
-        FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0, light_passes: p.film.film_lightpath_first != 0 }
+        FilmSwitches {
+            aux,
+            pixel_filter: p.filter_table.use_filter_table != 0,
+            sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0,
+            light_passes: p.film.film_lightpath_first != 0,
+            adaptive_sampling: p.adaptive.film_adaptive_first != 0,
+        }
     }
 }
 
 /// 北冥：内核的两个入口：颜色样本（每个变体都有）；辅助样本（只在 `KernelVariant::aux` 的变体里）。
 pub const COLOR_ENTRY: &str = "main";
 pub const AUX_ENTRY: &str = "aux_sample";
+/// 北冥：自适应采样的三个入口（只在 `KernelVariant::adaptive_sampling` 的变体里），检查点上依次调度：判收敛、横向扩张、纵向扩张。
+pub const ADAPTIVE_ENTRIES: [&str; 3] = ["adaptive_check", "adaptive_filter_x", "adaptive_filter_y"];
 
 impl KernelVariant {
     /// A device's traversal and switches, a scene's features; the layout as written, no guard.
@@ -840,7 +897,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 20] {
+    pub fn flags(&self) -> [(&'static str, bool); 21] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -863,6 +920,7 @@ impl KernelVariant {
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
             ("compact_attrs", compact_attrs(self.features) && !self.full_attrs),
             ("toon_closure", (self.features & F_TOON) != 0),
+            ("adaptive_sampling", self.adaptive_sampling),
         ]
     }
 
@@ -894,12 +952,14 @@ pub fn kernel_wgsl(src: &str, v: &KernelVariant) -> String {
 pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     assert!(!(v.merged && v.uniform_tables), "the uniform tables are never in the merged layout");
     assert!(!(v.whole_tables && v.uniform_tables), "the uniform tables are copies of views the kernel reading the tables whole does not have");
-    let mut out = if (v.features & (F_SUBSURFACE | F_VOL_HOMO)) != 0 {
-        let with_sss = format!("{src}\n{SSS}");
-        try_wesl_wgsl(&with_sss, &v.flags(), &v.constants())?
-    } else {
-        try_wesl_wgsl(src, &v.flags(), &v.constants())?
-    };
+    let mut src = std::borrow::Cow::Borrowed(src);
+    if (v.features & (F_SUBSURFACE | F_VOL_HOMO)) != 0 {
+        src = format!("{src}\n{SSS}").into();
+    }
+    if v.adaptive_sampling {
+        src = format!("{src}\n{ADAPTIVE}").into();
+    }
+    let mut out = try_wesl_wgsl(&src, &v.flags(), &v.constants())?;
     if v.guard.is_some() {
         guard_loops(&mut out);
     }
@@ -1892,6 +1952,8 @@ pub struct Frame {
     /// 北冥：光路通道，请求了才有（`KernelFilm::film_lightpath_first` 不是 0）。
     pub light_paths: Option<LightPathLayers>,
     pub samples: u32,
+    /// 北冥：每个像素实际采了的样本数的均值（`FILM_COMBINED` 的 w）：开了自适应采样时比 `samples` 少。
+    pub samples_mean: f64,
 }
 
 /// 北冥：光路通道读回的几层（输出通道契约 3.1、5.11），每个像素一个值。
@@ -2078,7 +2140,7 @@ impl Gpu {
 
     /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
     pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
-        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), adaptive_sampling: film.adaptive_sampling, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
@@ -2964,9 +3026,26 @@ impl Gpu {
         let film = FilmSwitches::of(&base, aux);
         let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
         let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
+        // 北冥：自适应采样（`KernelAdaptive`）：检查点的样本之后依次调度判收敛与两趟扩张。快门的各步是不同时刻的场景，全部步渲完之前停采会
+        // 截断拖尾，这一版不接
+        let adaptive = film.adaptive_sampling.then(|| ADAPTIVE_ENTRIES.map(|e| self.pipeline_of(&up.kernel, film, e)));
+        if adaptive.is_some() {
+            let (a, f) = (base.adaptive, base.film);
+            if a.film_adaptive_first < f.film_lightgroup_first + f.num_lightgroups || a.film_adaptive_first + FILM_ADAPTIVE > f.film_stride {
+                return Err(anyhow!("全局参数的 adaptive 一块的位置不对（{a:?}，{f:?}）：在定好 film 之后用 KernelAdaptive::new 填"));
+            }
+            if shutter.is_some() {
+                return Err(anyhow!("自适应采样还不能与运动模糊（快门分几步）一起用"));
+            }
+        }
         let b_film = up.film.clone();
         let (b_params, bg) = (&up.params, &up.bg);
-        let film_size = b_film.size();
+        // 北冥：这次的布局要的输出缓冲大小。缓冲是按别的形状建的（调用方换了 film、复用了上传的场景）时：小了新的步长会写出界，报错；
+        // 大了只读回这次布局的那一段，多出来的不当成像素（`film_buffer` 建的缓冲恰好是这么大）
+        let film_size = film_bytes(w, h, &base.film, u64::MAX)?;
+        if film_size > b_film.size() {
+            return Err(anyhow!("输出缓冲放不下这次的布局（{:?}，要 {film_size} 字节，缓冲 {} 字节）：按定好的 film 重建输出缓冲（Gpu::film_buffer）", base.film, b_film.size()));
+        }
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
         let t1 = Instant::now();
         let mut enc = d.create_command_encoder(&Default::default());
@@ -3050,6 +3129,12 @@ impl Gpu {
                         end_of_pass_write_index: Some(k * 2 + 1),
                     });
                     dispatch(&mut enc, pipeline, &up.bg, timestamp_writes);
+                    // 北冥：自适应采样的检查点（Cycles 在这个样本渲完、下一个样本之前判收敛并扩张）
+                    if let Some(passes) = adaptive.as_ref().filter(|_| p.adaptive.need_filter(s + k)) {
+                        for pass in passes {
+                            dispatch(&mut enc, pass, &up.bg, None);
+                        }
+                    }
                 }
                 let ts_bytes = u64::from(count) * 2 * std::mem::size_of::<u64>() as u64;
                 if let Some((query_set, resolve, read)) = &gpu_timer {
@@ -3171,11 +3256,13 @@ impl Gpu {
         let floats: &[f32] = bytemuck::cast_slice(&data);
         let n = (w * h) as usize;
         let (stride, groups) = (base.film.film_stride as usize * 4, base.film.num_lightgroups as usize);
-        let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, light_paths: None, samples: spp };
+        let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, light_paths: None, samples: spp, samples_mean: 0.0 };
+        let mut samples_total = 0.0f64;
         let lp_first = base.film.film_lightpath_first;
         let mut light_paths = (lp_first != 0).then(|| LightPathLayers { layers: std::array::from_fn(|_| Vec::with_capacity(n)), colors: std::array::from_fn(|_| Vec::with_capacity(n)) });
         let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n), hit: Vec::with_capacity(n), prim: Vec::with_capacity(n) });
         for p in floats.chunks_exact(stride) {
+            samples_total += f64::from(p[FILM_COMBINED as usize * 4 + 3]);
             let c = p[FILM_COMBINED as usize * 4 + 3].max(1.0);
             let at = |slot: u32, k: usize| Some(p[slot as usize * 4 + k]).filter(|v| v.is_finite()).unwrap_or(0.0);
             let rgb = |slot: u32| [at(slot, 0) / c, at(slot, 1) / c, at(slot, 2) / c];
@@ -3213,6 +3300,7 @@ impl Gpu {
         }
         frame.aux = layers;
         frame.light_paths = light_paths;
+        frame.samples_mean = samples_total / n.max(1) as f64;
         drop(data);
         readback.unmap();
         *cached = Some(readback);
@@ -3610,6 +3698,145 @@ mod tests {
         }
     }
 
+    /// 北冥：编译开关 `adaptive_sampling` 管的是什么：开了拼进 `../../shaders/adaptive.wgsl`，全局参数多一块 `adaptive`，多三个入口
+    /// `ADAPTIVE_ENTRIES`，颜色样本先看收敛标记、样本号取像素自己的样本数；关着时内核里一样都没有（各种特性、开不开辅助层与光路通道），
+    /// 源码与加这个开关之前逐字相同。开了的变体（含合并布局与循环守卫）过校验与 SPIR-V、MSL 两个后端的代码生成。开关只看
+    /// `KernelAdaptive::film_adaptive_first`。
+    #[test]
+    fn the_adaptive_switch_is_only_adaptive_sampling() {
+        if std::env::var("THREERT_LOOP_GUARD").is_ok() {
+            return;
+        }
+        let mut on = Params { film: KernelFilm::new(0), ..Params::default() };
+        on.adaptive = KernelAdaptive::new(0.01, 0, 1024, &mut on.film);
+        assert_eq!(FilmSwitches::of(&on, true), FilmSwitches { aux: true, adaptive_sampling: true, ..Default::default() });
+        assert_eq!(FilmSwitches::of(&Params::default(), true), FilmSwitches { aux: true, ..Default::default() });
+        let template = kernel_template();
+        let entries = |src: &str| {
+            let mut e = naga::front::wgsl::parse_str(src).unwrap().entry_points.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+            e.sort();
+            e
+        };
+        for hwrt in [false, true] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_CLOSURE_GRAPH, F_VOL_HOMO, F_SOURCE] {
+                let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
+                for off in [plain, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..plain }] {
+                    let (off_src, on_src) = (kernel_wgsl(&template, &off), kernel_wgsl(&template, &KernelVariant { adaptive_sampling: true, ..off }));
+                    for gone in ["adaptive", "ADAPTIVE", "sample_is_class_A", "film_need_sample_pixel", "film_adaptive_sampling_"] {
+                        assert!(!off_src.contains(gone), "没开自适应采样的内核里有 {gone} (features={features:#x})");
+                        assert!(on_src.contains(gone), "开了自适应采样的内核里没有 {gone} (features={features:#x})");
+                    }
+                    let mut want = entries(&off_src);
+                    want.extend(ADAPTIVE_ENTRIES.map(String::from));
+                    want.sort();
+                    assert_eq!(entries(&on_src), want);
+                }
+            }
+            let all = KernelVariant::new(hwrt, KernelSwitches::default(), F_SOURCE);
+            let mut variants = vec![KernelVariant { adaptive_sampling: true, guard: Some(1 << 16), ..all }, KernelVariant { adaptive_sampling: true, uniform_tables: true, ..all }];
+            if !hwrt {
+                variants.push(KernelVariant { adaptive_sampling: true, merged: true, guard: Some(1 << 16), ..all });
+            }
+            for v in variants {
+                let src = kernel_wgsl(&template, &v);
+                naga_valid(&src);
+                codegen_valid(&src);
+            }
+        }
+    }
+
+    /// 北冥：自适应采样的阈值、最少样本数与检查点照 Cycles：scene/integrator.cpp 注释里的三组（阈值 0.1、0.01、0.001 自动取
+    /// 32、64、128 个最少样本数），阈值 0 自动取 max(0.001, 1 / 采样数)，内核拿到的阈值乘 5；检查点是样本号大于最少样本数、又是 16 的
+    /// 倍数减 1（integrator/adaptive_sampling.cpp 的 align_samples 注释：第一次在 (最少样本数 + 1) | 15）。自适应那两格接在灯组后面。
+    #[test]
+    fn adaptive_sampling_settings_follow_cycles() {
+        let at = |threshold: f32, min: u32, spp: u32| {
+            let mut film = KernelFilm::new(0);
+            let a = KernelAdaptive::new(threshold, min, spp, &mut film);
+            (a.threshold, a.min_samples)
+        };
+        assert_eq!(at(0.1, 0, 1024), (0.1 * 5.0, 32));
+        assert_eq!(at(0.01, 0, 1024), (0.01 * 5.0, 64));
+        assert_eq!(at(0.001, 0, 1024), (0.001 * 5.0, 128));
+        assert_eq!(at(0.0, 0, 100), (0.01 * 5.0, 64));
+        assert_eq!(at(0.0, 0, 4096), (0.001 * 5.0, 128));
+        assert_eq!(at(0.01, 2, 1024).1, 4);
+        assert_eq!(at(0.01, 100, 1024).1, 100);
+        let mut film = KernelFilm::new(0);
+        let a = KernelAdaptive::new(0.01, 0, 1024, &mut film);
+        let first = (0..1024).find(|&s| a.need_filter(s)).unwrap();
+        assert_eq!(first, (a.min_samples + 1) | (ADAPTIVE_STEP - 1));
+        assert_eq!((0..1024).filter(|&s| a.need_filter(s)).collect::<Vec<_>>(), (first..1024).step_by(16).collect::<Vec<_>>());
+        assert!(!KernelAdaptive::default().need_filter(first));
+        // 两格的位置：不请求灯组时落在固定部分之后原本空着的两格，步长不变；有灯组、光路通道时接在它们后面
+        assert_eq!((a.film_adaptive_first, film.film_stride), (FILM_FIXED, KernelFilm::new(0).film_stride));
+        for (mut f, first, stride) in [(KernelFilm::new(2), FILM_FIXED + 2, 16), (KernelFilm::with_light_paths(2), FILM_FIXED + FILM_LIGHT_PATHS + 2, 28)] {
+            let a = KernelAdaptive::new(0.01, 0, 64, &mut f);
+            assert_eq!((a.film_adaptive_first, f.film_stride), (first, stride));
+        }
+    }
+
+    /// 北冥：开了自适应采样，收敛的像素停采，没停的像素的样本序列不受影响：每个像素采了 n 个样本，它的颜色就与不开自适应采样、
+    /// 采 n 个样本的那一张逐位相同（样本号取像素自己的样本数，被扩张拉回来的像素也不跳号；带受光高度雾的场景里雾散射的轮转也照这个
+    /// 样本号），n 只能是检查点之后的样本数；同一种子两遍逐位相同；灯组改了自适应那两格的位置，颜色不变；与快门一起开时报错。
+    #[cfg(feature = "script-runtime")]
+    #[test]
+    fn adaptive_sampling_stops_converged_pixels_and_keeps_their_sequences() {
+        let g = match Gpu::new_with(GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let foggy = LIGHTGROUPS_GAME.replace("skyLightIntensity: 1 } });", "skyLightIntensity: 1 }, fog: { density: 0.15, heightFalloff: 0, color: [0.05, 0.05, 0.05], volumetric: { scattering: 0.8 } } });");
+        assert_ne!(foggy, LIGHTGROUPS_GAME);
+        for game in [LIGHTGROUPS_GAME, foggy.as_str()] {
+            adaptive_sampling_keeps_sequences_in(&g, game);
+        }
+    }
+
+    #[cfg(feature = "script-runtime")]
+    fn adaptive_sampling_keeps_sequences_in(g: &Gpu, game: &str) {
+        let host = crate::script::ScriptHost::new(game).unwrap();
+        host.setup("room", None).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let render = |params: Params, spp: u32| g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, false, &mut vec![]);
+        let adaptive = |film: KernelFilm| {
+            let mut p = Params { film, ..prep.params };
+            p.adaptive = KernelAdaptive::new(0.003, 4, 64, &mut p.film);
+            p
+        };
+        let bits = |v: &[[f32; 3]]| v.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>();
+        let a = render(adaptive(KernelFilm::new(0)), 64).unwrap();
+        // 最少样本数 4：检查点在第 15、31、47、63 个样本之后
+        let counts = [16u32, 32, 48, 64];
+        let uniform = counts.map(|n| bits(&render(prep.params, n).unwrap().color));
+        let (mut early, mut full) = (0, 0);
+        for (i, c) in bits(&a.color).iter().enumerate() {
+            let matched = counts.iter().zip(&uniform).filter(|(_, u)| u[i] == *c).map(|(n, _)| *n).collect::<Vec<_>>();
+            assert!(!matched.is_empty(), "第 {i} 个像素的颜色不是哪个采样数的均匀采样");
+            early += usize::from(matched == [16] || matched == [32] || matched == [48]);
+            full += usize::from(matched == [64]);
+        }
+        assert!(early > 0 && full > 0, "这个阈值下应当有的像素停了、有的采满（早停 {early}，采满 {full}）");
+        assert!(a.samples_mean > 16.0 && a.samples_mean < 64.0, "样本数的均值 {}", a.samples_mean);
+        let again = render(adaptive(KernelFilm::new(0)), 64).unwrap();
+        assert_eq!((bits(&a.color), a.samples_mean.to_bits()), (bits(&again.color), again.samples_mean.to_bits()), "同一种子两遍不同");
+        let grouped = render(adaptive(KernelFilm::new(2)), 64).unwrap();
+        assert_eq!(bits(&a.color), bits(&grouped.color), "请求了灯组，自适应那两格挪了位置，颜色就变了");
+        // 复用上传的场景：输出缓冲比这次的布局大时只读回这次布局的那一段（像素数对、颜色同按布局建的），小了报错
+        let upload = |film: &KernelFilm| g.upload(&sc, &g.film_buffer(sc.width, sc.height, film).unwrap(), &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut vec![]).unwrap();
+        let mut big = upload(&adaptive(KernelFilm::with_light_paths(2)).film);
+        let reused = g.render_uploaded(&mut big, sc.width, sc.height, adaptive(KernelFilm::new(0)), 64, false, &mut vec![], None).unwrap();
+        assert_eq!((reused.color.len(), bits(&reused.color)), (a.color.len(), bits(&a.color)), "大的输出缓冲读回了多余的像素或颜色变了");
+        let mut small = upload(&KernelFilm::new(0));
+        assert!(g.render_uploaded(&mut small, sc.width, sc.height, adaptive(KernelFilm::with_light_paths(2)), 64, false, &mut vec![], None).is_err(), "小的输出缓冲应当报错");
+        assert_eq!(render(prep.params, 64).unwrap().samples_mean, 64.0);
+        let mut no_more = || Ok(None);
+        let err = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, adaptive(KernelFilm::new(0)), 64, false, &mut vec![], Some(&mut no_more)).err().expect("与快门一起开应当报错");
+        assert!(err.to_string().contains("快门"), "{err}");
+    }
+
     /// 北冥：光路通道的读出照 Cycles 的 safe_divide_even_color：颜色是 0 的分量用别的分量补成灰，三个都是 0 时是 0。
     #[test]
     fn light_paths_divide_as_cycles_reads_them() {
@@ -3754,7 +3981,7 @@ mod tests {
                 let vol_only = KernelVariant::new(hwrt, k, F_VOL_HOMO);
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 // （北冥：要辅助层的变体多一个入口 AUX_ENTRY，两个后端把每个入口都生成一遍。）
-                for v in [plain, vol_only, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
+                for v in [plain, vol_only, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, adaptive_sampling: true, ..all_features }] {
                     // （合并布局是浏览器的，那里没有硬件求交。）
                     if v.merged && v.hwrt {
                         continue;
@@ -3765,8 +3992,8 @@ mod tests {
             }
         }
         // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一；光路通道 light_passes 与 aux
-        // 一起开的两种，软件、硬件求交各一；另含纯均质体积单变体。）
-        assert_eq!(n, 8 * 12 + 8 * 9);
+        // 一起开的两种，软件、硬件求交各一；另含纯均质体积单变体；自适应采样与上面几个开关、全部特性一起开的一种，软件、硬件求交各一。）
+        assert_eq!(n, 8 * 13 + 8 * 10);
         let bad = "struct S { a: vec3<f32>, b: f32 };\nfn half(p: ptr<function, vec3<f32>>) { *p = *p * 0.5; }\n@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n@compute @workgroup_size(1) fn main() {\n    var s = S();\n    s.a = vec3<f32>(1.0);\n    half(&s.a);\n    out[0] = vec4<f32>(s.a, s.b);\n}\n";
         naga_valid(bad);
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");
