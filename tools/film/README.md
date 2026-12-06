@@ -42,6 +42,10 @@ npm run film -- status films/my-film                  # 任何时候：闸门、
 | `qa <作品> [--run <id>]` | 对已出的片子补跑机器 QA 门，回写那次的 run.json；作品描述与出片时同一口径（用那次的 `film.effective.json`）；`--size` 的工作版不审（用法错误） | `qa/` |
 | `review approve\|reject\|waive\|note\|status …` | 闸门审阅记录（§6）；`approve …` 是 `review approve …` 的简写 | `films/<名>/review/<闸>-<日期>.json`（随作品源码提交） |
 | `status <作品>` | 闸门、最近各类运行、下一步命令 | 无 |
+| `job-status <作品> [任务号] [--events] [--cursor N] [--wait] [--timeout 秒]` | 省略任务号列出任务。指定任务号可查看状态，`--events` 从已读条数开始取一页，并返回 `nextCursor`。`--wait` 把事件逐行写入 stderr，完成退出 0，失败或失联退出 1，取消退出 130，等待超时退出 124 | 只读 `out/jobs/` |
+| `job-cancel <作品> <任务号>` | 请求协作式取消并立即返回。`requested` 表示是否发出请求，可用 `job-status --wait` 等到任务结束 | 活动任务的 `out/jobs/<任务号>/cancel.json` |
+
+后台任务的记录在 `<作品>/out/jobs/<任务号>/`（`job.json` 任务说明、`state.json` 状态、`events.ndjson` 事件、`checkpoint.json` 续跑进度），同一部作品同一时刻只跑一个。agent 可以经 `node tools/mcp/server.mjs`（标准输入输出上的 MCP，工作目录就是允许访问的范围）调用 `job-status` 与 `job-cancel`。
 
 每个子命令都有 `--help`（打印到 stdout、退出码 0、不建目录、不启动浏览器或子进程）。帧号从 0 起，`a:b` 是半开区间（含 a 不含 b），与镜头表同口径。
 
