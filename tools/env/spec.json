@@ -927,11 +927,12 @@
     {
       "name": "BNE_ALLOW_VERSION",
       "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "临时放行未验证的运行时版本（先重跑验收）；光追外部后端 rt 也认它",
+      "purpose": "临时放行未验证的运行时版本（先重跑验收）；光追外部后端 rt 与外置网格整备工具 cond 也认它",
       "default": "不设",
       "readBy": [
         "engine/render/native.mjs",
         "engine/native/rt.mjs",
+        "engine/native/cond-cli.mjs",
         "tools/env/lib/checks.mjs"
       ]
     },
@@ -942,6 +943,15 @@
       "default": "不设（只有用 npm run b:rt 时需要）",
       "readBy": [
         "engine/native/rt.mjs"
+      ]
+    },
+    {
+      "name": "BNE_COND_BIN",
+      "group": "B 路线（北冥原生 · BNE）",
+      "purpose": "外置网格整备工具 cond（实验）的可执行文件的完整路径；工具不随仓库分发，版本按 engine/native/cond-cli.lock.json 核对",
+      "default": "不设（只有用 npm run b:cond 或在 film.json 的外部模型上写 condition 时需要）",
+      "readBy": [
+        "engine/native/cond-cli.mjs"
       ]
     },
     {
