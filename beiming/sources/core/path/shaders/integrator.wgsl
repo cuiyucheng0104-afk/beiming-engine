@@ -1195,6 +1195,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             @if(!n2_closures) { bs = surface_shader_bsdf_sample_closure(sd, pick.closure, pick.rand); }
             @if(n2_closures) { bs = surface_shader_bsdf_sample_closure_p(&sd, pick.closure, pick.rand); }
         }
+        // （卡通外观脸接间接光的那一个闭包照漫反射采样：高光份额是 0，相机命中处拆漫反射、高光两层时接到的光归漫反射）
+        @if(toon_closure) if (toon_face) { state.legacy.split_frac = vec3<f32>(0.0); }
         let l = bs.wo;
         // （穿过光滑玻璃：上游顶替的奇异的透射一瓣。没有概率密度，不做多重重要性采样，后面的东西算全份。移植的闭包的奇异
         // 一瓣（粗糙度 0 的镜面反射或 Cycles 玻璃奇异透射）不算在这里：它照 Cycles 带着乘了 1e6 的概率密度走下面普通的一支，并置 PATH_RAY_MIS_SKIP。）

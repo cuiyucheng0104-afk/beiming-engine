@@ -3,7 +3,7 @@
 //   · 直接看到的卡通球：像素中心与上下左右四个邻像素落在同一档（亮面、一档、二档、边缘光、被挡板投影）的，颜色等于 toon.mjs 的期望；
 //     落在羽化里的照式子取像素中心的值，差在二阶小量里。法线取内核自己的法线层，主光被挡没挡照几何自己求
 //   · 写实的镜子里看到的卡通球是外观脸（不是代理脸被照亮的样子）：镜面反射出来的颜色等于球上那一点的期望
-//   · 卡通球（代理脸）给写实的地面投影；indirectGain 大于 0 时卡通的暗面收到地面反射过来的光
+//   · 卡通球（代理脸）给写实的地面投影；indirectGain 大于 0 时卡通的暗面收到地面反射过来的光，拆漫反射、高光两层（--signals）时归漫反射
 //   · 半透明的挡板挡住主光时，可见性是阴影射线透过的份额（0.5），颜色仍逐像素等于 toon.mjs 的期望
 //   · 接间接光的射线在真的散射之前，穿过透明的顶棚看到的天空、穿过发光体积收到的自发光都不算
 //   · 描边的输入（编号、深度、法线三层）与把球换成写实材质时逐位相同：卡通只改颜色
@@ -28,15 +28,15 @@ const [W, H] = [200, 150];
 const BALL = 1, FLOOR = 2, MIRROR = 3;
 
 let dirs = 0;
-/** 渲一帧、出层，返回颜色（RGBA）、编号、深度、法线四层与颜色层的原字节；渲不出来：E2E 时失败，否则跳过并返回 null */
-function render(t, bin, spec, { spp = 16, seed = 1 } = {}) {
+/** 渲一帧、出层，返回颜色（RGBA）、编号、深度、法线四层与颜色层的原字节；args 追加给 render-pack；渲不出来：E2E 时失败，否则跳过并返回 null */
+function render(t, bin, spec, { spp = 16, seed = 1, args = [] } = {}) {
   const pack = path.join(TMP, `p${dirs++}`);
   const out = path.join(TMP, `r${dirs++}`);
   writePack(pack, spec);
   const env = { ...process.env, THREERT_SEED: String(seed) };
   delete env.THREERT_MERGED;
   delete env.THREERT_HWRT;
-  const r = spawnSync(bin, ['render-pack', pack, '--frame', '0', '-o', path.join(out, 'out.png'), '--spp', String(spp), '--width', String(W), '--height', String(H), '--no-denoise', '--passes', out, '--presets', PRESETS], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
+  const r = spawnSync(bin, ['render-pack', pack, '--frame', '0', '-o', path.join(out, 'out.png'), '--spp', String(spp), '--width', String(W), '--height', String(H), '--no-denoise', '--passes', out, '--presets', PRESETS, ...args], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
   if (r.status !== 0) {
     if (!E2E) { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
     assert.fail(r.stderr);
@@ -206,8 +206,24 @@ test('卡通的间接光延续（indirectGain > 0）：同种子两遍逐位相�
   if (!g) return;
   const again = render(t, bin, toonPack({ toon: { indirectGain: 0.3 } }), { spp: 8, seed: 7 });
   assert.ok(g.colorBytes.equals(again.colorBytes), '同机同种子两遍颜色层逐位相同');
-  const other = render(t, bin, toonPack({ toon: { indirectGain: 0.3 } }), { spp: 8, seed: 8 });
+  const signals = path.join(TMP, 'signals');
+  const other = render(t, bin, toonPack({ toon: { indirectGain: 0.3 } }), { spp: 8, seed: 8, args: ['--signals', signals] });
   assert.ok(!g.colorBytes.equals(other.colorBytes), '换种子：间接光的样本不同');
+  // 拆成漫反射、高光两层（--signals）：外观脸接到的间接光照漫反射采样，归漫反射层；球内部的高光层是 0
+  const raw = name => { const b = fs.readFileSync(`${signals}-${name}.raw`); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); };
+  const [dif, spec] = [raw('diffuse'), raw('specular')];
+  let [specMax, difBelow, nb] = [0, 0, 0];
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      if (!inner(other, x, y, BALL)) continue;
+      const p = y * W + x;
+      specMax = Math.max(specMax, spec[p * 3], spec[p * 3 + 1], spec[p * 3 + 2]);
+      if (other.normal[p * 3 + 1] <= -0.5) { difBelow += (dif[p * 3] + dif[p * 3 + 1] + dif[p * 3 + 2]) / 3; nb++; }
+    }
+  }
+  t.diagnostic(`--signals：球内部高光层最大 ${specMax}，下半 ${nb} 个像素漫反射层平均 ${(difBelow / nb).toFixed(4)}`);
+  assert.ok(specMax <= 1e-6, `外观脸接到的间接光进了高光层：最大 ${specMax}`);
+  assert.ok(nb >= 50 && difBelow / nb > 0.02, '外观脸接到的间接光在漫反射层里');
   const z = render(t, bin, toonPack(), { spp: 8, seed: 7 });
   // 球的下半（朝着被照亮的地面）：多出来的是地面反射过来的光乘代理反照率与 indirectGain
   let [below, n] = [0, 0];
