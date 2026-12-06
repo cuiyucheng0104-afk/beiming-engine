@@ -489,7 +489,7 @@ export const command = defineCommand({
   summary: '对拍阶梯第 7 级：运动镜头序列。三段各 48 帧，降噪后按核心的整帧位移对齐算窗口逐像素时间标准差、抽帧单帧判，配负对照，同种子两遍逐位比',
   usage: ['node beiming/sources/core/chassis/level7.mjs --root <参考根目录> --packs <场景包目录> [--segments A,B,D] [--determinism D,A:8] [--shutter-samples 64] [--launcher gpu-slot] [--keep] [--out 报告.json]'],
   options: {
-    root: { type: 'string', arg: '<目录>', describe: '参考根目录（seq/<段>/f<帧>/）；默认读 BEIMING_CORE_SEQ_ROOT' },
+    root: { type: 'string', arg: '<目录>', describe: '参考根目录（seq/<段>/f<帧>/）' },
     packs: { type: 'string', arg: '<目录>', describe: '场景包目录（<段>/pack.json）' },
     segments: { type: 'string', arg: '<段,…>', describe: '判哪几段（默认 A,B,D）' },
     determinism: { type: 'string', arg: '<段[:帧数],…>', describe: '另起进程再渲一遍、逐帧比 SHA-256 的段（默认 D,A:8）' },
@@ -505,7 +505,7 @@ export const command = defineCommand({
     let report;
     try {
       report = await runLevel7({
-        root: ctx.opts.root ?? process.env.BEIMING_CORE_SEQ_ROOT, packs: ctx.opts.packs, segments: (ctx.opts.segments ?? FORMAL.segments.join(',')).split(',').map((s) => s.trim()).filter(Boolean),
+        root: ctx.opts.root, packs: ctx.opts.packs, segments: (ctx.opts.segments ?? FORMAL.segments.join(',')).split(',').map((s) => s.trim()).filter(Boolean),
         determinism: parseDeterminism(ctx.opts.determinism ?? 'D,A:8'), steps, launcher: ctx.opts.launcher ?? null, keep: Boolean(ctx.opts.keep), log: (s) => ctx.log.info(s),
       });
     } catch (e) {
