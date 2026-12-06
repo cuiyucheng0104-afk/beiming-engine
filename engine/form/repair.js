@@ -4,6 +4,7 @@
 //   pruneComponents(mesh, {minRatio}?) → {mesh, removedComponents, removedTris, removedDegenerate}，按部件内面积裁剪。
 //   fixNormals(mesh) → {mesh, flippedTris, flippedComponents, removedDegenerate}，统一绕向，闭合块朝外。
 //   fillHoles(mesh, {maxEdges}?) → {mesh, filled, skipped, addedTris, removedDegenerate}，沿边界反向封口。
+//     输入的绕向要一致；绕向有冲突时先调 fixNormals。
 //   alignPrincipal(mesh, {up}?) → {mesh, rotation, method, removedDegenerate}，绕原点应用按行存放的正交矩阵。
 //   flattenBase(mesh, {tol}?) → {mesh, snapped, offset, removedDegenerate}，沿 Y 平移并压平底部。
 //   simplifyPlanar(mesh, {angleDeg}?) → {mesh, removedVerts, removedDegenerate}，重铺平面与直折线上的顶点扇。
@@ -18,7 +19,8 @@ const length = a => Math.hypot(...a);
 const unit = a => { const n = length(a); return a.map(x => x / n); };
 const next = h => h % 3 === 2 ? h - 2 : h + 1;
 const edgeKey = (a, b) => a < b ? a + ':' + b : b + ':' + a;
-const posKey = p => p.map(x => Object.is(x, -0) ? '-0' : x).join(',');
+// 字符串化把 -0 写成 0：几何上同一点，拓扑键必须相同；坐标本身不改。
+const posKey = p => p.join(',');
 const ascending = (a, b) => a - b;
 
 function append(map, key, value) {
@@ -112,8 +114,7 @@ export function weld(mesh, { eps = 1e-4, preserveParts } = {}) {
   const claimed = new Set();
   let merged = 0;
   for (const faces of preserveParts ? groups : [w.faces]) {
-    const vertices = preserveParts && groups.length > 1
-      ? [...new Set(faces.flatMap(f => f.v))].sort(ascending) : w.points.keys();
+    const vertices = preserveParts ? [...new Set(faces.flatMap(f => f.v))].sort(ascending) : w.points.keys();
     const grid = new Map(), remap = new Map();
     for (const v of vertices) {
       const p = w.points[v], [x, y, z] = p.map(c => Math.floor(c / eps));
@@ -332,12 +333,17 @@ function dominant(v) {
 
 const turn = (a,b,c) => (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
 
-function projectRing(points, ring) {
+function ringNormal(points, ring) {
   const n = [0,0,0], ref = points[ring[0]];
   for (let i = 0; i < ring.length; i++) {
     const term = cross(sub(points[ring[i]], ref), sub(points[ring[(i+1)%ring.length]], ref));
     for (let k = 0; k < 3; k++) n[k] += term[k];
   }
+  return n;
+}
+
+function projectRing(points, ring) {
+  const n = ringNormal(points, ring), ref = points[ring[0]];
   if (!length(n)) return null;
   // 避开与法线最接近的坐标轴建正交基，保留投影平面内的面积、周长比例。
   const axis = unit(n), k = dominant(axis), seed = [0,0,0];
@@ -361,24 +367,44 @@ function clip(points, ring, occupied, valid = () => true) {
   for (let i = 0; i < count; i++) for (let j = i+2; j < count; j++) {
     if ((j+1)%count !== i && segmentsMeet(xy[i], xy[(i+1)%count], xy[j], xy[(j+1)%count])) return null;
   }
-  while (order.length > 3) {
-    let best = -1, score = -1;
-    for (let j = 0; j < order.length; j++) {
-      const b = order[j], a = order.at(j-1), c = order[(j+1)%order.length];
-      const area2 = turn(xy[a],xy[b],xy[c]);
-      if (area2 <= 0 || occupied(ring[a],ring[c]) || !valid([ring[a],ring[b],ring[c]])) continue;
-      if (order.some(i => i !== a && i !== b && i !== c && turn(xy[a],xy[b],xy[i]) >= 0 &&
-        turn(xy[b],xy[c],xy[i]) >= 0 && turn(xy[c],xy[a],xy[i]) >= 0)) continue;
-      const dist = (i,k) => Math.hypot(xy[i][0]-xy[k][0], xy[i][1]-xy[k][1]);
-      const quality = area2 / (dist(a,b)+dist(b,c)+dist(c,a))**2;
-      if (quality > score || (quality === score && ring[b] < ring[order[best]])) { best = j; score = quality; }
+  // 逐轮结果与每轮全量重算相同：切掉 b 只改变两个邻居的三角形；
+  // 其余候选三角形不变，删点只会解除遮挡，故只需为被 b 挡住的候选重找挡路点。
+  const prev = order.map(i => (i+count-1)%count), after = order.map(i => (i+1)%count);
+  const alive = new Uint8Array(count).fill(1), quality = new Float64Array(count), blocker = new Int32Array(count);
+  const findBlocker = b => {
+    const a = prev[b], c = after[b];
+    for (let i = after[c]; i !== a; i = after[i]) {
+      if (turn(xy[a],xy[b],xy[i]) >= 0 && turn(xy[b],xy[c],xy[i]) >= 0 && turn(xy[c],xy[a],xy[i]) >= 0) return i;
+    }
+    return -1;
+  };
+  const evaluate = b => {
+    const a = prev[b], c = after[b], area2 = turn(xy[a],xy[b],xy[c]);
+    quality[b] = -1;
+    blocker[b] = -1;
+    if (area2 <= 0 || occupied(ring[a],ring[c]) || !valid([ring[a],ring[b],ring[c]])) return;
+    const dist = (i,k) => Math.hypot(xy[i][0]-xy[k][0], xy[i][1]-xy[k][1]);
+    quality[b] = area2 / (dist(a,b)+dist(b,c)+dist(c,a))**2;
+    blocker[b] = findBlocker(b);
+  };
+  for (let b = 0; b < count; b++) evaluate(b);
+  for (let left = count; left > 3; left--) {
+    let best = -1;
+    for (let b = 0; b < count; b++) {
+      if (!alive[b] || blocker[b] >= 0 || quality[b] < 0) continue;
+      if (best < 0 || quality[b] > quality[best] || (quality[b] === quality[best] && ring[b] < ring[best])) best = b;
     }
     if (best < 0) return null;
-    result.push([ring[order.at(best-1)], ring[order[best]], ring[order[(best+1)%order.length]]]);
-    order.splice(best, 1);
+    const a = prev[best], c = after[best];
+    result.push([ring[a], ring[best], ring[c]]);
+    alive[best] = 0;
+    after[a] = c; prev[c] = a;
+    evaluate(a); evaluate(c);
+    for (let b = after[c]; b !== a; b = after[b]) if (blocker[b] === best) blocker[b] = findBlocker(b);
   }
-  const last = order.map(i => ring[i]);
-  if (turn(...order.map(i => xy[i])) <= 0 || !valid(last)) return null;
+  const rest = order.filter(i => alive[i]);
+  const last = rest.map(i => ring[i]);
+  if (turn(...rest.map(i => xy[i])) <= 0 || !valid(last)) return null;
   result.push(last);
   return result;
 }
@@ -397,9 +423,19 @@ export function fillHoles(mesh, { maxEdges = 512 } = {}) {
       if (!patch) {
         const center = [0,0,0];
         for (const v of ring) for (let k = 0; k < 3; k++) center[k] += w.points[v][k] / ring.length;
-        const v = w.points.push(center) - 1;
+        const v = w.points.push(center) - 1, n = ringNormal(w.points, ring);
         w.origin.push(-1);
         patch = ring.map((a,i) => [a, ring[(i+1)%ring.length], v]);
+        // 质心可能落在环上或环外：零面积或与洞朝向相反的扇面都不能交出去。
+        if (patch.some(ids => {
+          const m = normal(w.points, ids), p = ids.map(i => w.points[i]);
+          const edge2 = Math.max(...p.map((a,i) => { const d = sub(p[(i+1)%3], a); return dot(d,d); }));
+          return length(m) <= 1e-12*edge2 || dot(m, n) <= 0;
+        })) {
+          w.points.pop(); w.origin.pop();
+          skipped++;
+          continue;
+        }
       }
       for (const v of patch) {
         w.faces.push({ v, src: group[face].src });
@@ -604,6 +640,29 @@ function replacement(w, v, star, occupied, limit) {
   return null;
 }
 
+// 重铺后被移除点处的属性由所在新面的重心插值给出；与它原值差出可见量时保留这颗点。
+function interpolates(w, v, patch) {
+  const { uvs, colors } = w.mesh;
+  if (!uvs && !colors) return true;
+  const p = w.points[v];
+  let best, weights, lowest = -Infinity;
+  for (const ids of patch) {
+    const [a,b,c] = ids.map(i => w.points[i]), n = normal(w.points, ids), nn = dot(n,n);
+    const wa = dot(cross(sub(c,b), sub(p,b)), n)/nn, wb = dot(cross(sub(a,c), sub(p,c)), n)/nn;
+    const ws = [wa, wb, 1-wa-wb], low = Math.min(...ws);
+    if (low > lowest) { lowest = low; best = ids; weights = ws; }
+  }
+  const differs = (data, size, tol) => {
+    for (let k = 0; k < size; k++) {
+      let value = 0;
+      for (let i = 0; i < 3; i++) value += weights[i]*data[size*w.origin[best[i]]+k];
+      if (Math.abs(value - data[size*w.origin[v]+k]) > tol) return true;
+    }
+    return false;
+  };
+  return !(colors && differs(colors, 3, 1/255)) && !(uvs && differs(uvs, 2, 1e-5));
+}
+
 export function simplifyPlanar(mesh, { angleDeg = 1 } = {}) {
   const w = unpack(mesh), deleted = new Set(), limit = Math.cos(angleDeg*DEG);
   for (const group of parts(w)) {
@@ -621,7 +680,7 @@ export function simplifyPlanar(mesh, { angleDeg = 1 } = {}) {
         const star = stars.get(v);
         if (!star.size || (seams.size && seams.has(posKey(w.points[v])))) continue;
         const patch = replacement(w,v,star,occupied,limit);
-        if (!patch) continue;
+        if (!patch || !interpolates(w,v,patch)) continue;
         const src = star.values().next().value.src;
         for (const f of star) {
           f.dead = true;

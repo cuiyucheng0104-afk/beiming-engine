@@ -200,11 +200,7 @@ test('四边洞补面保体积和通道，首边决定材质，边数上限可�
   near(s.volume,1);
   assert.equal(topologyStats(result.mesh).sl1k,0);
   assert.deepEqual([...result.mesh.triPart.slice(-2)],[2,2]);
-  const first = [...m.tris.keys()].find(h => {
-    const end = h%3 === 2 ? h-2 : h+1;
-    return point(m,m.tris[h])[2] === 1 && point(m,m.tris[end])[2] === 1;
-  });
-  assert.deepEqual([...result.mesh.triMat.slice(-2)],Array(2).fill(m.triMat[Math.floor(first/3)]));
+  assert.deepEqual([...result.mesh.triMat.slice(-2)],[2,2]);
   const skipped = fillHoles(m,{maxEdges:3});
   assert.deepEqual([skipped.filled,skipped.skipped],[0,1]);
   assert.equal(hashMesh(skipped.mesh),hashMesh(m));
@@ -369,7 +365,11 @@ test('全部入口可重复、保留入参，空网格可测量，退化面与�
     for (const fn of repairs) {
       const a = fn(mesh), b = fn(mesh);
       assert.notEqual(a.mesh,mesh);
-      assert.notEqual(a.mesh.verts,mesh.verts);
+      for (const key of ['verts','tris','uvs','colors','triMat','triPart']) if (mesh[key]) {
+        assert.notEqual(a.mesh[key].buffer,mesh[key].buffer,fn.name+' '+key);
+        assert.notEqual(a.mesh[key].buffer,b.mesh[key].buffer,fn.name+' '+key);
+      }
+      if (mesh.partNames) assert.notEqual(a.mesh.partNames,mesh.partNames,fn.name);
       assert.equal(hashMesh(mesh),before,fn.name);
       assert.equal(hashMesh(a.mesh),hashMesh(b.mesh),fn.name);
       assert.equal(a.removedDegenerate,mesh === raw ? 2 : 0,fn.name);
@@ -411,4 +411,112 @@ test('十万三角形细分球经过五步综合流程', t => {
   const start = process.hrtime.bigint(), repaired = pipeline(m);
   t.diagnostic('100000 tris / 5 steps: ' + (Number(process.hrtime.bigint()-start)/1e6).toFixed(2) + ' ms');
   assert.equal(hashMesh(repaired),hashMesh(m));
+});
+
+const area2 = (m,t) => { const [a,b,c] = [...m.tris.slice(3*t,3*t+3)].map(i => point(m,i)); return cross(sub(b,a),sub(c,a)); };
+const longest2 = (m,t) => { const p = [...m.tris.slice(3*t,3*t+3)].map(i => point(m,i)); return Math.max(...p.map((a,i) => dot(sub(p[(i+1)%3],a),sub(p[(i+1)%3],a)))); };
+const signedVolume = m => {
+  let v = 0;
+  for (let t = 0; t < m.tris.length/3; t++) { const [a,b,c] = [...m.tris.slice(3*t,3*t+3)].map(i => point(m,i)); v += dot(a,cross(b,c)); }
+  return v/6;
+};
+
+test('部件隔离时只剩一个部件，焊点也不借用别的部件的顶点颜色和贴图坐标', () => {
+  const m = makeMesh({ verts:[0,0,0, 0,0,1, 0,0,0, 1,0,0, 0,1,0], tris:[0,0,1, 2,3,4], triPart:[0,1],
+    colors:[1,0,0, 0,0,1, 0,1,0, 0,1,0, 0,1,0], uvs:[0,10, 1,11, 2,12, 3,13, 4,14] });
+  const r = weld(m,{preserveParts:true});
+  assert.equal(r.mesh.tris.length,3);
+  for (const i of r.mesh.tris) {
+    const src = [2,3,4].find(j => point(m,j).join() === point(r.mesh,i).join());
+    assert.deepEqual([...r.mesh.colors.slice(3*i,3*i+3)],[0,1,0]);
+    assert.deepEqual([...r.mesh.uvs.slice(2*i,2*i+2)],[src,10+src]);
+  }
+});
+
+test('质心扇会产生零面积面时不补这个洞，原网格保持原样', () => {
+  const m = makeMesh({ verts:[0,0,0, 3,0,0, 1,1,0, 0,3,0, 1,.3,-1, .3,1,-1],
+    tris:[1,0,4, 2,1,4, 0,2,4, 2,0,5, 3,2,5, 0,3,5] });
+  const r = fillHoles(m);
+  assert.deepEqual([r.filled,r.skipped,r.addedTris],[0,1,0]);
+  assert.equal(r.mesh.tris.length,m.tris.length);
+  assert.equal(r.mesh.verts.length,m.verts.length);
+  for (let t = 0; t < r.mesh.tris.length/3; t++) assert.ok(Math.hypot(...area2(r.mesh,t)) > 1e-12*longest2(r.mesh,t));
+  // 两条对角线都被占用、耳切走不通，但质心扇合法：仍然补上。
+  const rim = [0,0,0, 1,0,0, 1,1,0, 0,1,0];
+  const shell = makeMesh({ verts:[...rim, .5,.5,1, 0,0,2, 0,0,-2], tris:[0,1,4, 1,2,4, 2,3,4, 3,0,4, 0,2,5, 1,3,6] });
+  const capped = fillHoles(shell);
+  // 另两个单面各自是三边洞，各补一个反面。
+  assert.deepEqual([capped.filled,capped.skipped,capped.addedTris],[3,0,6]);
+  assert.equal(capped.mesh.verts.length/3,8);
+  assert.ok(meshStats(capped.mesh).watertight);
+});
+
+test('坐标里的负零与正零是同一个位置，内翻闭壳照样翻正且负零原样输出', () => {
+  const m = makeMesh({ verts:[0,0,0, 1,0,0, 0,1,0, 0,0,1, -0,0,0], tris:[4,1,2, 0,3,1, 0,2,3, 1,3,2] });
+  near(signedVolume(m),-1/6);
+  const r = fixNormals(m);
+  assert.equal(r.flippedTris,4);
+  near(signedVolume(r.mesh),1/6);
+  assert.ok(Object.is(r.mesh.verts[12],-0));
+});
+
+test('共面扇中心的颜色或贴图坐标不能由三角插值得到时不移除该点', () => {
+  const corners = [-1,-1,0, 1,-1,0, 1,1,0, -1,1,0];
+  const fan = extra => makeMesh({ verts:[...corners, 0,0,0], tris:[4,0,1, 4,1,2, 4,2,3, 4,3,0], ...extra });
+  const black = fan({ colors:[0,0,0, 0,0,0, 0,0,0, 0,0,0, 1,0,0] }), r = simplifyPlanar(black);
+  assert.equal(r.removedVerts,0);
+  assert.deepEqual([...r.mesh.colors.slice(12,15)],[1,0,0]);
+  const linear = fan({ colors:[0,0,0, 1,0,0, 1,1,0, 0,1,0, .5,.5,0], uvs:[0,0, 1,0, 1,1, 0,1, .5,.5] });
+  assert.equal(simplifyPlanar(linear).removedVerts,1);
+  const shifted = fan({ uvs:[0,0, 1,0, 1,1, 0,1, .6,.5] });
+  assert.equal(simplifyPlanar(shifted).removedVerts,0);
+});
+
+function fan2048(z) {
+  const n = 2048, verts = [], tris = [];
+  for (let i = 0; i < n; i++) verts.push(Math.cos(2*Math.PI*i/n),Math.sin(2*Math.PI*i/n),0);
+  verts.push(0,0,z);
+  for (let i = 0; i < n; i++) tris.push(n,i,(i+1)%n);
+  return makeMesh({ verts, tris });
+}
+
+test('两千零四十八边形的共面扇在五秒内重铺', { timeout: 30000 }, t => {
+  const m = fan2048(0), start = process.hrtime.bigint(), r = simplifyPlanar(m);
+  const ms = Number(process.hrtime.bigint()-start)/1e6;
+  t.diagnostic('simplifyPlanar 2048 fan: ' + ms.toFixed(2) + ' ms');
+  assert.ok(ms < 5000);
+  assert.equal(r.removedVerts,1);
+  assert.equal(r.mesh.verts.length/3,2048);
+  near(meshStats(r.mesh).area,meshStats(m).area,1e-9);
+  for (let f = 0; f < r.mesh.tris.length/3; f++) assert.ok(area2(r.mesh,f)[2] > 0);
+});
+
+test('两千零四十八边的开口锥在五秒内补上底', { timeout: 30000 }, t => {
+  const m = fan2048(1), start = process.hrtime.bigint(), r = fillHoles(m,{maxEdges:2048});
+  const ms = Number(process.hrtime.bigint()-start)/1e6;
+  t.diagnostic('fillHoles 2048 cone: ' + ms.toFixed(2) + ' ms');
+  assert.ok(ms < 5000);
+  assert.equal(r.filled,1);
+  assert.equal(meshStats(r.mesh).boundaryEdges,0);
+});
+
+test('两百个随机简单多边形洞的补面结果固定不变', () => {
+  const rand = mulberry(517), verts = [], tris = [];
+  let expectedTris = 0;
+  for (let k = 0; k < 200; k++) {
+    const n = 4+Math.floor(rand()*17), kind = k%3, angles = Array.from({length:n}, () => rand()*2*Math.PI).sort((a,b) => a-b);
+    // 凸的取单位圆，凹的取随机半径的星形；带共线点的在部分边上插中点。
+    let rim = angles.map(a => { const r = kind === 1 ? .3+.7*rand() : 1; return [r*Math.cos(a),r*Math.sin(a)]; });
+    if (kind === 2) rim = rim.flatMap((p,i) => { const q = rim[(i+1)%rim.length]; return rand() < .5 ? [p,[(p[0]+q[0])/2,(p[1]+q[1])/2]] : [p]; });
+    const base = verts.length/3, apex = base+rim.length;
+    for (const [x,y] of rim) verts.push(3*k+x,y,0);
+    verts.push(3*k,0,-1);
+    for (let i = 0; i < rim.length; i++) tris.push(base+(i+1)%rim.length,base+i,apex);
+    expectedTris += rim.length-2;
+  }
+  const m = makeMesh({ verts, tris }), r = fillHoles(m);
+  assert.deepEqual([r.filled,r.skipped],[200,0]);
+  assert.equal(meshStats(r.mesh).boundaryEdges,0);
+  assert.equal(hashMesh(r.mesh),'02041629b8937234');
+  assert.equal(r.addedTris,expectedTris);
 });
