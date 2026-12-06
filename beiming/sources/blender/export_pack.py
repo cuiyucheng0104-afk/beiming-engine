@@ -1678,6 +1678,10 @@ def _collect_pack(scene, entities, job, pose):
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
         stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights if o.evaluated_get(dg).data.type != 'SUN'}, frames=frames)
         world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job), dg=dg, multi_frame=len(frames) > 1)
+        # 胶片透明时核心的透明底只算几何（输出通道契约 5.2），相机直视的矩形灯不进画面；Cycles 照样画出灯面，两边画不一样，先拒收
+        seen = [d['name'] for d in light_defs if d['type'] == 'area-rect' and d['visibleToCamera']]
+        if scene.render.film_transparent and seen:
+            raise GraphError('contract.unsupported-input', f'胶片透明时相机看得见的矩形灯核心画不出来（透明底只算几何）：{"、".join(seen)}；关掉这些灯的相机可见性，或关掉胶片透明')
         world_sig = _world_signature(scene, dg)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}

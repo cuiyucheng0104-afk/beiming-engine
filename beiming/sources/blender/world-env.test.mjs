@@ -465,7 +465,7 @@ print('RESULT:' + json.dumps({
   }
 });
 
-test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
+test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收，相机看得见的矩形灯要拒收', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'beiming-wenv-film-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const py = `
@@ -532,6 +532,25 @@ for procedural in (False, True):
     except Exception as e:
         flip[tag] = str(e)
 print('FLIP ' + json.dumps(flip, sort_keys=True, ensure_ascii=False))
+
+# 胶片透明时相机看得见的矩形灯：核心的透明底不画直视的灯（Cycles 画），要拒收；灯对相机不可见时照常导出
+lamp = {}
+for camera_visible in (True, False):
+    scene = build(False, True)
+    data = bpy.data.lights.new('rect', 'AREA')
+    data.shape = 'RECTANGLE'
+    data.size, data.size_y = 0.4, 0.2
+    obj = bpy.data.objects.new('rect', data)
+    obj.location = (0, -1.0, 0.3)
+    obj.visible_camera = camera_visible
+    scene.collection.objects.link(obj)
+    tag = f"lamp-{'seen' if camera_visible else 'hidden'}"
+    try:
+        export(scene, tag, [1], noop_pose)
+        lamp[tag] = None
+    except Exception as e:
+        lamp[tag] = f"{getattr(e, 'code', '')}: {e}"
+print('LAMP ' + json.dumps(lamp, sort_keys=True, ensure_ascii=False))
 print('SEEN ' + json.dumps(seen, sort_keys=True))
 `;
   const stdout = runBlender(py);
@@ -539,6 +558,9 @@ print('SEEN ' + json.dumps(seen, sort_keys=True))
   assert.deepEqual(seen, { 'const-film': false, 'const-opaque': true, 'proc-film': false, 'proc-opaque': true });
   const flip = JSON.parse(stdout.split('\n').find((l) => l.startsWith('FLIP ')).slice(5));
   for (const tag of ['const-flip', 'proc-flip']) assert.match(flip[tag] ?? '没拒收', /第 2 帧世界或可见灯集合变化/, tag);
+  const lamp = JSON.parse(stdout.split('\n').find((l) => l.startsWith('LAMP ')).slice(5));
+  assert.match(lamp['lamp-seen'] ?? '没拒收', /contract\.unsupported-input.*相机看得见的矩形灯.*rect/);
+  assert.equal(lamp['lamp-hidden'], null);
 });
 
 test('方向性程序化世界：16 种子 Cycles v5.2.3 实渲对拍（visibleToCamera 真/假）与负对照（90° 旋转/错乘强度必挂）', { skip: SKIP_BLENDER, timeout: 180000 }, async (t) => {
