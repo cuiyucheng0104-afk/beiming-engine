@@ -5,6 +5,7 @@
 //   fixNormals(mesh) → {mesh, flippedTris, flippedComponents, removedDegenerate}，统一绕向，闭合块朝外。
 //   fillHoles(mesh, {maxEdges}?) → {mesh, filled, skipped, addedTris, removedDegenerate}，沿边界反向封口。
 //     输入的绕向要一致；绕向有冲突时先调 fixNormals。
+//     洞边上有共线点、耳切交不出合格面时，在洞中间加一个点改用扇形补（多一个顶点）。
 //   alignPrincipal(mesh, {up}?) → {mesh, rotation, method, removedDegenerate}，绕原点应用按行存放的正交矩阵。
 //   flattenBase(mesh, {tol}?) → {mesh, snapped, offset, removedDegenerate}，沿 Y 平移并压平底部。
 //   simplifyPlanar(mesh, {angleDeg}?) → {mesh, removedVerts, removedDegenerate}，重铺平面与直折线上的顶点扇。
@@ -109,7 +110,8 @@ function discardCollapsed(w) {
 
 export function weld(mesh, { eps = 1e-4, preserveParts } = {}) {
   const w = unpack(mesh), groups = [...parts(w)];
-  preserveParts ??= groups.length > 1;
+  // 按去退化面之前的部件号定：只剩退化面的部件仍占着顶点，不隔离会把别的部件焊过去。
+  preserveParts ??= new Set(mesh.triPart ?? []).size > 1;
   eps = Math.max(1e-8, eps);
   const claimed = new Set();
   let merged = 0;
@@ -349,7 +351,8 @@ function projectRing(points, ring) {
   const axis = unit(n), k = dominant(axis), seed = [0,0,0];
   seed[(k+1)%3] = 1;
   const u = unit(cross(seed, axis)), v = cross(axis, u);
-  return ring.map(i => { const d = sub(points[i], ref); return [dot(d,u), dot(d,v)]; });
+  const xy = ring.map(i => { const d = sub(points[i], ref); return [dot(d,u), dot(d,v)]; });
+  return xy.every(p => Number.isFinite(p[0]) && Number.isFinite(p[1])) ? xy : null;
 }
 
 function segmentsMeet(a,b,c,d) {
@@ -391,7 +394,8 @@ function clip(points, ring, occupied, valid = () => true) {
   for (let left = count; left > 3; left--) {
     let best = -1;
     for (let b = 0; b < count; b++) {
-      if (!alive[b] || blocker[b] >= 0 || quality[b] < 0) continue;
+      // 溢出成 NaN 的质量分不算合法耳。
+      if (!alive[b] || blocker[b] >= 0 || !(quality[b] >= 0)) continue;
       if (best < 0 || quality[b] > quality[best] || (quality[b] === quality[best] && ring[b] < ring[best])) best = b;
     }
     if (best < 0) return null;
@@ -419,19 +423,22 @@ export function fillHoles(mesh, { maxEdges = 512 } = {}) {
     for (let h = 0; h < adj.tris.length; h++) edges.add(edgeKey(adj.tris[h], adj.tris[next(h)]));
     for (const { ring, face } of boundaryRings(adj)) {
       if (ring.length > maxEdges) { skipped++; continue; }
+      // 投影舍入、质心落在环上或环外、坐标溢出都会交出零面积、反向或非有限的面，一律不收；
+      // 环法向溢出时单位化得 NaN，这个洞同样不补。
+      const n = unit(ringNormal(w.points, ring));
+      const acceptable = patch => patch && patch.every(ids => {
+        const m = normal(w.points, ids), p = ids.map(i => w.points[i]);
+        const edge2 = Math.max(...p.map((a,i) => { const d = sub(p[(i+1)%3], a); return dot(d,d); }));
+        return length(m) > 1e-12*edge2 && dot(m, n) > 0;
+      });
       let patch = clip(w.points, ring, (a,b) => edges.has(edgeKey(a,b)));
-      if (!patch) {
+      if (!acceptable(patch)) {
         const center = [0,0,0];
         for (const v of ring) for (let k = 0; k < 3; k++) center[k] += w.points[v][k] / ring.length;
-        const v = w.points.push(center) - 1, n = ringNormal(w.points, ring);
+        const v = w.points.push(center) - 1;
         w.origin.push(-1);
         patch = ring.map((a,i) => [a, ring[(i+1)%ring.length], v]);
-        // 质心可能落在环上或环外：零面积或与洞朝向相反的扇面都不能交出去。
-        if (patch.some(ids => {
-          const m = normal(w.points, ids), p = ids.map(i => w.points[i]);
-          const edge2 = Math.max(...p.map((a,i) => { const d = sub(p[(i+1)%3], a); return dot(d,d); }));
-          return length(m) <= 1e-12*edge2 || dot(m, n) <= 0;
-        })) {
+        if (!acceptable(patch)) {
           w.points.pop(); w.origin.pop();
           skipped++;
           continue;
@@ -640,8 +647,9 @@ function replacement(w, v, star, occupied, limit) {
   return null;
 }
 
-// 重铺后被移除点处的属性由所在新面的重心插值给出；与它原值差出可见量时保留这颗点。
-function interpolates(w, v, patch) {
+// 两个分片线性函数在同一多边形上处处相等，当且仅当在公共细分的顶点上相等：环上的点必然相等，
+// 另需比较被移除点本身，以及旧辐条与新对角线的交点。任何一处差出可见量时保留这颗点。
+function interpolates(w, v, star, patch, limit) {
   const { uvs, colors } = w.mesh;
   if (!uvs && !colors) return true;
   const p = w.points[v];
@@ -652,15 +660,40 @@ function interpolates(w, v, patch) {
     const ws = [wa, wb, 1-wa-wb], low = Math.min(...ws);
     if (low > lowest) { lowest = low; best = ids; weights = ws; }
   }
-  const differs = (data, size, tol) => {
+  // 坐标极小或极大时权重下溢成 NaN，找不到所在的面，只能保留。点落在边上时最小权重带舍入。
+  if (!(lowest >= -1e-9)) return false;
+  const differs = (data, size, tol, oldIds, oldWs, newIds, newWs) => {
     for (let k = 0; k < size; k++) {
-      let value = 0;
-      for (let i = 0; i < 3; i++) value += weights[i]*data[size*w.origin[best[i]]+k];
-      if (Math.abs(value - data[size*w.origin[v]+k]) > tol) return true;
+      let before = 0, after = 0;
+      for (let i = 0; i < oldIds.length; i++) before += oldWs[i]*data[size*w.origin[oldIds[i]]+k];
+      for (let i = 0; i < newIds.length; i++) after += newWs[i]*data[size*w.origin[newIds[i]]+k];
+      if (!(Math.abs(after - before) <= tol)) return true;
     }
     return false;
   };
-  return !(colors && differs(colors, 3, 1/255)) && !(uvs && differs(uvs, 2, 1e-5));
+  const same = (...args) => !(colors && differs(colors, 3, 1/255, ...args)) && !(uvs && differs(uvs, 2, 1e-5, ...args));
+  if (!same([v], [1], best, weights)) return false;
+  const { ring, faces } = orderedFan(v, star), at = new Map(ring.map((r,i) => [r,i]));
+  const faceNormals = faces.map(f => unit(normal(w.points, f.v)));
+  for (const ids of patch) {
+    const n = unit(normal(w.points, ids)), k = dominant(n);
+    const flat = i => [w.points[i][(k+1)%3], w.points[i][(k+2)%3]];
+    for (let e = 0; e < 3; e++) {
+      const a = ids[e], b = ids[(e+1)%3], gap = (at.get(b)-at.get(a)+ring.length) % ring.length;
+      // 环边不是内部边；内部边在相邻两个新面里各出现一次，只算一次。
+      if (gap === 1 || gap === ring.length-1 || a > b) continue;
+      const A = flat(v), C = flat(a), D = flat(b), cd = [D[0]-C[0], D[1]-C[1]], ac = [C[0]-A[0], C[1]-A[1]];
+      for (let i = 0; i < ring.length; i++) {
+        const r = ring[i];
+        // 只比与这张新面同一平面的辐条：直折线另一侧的辐条投影过来会假相交。
+        if (r === a || r === b || !(dot(faceNormals[i], n) >= limit || dot(faceNormals.at(i-1), n) >= limit)) continue;
+        const B = flat(r), ab = [B[0]-A[0], B[1]-A[1]], den = ab[0]*cd[1] - ab[1]*cd[0];
+        const s = (ac[0]*cd[1] - ac[1]*cd[0])/den, t = (ac[0]*ab[1] - ac[1]*ab[0])/den;
+        if (s > 0 && s < 1 && t > 0 && t < 1 && !same([v,r], [1-s,s], [a,b], [1-t,t])) return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function simplifyPlanar(mesh, { angleDeg = 1 } = {}) {
@@ -680,7 +713,7 @@ export function simplifyPlanar(mesh, { angleDeg = 1 } = {}) {
         const star = stars.get(v);
         if (!star.size || (seams.size && seams.has(posKey(w.points[v])))) continue;
         const patch = replacement(w,v,star,occupied,limit);
-        if (!patch || !interpolates(w,v,patch)) continue;
+        if (!patch || !interpolates(w,v,star,patch,limit)) continue;
         const src = star.values().next().value.src;
         for (const f of star) {
           f.dead = true;

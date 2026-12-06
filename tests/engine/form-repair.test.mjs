@@ -7,6 +7,8 @@ import {
   alignPrincipal, flattenBase, simplifyPlanar, topologyStats,
 } from '../../engine/form/repair.js';
 
+export const BEIMING_TEST_SERIAL = '两千零四十八边形的两条用例对墙钟耗时有五秒上界，与别的测试抢处理器时会误报';
+
 const near = (a,b,tol = 1e-12) => assert.ok(Math.abs(a-b) <= tol, a + ' 与 ' + b + ' 的误差超过 ' + tol);
 const point = (m,i) => [...m.verts.slice(3*i,3*i+3)];
 const sub = (a,b) => a.map((x,i) => x-b[i]);
@@ -500,13 +502,21 @@ test('两千零四十八边的开口锥在五秒内补上底', { timeout: 30000 
   assert.equal(meshStats(r.mesh).boundaryEdges,0);
 });
 
-test('两百个随机简单多边形洞的补面结果固定不变', () => {
-  const rand = mulberry(517), verts = [], tris = [];
+test('两百个随机简单多边形洞都补得上，结果固定不变', () => {
+  const rand = mulberry(517), verts = [], tris = [], cuts = [-6,-2,-.7,0,.7,2,6];
   let expectedTris = 0;
   for (let k = 0; k < 200; k++) {
-    const n = 4+Math.floor(rand()*17), kind = k%3, angles = Array.from({length:n}, () => rand()*2*Math.PI).sort((a,b) => a-b);
-    // 凸的取单位圆，凹的取随机半径的星形；带共线点的在部分边上插中点。
-    let rim = angles.map(a => { const r = kind === 1 ? .3+.7*rand() : 1; return [r*Math.cos(a),r*Math.sin(a)]; });
+    const n = 6+Math.floor(rand()*15), kind = k%3;
+    // 单位圆上的点用有理参数式，只有加减乘除；参数递增即角度递增。六段各取一点，
+    // 相邻两点（含首尾）对原点的张角都小于半圈，乘任意正半径仍是对原点星形的简单多边形。
+    let ts;
+    do {
+      ts = cuts.slice(1).map((hi,i) => cuts[i]+(hi-cuts[i])*rand());
+      for (let i = 6; i < n; i++) ts.push(12*rand()-6);
+      ts.sort((a,b) => a-b);
+    } while (ts.some((t,i) => i && t-ts[i-1] < 1e-3));
+    // 凸的取单位圆，凹的取随机半径；带共线点的在部分边上插中点。
+    let rim = ts.map(t => { const r = kind === 1 ? .3+.7*rand() : 1, d = 1+t*t; return [r*(1-t*t)/d,r*2*t/d]; });
     if (kind === 2) rim = rim.flatMap((p,i) => { const q = rim[(i+1)%rim.length]; return rand() < .5 ? [p,[(p[0]+q[0])/2,(p[1]+q[1])/2]] : [p]; });
     const base = verts.length/3, apex = base+rim.length;
     for (const [x,y] of rim) verts.push(3*k+x,y,0);
@@ -517,6 +527,50 @@ test('两百个随机简单多边形洞的补面结果固定不变', () => {
   const m = makeMesh({ verts, tris }), r = fillHoles(m);
   assert.deepEqual([r.filled,r.skipped],[200,0]);
   assert.equal(meshStats(r.mesh).boundaryEdges,0);
-  assert.equal(hashMesh(r.mesh),'02041629b8937234');
-  assert.equal(r.addedTris,expectedTris);
+  for (let t = 0; t < r.mesh.tris.length/3; t++) assert.ok(Math.hypot(...area2(r.mesh,t)) > 1e-12*longest2(r.mesh,t));
+  assert.ok(r.addedTris >= expectedTris);
+  // 这个值防结果漂移；造法只用加减乘除，各平台输入逐位相同。
+  assert.equal(hashMesh(r.mesh),'a635b0c9d7934b16');
+});
+
+test('默认焊点按输入的部件号隔离，只有退化面的部件不会吞掉另一个部件的有效面', () => {
+  const m = makeMesh({ verts:[0,0,0, 0,0,1, -.000075,0,0, .000075,0,0, 0,1,0], tris:[0,0,1, 2,3,4], triPart:[0,1] });
+  const r = weld(m), explicit = weld(m,{preserveParts:true});
+  assert.equal(r.mesh.tris.length/3,1);
+  near(Math.hypot(...area2(r.mesh,0)),Math.hypot(...area2(m,1)));
+  assert.deepEqual(r,explicit);
+});
+
+test('耳切补片因投影舍入出零面积面时改走质心扇或不补，输出没有零面积面', () => {
+  const m = makeMesh({ verts:[0,0,0, 1,3,2, 2,6,4, -1,3,-3, 3,-3,-2, 0,4,-3],
+    tris:[0,3,4, 1,0,4, 2,1,4, 3,2,4, 1,3,5] });
+  const r = fillHoles(m);
+  assert.equal(r.filled+r.skipped,2);
+  assert.equal(r.addedTris,(r.mesh.tris.length-m.tris.length)/3);
+  for (let t = 0; t < r.mesh.tris.length/3; t++) assert.ok(Math.hypot(...area2(r.mesh,t)) > 1e-12*longest2(r.mesh,t));
+});
+
+test('共面扇重铺后扇面内部任何一处的颜色或贴图坐标会变时不移除扇心', () => {
+  const fan = extra => makeMesh({ verts:[0,0,0, 2,0,0, 2,2,0, 0,2,0, .5,.5,0], tris:[4,0,1, 4,1,2, 4,2,3, 4,3,0], ...extra });
+  const corner = fan({ colors:[0,0,0, 0,0,0, 1,0,0, 0,0,0, 0,0,0], uvs:[0,0, 0,0, 1,0, 0,0, 0,0] });
+  assert.equal(simplifyPlanar(corner).removedVerts,0);
+  const linear = fan({ colors:[0,0,0, 2,0,0, 2,0,0, 0,0,0, .5,0,0], uvs:[0,0, 2,0, 2,0, 0,0, .5,0] });
+  assert.equal(simplifyPlanar(linear).removedVerts,1);
+});
+
+test('坐标极小时共面扇的插值权重算不出来，保留扇心且不抛错', () => {
+  const m = makeMesh({ verts:[0,0,0, 2,0,0, 2,2,0, 0,2,0, .5,.5,0].map(x => x*1e-90),
+    tris:[4,0,1, 4,1,2, 4,2,3, 4,3,0], colors:[0,0,0, 2,0,0, 2,0,0, 0,0,0, .5,0,0] });
+  const r = simplifyPlanar(m);
+  assert.equal(r.removedVerts,0);
+  assert.equal(hashMesh(r.mesh),hashMesh(m));
+});
+
+test('坐标极大时耳切的质量分溢出，不补出伸出洞口的面', () => {
+  const rim = [[2,2.5],[0,4],[0,0],[4,0],[4,4]];
+  const m = makeMesh({ verts:[...rim.flatMap(([x,y]) => [x,y,0]), 2,2.1,-1].map(x => x*3e153),
+    tris:rim.flatMap((_,i) => [(i+1)%rim.length,i,rim.length]) });
+  const r = fillHoles(m);
+  assert.deepEqual([r.filled,r.skipped],[0,1]);
+  assert.equal(r.mesh.tris.length,m.tris.length);
 });
