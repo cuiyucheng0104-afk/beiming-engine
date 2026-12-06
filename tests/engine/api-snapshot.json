@@ -187,6 +187,12 @@
     "shapeInside"
    ]
   },
+  "engine/form/voxel.js": {
+   "stability": "experimental",
+   "exports": [
+    "voxelRemesh"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
