@@ -1,6 +1,6 @@
 // 北冥引擎 · 三角网格与四叉包围盒层次。位置为右手系、Y 向上的米，逆时针为正面。
 //   makeMesh(fields) → RawMesh；校验 verts、tris、可选 uvs、colors、triMat、triPart、partNames。
-//   fromGeometry(geo, {part, mat, partName}?) → RawMesh；读取几何属性和可选索引。
+//   fromGeometry(geo, {part, mat, partName}?) → RawMesh；读取几何属性和可选索引，交错布局与归一化整数的属性按换算后的值读。
 //   toGeometry(mesh, THREE) → 调用方提供的 BufferGeometry，位置降为单精度。
 //   mergeMeshes(meshes, {partNames}?) → 按输入顺序合并的 RawMesh，每件占一个部件号。
 //   meshBounds(mesh) → {min, max, center, size, diag}；空顶点集的尺寸与中心均为零。
@@ -65,18 +65,29 @@ function fillId(value, name, n) {
   return new Uint16Array(n).fill(value);
 }
 
+// 交错布局和归一化整数的属性不能直接读底层数组：按分量接口取前 size 个分量，取到的是换算后的浮点值。
+// 普通属性（以及只有 array 的鸭子类型对象）原样返回底层数组。
+function components(attr, size, Type) {
+  if (!attr?.isInterleavedBufferAttribute && !attr?.normalized) return attr?.array;
+  const out = new Type(attr.count * size), get = [attr.getX, attr.getY, attr.getZ];
+  for (let i = 0; i < attr.count; i++) for (let c = 0; c < size; c++) out[i * size + c] = get[c].call(attr, i);
+  return out;
+}
+
 export function fromGeometry(geo, { part, mat, partName } = {}) {
   const attrs = geo?.attributes;
-  const verts = triples(attrs?.position?.array, 'verts', Float64Array);
+  const verts = triples(components(attrs?.position, 3, Float64Array), 'verts', Float64Array);
   const tris = geo.index?.array ?? Uint32Array.from({ length: verts.length / 3 }, (_, i) => i);
-  const fields = { verts, tris, uvs: attrs.uv?.array };
+  const fields = { verts, tris, uvs: attrs.uv && components(attrs.uv, 2, Float32Array) };
   if (attrs.color) {
-    const { array, itemSize = 3 } = attrs.color;
-    if (!Number.isInteger(itemSize) || itemSize < 3 || array?.length !== verts.length / 3 * itemSize) {
+    const { itemSize = 3 } = attrs.color, array = components(attrs.color, 3, Float32Array);
+    // 按分量取出来的已经是三个分量一组；直接拿到底层数组时每组还是 itemSize 个。
+    const step = array === attrs.color.array ? itemSize : 3;
+    if (!Number.isInteger(itemSize) || itemSize < 3 || array?.length !== verts.length / 3 * step) {
       throw new RangeError('colors 分量或长度不正确');
     }
-    fields.colors = itemSize === 3 ? array : Float32Array.from({ length: verts.length },
-      (_, i) => array[Math.floor(i / 3) * itemSize + i % 3]);
+    fields.colors = step === 3 ? array : Float32Array.from({ length: verts.length },
+      (_, i) => array[Math.floor(i / 3) * step + i % 3]);
   }
   if (part !== undefined) fields.triPart = fillId(part, 'triPart', tris.length / 3);
   if (mat !== undefined) fields.triMat = fillId(mat, 'triMat', tris.length / 3);

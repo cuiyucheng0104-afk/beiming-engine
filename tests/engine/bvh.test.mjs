@@ -110,6 +110,26 @@ test('缓冲几何往返保持属性和单精度位置', async () => {
   for (const key of ['tris', 'uvs', 'colors']) assert.deepEqual(back[key], m[key]);
 });
 
+test('交错布局的位置与贴图坐标、归一化整数的颜色按换算后的值读出', async () => {
+  const { BufferGeometry, BufferAttribute, InterleavedBuffer, InterleavedBufferAttribute } = await import('three');
+  // 每个顶点五个数：位置 xyz 后面跟着贴图坐标 uv。
+  const packed = new InterleavedBuffer(new Float32Array([0,0,0, 0,0,  2,0,0, 1,0,  0,3,0, 0,1,  0,0,4, 0.5,0.5]), 5);
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new InterleavedBufferAttribute(packed, 3, 0));
+  geo.setAttribute('uv', new InterleavedBufferAttribute(packed, 2, 3));
+  geo.setAttribute('color', new BufferAttribute(new Uint8Array([255,0,0,255, 0,255,0,255, 0,0,255,255, 51,102,204,0]), 4, true));
+  geo.setIndex([0,2,1, 0,1,3]);
+  const m = fromGeometry(geo);
+  assert.deepEqual(m.verts, new Float64Array([0,0,0, 2,0,0, 0,3,0, 0,0,4]));
+  assert.deepEqual(m.uvs, new Float32Array([0,0, 1,0, 0,1, 0.5,0.5]));
+  assert.deepEqual(m.colors, new Float32Array([1,0,0, 0,1,0, 0,0,1, 0.2,0.4,0.8]));
+  assert.deepEqual(m.tris, new Uint32Array([0,2,1, 0,1,3]));
+  // 归一化的短整数位置（量化过的模型）同样换算成浮点。
+  const quantized = new BufferGeometry();
+  quantized.setAttribute('position', new BufferAttribute(new Int16Array([0,0,0, 32767,0,0, 0,-32767,0]), 3, true));
+  assert.deepEqual(fromGeometry(quantized).verts, new Float64Array([0,0,0, 1,0,0, 0,-1,0]));
+});
+
 test('盒子面积、体积、水密性以及按最小面号排列的边连通块', () => {
   const c = cube(), s = meshStats(c), adj = buildAdjacency(c);
   assert.deepEqual(s, { nVerts: 8, nTris: 12, area: 6, volume: 1, bounds: meshBounds(c),
