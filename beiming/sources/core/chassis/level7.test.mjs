@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import {
   FORMAL, GATE, LogHist, MASK, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
-  renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats, zeroMotion,
+  renderRequest, runLevel7, segmentFlicker, segmentFrames, segmentProblems, windowStats,
 } from './level7.mjs';
 import { MATCH } from './level3.mjs';
 import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
@@ -58,27 +58,35 @@ function frameAt(t, sigma, r, { v = V, tex = texture, id = () => 1, depth = () =
   return out;
 }
 /**
- * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时照第 7 级的位移置零负对照
- * （zeroMotion）：只看总位移 ≥ MOVED_SHIFT、没有噪声的那一份（当参考收敛图）原地亮度变化够大的窗口，核心一侧照常沿位移取一份（base）、
- * 原地取一份，参考一侧沿位移取；contrast 为假时不要求亮度变化（改之前的取法）。bump 是 [帧, 倍数] 时核心那一帧的亮度乘上去。pinned 为真时
- * 噪声钉在屏幕上（每帧同一个种子）：两边各一张固定的噪声，每帧都加同一张
+ * 两边各一串帧（掩码层取核心一侧的）：coreY、refY 是加了噪声的亮度，baseY 是没有噪声的那一份（当参考收敛图）。bump 是 [帧, 倍数] 时核心
+ * 那一帧的亮度乘上去。pinned 为真时噪声钉在屏幕上（每帧同一个种子）：两边各一张固定的噪声，每帧都加同一张
  */
-function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, contrast = true, bump = null, layers = {}, pinned = false } = {}) {
+function sequence(coreSigma, refSigma, { frames = 8, bump = null, layers = {}, pinned = false } = {}) {
   const rc = rng(11), rr = rng(22), seq = [];
   const field = (r) => Float32Array.from({ length: W * H }, () => r.n()), pinC = pinned ? field(rng(33)) : null, pinR = pinned ? field(rng(44)) : null;
   for (let t = 0; t < frames; t++) {
     const c = frameAt(t, coreSigma, rc, { ...layers, pinned: pinC }), r = frameAt(t, refSigma, rr, { ...layers, pinned: pinR });
     seq.push({ ...c, coreY: bump && bump[0] === t ? c.y.map((v) => v * bump[1]) : c.y, refY: r.y, baseY: c.base });
   }
-  const ch = new LogHist(), rh = new LogHist(), at = (j) => seq[j];
-  if (zero) {
-    const ah = new LogHist(), moved = { ...zeroMotion({ aligned: ah, fixed: ch, ref: rh }), ...(contrast ? {} : { minContrast: 0 }) };
-    const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: new LogHist() }, { key: 'refY', hist: new LogHist() }], moved });
-    return { base: flickerVerdict(ah, rh), ...flickerVerdict(ch, rh), validWindows: s.moved, all: s.valid };
-  }
-  const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }] });
+  return seq;
+}
+/** 一串帧的正式读数：算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数 */
+function verdict(coreSigma, refSigma, { window = 5, ...opts } = {}) {
+  const seq = sequence(coreSigma, refSigma, opts), ch = new LogHist(), rh = new LogHist();
+  const s = windowStats((j) => seq[j], seq.length, { w: W, h: H, window, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }] });
   return { ...flickerVerdict(ch, rh), validWindows: s.valid };
 }
+/** 核心一侧沿位移的轨迹每帧再挪 shift 像素取一份，照常的那一份是 base；参考一侧照常 */
+function shifted(seq, shift) {
+  const ah = new LogHist(), sh = new LogHist(), rh = new LogHist();
+  const s = windowStats((j) => seq[j], seq.length, {
+    w: W, h: H, sides: [{ key: 'coreY', hist: new LogHist() }, { key: 'refY', hist: new LogHist() }],
+    negative: { sides: [{ key: 'coreY', hist: ah }, { key: 'coreY', hist: sh, shift }, { key: 'refY', hist: rh }] },
+  });
+  return { base: flickerVerdict(ah, rh), ...flickerVerdict(sh, rh), validWindows: s.negative, all: s.valid };
+}
+/** 运动段的读数与负对照，走 runSegment 用的那一段代码 */
+const moving = (seq) => segmentFlicker((j) => seq[j], seq.length, { w: W, h: H, moving: true });
 
 test('窗口标准差：不动的序列、每帧独立噪声 σ，样本标准差（除以 W − 1）的中位数照卡方分布是 0.916σ（5 帧）、0.993σ（48 帧）', () => {
   for (const [window, want] of [[5, Math.sqrt(3.3567 / 4)], [48, Math.sqrt(46.3346 / 47)]]) {
@@ -87,21 +95,19 @@ test('窗口标准差：不动的序列、每帧独立噪声 σ，样本标准�
   }
 });
 
-test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍时门不过；负对照（核心一侧位移置零、静止段一帧亮 5%）判得出', () => {
+test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍时门不过；负对照（核心一侧错位、静止段一帧亮 5%）判得出', () => {
   const same = verdict(0.02, 0.02);
   assert.ok(same.pass && Math.abs(same.medianRatio - 1) < 0.1 && Math.abs(same.p95Ratio - 1) < 0.1, JSON.stringify(same));
   const noisy = verdict(0.04, 0.02);
   assert.ok(!noisy.pass && noisy.medianRatio > 1.6 && noisy.p95Ratio > 1.6, JSON.stringify(noisy));
-  // 位移 (0.6, −0.35)，推 4 步总位移 2.8 像素：窗口都算动态的，其中纹理起伏够大（收敛图原地变化 ≥ MOVED_CONTRAST）的约一半算进负对照
-  const zero = verdict(0.02, 0.02, { zero: true });
-  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5 && zero.validWindows > 0.3 * zero.all && zero.validWindows < zero.all, `位移置零后中位数比 ${zero.medianRatio}，算进的窗口 ${zero.validWindows}/${zero.all}`);
-  // 一帧挪 0.2 像素、推 4 步总位移 0.8 像素：没有动态的窗口，负对照判不出（这样的段量不了位移置零）
-  const slow = verdict(0.02, 0.02, { zero: true, layers: { v: [0.2, 0] } });
-  assert.ok(slow.all > 0 && slow.validWindows === 0 && !negativeCaught(slow), JSON.stringify(slow));
-  // 位移置零之前同一批窗口照常对齐要过门；照常就不过（核心本来就闪）时不算判出
-  assert.ok(zero.base.pass, JSON.stringify(zero.base));
-  const noisyZero = verdict(0.06, 0.02, { zero: true });
-  assert.ok(!noisyZero.base.pass && !negativeCaught(noisyZero), JSON.stringify(noisyZero.base));
+  // 运动段：核心一侧沿位移的轨迹每帧再挪 MISALIGN，判得出。窗口起点 4 个；照常的锚点 x 0–44、y 2–31（45 × 30 个），错位后每帧合计挪
+  // (1.31, 0.36) 像素，第 4 帧的落点还要四个邻点都在画面里：x 0–41、y 2–29（42 × 28 个），右边、下边出画的窗口不算
+  const mis = moving(sequence(0.02, 0.02)).negative;
+  assert.ok(mis.caught && mis.base.pass && mis.medianRatio > 1.5, JSON.stringify(mis));
+  assert.deepEqual([verdict(0.02, 0.02).validWindows, mis.validWindows], [4 * 45 * 30, 4 * 42 * 28]);
+  // 照常对齐就不过（核心本来就闪）时不算判出
+  const noisyMis = moving(sequence(0.06, 0.02)).negative;
+  assert.ok(!noisyMis.base.pass && !noisyMis.caught, JSON.stringify(noisyMis.base));
   // 静止段：整段当一个窗口，中间那一帧亮 5%；照常的那一读数就是正式读数
   const still = { frames: 16, window: 16, layers: { v: [0, 0] } };
   const plain = verdict(0.002, 0.002, still);
@@ -113,19 +119,23 @@ test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍
   assert.ok(exact.core.median < 0.2 * same.core.median, `没有噪声时的中位数 ${exact.core.median}，有噪声时 ${same.core.median}`);
 });
 
-test('位移置零：噪声钉在屏幕上、画面多是平滑的面时，只看有纹理或边缘的窗口才判得出（缓推段的情形）', () => {
-  // 每帧同一个种子：原地取的那一份只剩内容的变化，平滑的面推 4 步挪 2.8 像素亮度只变 0.3%，比沿位移双线性取的噪声还稳
-  const smooth = (x, y) => 1 + 0.002 * x + 0.001 * y;
-  const ramp = (d) => Math.min(1, Math.max(0, 0.5 + d / 1.5));
-  // 平滑的面上一块 6 × 6 像素、边缘过渡 1.5 像素的亮块，占不到一成的窗口
-  const square = (x, y) => smooth(x, y) + 0.5 * ramp(3 - Math.abs(x - 24)) * ramp(3 - Math.abs(y - 16));
-  const flat = verdict(0.02, 0.02, { zero: true, pinned: true, layers: { tex: smooth } });
-  assert.ok(flat.all > 0 && flat.validWindows === 0 && !negativeCaught(flat), JSON.stringify(flat));
-  // 改之前的取法（动态的窗口全算）：平滑的面占多数，置零反而更稳，判不出
-  const old = verdict(0.02, 0.02, { zero: true, pinned: true, contrast: false, layers: { tex: square } });
-  assert.ok(old.validWindows === old.all && !negativeCaught(old), JSON.stringify(old));
-  const edges = verdict(0.02, 0.02, { zero: true, pinned: true, layers: { tex: square } });
-  assert.ok(edges.validWindows > 0 && edges.validWindows < 0.1 * edges.all && edges.base.pass && negativeCaught(edges), JSON.stringify(edges));
+test('慢镜头（每帧挪不到 1 像素、带纹理、噪声钉在屏幕上）：位移置零判不出，固定错位判得出；负对照不动正式读数', () => {
+  // 缓推段的情形：每帧同一个种子，噪声钉在屏幕上；画面一帧挪 (0.3, 0.2) 像素，纹理起伏平缓
+  const v = [0.3, 0.2], tex = (x, y) => 1 + 0.05 * Math.sin(0.2 * x + 0.1 * y) + 0.025 * Math.cos(0.15 * y - 0.07 * x);
+  const seq = sequence(0.02, 0.02, { pinned: true, layers: { v, tex } });
+  // 位移置零（核心一侧在锚点像素上原地取，等于每帧往回挪 v）：只错开不到半像素一帧，原地取的噪声每帧是同一个值，反倒比沿位移取更稳，判不出
+  const zero = shifted(seq, [-v[0], -v[1]]);
+  assert.ok(zero.base.pass && zero.validWindows > 0 && !negativeCaught(zero) && zero.medianRatio < 1, JSON.stringify(zero));
+  // 挪 0 像素时和照常沿位移取的那一份逐位相同
+  const none = shifted(seq, [0, 0]);
+  assert.deepEqual([none.medianRatio, none.p95Ratio, none.validWindows], [none.base.medianRatio, none.base.p95Ratio, none.all]);
+  // 固定错位（runSegment 用的那一段代码）：判得出
+  const { flicker, negative } = moving(seq);
+  assert.ok(negative.kind === 'misalign' && negative.base.pass && negative.caught && negative.medianRatio > 1.5, JSON.stringify(negative));
+  // 正式读数和只算正式三边的那一遍逐位相同：负对照一起算不改正式读数
+  const ch = new LogHist(), rh = new LogHist(), bh = new LogHist();
+  const s = windowStats((j) => seq[j], seq.length, { w: W, h: H, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }, { key: 'baseY', hist: bh }] });
+  assert.deepEqual(flicker, { ...flickerVerdict(ch, rh, bh), window: WINDOW, validWindows: s.valid });
 });
 
 test('负对照没有有效窗口、比值不是有限数、照常就不过门时不算判得出', () => {
@@ -140,7 +150,7 @@ test('负对照没有有效窗口、比值不是有限数、照常就不过门�
   // 核心一侧一个有效窗口都没有：直方图是空的，比值是 null
   assert.equal(negativeCaught({ ...flickerVerdict(new LogHist(), new LogHist()), base: { pass: true }, validWindows: 0 }), false);
   assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, window: 1, sides: [] }), /至少 2 帧/);
-  assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, sides: [], moved: { minShift: 2, sides: [{ key: 'refY', hist: new LogHist() }] } }), /键名要在 sides 里/);
+  assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, sides: [], negative: { sides: [{ key: 'refY', hist: new LogHist(), shift: [1, 1] }] } }), /键名要在 sides 里/);
 });
 
 test('掩码：出画、编号对不上、深度跳变超过 5%、透明度低于 0.99 的窗口不算', () => {
@@ -311,8 +321,7 @@ test('端到端：程序生成的会动的板与不动的板，参考由核心�
   const { spawnSync } = await import('node:child_process');
   const bin = buildRenderer().bin, root = path.join(TMP, 'e2e-refs'), packs = path.join(TMP, 'e2e-packs');
   const [w, h] = [128, 72];
-  // 板做成 6 条朝向左右交替的竖条（每条约 8 像素宽）：亮度跟着板走，motion 置零时对不上。整块平板时板上亮度一样，再加上每帧同一个
-  // 种子、噪声钉在屏幕上，motion 置零反而对得更齐，量不出负对照
+  // 板做成 6 条朝向左右交替的竖条（每条约 8 像素宽）：亮度跟着板走，核心一侧错开时条与条之间的边对不上
   const striped = (spec) => {
     const half = 0.6, positions = [], normals = [], indices = [];
     for (let i = 0; i < 6; i++) {
@@ -371,7 +380,7 @@ test('端到端：程序生成的会动的板与不动的板，参考由核心�
     assert.ok(s.probes.length === 1 && s.probes[0].pass, JSON.stringify(s.probes));
   }
   assert.deepEqual([m.flicker.window, still.flicker.window], [WINDOW, 4]);
-  assert.deepEqual([m.negative.kind, still.negative.kind, still.negative.frame], ['zero-motion', 'brightness', 2]);
+  assert.deepEqual([m.negative.kind, still.negative.kind, still.negative.frame], ['misalign', 'brightness', 2]);
   assert.ok(m.lead.pass && m.lead.firstRowRejected && !m.lead.previousRowSame && m.lead.differs, JSON.stringify(m.lead));
   assert.equal(still.lead, null);
   assert.deepEqual(report.determinism.map((d) => [d.seg, d.same, d.frames]), [['M', 2, 2], ['S', 4, 4]]);
