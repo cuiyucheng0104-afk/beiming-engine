@@ -64,8 +64,7 @@
     "hidden": false,
     "expectedFail": true,
     "blockedBy": [
-      "核心接管写实（core 路径追踪写实接管）",
-      "G18 同框混合卡通与写实闭合体互相投影反射"
+      "核心接管写实（core 路径追踪写实接管）"
     ]
   },
   "calibration": {

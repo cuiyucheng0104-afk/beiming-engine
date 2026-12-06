@@ -74,7 +74,8 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
   const b22 = JSON.parse(fs.readFileSync(path.join(EXPECTED_FAIL_DIR, '900-1.json'), 'utf8'));
   const b22Text = b22.flags.blockedBy.join(' | ');
   assert.match(b22Text, /核心接管写实/);
-  assert.match(b22Text, /G18/);
+  // 同框混合（卡通闭包与写实闭包同框）已在核心里落地，前提只剩核心写实接管这一条
+  assert.deepEqual(b22.flags.blockedBy, ['核心接管写实（core 路径追踪写实接管）']);
 });
 
 test('B10/B22-2: runExam 自动发现并跳过 5 道 expected-fail 题，且既有 12 道公开题全部通过', async (t) => {
@@ -189,7 +190,8 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
   const rerunRes = await runExamQuestion({
     questionFile: b22File,
     evalRoot,
-    previousBlockedBy: ['核心接管写实（core 路径追踪写实接管）'],
+    // 上一次的前提比现在多一条（同框混合那一条已经满足、删掉了）：变化了，放行重跑
+    previousBlockedBy: [...b22.flags.blockedBy, '同框混合卡通与写实闭合体互相投影反射'],
     rerunOnBlockedByChange: true,
     solver: async ({ worktreeDir }) => {
       solverCalls++;
