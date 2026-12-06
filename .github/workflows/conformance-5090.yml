@@ -230,6 +230,13 @@ jobs:
         with:
           path: .nightly-state
           key: ${{ steps.prep.outputs.restore_key }}
+      - id: prep-integration-env
+        name: 准备全量集成测试环境（仓库 .venv 按 requirements.lock 装齐，Python 依赖与 ffmpeg / 浏览器 / sh 缺任一项直接红灯）
+        run: |
+          set -euo pipefail
+          npm ci
+          node tools/env/setup.mjs --skip-npm --skip-browser --no-hooks
+          node tools/run-tests.mjs --require python:numpy+scipy+numba+soundfile+soxr+PIL+fontTools+brotli --require ffmpeg --require browser --require sh --list
       - id: nightly
         name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验、治理遥测采集与实验室状态汇总）
         env:

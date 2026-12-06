@@ -1066,28 +1066,65 @@ function resolveNightlyGovernance({
   return snapshot;
 }
 
-/** 核验 tools/run-tests.mjs --json 输出：除退出码外，同时核对必跑测试域无 fail / timeout / env / 意外 skip。 */
-export function evaluateIntegrationTestJson(rawStdout, exitCode, { allowedSkippedDomains = [] } = {}) {
+/** 诊断片段上限：报告与看板要能直接看出根因，但不能让一段失控的输出把 report.json 撑爆。 */
+const INTEGRATION_DIAG_LIMIT = 1200;
+const clipDiag = (text, limit = INTEGRATION_DIAG_LIMIT) => {
+  const s = String(text ?? '');
+  return s.length > limit ? `${s.slice(0, limit)}…（共 ${s.length} 字符，已截断）` : s;
+};
+const tailLines = (text, n) => String(text ?? '').split(/\r?\n/).filter((l) => l.trim() !== '').slice(-n).join('\n');
+const suiteDiag = (s) => {
+  const parts = [`${String(s?.id ?? s?.domain ?? 'unknown')}[${s?.status ?? 'unknown'}]`];
+  if (s?.skipReason) parts.push(`原因：${redactLocalPaths(String(s.skipReason))}`);
+  if (Array.isArray(s?.missingDeps) && s.missingDeps.length) parts.push(`缺依赖：${s.missingDeps.map(String).join('、')}`);
+  for (const f of (Array.isArray(s?.failures) ? s.failures : []).slice(0, 3)) {
+    const name = redactLocalPaths(String(f?.name ?? ''));
+    const msg = f?.message ? clipDiag(redactLocalPaths(String(f.message)), 200) : '';
+    parts.push(`失败项：${name}${msg ? ` — ${msg}` : ''}`);
+  }
+  return parts.join('；');
+};
+
+/** 核验 tools/run-tests.mjs --json 输出：除退出码外，同时核对必跑测试域无 fail / timeout / env / 意外 skip。
+ *  判红时把经脱敏的真实诊断（信封 error、失败域原因、缺依赖、stdout/stderr 末尾）一并带进 message，
+ *  避免再出现「invalid-json / 非零退出」这种看不出根因的黑盒红灯。 */
+export function evaluateIntegrationTestJson(rawStdout, exitCode, { allowedSkippedDomains = [], rawStderr = '' } = {}) {
   const allowed = new Set(allowedSkippedDomains);
+  const stderrTail = clipDiag(redactLocalPaths(tailLines(rawStderr, 12)), 600);
+  const withDiag = (verdict, extra = '') => {
+    const pieces = [extra, stderrTail ? `stderr 末尾：${stderrTail}` : ''].filter(Boolean);
+    if (!pieces.length) return verdict;
+    return { ...verdict, message: `${verdict.message}｜诊断：${clipDiag(pieces.join('｜'))}` };
+  };
+  const envelopeDiag = (doc) => {
+    const parts = [];
+    if (doc?.error?.code) parts.push(`信封 error=${String(doc.error.code)}`);
+    if (doc?.error?.message) parts.push(redactLocalPaths(String(doc.error.message)));
+    if (doc?.error?.hint) parts.push(`提示：${redactLocalPaths(String(doc.error.hint))}`);
+    for (const w of (Array.isArray(doc?.warnings) ? doc.warnings : []).slice(0, 5)) parts.push(`告警：${redactLocalPaths(String(w))}`);
+    return parts.join('；');
+  };
   let doc;
   try {
     doc = JSON.parse(String(rawStdout ?? ''));
   } catch {
-    return {
+    const head = clipDiag(redactLocalPaths(tailLines(rawStdout, 12)), 600);
+    return withDiag({
       ok: false,
       code: 'stage.integration-tests.invalid-json',
       message: `tools/run-tests.mjs --json 输出不是合法 JSON（exit ${exitCode ?? 'error'}）`,
-    };
+    }, head ? `stdout 末尾（无法解析）：${head}` : '');
   }
   const suites = Array.isArray(doc?.suites) ? doc.suites : null;
   if (!suites || suites.length === 0) {
-    return {
+    return withDiag({
       ok: false,
       code: 'stage.integration-tests.empty-suites',
       message: '全量集成测试报告缺少有效 suites 列表或 0 组测试',
-    };
+    }, envelopeDiag(doc));
   }
   const badSuites = [];
+  const badDetails = [];
   const unexpectedSkipped = [];
   for (const s of suites) {
     const id = String(s?.id ?? s?.domain ?? 'unknown');
@@ -1100,29 +1137,30 @@ export function evaluateIntegrationTestJson(rawStdout, exitCode, { allowedSkippe
     }
     if (s?.status !== 'pass' || (s?.counts?.fail ?? 0) > 0) {
       badSuites.push(`${id}[${s?.status ?? 'unknown'}]`);
+      badDetails.push(suiteDiag(s));
     }
   }
   const ranCount = doc?.summary?.ran ?? suites.filter((s) => s?.status === 'pass').length;
   if (exitCode !== 0 || badSuites.length > 0) {
-    return {
+    return withDiag({
       ok: false,
       code: 'stage.integration-tests.failed',
       message: `全量集成测试存在失败域（exit ${exitCode}）：${badSuites.join('、') || '非零退出'}`,
-    };
+    }, [envelopeDiag(doc), badDetails.slice(0, 5).join('；')].filter(Boolean).join('｜'));
   }
   if (unexpectedSkipped.length > 0) {
-    return {
+    return withDiag({
       ok: false,
       code: 'stage.integration-tests.skipped-suites',
       message: `全量集成测试存在未允许跳过的测试域（禁止跳过当绿灯）：${unexpectedSkipped.join('、')}`,
-    };
+    }, envelopeDiag(doc));
   }
   if (!(ranCount > 0)) {
-    return {
+    return withDiag({
       ok: false,
       code: 'stage.integration-tests.zero-ran',
       message: '全量集成测试实际运行测试组数为 0',
-    };
+    }, envelopeDiag(doc));
   }
   return {
     ok: true,
@@ -1220,7 +1258,7 @@ async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadline
     };
   }
   if (stageId === 'integration-tests') {
-    const verdict = evaluateIntegrationTestJson(r.stdout, r.status);
+    const verdict = evaluateIntegrationTestJson(r.stdout, r.status, { rawStderr: r.stderr });
     return {
       id: stageId,
       status: verdict.ok ? 'pass' : 'fail',
@@ -1580,7 +1618,7 @@ export async function runNightlyRebuild(options = {}) {
   const assertSafeBoardOutTargets = (boardDir, { includeHistory = true } = {}) => {
     if (!boardDir) return;
     const resolved = path.resolve(boardDir);
-    let dirStat = null;
+    let dirStat;
     try {
       dirStat = fs.lstatSync(resolved);
     } catch (e) {

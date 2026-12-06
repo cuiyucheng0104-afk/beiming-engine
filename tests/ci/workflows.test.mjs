@@ -2142,3 +2142,38 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
   assert.match(winFfmpegStep.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, '未命中预装目录时须保留下载与 sha256 校验回退链');
 });
+
+test('conformance-5090.yml：nightly-rebuild 先补齐全量集成测试环境（仓库 .venv + 必需能力），缺任一项直接红灯，不得静默跳过', () => {
+  const parsed = parseYaml(read('.github/workflows/conformance-5090.yml'), { strict: true, uniqueKeys: true });
+  const steps = parsed.jobs['nightly-rebuild'].steps;
+  const prepEnv = steps.find(s => s.id === 'prep-integration-env');
+  assert.ok(prepEnv && typeof prepEnv.run === 'string', 'nightly-rebuild 缺 id: prep-integration-env 环境准备步骤');
+  assert.match(prepEnv.run, /^\s*set -euo pipefail\s*$/m, '环境准备步骤必须 set -euo pipefail，缺依赖时直接红灯');
+  assert.match(prepEnv.run, /^\s*npm ci\s*$/m, '环境准备步骤需先按 package-lock.json 装 Node 依赖');
+  assert.match(prepEnv.run, /node tools\/env\/setup\.mjs --skip-npm --skip-browser --no-hooks/, '需按 requirements.lock 建仓库 .venv');
+  assert.match(prepEnv.run, /--require python:numpy\+scipy\+numba\+soundfile\+soxr\+PIL\+fontTools\+brotli/, 'Python 侧必需模块要作为前置能力，缺了 exit 3');
+  assert.match(prepEnv.run, /--require ffmpeg/, 'ffmpeg / ffprobe 缺了会让 render / offscreen / film / qa 的用例静默跳过，必须前置拦截');
+  assert.match(prepEnv.run, /--require browser/);
+  assert.match(prepEnv.run, /--require sh/);
+  const order = steps.map(s => s.id ?? s.uses ?? s.name);
+  assert.ok(order.indexOf('prep-integration-env') < order.indexOf('nightly'), '环境准备必须在 id: nightly 之前完成');
+  // 环境准备步骤不引入新的 actions，也不放宽任何时限
+  assert.equal(prepEnv.uses, undefined, '环境准备只用仓库脚本，不新增第三方 action');
+});
+
+test('tools/rtx/runner-container/Dockerfile：5090 运行器镜像要带 python3-venv 与锁定 FFmpeg，且保持 Blender-free', () => {
+  const text = read('tools/rtx/runner-container/Dockerfile');
+  assert.match(text, /^\s+python3-venv \\$/m, '没有 python3-venv，npm run setup 的 python3 -m venv 会因缺 ensurepip 失败，Python 测试组只能报 DEPS_MISSING');
+  const ci = read('.github/workflows/ci.yml');
+  const url = /FFMPEG_URL:\s*(\S+)/.exec(ci)?.[1];
+  const sha = /FFMPEG_SHA256:\s*([0-9a-f]{64})/.exec(ci)?.[1];
+  assert.ok(url && sha, 'ci.yml 需给出锁定的 FFmpeg 压缩包与 sha256');
+  assert.ok(text.includes(url), 'Dockerfile 的 FFmpeg 压缩包必须与 ci.yml 同一个锁定 URL');
+  assert.ok(text.includes(sha), 'Dockerfile 的 FFmpeg sha256 必须与 ci.yml 同一个锁定值');
+  assert.match(text, /echo "\$\{FFMPEG_SHA256\}\s+\/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c -/, 'FFmpeg 解压前必须校验 sha256');
+  assert.match(text, /ln -sf \/opt\/beiming-ffmpeg\/bin\/ffprobe \/usr\/local\/bin\/ffprobe/, 'ffprobe 也要进 PATH');
+  // Blender-free 红线不因新增依赖而松动
+  assert.match(text, /Anti-cheat build-time assertion/, '镜像构建末尾的反作弊 Blender 扫描必须保留');
+  assert.doesNotMatch(text, /^\s*blender\s*\\?$/m, '不得安装 Blender');
+  assert.doesNotMatch(text, /^\s+mesa-vulkan-drivers\s*\\?$/m, '不得装软件 Lavapipe ICD');
+});

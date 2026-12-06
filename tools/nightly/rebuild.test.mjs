@@ -2714,6 +2714,7 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(fullWidthRes.governance.breakingChanges.entries[0].summary, '<路径已隐去>');
   assert.equal(fullWidthRes.governance.breakingChanges.entries[1].summary, '正常 变更说明');
   assert.equal(fullWidthRes.governance.breakingChanges.entries[2].summary, '<路径已隐去>');
+  // eslint-disable-next-line no-control-regex
   assert.equal(/[\u0000-\u001F\u007F]/.test(fullWidthRes.governance.breakingChanges.entries[1].summary), false);
   assert.match(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /未跑已发布作品（仅探针）/);
   assert.doesNotMatch(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /本晚已全量覆盖/);
@@ -2900,4 +2901,60 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   await assert.rejects(() => appendControllabilityRow(symJsonl, fakeRow), (e) => e?.code === 'usage.invalid-out' || e?.code === 'ELOOP');
   assert.equal(fs.readFileSync(symJsonlTarget, 'utf8'), 'keep-jsonl\n');
   assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
+});
+
+test('evaluateIntegrationTestJson：判红时必须带上经脱敏的真实诊断，不再黑盒吞错', async () => {
+  const { evaluateIntegrationTestJson } = await import(pathToFileURL(REBUILD_CLI).href);
+
+  // 1. stdout 不是合法 JSON：把 stdout 末尾与 stderr 末尾都带进 message，且本机绝对路径要脱敏
+  const polluted = '::error title=环境缺依赖：audio%3Apython::缺 numpy\n{"schemaVersion":1,';
+  const invalid = evaluateIntegrationTestJson(polluted, 3, {
+    rawStderr: `Traceback (most recent call last):\n  File "/home/runner/work/beiming-engine/engine/audio/test_audio.py", line 3\nModuleNotFoundError: No module named 'numpy'`,
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'stage.integration-tests.invalid-json');
+  assert.match(invalid.message, /输出不是合法 JSON（exit 3）/);
+  assert.match(invalid.message, /诊断：/);
+  assert.match(invalid.message, /stdout 末尾（无法解析）/);
+  assert.match(invalid.message, /stderr 末尾：/);
+  assert.match(invalid.message, /No module named 'numpy'/, '真实根因必须保留');
+  assert.doesNotMatch(invalid.message, /\/home\/runner\/work/, '本机绝对路径必须脱敏');
+
+  // 2. 合法 JSON 但有 env / fail 域：信封 error、缺依赖、失败项都要看得见
+  const envJson = JSON.stringify({
+    summary: { suites: 2, ran: 2, skippedSuites: 0, pass: 3, fail: 41 },
+    error: { code: 'DEPS_MISSING', message: 'audio:python 缺依赖 numpy', hint: '运行 npm run setup' },
+    warnings: ['audio:python 已跳过：缺少 numpy'],
+    suites: [
+      { id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 3, fail: 0 } },
+      {
+        id: 'audio:python', domain: 'audio', status: 'env', counts: { pass: 0, fail: 41 },
+        skipReason: 'Python 解释器 python3（3.12.3）缺 numpy：运行 npm run setup',
+        missingDeps: ['numpy'],
+        failures: [{ name: 'tests/audio/test_dep_missing_sample.py', message: "ModuleNotFoundError: No module named 'numpy'" }],
+      },
+    ],
+  });
+  const failed = evaluateIntegrationTestJson(envJson, 3);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, 'stage.integration-tests.failed');
+  assert.match(failed.message, /audio:python\[env\]/);
+  assert.match(failed.message, /信封 error=DEPS_MISSING/);
+  assert.match(failed.message, /缺依赖：numpy/);
+  assert.match(failed.message, /失败项：tests\/audio\/test_dep_missing_sample\.py/);
+
+  // 3. 诊断过长时截断，不把 report.json 撑爆
+  const huge = evaluateIntegrationTestJson('x'.repeat(50_000), 3, { rawStderr: 'y'.repeat(50_000) });
+  assert.equal(huge.code, 'stage.integration-tests.invalid-json');
+  assert.ok(huge.message.length < 4000, `诊断要截断，实际 ${huge.message.length} 字符`);
+
+  // 4. 绿灯路径不受影响
+  const allPass = JSON.stringify({
+    summary: { suites: 1, ran: 1, skippedSuites: 0, pass: 10, fail: 0 },
+    suites: [{ id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 10, fail: 0 } }],
+  });
+  const ok = evaluateIntegrationTestJson(allPass, 0);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.code, null);
+  assert.doesNotMatch(ok.message, /诊断：/);
 });
