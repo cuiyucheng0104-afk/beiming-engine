@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import {
-  FORMAL, GATE, LogHist, MASK, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, frozenLead, negativeCaught, packRow, parseDeterminism,
+  FORMAL, GATE, LogHist, MASK, MOVED_SHIFT, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, frozenLead, negativeCaught, packRow, parseDeterminism,
   renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats,
 } from './level7.mjs';
 import { MATCH } from './level3.mjs';
@@ -59,8 +59,8 @@ function frameAt(t, sigma, r, { v = V, id = () => 1, depth = () => 2, alpha = ()
   return out;
 }
 /**
- * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时核心一侧位移当 0；
- * bump 是 [帧, 倍数] 时核心那一帧的亮度乘上去
+ * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时照第 7 级的位移置零负对照：
+ * 只看总位移 ≥ MOVED_SHIFT 的窗口，核心一侧原地取、参考一侧沿位移取；bump 是 [帧, 倍数] 时核心那一帧的亮度乘上去
  */
 function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, bump = null, layers = {} } = {}) {
   const rc = rng(11), rr = rng(22), seq = [];
@@ -69,14 +69,13 @@ function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, bu
     seq.push({ ...c, coreY: bump && bump[0] === t ? c.y.map((v) => v * bump[1]) : c.y, refY: r.y });
   }
   const ch = new LogHist(), rh = new LogHist(), at = (j) => seq[j];
-  let valid;
   if (zero) {
-    windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'refY', hist: rh }] });
-    valid = windowStats(at, frames, { w: W, h: H, window, zeroMotion: true, sides: [{ key: 'coreY', hist: ch }] });
-  } else {
-    valid = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }] });
+    const nh = new LogHist(), moved = { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: ch, fixed: true }, { key: 'refY', hist: rh }] };
+    const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'refY', hist: nh }], moved });
+    return { ...flickerVerdict(ch, rh), validWindows: s.moved, all: s.valid };
   }
-  return { ...flickerVerdict(ch, rh), validWindows: valid };
+  const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }] });
+  return { ...flickerVerdict(ch, rh), validWindows: s.valid };
 }
 
 test('窗口标准差：不动的序列、每帧独立噪声 σ，样本标准差（除以 W − 1）的中位数照卡方分布是 0.916σ（5 帧）、0.993σ（48 帧）', () => {
@@ -91,8 +90,12 @@ test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍
   assert.ok(same.pass && Math.abs(same.medianRatio - 1) < 0.1 && Math.abs(same.p95Ratio - 1) < 0.1, JSON.stringify(same));
   const noisy = verdict(0.04, 0.02);
   assert.ok(!noisy.pass && noisy.medianRatio > 1.6 && noisy.p95Ratio > 1.6, JSON.stringify(noisy));
+  // 位移 (0.6, −0.35)，推 4 步总位移 2.8 像素：窗口都算动态的
   const zero = verdict(0.02, 0.02, { zero: true });
-  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5, `motion 置零后中位数比 ${zero.medianRatio}`);
+  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5 && zero.validWindows === zero.all, `位移置零后中位数比 ${zero.medianRatio}，动态窗口 ${zero.validWindows}/${zero.all}`);
+  // 一帧挪 0.2 像素、推 4 步总位移 0.8 像素：没有动态的窗口，负对照判不出（这样的段量不了位移置零）
+  const slow = verdict(0.02, 0.02, { zero: true, layers: { v: [0.2, 0] } });
+  assert.ok(slow.all > 0 && slow.validWindows === 0 && !negativeCaught(slow), JSON.stringify(slow));
   // 静止段：整段当一个窗口，中间那一帧亮 5%
   const still = { frames: 16, window: 16, layers: { v: [0, 0] } };
   assert.ok(verdict(0.002, 0.002, still).pass);
@@ -113,6 +116,7 @@ test('负对照没有有效窗口、比值不是有限数时不算判得出', ()
   // 核心一侧一个有效窗口都没有：直方图是空的，比值是 null
   assert.equal(negativeCaught({ ...flickerVerdict(new LogHist(), new LogHist()), validWindows: 0 }), false);
   assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, window: 1, sides: [] }), /至少 2 帧/);
+  assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, sides: [], moved: { minShift: 2, sides: [{ key: 'refY', hist: new LogHist() }] } }), /键名要在 sides 里/);
 });
 
 test('掩码：出画、编号对不上、深度跳变超过 5%、透明度低于 0.99 的窗口不算', () => {
