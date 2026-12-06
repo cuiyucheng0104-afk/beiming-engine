@@ -1017,16 +1017,20 @@ test('A15-23b 短超时（320 ms）下持锁者在首查后退出，仍可在截
   assert.equal(existsSync(lock), false);
 });
 
-test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷锁饿死超时', { timeout: 30000 }, async t => {
+test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不重，各进程都写完', { timeout: 60000 }, async t => {
   const file = join(tempDir(t, 'slow-flush'), 'ledger.jsonl');
+  // 账本追加刷盘慢 25 ms，制造持续的锁竞争。拿锁路径上的刷盘（以前每次建锁都刷，竞争下会饿死等待者）只计次，必须为 0。
+  // 不拿等了多久作判据：这把锁不保证先来后到，机器越慢每次持锁越久，等得久是正常的；生产里等锁超时也只是账本行晚些补上（A15-20）。
+  // 连抢时先让出由 A15-24b 确定性地核对
   const script = `
     import fs from 'node:fs';
     const sab = new Int32Array(new SharedArrayBuffer(4));
     const origWrite = fs.writeFileSync;
     const origAppend = fs.appendFileSync;
     let inAppend = false;
+    let lockFlushes = 0;
     fs.writeFileSync = (p, data, opts) => {
-      if (!inAppend && opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      if (!inAppend && opts && opts.flush) lockFlushes += 1;
       return origWrite(p, data, opts);
     };
     fs.appendFileSync = (p, data, opts) => {
@@ -1041,24 +1045,48 @@ test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷�
     const { appendJobLedger } = await import(${JSON.stringify(api)});
     const [target, name] = process.argv.slice(1);
     for (let i = 0; i < 15; i += 1) {
-      appendJobLedger(
-        target,
-        { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 },
-        { lockTimeoutMs: 1500 },
-      );
+      appendJobLedger(target, { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 });
     }
+    process.stdout.write(String(lockFlushes));
   `;
   const exits = await Promise.all(['a', 'b', 'c', 'd'].map(async name => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
     const [code] = await once(child, 'exit');
-    return [code, stderr];
+    return [code, stderr, stdout];
   }));
-  assert.deepEqual(exits, [[0, ''], [0, ''], [0, ''], [0, '']]);
+  // 每项：退出码、错误输出、拿锁路径上的刷盘次数
+  assert.deepEqual(exits, [[0, '', '0'], [0, '', '0'], [0, '', '0'], [0, '', '0']]);
   const rows = jobs.readJobLedger(file);
   assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 60 }, (_, index) => index + 1));
   assert.equal(new Set(rows.map(row => row.jobId)).size, 60);
+});
+
+test('A15-24b 刚在竞争中放了锁的进程紧接着再取同一把锁：先让出一段再试，不紧接着连抢', t => {
+  const file = join(tempDir(t, 'reacquire-yield'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  // 另一方持着锁（活着的进程号），第一次取锁要等；它在第 30 ms 放锁后本进程取得，放锁时记作「在竞争中取得」
+  writeFileSync(lock, `${process.pid} other-holder\n`);
+  let clock = 0;
+  const waits = [];
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => {
+    waits.push({ ms, lockHeld: existsSync(lock) });
+    clock += ms;
+    if (clock >= 30 && existsSync(lock) && readFileSync(lock, 'utf8').includes('other-holder')) rmSync(lock);
+    return 'timed-out';
+  });
+  withFileLock(file, () => {}, 2000);
+  const firstCall = waits.length;
+  assert.ok(firstCall > 0, '第一次取锁应当等过另一方');
+  clock += 1;
+  withFileLock(file, () => {}, 2000);
+  const secondCall = waits.slice(firstCall);
+  assert.ok(secondCall.length > 0 && !secondCall[0].lockHeld && secondCall[0].ms >= 20,
+    `锁空着也应先让出至少 20 ms 再取，留给别的等待者；实际 ${JSON.stringify(secondCall)}`);
 });
 
 test('进程审计安全落地：严防符号链接越权写审计文件、严禁放进沙箱工作区', (t) => {
