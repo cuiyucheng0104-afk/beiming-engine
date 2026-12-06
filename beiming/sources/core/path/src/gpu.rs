@@ -3037,14 +3037,15 @@ impl Gpu {
             if shutter.is_some() {
                 return Err(anyhow!("自适应采样还不能与运动模糊（快门分几步）一起用"));
             }
-            // 输出缓冲是按别的形状建的（调用方换了 film、复用了上传的场景）时，新的步长会写出界
-            if film_bytes(w, h, &f, u64::MAX)? > up.film.size() {
-                return Err(anyhow!("输出缓冲放不下自适应采样那两格（{f:?}）：按定好的 film 重建输出缓冲（Gpu::film_buffer）"));
-            }
         }
         let b_film = up.film.clone();
         let (b_params, bg) = (&up.params, &up.bg);
-        let film_size = b_film.size();
+        // 北冥：这次的布局要的输出缓冲大小。缓冲是按别的形状建的（调用方换了 film、复用了上传的场景）时：小了新的步长会写出界，报错；
+        // 大了只读回这次布局的那一段，多出来的不当成像素（`film_buffer` 建的缓冲恰好是这么大）
+        let film_size = film_bytes(w, h, &base.film, u64::MAX)?;
+        if film_size > b_film.size() {
+            return Err(anyhow!("输出缓冲放不下这次的布局（{:?}，要 {film_size} 字节，缓冲 {} 字节）：按定好的 film 重建输出缓冲（Gpu::film_buffer）", base.film, b_film.size()));
+        }
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
         let t1 = Instant::now();
         let mut enc = d.create_command_encoder(&Default::default());
@@ -3823,6 +3824,13 @@ mod tests {
         assert_eq!((bits(&a.color), a.samples_mean.to_bits()), (bits(&again.color), again.samples_mean.to_bits()), "同一种子两遍不同");
         let grouped = render(adaptive(KernelFilm::new(2)), 64).unwrap();
         assert_eq!(bits(&a.color), bits(&grouped.color), "请求了灯组，自适应那两格挪了位置，颜色就变了");
+        // 复用上传的场景：输出缓冲比这次的布局大时只读回这次布局的那一段（像素数对、颜色同按布局建的），小了报错
+        let upload = |film: &KernelFilm| g.upload(&sc, &g.film_buffer(sc.width, sc.height, film).unwrap(), &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut vec![]).unwrap();
+        let mut big = upload(&adaptive(KernelFilm::with_light_paths(2)).film);
+        let reused = g.render_uploaded(&mut big, sc.width, sc.height, adaptive(KernelFilm::new(0)), 64, false, &mut vec![], None).unwrap();
+        assert_eq!((reused.color.len(), bits(&reused.color)), (a.color.len(), bits(&a.color)), "大的输出缓冲读回了多余的像素或颜色变了");
+        let mut small = upload(&KernelFilm::new(0));
+        assert!(g.render_uploaded(&mut small, sc.width, sc.height, adaptive(KernelFilm::with_light_paths(2)), 64, false, &mut vec![], None).is_err(), "小的输出缓冲应当报错");
         assert_eq!(render(prep.params, 64).unwrap().samples_mean, 64.0);
         let mut no_more = || Ok(None);
         let err = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, adaptive(KernelFilm::new(0)), 64, false, &mut vec![], Some(&mut no_more)).err().expect("与快门一起开应当报错");

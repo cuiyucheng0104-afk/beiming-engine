@@ -410,10 +410,13 @@ export function adaptiveComparison(root, bin, points, rows, lost, log, negative 
   for (const g of points) {
     const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles;
     for (const p of PROFILES.filter((x) => usable(g, x))) {
-      const minSamples = Math.floor(base[p].spp * ADAPTIVE.minShare);
+      // （Blender 界面的最少样本数到 4096 为止，render-pack 照它收）
+      const minSamples = Math.min(4096, Math.floor(base[p].spp * ADAPTIVE.minShare));
       log(`自适应采样 ${g.pack} 第 ${g.frame} 帧 ${p}：噪声阈值 ${ADAPTIVE.threshold}、最少 ${minSamples} 个样本，${SEEDS.length} 个种子`);
       const on = judgeProfile(root, bin, g, p, { extra: adaptiveArgs({ threshold: ADAPTIVE.threshold, minSamples }), welch: false, log });
-      compared.push({ pack: g.pack, frame: g.frame, profile: p, minSamples, ...compareAdaptive(base[p], on), seconds: { off: base[p].seconds, on: on.seconds }, samplesMean: { off: base[p].samplesMean ?? base[p].spp, on: on.samplesMean }, channels: on.channels.map(brief) });
+      // 开了的那一轮要有渲染程序报的实际样本数：没有就是自适应采样没开上，判定一致也不算
+      const cmp = compareAdaptive(base[p], on);
+      compared.push({ pack: g.pack, frame: g.frame, profile: p, minSamples, ...cmp, ok: cmp.ok && on.samplesMean !== null, seconds: { off: base[p].seconds, on: on.seconds }, samplesMean: { off: base[p].samplesMean ?? base[p].spp, on: on.samplesMean }, channels: on.channels.map(brief) });
     }
     if (negative && usable(g, 'production')) {
       log(`负对照：${g.pack} 生产参考开自适应采样、噪声阈值 ${ADAPTIVE.negative.threshold}、最少 ${ADAPTIVE.negative.minSamples} 个样本，${NEGATIVE_SEEDS.length} 个种子`);
