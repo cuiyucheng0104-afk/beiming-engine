@@ -21,7 +21,8 @@ import { diffRgba, meetsGate } from '../../engine/offscreen/diff.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 /** 无头浏览器拿 WebGPU 适配器要的开关（只用于预览与对拍） */
-export const WEBGPU_ARGS = Object.freeze(['--enable-unsafe-webgpu', ...(process.platform === 'linux' ? ['--enable-features=Vulkan'] : [])]);
+// --disable-vulkan-surface：无头容器里的 Chrome 缺了它会静默落到 SwiftShader，与出片侧的硬件 GPU 对拍不过；带上后两边同用硬件 Vulkan。
+export const WEBGPU_ARGS = Object.freeze(['--enable-unsafe-webgpu', ...(process.platform === 'linux' ? ['--enable-features=Vulkan', '--disable-vulkan-surface'] : [])]);
 
 export function parseFrames(s) {
   const parts = String(s ?? '').split(',').map(x => x.trim());
