@@ -1548,6 +1548,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
     var c = Closure();
     c.weight = vec3<f32>(w);
     c.sample_weight = closure_sample_weight(c.weight);
+    @if(caustics_reflective_off && caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
     if (c.sample_weight > 0.0) {
         c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
         c.N = valid_reflection_N;
@@ -1559,6 +1560,8 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
         c.exponent = -ior;
         c.reflection_tint = col;
         c.transmission_tint = col;
+        @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.reflection_tint = vec3<f32>(0.0); }
+        @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.transmission_tint = vec3<f32>(0.0); }
         let gs = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)), c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
         c.f0 = gs.f0;
         c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
@@ -1593,6 +1596,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
     var c = Closure();
     c.weight = max(color_in, vec3<f32>(0.0)) * w;
     c.sample_weight = closure_sample_weight(c.weight);
+    @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
     if (c.sample_weight > 0.0) {
         c.kind = CLOSURE_BSDF_MICROFACET_GGX_REFRACTION;
         c.N = valid_reflection_N;
@@ -1656,6 +1660,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
         var c = Closure();
         c.weight = metallic * weight;
         c.sample_weight = closure_sample_weight(c.weight);
+        @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
         if (c.sample_weight > 0.0 && (*n) < MAX_CLOSURE) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;
@@ -1695,7 +1700,8 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
     }
     if (trans_w > 1e-5) {
         if (thin_wall) {
-            let fr = bsdf_thin_glass_fresnel(spec_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
+            @if(!caustics_reflective_off && !caustics_refractive_off) let fr = bsdf_thin_glass_fresnel(spec_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
+            @if(caustics_reflective_off || caustics_refractive_off) let fr = caustics_thin_glass_fresnel(spec_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
             if (!all(fr.reflectance == vec3<f32>(0.0))) {
                 var c = Closure();
                 c.weight = fr.reflectance * trans_w * weight;
@@ -1745,6 +1751,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
             var c = Closure();
             c.weight = trans_w * weight;
             c.sample_weight = closure_sample_weight(c.weight);
+            @if(caustics_reflective_off && caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
             if (c.sample_weight > 0.0 && (*n) < MAX_CLOSURE) {
                 let backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
                 c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
@@ -1757,6 +1764,8 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
                 c.exponent = -ior;
                 c.reflection_tint = vec3<f32>(1.0);
                 c.transmission_tint = sqrt(clamped_base_color);
+                @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.reflection_tint = vec3<f32>(0.0); }
+                @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.transmission_tint = vec3<f32>(0.0); }
                 let g = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)) * spec_tint, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
                 c.f0 = g.f0;
                 c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
@@ -1778,6 +1787,7 @@ pub fn closure_graph_helpers_for(code: &str) -> String {
         var c = Closure();
         c.weight = weight;
         c.sample_weight = closure_sample_weight(c.weight);
+        @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
         if (c.sample_weight > 0.0 && (*n) < MAX_CLOSURE) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;

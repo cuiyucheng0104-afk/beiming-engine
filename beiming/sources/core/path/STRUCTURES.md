@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.18，2026-12-06）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.19，2026-12-06）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -749,6 +749,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 **自适应采样**
 
 70. 自适应采样照 Cycles（1.2.18），差在几处，出的图不受影响或只在下面说的情形里有差：（1）两趟扩张一个像素一条线程、读一格写另一格，Cycles 是一行（一列）一条线程原地改；原地改出来的不往后传，两种写法结果相同，函数级比对拿 16 个像素的一行（一列）对 Cycles 的 `film_adaptive_sampling_filter_x`、`_y` 真函数逐个比（`../fncheck/registry.mjs`）。（2）不数还剩几个像素、全收敛之后不提前停：Cycles 在 `adaptive_check` 数出 0 个时停采；这里照旧调度到采样数，每个像素只读一格收敛标记就退出，出的图相同，多的只是几次空调度。（3）误差里的胶片曝光取 1：场景包不带 Cycles 的 `film.exposure`，它的缺省就是 1。（4）三个分量之和是负数时 Cycles 开方得非数、判不收敛，这里返回浮点最大值，判法相同（着色语言里负数开方的结果不确定）。（5）只在最终渲染的口径：`reset` 恒为假，没有视口里逐步降低阈值的那一套。（6）还不能与快门分几步的运动模糊一起开（各步是不同时刻的场景，全部步渲完之前停采会截断拖尾），开了报错。
+71. 关焦散（1.2.19）照 Cycles 的原理化 BSDF、独立玻璃与折射、闭包组合图里的这几样。「上一次散射是漫反射」照 Cycles 的 `integrate_surface`（kernel/integrator/shade_surface.h:774-789）交给着色的原始可见类判：带漫反射那一位就算，漫透射（Translucent）之后也算；`path_state_ray_visibility` 去掉透射过来的漫反射位只用于求交。没有照到的：上游顶替的那一路（`CLOSURE_LEGACY`：有清漆、漫反射粗糙度、透明度小于 1、或不走 Cycles 透射的透射时整个材质走它）不滤，连同 Cycles 原理化里清漆不建时自发光也不按清漆衰减的那一处。关焦散只有 `render-pack` 开得了（命令行、请求或场景包的 `integrator`），而场景包进来的材质走不到这一路：契约没有清漆、漫反射粗糙度与透明度（`src/pack.rs` 的材质换算写 `clearcoat: None`、`opacity: 1`），透射都走 Cycles 口径（`MATERIAL_FLAG_CYCLES_TRANSMISSION`）。以后给场景包加这几样参数之前要先把它们移出上游那一路。内核里没有 Cycles 的光泽卡通、绒面、毛发闭包，不涉及。
 
 ## 编号登记表
 
@@ -844,7 +845,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
-| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示），余 `reserved2..3` 空着 |
+| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示）、`caustics_off`（1.2.19，原 `reserved2`：关焦散的两位，`CAUSTICS_OFF_REFLECTIVE` = 1、`CAUSTICS_OFF_REFRACTIVE` = 2，0 两样都开；宿主照 `render-pack` 的请求或场景包的 `integrator` 填，`FilmSwitches::of` 按它开两个编译开关，内核不读），余 `reserved3` 空着 |
 | `adaptive`（`KernelAdaptive`） | 1 个 vec4（1.2.18 加），只在编译开关 `adaptive_sampling` 的变体里声明 | 核心帧源（成像） | `reserved` 一格 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。
@@ -893,6 +894,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面；1.2.15 扩展至多闭包组合图） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、透明与薄壁穿透、次表面散射及多闭包组合图（闭包追加辅助函数仅在场景含闭包组合图时按需拼入），关着时非此类场景着色器源码逐字不变 |
 | `compact_attrs` | 开关 | 已落地（1.2.15 加） | 三角形属性的存法：仅 `FEAT & (F_TEX | F_FUNC | F_PEMIT) == 0`（没有贴图、材质函数、不透明粒子，`src/gpu.rs` 的 `compact_attrs`），而且场景没有拼进内核的体积函数、几何函数（游戏自己写的 WGSL 可能直接读 `attrs`；`Kernel::compact_attrs`，内核变体的 `full_attrs`）时打开，三角形属性用紧凑的存法（`records.wgsl` 的 `TriAttrCompact`：三个角的法线，w 依次是材质号、物体号、发光表的号加 1），内核经 `pathtrace.wgsl` 的 `tri_attr` 读，省掉的贴图坐标、切线、贴图取级常数与粒子面积补 0（这样的内核不读它们）；关着时 `tri_attr` 原样读完整的 `TriAttr`。三样特性因此进 `F_SOURCE`。库测试 `compact_attrs_leave_out_only_what_the_kernel_does_not_read` 守着：把补的 0 换成 NaN 渲出来逐位相同；`scenes_with_their_own_wgsl_keep_the_full_attrs` 守着带自己的 WGSL 的场景照完整的存法 |
 | `n2_vol_homo` | 开关 | 已落地（1.2.14 加） | 均质体积独立变体：仅 `FEAT & F_VOL_HOMO != 0` 时打开，启用 `CyclesVolume` 表读法、`PathState` 体积堆栈与计数、均质体积解析自发光/直接光 MIS/相函数散射及分段 RGB Beer-Lambert 阴影透射；关着时非均质体积场景着色器源码逐字不变、零额外寄存器与分支开销 |
+| `caustics_reflective_off`、`caustics_refractive_off` | 开关 | 已落地（1.2.19 加） | 成像：这次渲染照 Cycles 关反射焦散、关折射焦散（`Params.n2.caustics_off` 的两位）。开了的变体里，积分主循环求表面闭包时，打到这一点的射线上一次散射是漫反射（`shader.wgsl` 的 `caustics_diffuse_ray`：照 Cycles 交给着色的原始可见类，带漫反射位就算，漫透射之后也算，介质散射之后不算）就照 Cycles `kernel/svm/closure.h` 的 `__CAUSTICS_TRICKS__` 不建关掉的那一类闭包：反射关时原理化 BSDF 的金属与电介质高光不建（金属照旧按金属度衰减下面各层，电介质高光不建时也不按它的反照率衰减漫反射），玻璃（原理化的实体透射、独立玻璃）反射染色写 0；折射关时独立折射不建，玻璃透射染色写 0；两样都关时玻璃不建；原理化薄壁玻璃的菲涅耳经 `bsdf_thin_glass_fresnel_caustics`（`../shaders/caustics.wgsl`，只拼进开了的变体）带上两个开关。闭包组合图的玻璃、折射、原理化模板同样。阴影一路不滤（Cycles 的阴影可见类不滤）。关着（缺省）时着色器源码只差全局参数 n2 次格那一格的名字（`reserved2` 起名 `caustics_off`，内核不读），出图逐位相同。库测试 `the_caustics_switches_are_only_the_caustics_filter` 守着：开着焦散的内核里除了那一格的名字，一处跟焦散有关的都没有 |
 | `toon_closure` | 开关 | 已落地（1.2.17 加） | 卡通闭包：仅 `FEAT & F_TOON != 0` 时打开，编进卡通参数表的读法（`toon_material_at`）、外观脸（`toon_camera_face`）、`CLOSURE_BSDF_TOON` 与接间接光的几处（`toon_gather`：积分主循环与 `light.wgsl` 的 `film_add_forward`）；关着时没有卡通材质的场景着色器源码逐字不变。库测试 `the_toon_switch_is_only_the_toon_closure` 守着 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |

@@ -23,10 +23,12 @@
 // 单帧：每段抽 PROBE 里那几帧，核心降噪前的颜色对参考 seed00 的 HDR-FLIP 平均 ≤ k × 地板（地板是参考 seed00 对 seed01，k 照阈值文件，
 //   和第 3、5 级同一个门）。
 // 负对照（判得出才算数：同一份窗口上照常算时过门，换成负对照后有有效的窗口、两个比值有限，并且越过 GATE）：
-//   运动段，位移置零：只看动态的窗口（沿位移推出去的总位移 ≥ MOVED_SHIFT 像素，终点双线性的四个邻点都不是锚点那一个）。这批窗口上
+//   运动段，位移置零：只看动态、有纹理或边缘的窗口（沿位移推出去的总位移 ≥ MOVED_SHIFT 像素，终点双线性的四个邻点都不是锚点那一个；
+//   参考的收敛图在锚点像素上原地取的 W 帧亮度，(最大 − 最小) ÷ 平均 ≥ MOVED_CONTRAST：不对齐时内容本身会变）。这批窗口上
 //   核心照常沿位移取一份（照常的那一读数，要过门），再改在锚点像素上原地取 W 帧一份（置零的那一读数，要越过 GATE），参考一侧都沿
 //   位移取。整帧都算时，缓推镜头大部分像素一帧挪不到 1 像素，每帧同一个种子、噪声钉在屏幕上，原地取反而比沿位移双线性取更稳，量不出；
-//   蓝图说的也是置零时动态区的闪烁暴涨。
+//   只看动态的窗口也不够：缓推镜头画面多是平滑的面，挪过 2 像素亮度也几乎不变，原地取与沿位移取差不多。蓝图说的是置零时动态区的闪烁
+//   暴涨，这里再要求窗口里有纹理或边缘。
 //   静止段，亮度扰动：核心降噪后中间那一帧（48 帧时是第 24 帧）的亮度乘 PERTURB_GAIN 再算闪烁，参考一侧照常；照常的那一读数就是正式
 //   闪烁读数。
 // 确定性：--determinism 点名的段（段名或「段名:帧数」，帧数默认整段），另起一个 serve 进程把这些帧再渲一遍，逐帧比 color.f32 与 motion.f32
@@ -65,6 +67,12 @@ export const WINDOW = 5;
 export const PERTURB_GAIN = 1.05;
 /** 运动段负对照只看沿位移推出去的总位移不小于这么多像素的窗口 */
 export const MOVED_SHIFT = 2;
+/** 运动段负对照还要窗口有纹理或边缘：参考收敛图在锚点像素上原地取的亮度，(最大 − 最小) ÷ 平均不小于这么多 */
+export const MOVED_CONTRAST = 0.1;
+/** 运动段位移置零负对照的取法（runSegment 与测试共用）：核心照常沿位移取一份、在锚点像素上原地取一份，参考沿位移取 */
+export function zeroMotion({ aligned, fixed, ref }) {
+  return { minShift: MOVED_SHIFT, minContrast: MOVED_CONTRAST, contrastKey: 'baseY', sides: [{ key: 'coreY', hist: aligned }, { key: 'coreY', hist: fixed, fixed: true }, { key: 'refY', hist: ref }] };
+}
 /** 每段抽检单帧的帧号（段内第几帧） */
 export const PROBE = [0, 24, 47];
 /** 正式结论要齐的：三段、每段帧数、确定性要比的帧数 */
@@ -109,7 +117,8 @@ export class LogHist {
  * 一段的窗口逐像素时间标准差，记进每一边的直方图，返回 { valid: 有效的窗口数, moved: 其中动态的窗口数 }。frameAt(j) 给第 j 帧核心的
  * { alpha, id, depth, motion }（w × h，行从上到下；motion 每像素两个数，是到下一整帧的位移，像素，原点左上、y 向下）与各边降噪后的亮度
  * （键名照 sides[].key）；n 是帧数，window 是窗口帧数（至少 2）。moved（负对照用）给了时，沿位移推出去的总位移 ≥ moved.minShift 的有效
- * 窗口另记进 moved.sides 各自的直方图：fixed 为真的一边在锚点像素上原地取 W 帧，否则取沿位移的那一份（键名要在 sides 里）。
+ * 窗口另记进 moved.sides 各自的直方图：fixed 为真的一边在锚点像素上原地取 W 帧，否则取沿位移的那一份（键名要在 sides 里）。给了
+ * moved.minContrast 时还要 moved.contrastKey 那一层在锚点像素上原地取的 W 帧 (最大 − 最小) ÷ 平均不小于它。
  */
 export function windowStats(frameAt, n, { w, h, window: W = WINDOW, sides, moved = null }) {
   if (!(Number.isInteger(W) && W >= 2)) throw new Error(`窗口至少 2 帧：${W}`);
@@ -129,6 +138,12 @@ export function windowStats(frameAt, n, { w, h, window: W = WINDOW, sides, moved
       for (const k of [...cache.keys()]) if (k < j - W) cache.delete(k);
     }
     return cache.get(j);
+  };
+  // 锚点像素上原地取的 W 帧，(最大 − 最小) ÷ 平均（平均不是正数时当 0）
+  const contrastAt = (fr, i, key) => {
+    let lo = Infinity, hi = -Infinity, sum = 0;
+    for (let j = 0; j < W; j++) { const y = fr[j][key][i]; lo = Math.min(lo, y); hi = Math.max(hi, y); sum += y; }
+    return sum > 0 ? (hi - lo) / (sum / W) : 0;
   };
   let valid = 0, nMoved = 0;
   for (let t = 0; t + W <= n; t++) {
@@ -163,7 +178,7 @@ export function windowStats(frameAt, n, { w, h, window: W = WINDOW, sides, moved
         if (!ok) continue;
         valid++;
         for (let s = 0; s < sides.length; s++) sides[s].hist.add(std(vals[s]));
-        if (extra.length && Math.hypot(u - x, v - y) >= moved.minShift) {
+        if (extra.length && Math.hypot(u - x, v - y) >= moved.minShift && (!moved.minContrast || contrastAt(fr, i, moved.contrastKey) >= moved.minContrast)) {
           nMoved++;
           for (const s of extra) {
             if (s.at >= 0) { s.hist.add(std(vals[s.at])); continue; }
@@ -262,6 +277,8 @@ export function renderRequest(f, packDir, packIndex, steps, position = 'center')
     pixelFilter: filter, filterWidth: Number(width), clampDirect: c.direct, clampIndirect: c.indirect, filterGlossy: r.filterGlossy ?? 0,
     override: { native: MATCH(r) },
     ...(r.motionBlur ? { shutterAngle: r.shutterAngleDeg, shutterSamples: steps, shutterPosition: position } : {}),
+    // 参考关了焦散（Cycles 的 caustics_reflective、caustics_refractive）就照着关
+    ...(r.caustics ? { causticsReflective: r.caustics.reflective !== false, causticsRefractive: r.caustics.refractive !== false } : {}),
   };
 }
 
@@ -387,13 +404,13 @@ async function runSegment({ seg, frames, formalIssues, packs, run, serve, oidnBi
   const [w, h] = [kept[0].w, kept[0].h], n = kept.length, window = moving ? WINDOW : n;
   const coreHist = new LogHist(), refHist = new LogHist(), baseHist = new LogHist(), negCore = new LogHist(), negRef = new LogHist(), negAligned = new LogHist();
   // 位移置零的负对照与正式读数同一遍算：同一份窗口里挑动态的，核心照常沿位移取一份、原地取一份，参考沿位移取
-  const moved = moving ? { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: negAligned }, { key: 'coreY', hist: negCore, fixed: true }, { key: 'refY', hist: negRef }] } : null;
+  const moved = moving ? zeroMotion({ aligned: negAligned, fixed: negCore, ref: negRef }) : null;
   const stats = windowStats(load, n, { w, h, window, sides: [{ key: 'coreY', hist: coreHist }, { key: 'refY', hist: refHist }, { key: 'baseY', hist: baseHist }], moved });
   const flicker = { ...flickerVerdict(coreHist, refHist, baseHist), window, validWindows: stats.valid };
   const pick = ({ medianRatio, p95Ratio, pass }) => ({ medianRatio, p95Ratio, pass });
   let negative, lead = null;
   if (moving) {
-    negative = { kind: 'zero-motion', minShift: MOVED_SHIFT, base: pick(flickerVerdict(negAligned, negRef)), ...flickerVerdict(negCore, negRef), validWindows: stats.moved };
+    negative = { kind: 'zero-motion', minShift: MOVED_SHIFT, minContrast: MOVED_CONTRAST, base: pick(flickerVerdict(negAligned, negRef)), ...flickerVerdict(negCore, negRef), validWindows: stats.moved };
   } else {
     // 亮度扰动只换核心一侧，参考一侧用上面那一份；照常的那一读数就是正式闪烁读数（同一份窗口）
     const at = Math.floor(n / 2), bumped = (j) => { const x = load(j); return j === at ? { ...x, coreY: x.coreY.map((v) => v * PERTURB_GAIN) } : x; };
@@ -541,7 +558,7 @@ export const command = defineCommand({
       ctx.out(`${s.ok ? '✓' : '✗'} ${s.seg}（${s.frames} 帧，窗口 ${f.window} 帧，有效窗口 ${f.validWindows}）闪烁中位数 ${x(f.core.median)}/${x(f.ref.median)} = ${f.medianRatio?.toFixed(3)}（≤ ${GATE.median}）  95 分位 ${x(f.core.p95)}/${x(f.ref.p95)} = ${f.p95Ratio?.toFixed(3)}（≤ ${GATE.p95}）  对齐地板 ${x(f.floor?.median)}/${x(f.floor?.p95)}（只记）`);
       for (const p of s.problems) ctx.out(`    ✗ 不齐：${p}`);
       for (const p of s.probes) ctx.out(`    ${p.pass ? '✓' : '✗'} 单帧第 ${p.k} 帧 HDR-FLIP ${x(p.value)}，门 ${x(p.threshold)}（地板 ${x(p.floor)}）`);
-      const neg = s.negative, what = neg.kind === 'zero-motion' ? `总位移 ≥ ${neg.minShift} 像素的窗口位移置零` : `第 ${neg.frame} 帧亮度乘 ${neg.gain}`;
+      const neg = s.negative, what = neg.kind === 'zero-motion' ? `总位移 ≥ ${neg.minShift} 像素、收敛图原地亮度变化 ≥ ${neg.minContrast * 100}% 的窗口位移置零` : `第 ${neg.frame} 帧亮度乘 ${neg.gain}`;
       ctx.out(`    ${neg.caught ? '✓' : '✗'} 负对照（${what}，有效窗口 ${neg.validWindows}）：照常 ${neg.base.medianRatio?.toFixed(3)}/${neg.base.p95Ratio?.toFixed(3)}${neg.base.pass ? '过' : '不过'}，换上之后 ${neg.medianRatio?.toFixed(3)}/${neg.p95Ratio?.toFixed(3)}${neg.caught ? '，由过变不过' : '，没判出来'}`);
       if (s.lead) ctx.out(`    ${s.lead.pass ? '✓' : '✗'} 段首窗口：场景包第一行开快门${s.lead.firstRowRejected ? '被拒' : '没被拒'}；前一行${s.lead.previousRowSame ? '与段首同一状态（镜次从这一帧开始，只记）' : `换掉后段首那一帧${s.lead.differs ? '变了' : '没变'}`}`);
     }

@@ -555,6 +555,26 @@ fn closure_store(sd: ptr<function, ShadingPoint>, n: u32, c: Closure) {
     }
 }
 
+// 北冥：关焦散（编译开关 caustics_reflective_off、caustics_refractive_off；照 Cycles kernel/svm/closure.h 的 __CAUSTICS_TRICKS__）。
+// 打到这一点的射线上一次散射是漫反射时为真：Cycles 的 integrate_surface（kernel/integrator/shade_surface.h:774-789）把原始的
+// path.visibility 交给着色，带 PATH_RAY_VISIBILITY_DIFFUSE 就算，漫透射（Translucent）之后也算（path_state_ray_visibility 去掉透射
+// 过来的漫反射位只用于求交）；穿过透明面不改可见类；相机射线、介质散射之后不算。只在积分主循环里求表面闭包时用（阴影一路
+// shader_eval_shadow_cycles 照 Cycles 的阴影可见类不滤，不调它）。
+@if(caustics_reflective_off || caustics_refractive_off) fn caustics_diffuse_ray() -> bool {
+    return (state.visibility & PATH_RAY_VISIBILITY_DIFFUSE) != 0u;
+}
+
+// 北冥：原理化 BSDF 薄壁玻璃的菲涅耳带上关焦散（Cycles bsdf_thin_glass_setup 把 reflective_caustics、refractive_caustics 传给
+// bsdf_thin_glass_fresnel）。两样都开着时等于 bsdf_thin_glass_fresnel
+@if(caustics_reflective_off || caustics_refractive_off) fn caustics_thin_glass_fresnel(reflection_tint: vec3<f32>, transmission_tint: vec3<f32>, ior: f32, cos_theta_i: f32) -> FresnelRT {
+    let off = caustics_diffuse_ray();
+    var reflective = true;
+    var refractive = true;
+    @if(caustics_reflective_off) { reflective = !off; }
+    @if(caustics_refractive_off) { refractive = !off; }
+    return bsdf_thin_glass_fresnel_caustics(reflective, refractive, reflection_tint, transmission_tint, ior, cos_theta_i);
+}
+
 fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) {
     (*sd).emission = inputs.emission;
     (*sd).num_closure = 0u;
@@ -597,6 +617,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             c = Closure();
             c.weight = vec3<f32>(1.0);
             c.sample_weight = closure_sample_weight(c.weight);
+            // 关焦散（Cycles kernel/svm/closure.h:780-826）：两样都关时不建；只关一样时关掉的那一边染色写 0
+            @if(caustics_reflective_off && caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
             if (c.sample_weight > 0.0) {
                 c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
                 c.N = valid_reflection_N;
@@ -608,6 +630,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
                 c.exponent = -ior;
                 c.reflection_tint = col;
                 c.transmission_tint = col;
+                @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.reflection_tint = vec3<f32>(0.0); }
+                @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.transmission_tint = vec3<f32>(0.0); }
                 let gs = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)), c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
                 c.f0 = gs.f0;
                 c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
@@ -630,6 +654,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             c = Closure();
             c.weight = max(inputs.base_color, vec3<f32>(0.0));
             c.sample_weight = closure_sample_weight(c.weight);
+            // 关折射焦散时不建（Cycles kernel/svm/closure.h:738-749）
+            @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
             if (c.sample_weight > 0.0) {
                 c.kind = CLOSURE_BSDF_MICROFACET_GGX_REFRACTION;
                 c.N = valid_reflection_N;
@@ -707,6 +733,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         c = Closure();
         c.weight = inputs.metallic * weight;
         c.sample_weight = closure_sample_weight(c.weight);
+        // 关反射焦散时金属这一层不建，下面照旧按金属度衰减（Cycles kernel/svm/closure.h:322-353）
+        @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
         if (c.sample_weight > 0.0) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;
@@ -747,7 +775,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         let clamped_base_color = clamp(inputs.base_color, vec3<f32>(0.0), vec3<f32>(1.0));
         let ior = max(inputs.ior, 1e-5);
         if ((inputs.flags & MATERIAL_FLAG_THIN_WALLED) != 0u) {
-            let fr = bsdf_thin_glass_fresnel(inputs.specular_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
+            @if(!caustics_reflective_off && !caustics_refractive_off) let fr = bsdf_thin_glass_fresnel(inputs.specular_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
+            @if(caustics_reflective_off || caustics_refractive_off) let fr = caustics_thin_glass_fresnel(inputs.specular_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
             if (!all(fr.reflectance == vec3<f32>(0.0))) {
                 c = Closure();
                 c.weight = fr.reflectance * inputs.transmission_weight * weight;
@@ -801,6 +830,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             c = Closure();
             c.weight = inputs.transmission_weight * weight;
             c.sample_weight = closure_sample_weight(c.weight);
+            // 关焦散（Cycles kernel/svm/closure.h:363-418，generalized_schlick_setup）：两样都关时不建；只关一样时关掉的那一边染色写 0
+            @if(caustics_reflective_off && caustics_refractive_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
             if (c.sample_weight > 0.0) {
                 let backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
                 c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
@@ -813,6 +844,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
                 c.exponent = -ior;
                 c.reflection_tint = vec3<f32>(1.0);
                 c.transmission_tint = sqrt(clamped_base_color);
+                @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.reflection_tint = vec3<f32>(0.0); }
+                @if(caustics_refractive_off) if (caustics_diffuse_ray()) { c.transmission_tint = vec3<f32>(0.0); }
                 let g = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)) * inputs.specular_tint, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
                 c.f0 = g.f0;
                 c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
@@ -833,6 +866,8 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         c = Closure();
         c.weight = weight;
         c.sample_weight = closure_sample_weight(c.weight);
+        // 关反射焦散时这一层不建，下面的漫反射也不按它的反照率衰减（Cycles kernel/svm/closure.h:439-472）
+        @if(caustics_reflective_off) if (caustics_diffuse_ray()) { c.sample_weight = 0.0; }
         if (c.sample_weight > 0.0) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;

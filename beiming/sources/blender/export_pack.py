@@ -1625,6 +1625,14 @@ def collect_texspaces(rows, dg):
     return {name: tuple(dict.fromkeys(vals)) for name, vals in texspaces.items()}
 
 
+def _caustics_off(scene):
+    """Cycles 的「反射焦散」「折射焦散」（Render > Light Paths > Caustics）关着的那几项，照场景包契约 3.12 的键名写 False；都开着是空的。
+    这两项能打关键帧，要在导出的那一帧的 pose 里读"""
+    cycles = getattr(scene, 'cycles', None)
+    return {key: False for key, prop in (('causticsReflective', 'caustics_reflective'), ('causticsRefractive', 'caustics_refractive'))
+            if cycles is not None and not getattr(cycles, prop, True)}
+
+
 def _collect_pack(scene, entities, job, pose):
     frames = job['frames']
     repaired = dict(face=0, fallbackZ=0)
@@ -1683,6 +1691,7 @@ def _collect_pack(scene, entities, job, pose):
         if scene.render.film_transparent and seen:
             raise GraphError('contract.unsupported-input', f'胶片透明时相机看得见的矩形灯核心画不出来（透明底只算几何）：{"、".join(seen)}；关掉这些灯的相机可见性，或关掉胶片透明')
         world_sig = _world_signature(scene, dg)
+        caustics = _caustics_off(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
         mesh_data0 = {obj: obj.data for obj in (scene.objects[n] for n in owners)} if len(frames) > 1 else {}
@@ -1719,6 +1728,8 @@ def _collect_pack(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
                 if _world_signature(scene, dg) != world_sig or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')
+                if _caustics_off(scene) != caustics:
+                    raise ValueError(f'第 {frame} 帧关焦散的设置变化（反射焦散、折射焦散），场景包只有一份 integrator')
             for i, (obj, scale, _mesh, _material, entity) in enumerate(rows):
                 matrix = AXIS @ np.array(obj.evaluated_get(dg).matrix_world) @ AXIS.T
                 matrix[:3, :3] /= scale
@@ -1773,6 +1784,9 @@ def _collect_pack(scene, entities, job, pose):
                 source=dict(exporter=EXPORTER, blender=bpy.app.version_string.split()[0], sha256=job['sourceSha256']),
                 ext={'blender.sourceFrames': frames, 'blender.label': job['label'], 'blender.zeroCornerNormals': repaired,
                      'blender.unexported': unexported})
+    # 关着的焦散写进 integrator（导出的第一帧读的，各帧要一样）；两样都开着（缺省）不写，包与原来逐字相同
+    if caustics:
+        pack['integrator'] = caustics
     extra_files = [(world['env']['file'], world_env_pixels)] if world_env_pixels is not None else []
     return pack, meshes, instances, tables, stats, extra_files
 

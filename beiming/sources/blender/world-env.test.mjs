@@ -465,7 +465,7 @@ print('RESULT:' + json.dumps({
   }
 });
 
-test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收，相机看得见的矩形灯要拒收', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
+test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收，相机看得见的矩形灯要拒收；关着焦散时写进 integrator', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'beiming-wenv-film-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const py = `
@@ -551,6 +551,36 @@ for camera_visible in (True, False):
     except Exception as e:
         lamp[tag] = f"{getattr(e, 'code', '')}: {e}"
 print('LAMP ' + json.dumps(lamp, sort_keys=True, ensure_ascii=False))
+
+# Cycles 的反射焦散、折射焦散关着时写进 integrator；两样都开着（缺省）不写
+caus = {}
+for refl, refr in ((True, True), (False, True), (True, False), (False, False)):
+    scene = build(False, False)
+    scene.cycles.caustics_reflective = refl
+    scene.cycles.caustics_refractive = refr
+    tag = f"caus-{int(refl)}{int(refr)}"
+    export(scene, tag, [1], noop_pose)
+    caus[tag] = json.loads((root / tag / 'pack.json').read_text()).get('integrator')
+# 反射焦散打关键帧：第 1 帧开、第 20 帧关，停在第 1 帧。只导第 20 帧要照第 20 帧写；导第 1、20 帧时两帧不一样，场景包只有一份，要拒收
+scene = build(False, False)
+scene.cycles.caustics_reflective = True
+scene.cycles.keyframe_insert('caustics_reflective', frame=1)
+scene.cycles.caustics_reflective = False
+scene.cycles.keyframe_insert('caustics_reflective', frame=20)
+scene.frame_set(1)
+@contextlib.contextmanager
+def at(frame):
+    scene.frame_set(frame)
+    yield
+    scene.frame_set(1)
+export(scene, 'caus-key20', [20], at)
+caus['caus-key20'] = json.loads((root / 'caus-key20' / 'pack.json').read_text()).get('integrator')
+try:
+    export(scene, 'caus-key1-20', [1, 20], at)
+    caus['caus-key1-20'] = None
+except Exception as e:
+    caus['caus-key1-20'] = str(e)
+print('CAUS ' + json.dumps(caus, sort_keys=True, ensure_ascii=False))
 print('SEEN ' + json.dumps(seen, sort_keys=True))
 `;
   const stdout = runBlender(py);
@@ -561,6 +591,10 @@ print('SEEN ' + json.dumps(seen, sort_keys=True))
   const lamp = JSON.parse(stdout.split('\n').find((l) => l.startsWith('LAMP ')).slice(5));
   assert.match(lamp['lamp-seen'] ?? '没拒收', /contract\.unsupported-input.*相机看得见的矩形灯.*rect/);
   assert.equal(lamp['lamp-hidden'], null);
+  const caus = JSON.parse(stdout.split('\n').find((l) => l.startsWith('CAUS ')).slice(5));
+  assert.match(caus['caus-key1-20'] ?? '没拒收', /第 20 帧关焦散的设置变化/);
+  delete caus['caus-key1-20'];
+  assert.deepEqual(caus, { 'caus-11': null, 'caus-01': { causticsReflective: false }, 'caus-10': { causticsRefractive: false }, 'caus-00': { causticsReflective: false, causticsRefractive: false }, 'caus-key20': { causticsReflective: false } });
 });
 
 test('方向性程序化世界：16 种子 Cycles v5.2.3 实渲对拍（visibleToCamera 真/假）与负对照（90° 旋转/错乘强度必挂）', { skip: SKIP_BLENDER, timeout: 180000 }, async (t) => {
