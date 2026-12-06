@@ -54,7 +54,8 @@ export const prepare = {
       .map(f => path.resolve(ctx.film.dir, f)).filter(f => fs.existsSync(f) && fs.statSync(f).isFile()).sort();
     // 模型经外置整备工具处理的作品：换了 BNE_COND_BIN 指向的可执行文件，旧的整备结果不再复用。没用整备的作品键值不变。
     const condBin = (N.models || []).some(m => m.condition) && (ctx.env || process.env).BNE_COND_BIN;
-    const cond = condBin && fs.existsSync(path.resolve(ROOT, condBin)) ? { cond: ctx.fileHash(path.resolve(ROOT, condBin)) } : {};
+    const condFile = condBin && path.resolve(ROOT, condBin);
+    const cond = condFile && fs.existsSync(condFile) && fs.statSync(condFile).isFile() ? { cond: ctx.fileHash(condFile) } : {};
     return ctx.hashJson({
       step: 'prepare@1', film: ctx.hashTree(ctx.film.dir, { exclude: [...FILM_EXCLUDE, 'media'] }), srcs: srcs.map(f => [ctx.rel(f), ctx.fileHash(f)]),
       native: ctx.hashTree(path.join(ROOT, 'engine/native')), audio: ctx.hashTree(path.join(ROOT, 'engine/audio')), python: ctx.tools.python || null, ...cond,

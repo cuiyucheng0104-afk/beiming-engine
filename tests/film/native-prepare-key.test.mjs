@@ -27,4 +27,6 @@ test('出片的素材准备缓存：用了整备的作品换工具后键值改�
   assert.ok(!Object.hasOwn(keyOf(false), 'cond'));
   assert.ok(!Object.hasOwn(keyOf(true, {}), 'cond'));
   assert.ok(!Object.hasOwn(keyOf(true, { BNE_COND_BIN: join(dir, 'missing') }), 'cond'));
+  // 误填成目录时不在算键值这一步报错，留给素材准备去报「工具不可用」。
+  assert.ok(!Object.hasOwn(keyOf(true, { BNE_COND_BIN: dir }), 'cond'));
 });

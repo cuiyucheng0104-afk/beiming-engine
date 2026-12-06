@@ -3,9 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { condArgs, loadLock, parseReport, resolveCond, runCond } from '../../engine/native/cond-cli.mjs';
 import { platformKey } from '../../engine/native/runtime.mjs';
@@ -25,7 +25,8 @@ const target = args => args[args.findIndex(a => a === '--out' || a === '--glb') 
 const leftovers = dir => readdirSync(dir).filter(n => n.startsWith('.cond-'));
 
 function workspace(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-cond-'));
+  // 适配器把路径解析成真实路径再用，这里也取真实路径，断言才能逐字比较。
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'bne-cond-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -216,6 +217,36 @@ test('runCond 拒绝把结果写回源文件，经目录链接指到同一个文
   assert.deepEqual(readFileSync(input), bytes);
   assert.deepEqual(leftovers(dirname(input)), []);
 });
+
+test('目录链接后面跟 .. 的输入按文件系统的解析结果认：指回输出文件就拒绝，否则读的就是解析出来的那个文件',
+  { skip: process.platform === 'win32' && 'Windows 按字面折叠 ..，没有这种差别' }, async t => {
+    const dir = workspace(t), bytes = cubeGlb();
+    mkdirSync(join(dir, 'assets', 'sub'), { recursive: true });
+    // 字面折叠后是 <dir>/cube.glb，文件系统解析出来却是 <dir>/assets/cube.glb。
+    writeFileSync(join(dir, 'cube.glb'), '另一个文件');
+    writeFileSync(join(dir, 'assets', 'cube.glb'), bytes);
+    symlinkSync(join(dir, 'assets', 'sub'), join(dir, 'link'));
+    const input = [dir, 'link', '..', 'cube.glb'].join(sep), source = join(dir, 'assets', 'cube.glb');
+    const refuse = async () => assert.fail('输出就是输入时不该启动工具');
+    await assert.rejects(runCond({ input, out: source, pipe, cond, spawn: refuse }), { exitCode: 2, code: 'usage.cond-same-file' });
+    await assert.rejects(runCond({ input: source, out: [dir, 'link', '..', 'cube.glb'].join(sep), pipe, cond, spawn: refuse }), { exitCode: 2, code: 'usage.cond-same-file' });
+    assert.deepEqual(readFileSync(source), bytes);
+    assert.equal(readFileSync(join(dir, 'cube.glb'), 'utf8'), '另一个文件');
+    const out = join(dir, 'mesh.glb');
+    const spawn = async (exe, args, opts) => {
+      assert.equal(args[args.indexOf('--in') + 1], source);
+      assert.equal(opts.cwd, dirname(source));
+      writeFileSync(target(args), readFileSync(source));
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    await runCond({ input, out, pipe, cond, spawn });
+    assert.deepEqual(readFileSync(out), bytes);
+    // 输出路径同样交给文件系统解析：写到 link/../out.glb 落在 assets/ 里，不落在字面折叠出来的位置。
+    await runCond({ input, out: [dir, 'link', '..', 'out.glb'].join(sep), pipe, cond, spawn });
+    assert.deepEqual(readFileSync(join(dir, 'assets', 'out.glb')), bytes);
+    assert.ok(!existsSync(join(dir, 'out.glb')));
+    assert.deepEqual([...leftovers(dir), ...leftovers(join(dir, 'assets'))], []);
+  });
 
 test('输出目录不存在时自动建好，两次运行各用各的临时目录', async t => {
   const { input, dir } = files(t), seen = [];

@@ -11,13 +11,14 @@
 //   parseReport(stdout) → 最后一行可解析的 JSON 对象，没有则返回 null。
 //   runCond({ input, out, pipe, strict, allowQuantized, validate, timeoutMs, env, cond, spawn })
 //     → { out, report, glb, cond: { version, verified, binarySha256 } }。validate 是 GLB 结构期望，默认超时十分钟。
-//     可以传入已核对的 cond 与替身 spawn。输出与输入是同一个文件时拒绝（不原地覆盖源文件）。
+//     可以传入已核对的 cond 与替身 spawn。输入与输出路径交给文件系统解析成真实路径再用（不按字面折叠 ..）；
+//     输出与输入是同一个文件时拒绝（不原地覆盖源文件）。
 //     工具写进输出目录下本次运行独占的临时目录，GLB 通过检查后才换名到 out，结束时只清理这个临时目录；
 //     严格断言回滚时错误的 candidate 保留候选指标。
 //   command → 供 runCli 使用的 status / run 命令声明。
 // 退出码：0 成功 · 1 工具运行失败 · 2 用法错误 · 3 工具缺失或核对失败 · 4 回滚或结构检查失败 · 124 超时。
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs';
@@ -84,16 +85,20 @@ export async function runCond({ input, out, pipe, strict = true, allowQuantized 
   env = process.env, cond, spawn: runTool = spawnStream }) {
   // 参数全部验完才碰磁盘。
   if (typeof out !== 'string' || !/\.glb$/i.test(out)) throw fail(EXIT.USAGE, 'cond-out', 'out 必须是 .glb 文件');
-  if (typeof input !== 'string' || !input || !existsSync(input)) throw fail(EXIT.USAGE, 'cond-input', `找不到输入文件：${input}`);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw fail(EXIT.USAGE, 'cond-timeout', '超时必须是正数');
-  input = resolve(input);
+  // 路径一律交给文件系统解析，不按字面折叠：目录链接后面跟着 .. 时，字面折叠出来的可能是另一个文件。
+  // 检查是不是同一个文件、交给工具读的、最后落位的，用的是同一套解析结果。
+  const missing = fail(EXIT.USAGE, 'cond-input', `找不到输入文件：${input}`);
+  if (typeof input !== 'string' || !input) throw missing;
+  input = await realpath(input).catch(() => { throw missing; });
   condArgs({ input, out, pipe, strict, allowQuantized });
   if (await fileId(out) === await fileId(input)) {
     throw fail(EXIT.USAGE, 'cond-same-file', `输出与输入是同一个文件：${input}`, '整备不原地覆盖源文件，把输出（--out，或 film.json 里的 to）换成另一个文件');
   }
   cond ??= await resolveCond({ env });
-  const outDir = dirname(resolve(out));
-  await mkdir(outDir, { recursive: true });
+  // 已有的目录不再 mkdir：Windows 上对盘符根目录 mkdir 会报权限错误。
+  if (!existsSync(dirname(out))) await mkdir(dirname(out), { recursive: true });
+  const outDir = await realpath(dirname(out)), final = join(outDir, basename(out));
   const tmp = await mkdtemp(join(outDir, '.cond-')), part = join(tmp, basename(out));
   const sweep = () => rm(tmp, { recursive: true, force: true });
   const cleanup = onCleanup(sweep);
@@ -117,7 +122,7 @@ export async function runCond({ input, out, pipe, strict = true, allowQuantized 
     // 必需扩展的名单由这里定死，不沿用调用方的 allowExtensions。
     try { glb = await validateGLB(part, { ...validate, allowExtensions: allowQuantized === true ? ['KHR_mesh_quantization'] : [] }); }
     catch (e) { throw fail(EXIT.CONTRACT, 'cond-glb', `整备后的 GLB 结构检查不通过：${e.message}`); }
-    await rename(part, out);
+    await rename(part, final);
     const { version, verified, binarySha256 } = cond;
     return { out, report, glb, cond: { version, verified, binarySha256 } };
   } finally {
