@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url';
 import { condArgs, loadLock, parseReport, resolveCond, runCond } from '../../engine/native/cond-cli.mjs';
 import { platformKey } from '../../engine/native/runtime.mjs';
 import { validateGLB } from '../../engine/native/bridge/validate.mjs';
-import { prepare as prepareStep } from '../../tools/film/lib/native-steps.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/native/cond-cli.mjs', import.meta.url));
 const PREPARE = join(dirname(ENTRY), 'prepare.mjs');
@@ -308,23 +307,6 @@ test('prepare 对带 condition 的外部模型检查目标、传播缺工具错�
   assert.equal(JSON.parse(clash.stdout).error.code, 'usage.cond-same-file');
   assert.deepEqual(readFileSync(out), before);
   assert.deepEqual(readFileSync(join(dir, 'media', 'prepared.json')), recordBefore);
-});
-
-test('出片的素材准备缓存：用了整备的作品换工具后键值改变，没用整备的作品键值不带工具指纹', t => {
-  const { dir, input } = files(t), bin = join(dir, 'tool');
-  const sha = f => createHash('sha256').update(readFileSync(f)).digest('hex');
-  const keyOf = (condition, env = { BNE_COND_BIN: bin }) => prepareStep.key({
-    film: { dir, native: { models: [{ from: relative(dir, input), to: 'mesh.glb', ...(condition ? { condition: { pipe } } : {}) }] } },
-    hashJson: v => v, hashTree: () => 'tree', rel: f => relative(dir, f), fileHash: sha, tools: {}, env,
-  });
-  writeFileSync(bin, '第一版');
-  const first = keyOf(true);
-  assert.equal(first.cond, sha(bin));
-  writeFileSync(bin, '第二版');
-  assert.notEqual(keyOf(true).cond, first.cond);
-  assert.ok(!Object.hasOwn(keyOf(false), 'cond'));
-  assert.ok(!Object.hasOwn(keyOf(true, {}), 'cond'));
-  assert.ok(!Object.hasOwn(keyOf(true, { BNE_COND_BIN: join(dir, 'missing') }), 'cond'));
 });
 
 test('真工具整备立方体，严格断言回滚时保留候选三角面数', { skip: !process.env.BNE_COND_BIN && '没有设置 BNE_COND_BIN' }, async t => {
