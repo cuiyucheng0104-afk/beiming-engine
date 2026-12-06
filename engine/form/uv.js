@@ -3,6 +3,7 @@
 // 片按包围矩形装箱，弧形片在自己的矩形里只占一半上下；要再高得按片的真实轮廓装。
 //   segmentCharts(mesh, {maxAngleDeg, minTris}?) → {triChart, charts}，按边生长并吸收小片。
 //   unwrapCharts(mesh, triChart, {iterations, relax}?) → {mesh, vertChart, chartArea3d, chartAreaUv}，沿片界复制顶点。
+//       顶点在片界处拆开后重新编号，输出只含被面引用的顶点；没被任何面引用的顶点重排后无从指到，不保留。
 //   packCharts(mesh, vertChart, {padding, resolution, rotate, rule}?) → {mesh, scale, rects, coverage}，间距单位为像素。
 //   buildAtlas(mesh, opts?) → {mesh, triChart, vertChart, charts, scale, rects, metrics, candidate, tried, refinement}。
 //       refinement 记录入选布局为消除折叠而拆开的父片数 splitCharts 及最大减半层数 maxDepth。

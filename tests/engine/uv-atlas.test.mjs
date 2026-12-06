@@ -451,6 +451,40 @@ test('重复构建得到相同哈希，旧 UV 及输入的其余通道保持原�
   assert.deepEqual(a.candidate,b.candidate); assert.deepEqual(a.tried,b.tried);
 });
 
+test('没被任何面引用的顶点不进输出，输入原样保留', () => {
+  const colors = [1,0,0, 0,1,0, 0,0,1, 1,1,1];
+  const m = makeMesh({ ...square(), tris: [0,1,2], colors });
+  for (const out of [unwrapCharts(m,segmentCharts(m).triChart).mesh, buildAtlas(m).mesh]) {
+    assert.equal(out.verts.length,9); assert.equal(out.uvs.length,6);
+    assert.deepEqual(Array.from(out.colors),colors.slice(0,9));
+  }
+  assert.equal(m.verts.length,12); assert.deepEqual(Array.from(m.colors),colors);
+});
+
+test('长宽互换的两片转四分之一圈后装得更满，转过的片不镜像、面积比例不变', () => {
+  // 不转时两片并排，总宽 1.1 限住缩放；转一片后叠放，只受总高 0.8 限制。
+  const quad = (x,w,h) => [x,0,0, x+w,0,0, x+w,h,0, x,h,0];
+  const m = makeMesh({ verts: [...quad(0,0.7,0.4), ...quad(2,0.4,0.7)], tris: [0,1,2, 0,2,3, 4,5,6, 4,6,7],
+    uvs: [0,0, 0.7,0, 0.7,0.4, 0,0.4, 0,0, 0.4,0, 0.4,0.7, 0,0.7] });
+  const vertChart = Uint32Array.from([0,0,0,0,1,1,1,1]);
+  const fixed = packCharts(m,vertChart,{ rotate: false }), turned = packCharts(m,vertChart,{ rotate: true });
+  assert.ok(turned.scale > 1.1*fixed.scale, `${turned.scale} 对 ${fixed.scale}`);
+  checkPacking(turned.rects,4/1024);
+  const wide = [];
+  for (let c = 0; c < 2; c++) {
+    const points = [0,1,2,3].map(i => uv(turned.mesh,4*c+i));
+    const box = [Math.min(...points.map(p => p[0])), Math.min(...points.map(p => p[1])),
+      Math.max(...points.map(p => p[0])), Math.max(...points.map(p => p[1]))];
+    box.forEach((x,k) => close(x,turned.rects[4*c+k],2**-24));
+    wide.push(box[2]-box[0] > box[3]-box[1]);
+    for (const [i,j,k] of [[0,1,2],[0,2,3]]) {
+      const [a,b,d] = [points[i],points[j],points[k]];
+      close(((b[0]-a[0])*(d[1]-a[1])-(b[1]-a[1])*(d[0]-a[0]))/2, 0.14*turned.scale**2, 1e-6);
+    }
+  }
+  assert.equal(wide[0],wide[1]);
+});
+
 test('空网格、单面、全退化面均能构建', () => {
   const empty = buildAtlas(makeMesh({ verts: [],tris: [] }));
   assert.equal(empty.charts,0); assert.equal(empty.metrics.coverage,0);
