@@ -103,7 +103,7 @@ test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门�
   assert.deepEqual([r6.same, r6.ok, r6.off.ok, r6.on.ok], [true, false, false, true], '不开的那一轮全判：子层 HDR-FLIP 不过就不过，被判的几项一致也不算');
 });
 
-test('自适应采样的负对照逐项比：同一批种子不开时过、负对照不过的项算判出，亮度分位单独翻也算，前几个种子能量比出门挡不住 color 的 HDR-FLIP；子层的 HDR-FLIP 不算项；不开时就不过或算不出的项不算', () => {
+test('自适应采样的负对照逐项比：同一批种子不开时过、负对照不过的项算判出，亮度分位单独翻也算，前几个种子能量比出门挡不住 color 的 HDR-FLIP，参考全黑的层亮了也算；子层的 HDR-FLIP 不算项；不开时就不过或算不出的项不算', () => {
   const { clean, loud, bright, sub, color, PASS, profile } = adaptiveFixture();
   const P99 = [...PASS.slice(0, 2), { p: 99, pass: false }];
   const base = { ...profile([color(clean), sub(clean)]), firstSeedsPercentiles: PASS };
@@ -120,6 +120,14 @@ test('自适应采样的负对照逐项比：同一批种子不开时过、负�
   assert.equal(items.find((i) => i.item === 'energy' && i.name === 'color').before, false);
   assert.deepEqual(items.filter((i) => i.caught).map((i) => [i.item, i.name]), [['flip', 'color']]);
   assert.equal(lightNegativeCaught(skewed, color(loud)).caught, false);
+  // 参考全黑的层：正式那一轮 16 个种子全黑，负对照这一层亮了一个像素，能量比这一项从过变成不过
+  const zero = new Float32Array(3 * 32 * 32), lit = zero.map((_, i) => (i === 0 ? 1 : 0));
+  const dark = (cores, flipRecordOnly = false) => judgeChannel('transmissionDirect', 32, 32, { cores, seeds: Array(16).fill(zero), converged: zero, ref: {}, welch: false, flipRecordOnly });
+  const black = dark(Array(16).fill(zero));
+  assert.ok(black.ok && black.energySeeds === null && black.floor.status === 'black');
+  const darkBase = { ...base, channels: [color(clean), sub(clean), black] };
+  assert.deepEqual(caught(darkBase, profile([color(clean), sub(clean, true), dark([lit, zero, zero, zero], true)])), [['energy', 'transmissionDirect']]);
+  assert.deepEqual(caught(darkBase, profile([color(clean), sub(clean, true), dark(Array(4).fill(zero), true)])), [], '负对照这一层照样全黑：判不出');
   // 不开时亮度 P99 就不过：不算；没记前几个种子的分位：算不出，不算
   assert.deepEqual(caught({ ...base, firstSeedsPercentiles: P99 }, profile([color(clean), sub(clean, true)], P99)), []);
   assert.deepEqual(adaptiveNegativeItems({ ...base, firstSeedsPercentiles: null }, profile([color(clean), sub(clean, true)], P99)).find((i) => i.item === 'percentiles' && i.name === 99),

@@ -30,8 +30,8 @@
 //   对地板、亮度分位；子层（光路通道、分灯组）的 HDR-FLIP 照算、写进报告，这一层的 floor.recordOnly 为真，只记不判；不算 Welch。
 //   为什么子层只记不判见 ADAPTIVE。开与不开的判定只在这几项上比，要完全一致；不开的那一轮照旧是正式的第 5 级，全判，自己要过。
 //   另有一条负对照：生产参考那一套用过松的阈值（ADAPTIVE.negative）出 4 个种子，判法同开了的那一轮，被判的几项里至少一项要从过变成
-//   不过。逐项比同一批种子（正式那一轮的前 4 个）：不开时这一项过、负对照不过才算；能量比取这 4 个种子逐种子能量比的均值，HDR-FLIP 两边
-//   都是种子 0，亮度分位读正式那一轮另记的前 4 个种子均值图的分位（firstSeedsPercentiles）；不开时就不过的项不算（--no-negative 时
+//   不过。逐项比同一批种子（正式那一轮的前 4 个）：不开时这一项过、负对照不过才算；能量比取这 4 个种子逐种子能量比的均值（参考全黑的层：正式
+//   那一轮全黑就算过），HDR-FLIP 两边都是种子 0，亮度分位读正式那一轮另记的前 4 个种子均值图的分位（firstSeedsPercentiles）；不开时就不过的项不算（--no-negative 时
 //   与别的负对照一起不跑）。
 //   各套记每个像素实际采了的样本数的均值（render-pack 统计的 adaptive.samplesMean，种子间取平均）与墙钟秒数。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--compare-adaptive] [--out 报告.json]
@@ -68,8 +68,8 @@ export const LIGHT_NEGATIVE = 1.1;
  *  【实测】苹果 M5 Pro、16 个种子、最少 768 个（平均 784 到 787 个样本），种子 0 的 HDR-FLIP 是地板的几倍（物理 / 生产参考，不开 → 开）：塑料件
  *  color 0.967 / 0.968 → 1.031 / 1.036，在门内；子层里有三层超门：直接漫反射 1.134 → 1.437、直接光泽 1.099 → 1.362、环境 1.018 → 1.412 / 1.423，
  *  其余子层在门内；开了的那一轮各层能量比 0.9975 到 1.0094，亮度分位都过。同一张（物理参考、种子 0）不开自适应、固定 784 个样本：color 1.032、
- *  直接漫反射 1.437、直接光泽 1.362、环境 1.412，四项与开了的最大相差约 0.0011 倍地板；固定 512 个：1.093、1.526、1.467、1.901。开自适应在这个场景里就等于全画面
- *  均匀采 784 个，差在样本预算，不在实现。Cycles 的停采判据只读合成的 color 一层和它的半份缓冲（这里照搬），光路通道与分灯组的噪声不受阈值约束；
+ *  直接漫反射 1.437、直接光泽 1.362、环境 1.412，四项与开了的最大相差约 0.0011 倍地板；固定 512 个：1.093、1.526、1.467、1.901。开自适应在这个场景里平均采样数
+ *  接近固定 784 个，读数也几乎相同，差在样本预算，不在实现。Cycles 的停采判据只读合成的 color 一层和它的半份缓冲（这里照搬），光路通道与分灯组的噪声不受阈值约束；
  *  子层的地板却是满采样的，Cycles 自己开了自适应也过不了。所以开了的那一轮子层的 HDR-FLIP 只记不判（见文件头）。头部的旧场景包（有自相交面）
  *  不开就不过：color 1.30 / 1.34，开了 1.34 / 1.38。
  *  负对照用过松的阈值 0.5、最少 16 个样本（第一次检查在第 32 个样本之后，几乎全部像素在那里停采），4 个种子：各层能量比 0.9965 到 1.0179，都在
@@ -315,11 +315,16 @@ export function lightNegativeCaught(before, after, count = NEGATIVE_SEEDS.length
 const firstSeedsEnergy = (c, count) => { const part = c?.energySeeds?.slice(0, count) ?? []; return part.length === count ? part.reduce((a, x) => a + x, 0) / count : null; };
 
 /** 自适应采样负对照逐项比（见文件头）：被判的几项（verdicts）里，同一批种子不开时这一项过、负对照 neg 不过，这一项算判出。base 是正式那一轮
- *  （不开）的那一套。不开时就不过（before 为 false）或算不出（null：参考全黑的层没有能量比，或没记前几个种子的分位）的项不算 */
+ *  （不开）的那一套。参考全黑的层没有能量比：正式那一轮 16 个种子全黑（energyOk）时前几个种子也全黑，能量比这一项算过；不全黑时正式那一轮
+ *  已经不过，算不出。不开时就不过（before 为 false）或算不出（null，另有没记前几个种子的分位）的项不算 */
 export function adaptiveNegativeItems(base, neg, count = NEGATIVE_SEEDS.length) {
   const layer = (name) => base.channels.find((c) => c.name === name);
   const before = {
-    energy: (name) => { const e = firstSeedsEnergy(layer(name), count); return e === null ? null : e >= LIMITS.energy[0] && e <= LIMITS.energy[1]; },
+    energy: (name) => {
+      const c = layer(name), e = firstSeedsEnergy(c, count);
+      if (e === null) return c?.energySeeds === null && c.energyOk ? true : null;
+      return e >= LIMITS.energy[0] && e <= LIMITS.energy[1];
+    },
     flip: (name) => (layer(name) ? flipPass(layer(name).floor) : null),
     percentiles: (p) => base.firstSeedsPercentiles?.find((q) => q.p === p)?.pass ?? null,
   };
