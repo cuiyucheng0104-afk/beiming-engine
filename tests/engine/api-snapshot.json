@@ -82,6 +82,20 @@
     "poseEyes"
    ]
   },
+  "engine/form/hull.js": {
+   "stability": "experimental",
+   "exports": [
+    "candidateAxes",
+    "computeConvexHull",
+    "decomposeConvexHulls",
+    "decomposeConvexHullsPerPart",
+    "hullPairIntersects",
+    "hullPlanes",
+    "hullRayIntersect",
+    "hullSignedDistancePoint",
+    "splitTrisByPlane"
+   ]
+  },
   "engine/form/loft.js": {
    "stability": "stable",
    "exports": [
@@ -93,6 +107,16 @@
     "ringsAt",
     "sideAngle",
     "unwrap"
+   ]
+  },
+  "engine/form/physics.js": {
+   "stability": "experimental",
+   "exports": [
+    "MATERIAL_DENSITIES",
+    "computeBodyInertia",
+    "computePhysicsReport",
+    "inferDensityFromMaterial",
+    "stabilizePositions"
    ]
   },
   "engine/form/plants.js": {
