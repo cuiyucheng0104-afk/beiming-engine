@@ -137,7 +137,7 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
     return p;
   };
   // 读回一律读「画之前选定的那个目标」：作品可能在 render() 里改 depthBuffer，画完再重选会读到没画过的另一个目标
-  let stepped = null;
+  const stepped = new WeakMap();   // 作品 → stepFrame 实际画的目标
   const readRgba = rt => {
     const gpuTex = renderer.backend?.get?.(rt.texture)?.texture;
     // 作品可以覆盖渲染器读回方法，自定义读回沿用原接口。
@@ -176,7 +176,7 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       renderer.setRenderTarget(rt);
       work.render(f);
       check();
-      stepped = rt;
+      stepped.set(work, rt);
     },
     renderFrame(work, f) {
       check();
@@ -195,7 +195,7 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       return readYuv(rt);
     },
     readFrame: (work, format) => {
-      const rt = stepped ?? targetFor(work);   // stepFrame 实际画的那个目标
+      const rt = stepped.get(work) ?? targetFor(work);   // 该作品 stepFrame 实际画的那个目标；要紧跟在它的 stepFrame 之后读，同一目标被别的作品重画后读到的是后者
       return format === 'yuv420p' ? readYuv(rt) : readRgba(rt);
     },
     async dispose() {

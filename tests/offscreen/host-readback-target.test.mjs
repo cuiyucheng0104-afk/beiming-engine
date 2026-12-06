@@ -28,6 +28,13 @@ test('作品在 render() 里把 depthBuffer 改成 false：renderFrame / renderF
     const w = flip();
     host.stepFrame(w, 2);
     assert.ok(white(await host.readFrame(w, 'rgba')), 'stepFrame + readFrame');
+    // 两个作品画到不同目标（有深度 / 无深度）后交替读回：各读各的，不串
+    const solid = (color, depthBuffer) => ({ depthBuffer, render() { host.renderer.setClearColor(color, 1); host.renderer.clear(); } });
+    const a = solid(0xffffff, true), b = solid(0x000000, false);
+    host.stepFrame(a, 3);
+    host.stepFrame(b, 4);
+    assert.ok(white(await host.readFrame(a, 'rgba')), 'A 读回自己的白帧');
+    assert.ok((await host.readFrame(b, 'rgba'))[0] < 50, 'B 读回自己的黑帧');
   } finally {
     await host.dispose();
   }
