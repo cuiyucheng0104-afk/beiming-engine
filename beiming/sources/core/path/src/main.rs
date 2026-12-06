@@ -548,7 +548,7 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
     }
 }
 
-/// 北冥：`fncheck-host <函数标识>`：宿主一侧照 Cycles 移植的函数（`pixel_filter`），协议同函数级比对外壳的标准答案程序
+/// 北冥：`fncheck-host <函数标识>`：宿主一侧照 Cycles 移植的函数（`pixel_filter`、`packed_normal`、`pack` 的快门里变焦），协议同函数级比对外壳的标准答案程序
 /// （../../fncheck/cycles/ref.cpp）：stdin 是小端 f32 流，每组 n_in 个；stdout 每组 n_out 个。标识不认识退出 1，最后一组不完整退出 2。
 fn fncheck_host(id: &str) -> Result<()> {
     use beiming_core_path::pixel_filter as pf;
@@ -562,6 +562,8 @@ fn fncheck_host(id: &str) -> Result<()> {
         }),
         "packed_normal_decode" => (2, 3, |i, o| o.copy_from_slice(&beiming_core_path::packed_normal::decode(i[0] as u32 | (i[1] as u32) << 16))),
         "packed_normal_decode_simd" => (2, 3, |i, o| o.copy_from_slice(&beiming_core_path::packed_normal::decode_simd(i[0] as u32 | (i[1] as u32) << 16))),
+        // 相机在快门里变焦（pack.rs）：相邻两个关键时刻的 fovY 与之间的位置；标准答案在快门前半段、后半段各出一个，这里两个都是它
+        "half_tan_between" => (3, 2, |i, o| o.fill(pack::half_tan_between(f64::from(i[0]), f64::from(i[1]), f64::from(i[2])) as f32)),
         "filter_func_box" => (2, 1, |i, o| o[0] = pf::filter_func_box(i[0], i[1])),
         "filter_func_gaussian" => (2, 1, |i, o| o[0] = pf::filter_func_gaussian(i[0], i[1])),
         "filter_func_blackman_harris" => (2, 1, |i, o| o[0] = pf::filter_func_blackman_harris(i[0], i[1])),

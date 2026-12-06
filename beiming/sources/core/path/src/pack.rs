@@ -3055,19 +3055,24 @@ pub fn camera_at(p: &Pack, k: usize, t: f64) -> Result<Moment> {
     Ok(cam)
 }
 
-/// 北冥：motion 层在快门里那一刻的 fovY：相邻两行之间按半视角的正切线性插值（Cycles 的透视运动插值光栅到相机的矩阵，变的是
-/// 这个正切），落在整帧上就是那一行的，所以 360 度从帧起点打开的读数等于整帧差分。颜色样本的快门里 fovY 照旧取第 k 行（一帧之内
-/// 变焦不支持）。
+/// 北冥：快门里 fovY 为 `a`、`b` 的两个关键时刻之间 `s` 处（[0, 1]）半视角的正切 tan(fovY / 2)：在两个正切之间线性插值。照 Cycles
+/// 的透视运动（kernel/camera/camera.h 第 53 到 69 行）：光栅点按快门打开、正中、关上三个时刻的投影各变成相机空间近裁面上的一个点，
+/// 在相邻两个之间按时刻线性插值；光栅点在屏幕上的坐标不随时刻变，这个点离光轴的距离与半视角的正切成正比，插值的就是这个正切。
+/// motion 层（`fov_at`）与颜色样本的快门（`build_at`）都用它。
+pub fn half_tan_between(a: f64, b: f64, s: f64) -> f64 {
+    let (ta, tb) = ((a * 0.5).tan(), (b * 0.5).tan());
+    ta + (tb - ta) * s
+}
+
+/// 北冥：motion 层在快门里那一刻的 fovY：相邻两行之间按半视角的正切线性插值（`half_tan_between`），落在整帧上就是那一行的，所以
+/// 360 度从帧起点打开的读数等于整帧差分。颜色样本的快门取同一个正切（`build_at`）。
 fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
     let fov = |f: usize| p.frames_camera.field(p.frames_camera.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64);
     Ok(match moment_rows(p, k, t)? {
         None => fov(k),
         Some((a, _, s)) if s == 0.0 => fov(a),
         Some((_, b, s)) if s == 1.0 => fov(b),
-        Some((a, b, s)) => {
-            let (ta, tb) = ((fov(a) * 0.5).tan(), (fov(b) * 0.5).tan());
-            2.0 * (ta + (tb - ta) * s).atan()
-        }
+        Some((a, b, s)) => 2.0 * half_tan_between(fov(a), fov(b), s).atan(),
     })
 }
 
@@ -3079,7 +3084,13 @@ fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
 /// 只有整帧的状态，所以这里的关键帧是相邻的整帧。匀速的平移与绕定轴的转动两边相同，一帧之内有加速度的运动两边不同。
 /// - t 是 0、两行逐位相同的不插值，原样用第 k 行的：不动的东西和不开快门时逐位相同。
 /// - 相邻两行有一行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
-/// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
+/// - 相邻两行的 fovY 不同（快门里在变焦）：相机半视角的正切在两行之间线性插值（`half_tan_between`，Cycles 的透视运动，和 motion
+///   层同一个值；Blender 在快门打开、关上两刻的视角与正中不同时才开它，blender/camera.cpp 第 888 到 900 行）。光圈与对焦距离不跟着
+///   变：Cycles 的光圈由这一帧的焦距与 f 值算一次（blender/camera.cpp 第 290 到 297 行），透视运动只换投影（scene/camera.cpp 第 411
+///   到 420 行），所以传感器跟正切同比缩放，内核算出的焦距与光圈（lib.rs `prepare_as`）仍是第 k 行的。和 Cycles 不一样的一处：内核
+///   的光线锥张角跟着这一刻的正切，Cycles 的光线微分取正中那一刻的像素步长（kernel/camera/camera.h 第 116 行），快门两端两边差
+///   快门时长一半里的变焦比例（一帧变焦 1%、快门 180 度时 0.25%），只影响贴图与凹凸取的锥宽。两行的 fovY 相同时不碰，和不变焦逐位相同。
+/// - 景深两列、灯、材质取第 k 行的。
 /// - 变形网格的顶点（变形表，场景包契约 5.13）：位置在相邻两行之间线性插值，每角法线线性插值后归一化（`deform_rows`），同 Cycles
 ///   变形运动模糊在两个关键时刻之间的取法（kernel/geom/motion_triangle.h）。
 /// - 要读的行包里没有（第 0 帧之前、最后一帧之后），报 `usage.bad-argument`。
@@ -3087,6 +3098,8 @@ fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
 /// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
 pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
     let rows = moment_rows(p, k, t)?;
+    let fov = |f: usize| p.frames_camera.field(p.frames_camera.row(f, 0), "fovY").map_or(1.0, |x| x[0]);
+    let zoom = rows.filter(|&(a, b, _)| fov(a) != fov(b)).map(|(a, b, s)| half_tan_between(f64::from(fov(a)), f64::from(fov(b)), s) as f32);
     let verts: Vec<(usize, Vec<f32>)> = rows.map_or(vec![], |(a, b, s)| p.deform.iter().enumerate().filter_map(|(i, d)| Some((i, deform_rows(d.as_ref()?, a, b, s)))).collect());
     let mats = (0..p.rows.len()).map(|i| Ok(instance_at(p, k, i, t)?.f32())).collect::<Result<Vec<_>>>()?;
     let cam = camera_at(p, k, t)?.f32();
@@ -3107,13 +3120,20 @@ pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option
             (i, old)
         })
         .collect();
-    let built = build(p, k, size, preset, presets, overrides);
+    let mut built = build(p, k, size, preset, presets, overrides);
     p.frames_instances.data[ri].copy_from_slice(&saved.0);
     p.frames_camera.data[rc].copy_from_slice(&saved.1);
     for (i, old) in saved_verts {
         let d = p.deform[i].as_mut().expect("有变形表的网格");
         let r = d.frame_range(k);
         d.data[r].copy_from_slice(&old);
+    }
+    if let (Ok(b), Some(tan)) = (built.as_mut(), zoom) {
+        let c = &mut b.scene.camera;
+        if let Some(d) = c.dof.as_mut() {
+            d.sensor_width *= tan / c.tan_half_fov;
+        }
+        c.tan_half_fov = tan;
     }
     built
 }
@@ -4804,6 +4824,36 @@ mod tests {
         let at = |fov: f64| crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0).screen(x, size.0, size.1).unwrap();
         let want = (at(half) - at(f1)) / 0.5;
         assert!((f64::from(got[0]) - want.x).abs() < 1e-4 && (f64::from(got[1]) - want.y).abs() < 1e-4 && want.length() > 1.0, "{got:?} 对 {want:?}");
+    }
+
+    /// 快门里变焦也进颜色样本（`build_at`）：那一刻内核拿到的半视角正切和 motion 层同一个值（`fov_at`），光圈与对焦距离仍是第 k 行的
+    /// （Cycles 的光圈由这一帧的焦距与 f 值算一次）；落在整帧上、相邻两行 fovY 相同时和不插值逐位相同。三行的对焦距离、f 值也各不相同，
+    /// 误取了相邻行的景深两列也报得出来。
+    #[test]
+    fn zoom_inside_the_shutter_reaches_the_color_samples() {
+        let mut p = three_frames(|_| glam::DMat4::from_translation(glam::DVec3::new(1.0, 0.0, 0.0)));
+        for (k, (fov, focus, fstop)) in [(0.8f32, 2.0f32, 2.0f32), (0.9, 3.0, 2.8), (1.05, 4.5, 4.0)].into_iter().enumerate() {
+            p.frames_camera.data[k * 19 + 16..k * 19 + 19].copy_from_slice(&[fov, focus, fstop]);
+        }
+        let kernel = |b: Built| {
+            let mut sc = b.scene;
+            let prep = crate::prepare_as(false, &mut sc, &mut vec![]);
+            (prep.params.cam_pos[3], prep.params.cam_right[3], prep.params.cam_up[3])
+        };
+        let at = |p: &mut Pack, k: usize, t: f64| kernel(build_at(p, k, t, (64, 32), None, &presets(), None).unwrap());
+        let row = |p: &Pack, k: usize| kernel(build(p, k, (64, 32), None, &presets(), None).unwrap());
+        assert_eq!(at(&mut p, 1, 0.0), row(&p, 1), "t 是 0 就是第 k 行");
+        for (k, t) in [(1, 0.25), (1, 0.5), (2, -0.5), (2, -0.25)] {
+            let (tan, lens, focus) = at(&mut p, k, t);
+            let want = (fov_at(&p, k, t).unwrap() * 0.5).tan();
+            assert!((f64::from(tan) / want - 1.0).abs() < 1e-6, "第 {k} 帧 {t}：{tan} 对 {want}");
+            let (row_tan, row_lens, row_focus) = row(&p, k);
+            assert!((f64::from(tan) / f64::from(row_tan) - 1.0).abs() > 1e-3, "这一刻的视角和第 k 行的差得开");
+            assert!((lens / row_lens - 1.0).abs() < 1e-6 && focus == row_focus, "第 {k} 帧 {t}：光圈 {lens} 对 {row_lens}");
+        }
+        // 第 0、1 两行 fovY 相同：快门里不变焦，相机逐位是第 k 行的
+        p.frames_camera.data[16] = 0.9;
+        assert_eq!(at(&mut p, 1, -0.5), row(&p, 1));
     }
 
     /// 窗口里动不动（`rows_in_motion`）：窗口要插值的相邻两行不同就动，有一行被隐藏的不动。只被一行用的网格，照 Cycles 开着运动模糊时
