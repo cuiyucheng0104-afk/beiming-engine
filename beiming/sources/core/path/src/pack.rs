@@ -4096,9 +4096,9 @@ mod tests {
         p.materials[0].pattern.clear();
         p.materials[0].graph = Some(graph(0.25));
         let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
-        // 再加两个带图的材质（函数体不同，各编一个 node_graph_<k>，k 按材质号排），后一个带薄壁与 Cycles 透射标志
+        // 再加三个带图的材质（函数体不同，各编一个 node_graph_<k>，k 按材质号排）：只带薄壁、薄壁与 Cycles 透射都带、只带 Cycles 透射
         let m = sc.materials[sc.graphs[0].0 as usize];
-        for (c, flags) in [(0.375, 0), (0.5, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED)] {
+        for (c, flags) in [(0.375, scene::MATERIAL_FLAG_THIN_WALLED), (0.5, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED), (0.625, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION)] {
             sc.materials.push(scene::GpuMaterial { flags: m.flags | flags, ..m });
             sc.graphs.push((sc.materials.len() as u32 - 1, crate::nodegraph::compile(&graph(c), "m", "g").unwrap()));
         }
@@ -4141,8 +4141,8 @@ mod tests {
                 let in_entry = |to: &str| callees(&ep.function).into_iter().map(|c| usize::from(c == by_name[to]) + copies(&module, c, by_name[to], &mut HashMap::new())).sum::<usize>();
                 let shadows = in_entry("shader_eval_shadow_cycles");
                 assert!(shadows > 1, "入口 {} 里阴影求值只内联了 {shadows} 份，这条测试量不出复制", ep.name);
-                for (name, want) in [("node_graph_0", 1), ("node_graph_1", 1), ("node_graph_2", 1 + shadows)] {
-                    assert_eq!(in_entry(name), want, "入口 {} 里 {name} 内联的份数（硬件求交 {hwrt}）：阴影求值只许调得到薄壁材质的图", ep.name);
+                for (name, want) in [("node_graph_0", 1), ("node_graph_1", 1), ("node_graph_2", 1 + shadows), ("node_graph_3", 1)] {
+                    assert_eq!(in_entry(name), want, "入口 {} 里 {name} 内联的份数（硬件求交 {hwrt}）：阴影求值只许调得到同时带薄壁与透射标志的材质的图", ep.name);
                 }
             }
         }
