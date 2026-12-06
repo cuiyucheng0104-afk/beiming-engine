@@ -18,6 +18,7 @@
 // 透明底板与雾片、加色 / 正片叠底的光晕、不写深度的天空、点 / 线 / 精灵都不进（和 ids.js 里「不挡线」的那几类一致），子物体各按各的算。
 // 覆盖材质用 three 自带的着色器片段，蒙皮、形变目标、实例化网格、批量网格都跟主渲染对得上；双面画，背面的法线翻向相机。
 // 渲染前后原样还原：当前渲染目标、清屏色与透明度、autoClear、shadowMap.autoUpdate、场景的 overrideMaterial 与背景、被跳过物体的 layers。
+// 这一遍里物体的 onBeforeRender 出错会被忽略（它读写的是自己材质上的东西，而此刻挂着的是覆盖材质），画完换回原回调。
 // shortcut: 带 alphaTest 镂空贴图的面片按整张面片画（不读贴图 alpha）；要看镂空后的形状时升级（按物体换材质并采样贴图，像 ids.js 那样）。
 // shortcut: 材质自己的顶点形变钩子（如 engine/shade/toon.js 的弯曲、摆动，或 userData.outlineVertex）这里不带，按未形变的几何画；
 //   要在诊断视图里看这类物体的形体时升级（按物体换材质并带上 outlineVertex，像 ids.js 那样）。
@@ -62,7 +63,7 @@ const solid = m => !!m && m.visible !== false && !m.transparent && m.depthWrite 
 
 export function createDiagGbuf(renderer) {
   let rt = null, mat = null;
-  const _cc = new THREE.Color(), skipped = [];
+  const _cc = new THREE.Color(), skipped = [], cbs = [];
 
   function render(scene, camera, w, h) {
     if (rt && (rt.width !== w || rt.height !== h)) { rt.dispose(); rt = null; }
@@ -77,7 +78,11 @@ export function createDiagGbuf(renderer) {
     // 不是实心表面的物体：这一遍把它的 layers 清零（只跳过它自己，子物体照常），画完还原
     scene.traverseVisible(o => {
       if (!o.material) return;
-      if (!o.isMesh || !(Array.isArray(o.material) ? o.material : [o.material]).some(solid)) { skipped.push(o, o.layers.mask); o.layers.mask = 0; }
+      if (!o.isMesh || !(Array.isArray(o.material) ? o.material : [o.material]).some(solid)) { skipped.push(o, o.layers.mask); o.layers.mask = 0; return; }
+      // 物体的 onBeforeRender 读写的是它自己材质上的东西，此刻挂着的是几何缓冲的材质：这类错忽略（同 ids.js）；着色器补丁没命中照常抛
+      const f = o.onBeforeRender;
+      if (f === THREE.Object3D.prototype.onBeforeRender) return;
+      cbs.push(o, f); o.onBeforeRender = function (...a) { try { f.apply(this, a); } catch (e) { if (e?.name === 'ShaderPatchError') throw e; } };
     });
     try {
       scene.overrideMaterial = mat; scene.background = null; renderer.shadowMap.autoUpdate = false; renderer.autoClear = false;
@@ -86,6 +91,8 @@ export function createDiagGbuf(renderer) {
     } finally {
       for (let i = 0; i < skipped.length; i += 2) skipped[i].layers.mask = skipped[i + 1];
       skipped.length = 0;
+      for (let i = 0; i < cbs.length; i += 2) cbs[i].onBeforeRender = cbs[i + 1];
+      cbs.length = 0;
       scene.overrideMaterial = prevOverride; scene.background = prevBg; renderer.shadowMap.autoUpdate = prevShadow;
       renderer.autoClear = prevAuto; renderer.setClearColor(_cc, prevAlpha); renderer.setRenderTarget(prevRT);
     }

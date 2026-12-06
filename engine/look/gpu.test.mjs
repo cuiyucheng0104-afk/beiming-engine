@@ -671,6 +671,7 @@ scene.add(new THREE.HemisphereLight('#ffffff', '#404040', 1));
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), std); ground.rotation.x = -Math.PI / 2; scene.add(ground);
 const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 32), std); sphere.position.set(-1.7, 1, 0); scene.add(sphere);
 const box = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.2, 1.2), std); box.position.set(1.4, .6, 0); scene.add(box);
+box.onBeforeRender = (r, s, c, g, m) => { m.color.set('#cccccc'); };   // 物体回调去改自己材质的属性：几何缓冲那一遍挂的是别的材质，不能因此报错
 const bowl = new THREE.Mesh(new THREE.SphereGeometry(.9, 48, 24, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), new THREE.MeshStandardMaterial({ side: THREE.DoubleSide }));
 bowl.position.set(0, 1.2, -2.5); bowl.rotation.x = 70 * Math.PI / 180; scene.add(bowl);
 const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(.4, .4, .4), std, 2);
