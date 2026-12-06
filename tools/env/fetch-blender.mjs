@@ -4,7 +4,7 @@
 // 从 tools/env/spec.json 的 blender.knownBinaries['linux-x64'] 读官方包名与两个 SHA-256，
 // 从官方目录（https://download.blender.org/release/Blender<主.次>/）下载 → 核对包的 SHA-256 → 解包到 <目录> → 核对主程序的 SHA-256，
 // 最后把主程序路径打到 stdout（CI 写进 BEIMING_BLENDER）。<目录>/blender 已在且哈希相符时直接复用，不下载。
-// 任何一步不符都删掉这次下载和解包的文件、以非零退出；不重试。解包要系统 tar 支持 xz（tar -xJ）。
+// 任何一步不符都删掉这次下载和解包的文件、以非零退出；不重试。<目录> 已存在、非空又没有本脚本的标记时拒绝（退出码 2），什么都不删。解包要系统 tar 支持 xz（tar -xJ）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,9 +22,14 @@ const HELP = `北冥仓库 · 取锁定版本的 Blender（只支持 linux-x64�
 
 从官方目录下载 tools/env/spec.json 里登记的 Blender 包，核对包与主程序的 SHA-256 后解包到 <目录>，
 stdout 只打印主程序路径。<目录>/blender 已在且哈希相符时直接复用。
-退出码：0 成功；2 用法错误；3 平台不支持或 spec.json 没登记；4 哈希不符；1 下载或解包失败。`;
+<目录> 已存在、非空又不是本脚本装的，拒绝且不删任何东西。
+退出码：0 成功；2 用法错误或 <目录> 不是本脚本装的；3 平台不支持或 spec.json 没登记；4 哈希不符；1 下载或解包失败。`;
 
 const PLATFORM_KEY = 'linux-x64';
+// 装好时写进目标目录的标记：只有带它的目录（或空目录）才会被整体替换，免得 --dir 写错（比如写成家目录）时把别人的文件删掉
+export const MARKER = '.beiming-fetch-blender.json';
+// spec.json 里的包名只能是纯文件名，不能借它把下载引到官方目录以外
+const PLAIN_FILE = /^[^/\\:]+$/;
 
 async function fileSha256(p) {
   const h = createHash('sha256');
@@ -43,11 +48,12 @@ export async function fetchBlender({ dir, spec, baseUrl, platform = process.plat
   }
   const entry = spec?.knownBinaries?.[PLATFORM_KEY];
   const binSha = entry?.sha256, pkg = entry?.package;
-  if (entry?.version !== spec?.version || !/^[0-9a-f]{64}$/.test(binSha ?? '') || !pkg?.file || !/^[0-9a-f]{64}$/.test(pkg.sha256 ?? '')) {
-    throw new CliError(EXIT.ENV, 'env.blender-spec', `tools/env/spec.json 的 blender.knownBinaries['${PLATFORM_KEY}'] 没登记完整（版本、主程序 sha256、package.file、package.sha256）`, '先实采并回填 spec.json');
+  if (entry?.version !== spec?.version || !/^[0-9a-f]{64}$/.test(binSha ?? '') || !PLAIN_FILE.test(pkg?.file ?? '') || pkg.file === '.' || pkg.file === '..' || !/^[0-9a-f]{64}$/.test(pkg.sha256 ?? '')) {
+    throw new CliError(EXIT.ENV, 'env.blender-spec', `tools/env/spec.json 的 blender.knownBinaries['${PLATFORM_KEY}'] 没登记完整（版本、主程序 sha256、package.file 须是不带斜杠和冒号的纯文件名、package.sha256）`, '先实采并回填 spec.json');
   }
   const target = path.resolve(dir);
   const bin = path.join(target, 'blender');
+  // 只核对主程序：CI 的缓存键已带包的 SHA-256，包换了缓存就不会命中
   if (fs.existsSync(bin) && await fileSha256(bin) === binSha) {
     log(`复用已有的 Blender ${spec.version}（${bin}，sha256 已核对）`);
     return { bin, reused: true };
@@ -55,10 +61,15 @@ export async function fetchBlender({ dir, spec, baseUrl, platform = process.plat
 
   const [major, minor] = spec.version.split('.');
   const url = new URL(pkg.file, baseUrl ?? `https://download.blender.org/release/Blender${major}.${minor}/`).href;
-  const part = `${target}.download`, staging = `${target}.staging`;
-  const cleanup = () => { for (const p of [part, staging]) fs.rmSync(p, { recursive: true, force: true }); };
-  cleanup();
+  let existing = null;
+  try { existing = fs.statSync(target); } catch { /* 还没有这个目录 */ }
+  if (existing && (!existing.isDirectory() || (fs.readdirSync(target).length > 0 && !fs.existsSync(path.join(target, MARKER))))) {
+    throw usageError(`${target} 已存在且不是本脚本装的 Blender 目录（没有 ${MARKER}），不往里装、也不删它`, '--dir 换成一个新目录或空目录');
+  }
   fs.mkdirSync(path.dirname(target), { recursive: true });
+  // 本次独占的暂存目录建在目标的上级（与目标同盘，最后一步能原子改名）；失败时只删它
+  const work = fs.mkdtempSync(path.join(path.dirname(target), `.${path.basename(target)}.fetch-`));
+  const part = path.join(work, pkg.file), staging = path.join(work, 'blender');
   try {
     log(`下载 ${url}`);
     const res = await fetch(url, { redirect: 'follow' });
@@ -77,12 +88,14 @@ export async function fetchBlender({ dir, spec, baseUrl, platform = process.plat
     if (gotBin !== binSha) {
       throw new CliError(EXIT.CONTRACT, 'contract.blender-binary-sha256', `主程序 blender 的 SHA-256 不符：期望 ${binSha}，实际 ${gotBin}`, '包内主程序与登记的不一致；不要改 spec.json 迁就');
     }
+    fs.writeFileSync(path.join(staging, MARKER), JSON.stringify({ version: spec.version, package: pkg.file, packageSha256: pkg.sha256, sha256: binSha }, null, 2) + '\n');
+    // 走到这里，目标要么不存在、要么是空目录、要么带本脚本的标记（上面已查过）
     fs.rmSync(target, { recursive: true, force: true });
     fs.renameSync(staging, target);
     log(`已装好 Blender ${spec.version}：${bin}（包与主程序 sha256 均已核对）`);
     return { bin, reused: false };
   } finally {
-    cleanup();
+    fs.rmSync(work, { recursive: true, force: true });
   }
 }
 

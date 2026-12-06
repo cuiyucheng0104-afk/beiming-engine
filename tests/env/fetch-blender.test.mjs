@@ -118,3 +118,49 @@ test('不是 linux-x64：明确报不支持，不下载', async (t) => {
   }
   assert.deepEqual(hits, []);
 });
+
+test('目标目录已存在、非空、又没有本脚本的标记：拒绝（用法错误），原有文件一个不动，不下载', async (t) => {
+  const { baseUrl, hits } = await serve(t, Buffer.from('不该被下载'));
+  const parent = tmp(t), dir = path.join(parent, 'home');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'notes.txt'), '别人的文件');
+  fs.writeFileSync(path.join(dir, 'blender'), '不是锁定的那一版');
+  await assert.rejects(run(dir, spec({ pkgSha: '0'.repeat(64), binSha: sha(BIN_BODY) }), baseUrl), (e) => {
+    assert.equal(e.code, 'usage.bad-value');
+    assert.equal(e.exitCode, 2);
+    assert.match(e.message, /不是本脚本装的/);
+    return true;
+  });
+  assert.deepEqual(hits, []);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['blender', 'notes.txt']);
+  assert.equal(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8'), '别人的文件');
+  assert.deepEqual(fs.readdirSync(parent), ['home'], '上级目录里也不留下暂存目录');
+});
+
+test('有本脚本的标记、但主程序是旧版本（哈希不符）：重新下载并整体替换', { skip: NO_TAR_XZ }, async (t) => {
+  const body = makePackage(t);
+  const { baseUrl, hits } = await serve(t, body);
+  const parent = tmp(t), dir = path.join(parent, 'blender');
+  const s = spec({ pkgSha: sha(body), binSha: sha(BIN_BODY) });
+  // 先正常装一次，再把主程序换成旧版本、留一个旧文件
+  await run(dir, s, baseUrl);
+  fs.writeFileSync(path.join(dir, 'blender'), '#!/bin/sh\necho "Blender 5.2.0 LTS"\n');
+  fs.writeFileSync(path.join(dir, 'old-only.txt'), '旧安装里才有');
+  const r = await run(dir, s, baseUrl);
+  assert.equal(r.reused, false);
+  assert.equal(fs.readFileSync(r.bin, 'utf8'), BIN_BODY);
+  assert.equal(fs.existsSync(path.join(dir, 'old-only.txt')), false, '旧安装整体换掉');
+  assert.deepEqual(hits, [`/${PKG}`, `/${PKG}`]);
+  assert.deepEqual(fs.readdirSync(parent), ['blender']);
+});
+
+test('spec.json 的 package.file 只接受纯文件名：带斜杠、反斜杠、冒号或 . / .. 的都按没登记完整报错，不下载', async (t) => {
+  const { baseUrl, hits } = await serve(t, Buffer.from(''));
+  const dir = path.join(tmp(t), 'blender');
+  for (const file of ['https://example.invalid/x.tar.xz', '//example.invalid/x.tar.xz', '../x.tar.xz', 'sub/x.tar.xz', 'sub\\x.tar.xz', 'c:x.tar.xz', '.', '..']) {
+    const s = spec({ pkgSha: '0'.repeat(64), binSha: '0'.repeat(64) });
+    s.knownBinaries['linux-x64'].package.file = file;
+    await assert.rejects(run(dir, s, baseUrl), (e) => { assert.equal(e.code, 'env.blender-spec', file); return true; });
+  }
+  assert.deepEqual(hits, []);
+});
