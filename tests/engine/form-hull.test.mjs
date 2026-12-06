@@ -39,6 +39,53 @@ function closed(mesh) {
   for (const directions of edges.values()) assert.deepEqual(directions.sort(), [-1, 1]);
 }
 
+// 壳的厚度：模型坐标来自 32 位浮点，离壳不到「最大坐标绝对值 × 2^-20」的点算在壳上，不保证严格在内侧。
+const SKIN = 2 ** -20;
+const skinOf = pts => Math.max(...pts.flat().map(Math.abs)) * SKIN;
+// 任意朝向、离原点几十米、坐标取成单精度：细分平面上的点离理想平面有 1e-6 米量级的偏差。
+function noisy(pts, rand) {
+  const [ca, sa, cb, sb, cc, sc] = [0, 0, 0].flatMap(() => { const t = rand() * 2 * Math.PI; return [Math.cos(t), Math.sin(t)]; });
+  const offset = [0, 0, 0].map(() => rand() * 40 - 20);
+  return pts.map(([x, y, z]) => {
+    [x, y] = [ca * x - sa * y, sa * x + ca * y];
+    [y, z] = [cb * y - sb * z, sb * y + cb * z];
+    [x, z] = [cc * x - sc * z, sc * x + cc * z];
+    return [x, y, z].map((v, i) => Math.fround(v + offset[i]));
+  });
+}
+// 半边长 1 × 1.7 × 0.6 的盒子，每个面铺 (n+1)² 个点。
+function gridBox(n) {
+  const half = [1, 1.7, 0.6], out = [];
+  for (let axis = 0; axis < 3; axis++) for (const side of [-1, 1]) for (let i = 0; i <= n; i++) for (let j = 0; j <= n; j++) {
+    const p = [0, 0, 0];
+    p[axis] = side * half[axis];
+    p[(axis + 1) % 3] = (2 * i / n - 1) * half[(axis + 1) % 3];
+    p[(axis + 2) % 3] = (2 * j / n - 1) * half[(axis + 2) % 3];
+    out.push(p);
+  }
+  return out;
+}
+// n 边棱柱：上下两圈是角，中间两圈落在侧棱上，两个盖心落在盖面里。
+function prism(n) {
+  const out = [[0, 1, 0], [0, -1, 0]];
+  for (let i = 0; i < n; i++) for (const y of [-1, -0.3, 0.4, 1]) out.push([Math.cos(2 * Math.PI * i / n), y, Math.sin(2 * Math.PI * i / n)]);
+  return out;
+}
+// 经纬球：两极各一个点，中间 n-1 圈每圈 2n 个点，全部是角。
+function globe(n) {
+  const out = [[0, 1, 0], [0, -1, 0]];
+  for (let i = 1; i < n; i++) for (let j = 0; j < 2 * n; j++) {
+    const t = Math.PI * i / n, u = Math.PI * j / n;
+    out.push([Math.sin(t) * Math.cos(u), Math.cos(t), Math.sin(t) * Math.sin(u)]);
+  }
+  return out;
+}
+const worstGap = (hull, pts) => Math.max(...pts.map(p => hullSignedDistancePoint(hull, p)));
+function subsetOf(hull, pts) {
+  const keys = new Set(pts.map(p => p.join(',')));
+  for (const p of points(hull)) assert.ok(keys.has(p.join(',')), '凸包顶点必须取自输入点');
+}
+
 function planes(mesh) {
   const values = hullPlanes(mesh);
   return Array.from({ length: values.length / 4 }, (_, i) => Array.from(values.subarray(4 * i, 4 * i + 4)));
@@ -64,7 +111,7 @@ test('固定种子点云全部落在闭合凸包内，截断预算和退化输�
   const hull = computeConvexHull(input, { maxVerts: 256 });
   closed(hull);
   for (const [x, y, z, d] of planes(hull)) for (let i = 0; i < input.length; i += 3) {
-    assert.ok(x * input[i] + y * input[i + 1] + z * input[i + 2] <= d + 1e-9);
+    assert.ok(x * input[i] + y * input[i + 1] + z * input[i + 2] <= d + 2 * SKIN);
   }
   const small = computeConvexHull(input, { maxVerts: 12 });
   assert.equal(small.verts.length / 3, 12);
@@ -178,7 +225,8 @@ test('开放网格用整件凸包归一凹度；各部件至少一包，余量�
   const h = cube();
   const open = { ...h, tris: h.tris.slice(0, -3) };
   const single = decomposeConvexHulls(open, { maxHulls: 1 });
-  close(single.concavity, (single.hullVolume - Math.abs(measures(open).volume)) / single.hullVolume);
+  // 少一个三角形的单位立方体：以包围盒中心为参考点，剩下 11 个三角形各占 1/12。
+  close(single.concavity, 1 / 12);
   const a = elbow();
   const b = a.verts.map((v, i) => 2 * v + (i % 3 === 0 ? 10 : 0));
   const mesh = { verts: Float64Array.of(...a.verts, ...b), tris: Uint32Array.of(...a.tris, ...a.tris.map(i => i + a.verts.length / 3)),
@@ -188,4 +236,74 @@ test('开放网格用整件凸包归一凹度；各部件至少一包，余量�
   close(result.hullVolume, 11.5 + 8 * 7);
   close(result.concavity, (result.hullVolume - 63) / 63);
   assert.deepEqual(decomposeConvexHullsPerPart(mesh, { maxHulls: 1 }).names, ['UCX_small_01', 'UCX_large_01']);
+});
+
+test('带单精度误差的细分盒在任意朝向和位置下只留 8 个角，闭合并包住全部点', () => {
+  const rand = mulberry(517);
+  for (const n of [6, 12]) for (const maxVerts of [8, 32, 64, 256]) for (let trial = 0; trial < 20; trial++) {
+    const pts = noisy(gridBox(n), rand), label = `n=${n} maxVerts=${maxVerts} 第 ${trial} 次`;
+    const hull = computeConvexHull(pts.flat(), { maxVerts });
+    assert.equal(hull.verts.length / 3, 8, label);
+    assert.equal(hull.tris.length / 3, 12, label);
+    closed(hull);
+    subsetOf(hull, pts);
+    assert.ok(worstGap(hull, pts) <= 2 * skinOf(pts), label);
+    close(measures(hull).volume, 2 * 3.4 * 1.2, 1e-4);
+  }
+});
+
+test('带单精度误差的棱柱和球：侧棱上和盖面里的点不成为顶点，角一个不少', () => {
+  const rand = mulberry(518);
+  for (const [make, n, maxVerts, expected] of [[prism, 24, 64, 48], [prism, 24, 256, 48], [prism, 64, 256, 128], [globe, 8, 256, 114]]) {
+    for (let trial = 0; trial < 10; trial++) {
+      const pts = noisy(make(n), rand), label = `${make.name}(${n}) maxVerts=${maxVerts} 第 ${trial} 次`;
+      const hull = computeConvexHull(pts.flat(), { maxVerts });
+      assert.equal(hull.verts.length / 3, expected, label);
+      closed(hull);
+      subsetOf(hull, pts);
+      assert.ok(worstGap(hull, pts) <= 2 * skinOf(pts), label);
+      assert.deepEqual(computeConvexHull(pts.flat(), { maxVerts }), hull);
+    }
+  }
+});
+
+test('顶点预算不够时仍然闭合、用满预算，预算越大漏在壳外的距离越小', () => {
+  const rand = mulberry(519);
+  for (let trial = 0; trial < 5; trial++) {
+    const pts = noisy(globe(16), rand);
+    let last = Infinity;
+    for (const maxVerts of [16, 32, 64, 256]) {
+      const hull = computeConvexHull(pts.flat(), { maxVerts });
+      assert.equal(hull.verts.length / 3, maxVerts);
+      closed(hull);
+      subsetOf(hull, pts);
+      const gap = worstGap(hull, pts);
+      assert.ok(gap <= last + skinOf(pts), `maxVerts=${maxVerts}：${gap} > ${last}`);
+      last = gap;
+    }
+    assert.ok(last < 0.02, `256 个顶点的球漏在外面 ${last}`);
+  }
+});
+
+test('近共面和近共线的点不会让凸包裂开或把点漏在外面', () => {
+  for (const pts of [
+    [[0, 0, 0], [0, 0, 1], [0, 1, 1e-8], [1, 0, 2e-8], [1, 1, 0], [0.5, -1e-8, 1e-8], [0.5, 1, 0]],
+    [[0, 0, 1], [0, 1, 0], [0, 1, 1], [1, 1, 0], [1, 1, 1], [0.25, 1 + 2e-15, 1]],
+  ]) {
+    const hull = computeConvexHull(pts.flat());
+    closed(hull);
+    subsetOf(hull, pts);
+    assert.ok(worstGap(hull, pts) <= 2 * skinOf(pts));
+  }
+});
+
+test('不闭合网格的凹度不随网格在世界里的位置变化', () => {
+  const h = cube();
+  const open = { ...h, tris: h.tris.slice(0, -3) };
+  const here = decomposeConvexHulls(open, { maxHulls: 1 });
+  close(here.concavity, 1 / 12);
+  for (const shift of [[10, 0, 0], [-7, 300, 0.5]]) {
+    const moved = { ...open, verts: open.verts.map((v, i) => v + shift[i % 3]) };
+    close(decomposeConvexHulls(moved, { maxHulls: 1 }).concavity, 1 / 12, 1e-9);
+  }
 });

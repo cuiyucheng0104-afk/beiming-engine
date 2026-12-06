@@ -189,13 +189,15 @@ function nearestBoundary(polygon, p) {
 
 export function computePhysicsReport(mesh, { density = 1000, targetMass, baseTol = 0.015 } = {}) {
   const body = computeBodyInertia(mesh, { density, targetMass });
+  // 没被任何三角形用到的顶点不属于这件东西，不参与找最低点和支撑面。
+  const verts = [...new Set(mesh.tris)].flatMap(i => point(mesh.verts, i));
   let yMin = Infinity, yMax = -Infinity;
-  for (let i = 1; i < mesh.verts.length; i += 3) {
-    yMin = Math.min(yMin, mesh.verts[i]);
-    yMax = Math.max(yMax, mesh.verts[i]);
+  for (let i = 1; i < verts.length; i += 3) {
+    yMin = Math.min(yMin, verts[i]);
+    yMax = Math.max(yMax, verts[i]);
   }
   const height = yMax - yMin;
-  const polygon = footprint(mesh.verts, yMin + Math.max(height * baseTol, 1e-3));
+  const polygon = footprint(verts, yMin + Math.max(height * baseTol, 1e-3));
   let area = 0;
   for (let i = 2; i < polygon.length; i++) area += turn(polygon[0], polygon[i - 1], polygon[i]) / 2;
   const { margin } = nearestBoundary(polygon, [body.com[0], body.com[2]]);

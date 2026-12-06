@@ -191,3 +191,16 @@ test('不等高棱柱的离散剪切体积与截面面积公式一致', () => {
     close(result.volumeRelDelta, Math.abs(volumeChange) / 1.25);
   }
 });
+
+test('没被三角形用到的顶点不改变最低点、支撑面和稳不稳的判断', () => {
+  // 只有原点一个点着地的四面体：站不住。
+  const verts = [0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 2];
+  const mesh = { verts: Float64Array.from(verts), tris: Uint32Array.of(0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2) };
+  const bare = computePhysicsReport(mesh);
+  assert.equal(bare.stable, false);
+  assert.equal(bare.support.area, 0);
+  // 多出来的两个点一个在地面上、一个更低，都没有面用到。
+  const padded = { verts: Float64Array.of(...verts, 1, 0, 0, 0, -3, 2), tris: mesh.tris };
+  assert.deepEqual(computePhysicsReport(padded), bare);
+  assert.equal(stabilizePositions(padded).stableBefore, false);
+});

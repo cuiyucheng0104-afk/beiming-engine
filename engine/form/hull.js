@@ -1,9 +1,16 @@
 // 北冥引擎 · 碰撞凸包：在右手米制坐标里构壳、切分并查询三角网格。
 //   computeConvexHull(points, { maxVerts })：摊平的 xyz 点列 → 限顶点数的闭合外向网格，退化时返回 null。
+//     壳厚 tol = max(包围盒对角线 × 32ε, 最大坐标绝对值 × 2^-20)，厚度内的点视为在壳上。
+//     面内点和棱上点不占预算；有余量时全部输入点的有向距离至多为 2 × tol。
+//     预算内按壳外欧氏距离从远到近扩壳，加大预算时最大漏距不增加。
+//     顶点逐位取自输入，结果可重复。每条边及其反向各出现一次，构成闭合外向二维流形。
 //   hullPlanes(hull)：凸包 → 每面四个数的单位外法线与平面偏移。
 //   candidateAxes(mesh)：三角网格 → 世界轴和按面积加权的主轴方向列表。
 //   splitTrisByPlane(mesh, normal, d)：按法线和偏移裁剪 → 保留面标签的 { front, back }，切面敞开。
 //   decomposeConvexHulls(mesh, { maxHulls, maxVertsPerHull, concavity, name })：网格与预算 → 凸包、名字、凹度和总体积。
+//     开放网格以自身包围盒中心为参考点估算有向体积。
+//     顶点预算不够时壳比真实凸包小，报的凹度会偏小。
+//     shortcut: 每轮只看一刀的改善，环形这类要连切两刀才见效的形体会停在一个凸包；要给环形物体出碰撞体时改成多看一步。
 //   decomposeConvexHullsPerPart(mesh, opts)：按部件体积分配同一预算（每件至少一个，部件比预算多时按部件数给），返回同样的分解结果。
 //   hullSignedDistancePoint(hull, p)：凸包与 xyz 点 → 表面有向欧氏距离，内部为负。
 //   hullPairIntersects(a, b)：两个凸包 → 内部是否重叠。
@@ -36,9 +43,13 @@ function bounds(points) {
   return { lo, hi };
 }
 
-function farthest(points, score, threshold) {
+function boxCenter(lo, hi) {
+  return lo.map((x, i) => x + (hi[i] - x) / 2);
+}
+
+function farthest(points, indices, score, threshold) {
   let id = -1;
-  for (let i = 0; i < points.length; i++) {
+  for (const i of indices) {
     const value = score(points[i]);
     if (value > threshold) { threshold = value; id = i; }
   }
@@ -46,67 +57,229 @@ function farthest(points, score, threshold) {
 }
 
 function makeFace(points, a, b, c) {
-  return { ids: [a, b, c], normal: unit(normalOf(points[a], points[b], points[c])) };
+  const origin = points[a], u = sub(points[b], origin), v = sub(points[c], origin), n = cross(u, v);
+  // 各分量乘积的绝对值之和给出行列式舍入误差的尺度。
+  const error = [0, 1, 2].map(i => {
+    const j = (i + 1) % 3, k = (i + 2) % 3;
+    return roundoff * (Math.abs(u[j] * v[k]) + Math.abs(u[k] * v[j]));
+  });
+  return { ids: [a, b, c], origin, n, normal: unit(n), error };
 }
 
-function segmentDistanceSq(p, a, b) {
-  const ab = sub(b, a), ap = sub(p, a);
-  const t = clamp(dot(ap, ab) / dot(ab, ab));
-  return (ap[0] - t * ab[0]) ** 2 + (ap[1] - t * ab[1]) ** 2 + (ap[2] - t * ab[2]) ** 2;
+const bits = new DataView(new ArrayBuffer(8));
+function latticeInteger(x) {
+  // 有限双精度数都是 2^-1074 的整数倍，仅对符号不确定的行列式取这个公分母。
+  bits.setFloat64(0, x);
+  const word = bits.getBigUint64(0), exponent = Number((word >> 52n) & 2047n);
+  let significand = word & ((1n << 52n) - 1n);
+  if (exponent) significand = ((1n << 52n) | significand) << BigInt(exponent - 1);
+  return x < 0 ? -significand : significand;
+}
+
+function visible(face, p, points, exact) {
+  // 壳厚用于选点；缝合的两侧用同一个严格的定向谓词。
+  const w = sub(p, face.origin), det = dot(face.n, w);
+  const err = face.error[0] * Math.abs(w[0]) + face.error[1] * Math.abs(w[1]) + face.error[2] * Math.abs(w[2]);
+  if (Math.abs(det) > err || err === 0) return det > 0;
+  const integerPoint = q => {
+    if (!exact.has(q)) exact.set(q, q.map(latticeInteger));
+    return exact.get(q);
+  };
+  const a = integerPoint(face.origin);
+  const offset = q => integerPoint(q).map((x, i) => x - a[i]);
+  if (!face.exactNormal) {
+    const [x, y, z] = offset(points[face.ids[1]]), [u, v, w] = offset(points[face.ids[2]]);
+    face.exactNormal = [y * w - z * v, z * u - x * w, x * v - y * u];
+  }
+  const [x, y, z] = offset(p), n = face.exactNormal;
+  return n[0] * x + n[1] * y + n[2] * z > 0n;
+}
+
+function exteriorEdgeSq(p, a, b, n) {
+  const x = b[0] - a[0], y = b[1] - a[1], z = b[2] - a[2];
+  const px = p[0] - a[0], py = p[1] - a[1], pz = p[2] - a[2];
+  if ((y * pz - z * py) * n[0] + (z * px - x * pz) * n[1] + (x * py - y * px) * n[2] >= 0) return Infinity;
+  const t = clamp((px * x + py * y + pz * z) / (x * x + y * y + z * z));
+  return (px - t * x) ** 2 + (py - t * y) ** 2 + (pz - t * z) ** 2;
 }
 
 function triangleDistanceSq(p, a, b, c, n, height) {
-  // 投影越过哪条边，就在那条闭线段上找最近点，端点也包含在内。
-  let best = Infinity;
-  for (const [u, v] of [[a, b], [b, c], [c, a]]) {
-    if (dot(cross(sub(v, u), sub(p, u)), n) < 0) best = Math.min(best, segmentDistanceSq(p, u, v));
-  }
-  return best === Infinity ? height * height : best;
+  const edge = Math.min(exteriorEdgeSq(p, a, b, n), exteriorEdgeSq(p, b, c, n), exteriorEdgeSq(p, c, a, n));
+  return edge === Infinity ? height * height : edge;
+}
+
+function planeHeight(p, face) {
+  const a = face.origin, n = face.normal;
+  return (p[0] - a[0]) * n[0] + (p[1] - a[1]) * n[1] + (p[2] - a[2]) * n[2];
 }
 
 function outsideDistanceSq(p, points, faces, tol) {
-  let nearest = Infinity;
-  for (const { ids: [i, j, k], normal } of faces) {
-    const h = dot(normal, sub(p, points[i]));
-    if (h > tol) nearest = Math.min(nearest, triangleDistanceSq(p, points[i], points[j], points[k], normal, h));
+  let nearest = Infinity, highest = -Infinity;
+  for (const f of faces) {
+    const h = planeHeight(p, f);
+    if (h > highest) highest = h;
+    if (h > 0 && h * h < nearest) nearest = Math.min(nearest, triangleDistanceSq(p, f.origin, points[f.ids[1]], points[f.ids[2]], f.normal, h));
   }
-  return nearest === Infinity ? 0 : nearest;
+  if (highest <= 0) return 0;
+  // 接近支承平面时，可见性的舍入误差可能漏掉最近面；薄尖角处也必须测欧氏距离。
+  if (highest <= tol && nearest > tol * tol) for (const f of faces) {
+    const h = planeHeight(p, f);
+    if (h <= 0 && h * h < nearest) nearest = Math.min(nearest, triangleDistanceSq(p, f.origin, points[f.ids[1]], points[f.ids[2]], f.normal, h));
+  }
+  return nearest;
 }
 
-// 同一支承平面上只留下二维凸包的角，避免面内点或棱上点占用预算。
-function mergeFlatFaces(points, faces, tol) {
-  const groups = [];
-  for (const face of faces) {
-    const group = groups.find(g => length(sub(g.normal, face.normal)) <= roundoff &&
-      Math.abs(dot(g.normal, sub(points[face.ids[0]], points[g.ids[0]]))) <= tol);
-    if (group) group.ids.push(...face.ids);
-    else groups.push({ normal: face.normal, ids: face.ids.slice() });
-  }
-  const result = [];
-  for (const { normal, ids } of groups) {
-    if (ids.length === 3) { result.push({ normal, ids }); continue; }
-    const drop = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
-    const x = (drop + 1) % 3, y = (drop + 2) % 3;
-    const sorted = [...new Set(ids)].sort((a, b) => points[a][x] - points[b][x] || points[a][y] - points[b][y] || a - b);
-    const chain = order => {
-      const out = [];
-      for (const i of order) {
-        while (out.length >= 2) {
-          const a = points[out.at(-2)], b = points[out.at(-1)], p = points[i];
-          const dx = b[x] - a[x], dy = b[y] - a[y];
-          if (dx * (p[y] - a[y]) - dy * (p[x] - a[x]) > tol * Math.hypot(dx, dy)) break;
-          out.pop();
-        }
-        out.push(i);
-      }
-      out.pop();
-      return out;
+// 从给定点集中找一个距离 p 不超过 tol 的凸组合。每步只保留最近的点、线段或三角形。
+function nearConvex(p, neighbors, tol) {
+  if (!neighbors.length) return false;
+  const offsets = neighbors.map(q => sub(q, p));
+  let simplex = [offsets[0]], closest = offsets[0], sq = dot(closest, closest);
+  while (sq > tol * tol) {
+    let support = offsets[0], low = dot(closest, support);
+    for (let i = 1; i < offsets.length; i++) {
+      const d = dot(closest, offsets[i]);
+      if (d < low) { low = d; support = offsets[i]; }
+    }
+    if (low > tol * Math.sqrt(sq) || simplex.includes(support)) return false;
+    const vertices = [...simplex, support];
+    const previous = sq;
+    // 新的最近特征必含刚加入的支点；四面体没有朝向原点的外面时就包含原点。
+    const offer = (q, feature) => {
+      const d = dot(q, q);
+      if (d < sq) { sq = d; closest = q; simplex = feature; }
     };
-    const corners = chain(sorted).concat(chain(sorted.reverse()));
-    if (normal[drop] < 0) corners.reverse();
-    for (let i = 2; i < corners.length; i++) result.push(makeFace(points, corners[0], corners[i - 1], corners[i]));
+    offer(support, [support]);
+    let outside = false;
+    for (let i = 0; i < vertices.length - 1; i++) {
+      const a = vertices[i], edge = sub(support, a), t = -dot(a, edge) / dot(edge, edge);
+      if (t > 0 && t < 1) offer(a.map((x, k) => x + t * edge[k]), [a, support]);
+      for (let j = i + 1; j < vertices.length - 1; j++) {
+        const b = vertices[j], n = normalOf(a, b, support), nn = dot(n, n);
+        if (!nn) continue;
+        const h = dot(n, a);
+        if (vertices.length === 4) {
+          const other = vertices[3 - i - j];
+          if (Math.sign(-h) * Math.sign(dot(n, sub(other, a))) < 0) outside = true;
+        }
+        if ([[a, b], [b, support], [support, a]].every(([u, v]) => dot(n, cross(sub(v, u), u)) <= 0)) {
+          offer(n.map(x => x * (h / nn)), [a, b, support]);
+        }
+      }
+    }
+    if (vertices.length === 4) {
+      const n = normalOf(...vertices.slice(0, 3)), side = dot(n, sub(support, vertices[0]));
+      if (side && !outside && Math.sign(-dot(n, vertices[0])) * Math.sign(side) >= 0) return true;
+    }
+    if (sq >= previous) return false;
   }
-  return result;
+  return true;
+}
+
+function tetrahedron(points, indices, center, tol, exact) {
+  const a = farthest(points, indices, p => length(sub(p, center)), -1);
+  const b = farthest(points, indices, p => length(sub(p, points[a])), tol);
+  if (b < 0) return [];
+  const ab = unit(sub(points[b], points[a]));
+  // 同一厚度内的种子候选，取离中心最远的端点，避开细分面和棱的中段。
+  const outerSeed = score => {
+    const top = farthest(points, indices, score, tol);
+    if (top < 0) return -1;
+    const cut = Math.max(tol, score(points[top]) - tol);
+    return farthest(points, indices.filter(i => score(points[i]) >= cut), p => length(sub(p, center)), -1);
+  };
+  const c = outerSeed(p => length(cross(ab, sub(p, points[a]))));
+  if (c < 0) return [];
+  const n = unit(normalOf(points[a], points[b], points[c]));
+  const d = outerSeed(p => Math.abs(dot(n, sub(p, points[a]))));
+  if (d < 0) return [];
+  return [[a, b, c, d], [a, d, b, c], [b, d, c, a], [c, d, a, b]].map(([i, j, k, opposite]) => {
+    const f = makeFace(points, i, j, k);
+    return visible(f, points[opposite], points, exact) ? makeFace(points, i, k, j) : f;
+  });
+}
+
+function expandHull(points, faces, eye, exact) {
+  const horizon = new Map(), kept = [];
+  for (const face of faces) {
+    if (!visible(face, points[eye], points, exact)) { kept.push(face); continue; }
+    for (let e = 0; e < 3; e++) {
+      const i = face.ids[e], j = face.ids[(e + 1) % 3];
+      if (!horizon.delete(j + ',' + i)) horizon.set(i + ',' + j, [i, j]);
+    }
+  }
+  // 凸体的严格可见面构成一个圆盘。只沿完整的单环缝合，顶点不会分叉。
+  const next = new Map(horizon.values());
+  if (next.size < 3 || next.size !== horizon.size) return null;
+  const start = next.keys().next().value;
+  let i = start, count = 0;
+  do {
+    const j = next.get(i);
+    if (j === undefined || ++count > next.size) return null;
+    kept.push(makeFace(points, i, j, eye));
+    i = j;
+  } while (i !== start);
+  return count === next.size ? kept : null;
+}
+
+function hullIds(faces) {
+  return [...new Set(faces.flatMap(f => f.ids))].sort((a, b) => a - b);
+}
+
+function removableVertex(points, faces, ids, tol) {
+  const rings = new Map(ids.map(i => [i, new Set()]));
+  for (const { ids: [a, b, c] } of faces) {
+    rings.get(a).add(b).add(c);
+    rings.get(b).add(a).add(c);
+    rings.get(c).add(a).add(b);
+  }
+  return ids.find(i => nearConvex(points[i], Array.from(rings.get(i), j => points[j]), tol));
+}
+
+function farthestOutside(points, indices, faces, upper, tol) {
+  let best = tol * tol, eye = -1;
+  for (const i of indices) {
+    if (upper[i] <= best) continue;
+    const d = upper[i] = outsideDistanceSq(points[i], points, faces, tol);
+    if (d > best) { best = d; eye = i; }
+  }
+  return eye;
+}
+
+// 只有可能把面内点或棱上点当角时才求整件的角点集。普通点云按预算逐点停止。
+function ambiguousCorner(points, i, center, tol) {
+  const p = points[i], radial = sub(p, center), threshold = tol * length(radial);
+  if (points.every(q => q === p || dot(radial, sub(p, q)) > threshold)) return false;
+  return nearConvex(p, points.filter(q => q !== p), tol);
+}
+
+function growHull(points, indices, faces, maxFaces, tol, exact, history) {
+  // 新壳包含旧壳，前一轮的欧氏距离仍是上界。
+  const upper = new Float64Array(points.length).fill(Infinity);
+  while (faces.length < maxFaces) {
+    const eye = farthestOutside(points, indices, faces, upper, tol);
+    if (eye < 0) break;
+    upper[eye] = 0;
+    const expanded = expandHull(points, faces, eye, exact);
+    if (expanded) { faces = expanded; history?.push(eye); }
+  }
+  return faces;
+}
+
+function reducedHull(points, indices, faces, center, tol, exact) {
+  for (;;) {
+    const ids = hullIds(faces), redundant = removableVertex(points, faces, ids, tol);
+    if (redundant === undefined) return faces;
+    const remaining = ids.filter(i => i !== redundant);
+    if (remaining.length < 4) return [];
+    faces = tetrahedron(points, remaining, center, tol, exact);
+    if (!faces.length) return [];
+    const initial = new Set(hullIds(faces));
+    for (const i of remaining) {
+      if (!initial.has(i)) faces = expandHull(points, faces, i, exact) ?? faces;
+    }
+    // 删除顶点后整壳重建，重新测原始输入，以免多次简化积累漏距。
+    faces = growHull(points, indices, faces, Infinity, tol, exact);
+  }
 }
 
 export function computeConvexHull(points, { maxVerts = 64 } = {}) {
@@ -114,58 +287,35 @@ export function computeConvexHull(points, { maxVerts = 64 } = {}) {
   if (input.length < 4) return null;
   const { lo, hi } = bounds(input), diagonal = length(sub(hi, lo));
   if (!diagonal) return null;
-  const grid = diagonal * 1e-9, tol = diagonal * roundoff;
-  const seen = new Set();
+  const tol = Math.max(diagonal * roundoff, 2 ** -20 * Math.max(...lo.map(Math.abs), ...hi.map(Math.abs)));
+  const grid = diagonal * 1e-9, seen = new Set();
   const pts = input.filter(p => {
-    const key = p.map((v, i) => Math.round((v - lo[i]) / grid)).join(',');
+    const key = Math.round((p[0] - lo[0]) / grid) + ',' + Math.round((p[1] - lo[1]) / grid) + ',' + Math.round((p[2] - lo[2]) / grid);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
   if (pts.length < 4) return null;
-  const center = lo.map((v, i) => v + (hi[i] - v) / 2);
-  const a = farthest(pts, p => length(sub(p, center)), -1);
-  const b = farthest(pts, p => length(sub(p, pts[a])), tol);
-  const ab = unit(sub(pts[b], pts[a]));
-  const c = farthest(pts, p => length(cross(ab, sub(p, pts[a]))), tol);
-  if (c < 0) return null;
-  const n = unit(normalOf(pts[a], pts[b], pts[c]));
-  const d = farthest(pts, p => Math.abs(dot(n, sub(p, pts[a]))), tol);
-  if (d < 0) return null;
-  let faces = [[a, b, c, d], [a, d, b, c], [b, d, c, a], [c, d, a, b]].map(([i, j, k, opposite]) => {
-    const f = makeFace(pts, i, j, k);
-    return dot(f.normal, sub(pts[opposite], pts[i])) > 0 ? makeFace(pts, i, k, j) : f;
-  });
+  const indices = pts.map((_, i) => i), center = boxCenter(lo, hi), exact = new Map();
+  const seed = tetrahedron(pts, indices, center, tol, exact);
+  if (!seed.length) return null;
   const limit = clamp(Math.floor(maxVerts), 4, 256);
-  const used = () => new Set(faces.flatMap(f => f.ids));
-  // 扩壳只会减小外点距离；已知上界低于本轮最优时无需再测面。
-  const upper = new Float64Array(pts.length).fill(Infinity);
-  for (;;) {
-    if (used().size >= limit) {
-      faces = mergeFlatFaces(pts, faces, tol);
-      if (used().size >= limit) break;
+  // 闭合三角壳 F = 2V - 4。保留选点顺序，预算截断的结果必须是同一条扩壳序列的前缀。
+  const maxFaces = 2 * limit - 4, seeds = hullIds(seed), history = seeds.slice();
+  let faces = growHull(pts, indices, seed, maxFaces, tol, exact, history);
+  const capped = faces.length === maxFaces;
+  if (!capped || history.some(i => ambiguousCorner(pts, i, center, tol))) {
+    if (capped) faces = growHull(pts, indices, faces, Infinity, tol, exact);
+    faces = reducedHull(pts, indices, faces, center, tol, exact);
+    if (!faces.length) return null;
+    if (faces.length > maxFaces) {
+      const corners = hullIds(faces);
+      const start = seeds.every(i => corners.includes(i)) ? seed : tetrahedron(pts, corners, center, tol, exact);
+      if (!start.length) return null;
+      faces = growHull(pts, corners, start, maxFaces, tol, exact);
     }
-    let eye = -1, best = 0;
-    for (let i = 0; i < pts.length; i++) {
-      if (upper[i] <= best) continue;
-      upper[i] = outsideDistanceSq(pts[i], pts, faces, tol);
-      if (upper[i] > best) { best = upper[i]; eye = i; }
-    }
-    if (eye < 0) break;
-    upper[eye] = 0;
-    const horizon = new Map();
-    faces = faces.filter(({ ids, normal }) => {
-      if (dot(normal, sub(pts[eye], pts[ids[0]])) <= tol) return true;
-      for (let e = 0; e < 3; e++) {
-        const i = ids[e], j = ids[(e + 1) % 3];
-        if (!horizon.delete(j + ',' + i)) horizon.set(i + ',' + j, [i, j]);
-      }
-      return false;
-    });
-    for (const [i, j] of horizon.values()) faces.push(makeFace(pts, i, j, eye));
   }
-  faces = mergeFlatFaces(pts, faces, tol);
-  const ids = [...used()].sort((i, j) => i - j);
+  const ids = hullIds(faces);
   const index = new Map(ids.map((id, i) => [id, i]));
   return { verts: Float64Array.from(ids.flatMap(id => pts[id])), tris: Uint32Array.from(faces.flatMap(f => f.ids.map(id => index.get(id)))) };
 }
@@ -185,12 +335,22 @@ export function hullPlanes(hull) {
 }
 
 export function hullSignedDistancePoint(hull, p) {
+  const { verts, tris } = hull;
+  for (const id of tris) {
+    const i = 3 * id;
+    if (p[0] === verts[i] && p[1] === verts[i + 1] && p[2] === verts[i + 2]) return 0;
+  }
   let maxHeight = -Infinity, nearest = Infinity;
-  forTriangles(hull, (a, b, c) => {
-    const n = unit(normalOf(a, b, c)), h = dot(n, sub(p, a));
+  const a = [0, 0, 0], b = [0, 0, 0], c = [0, 0, 0];
+  for (let t = 0; t < tris.length; t += 3) {
+    const i = 3 * tris[t], j = 3 * tris[t + 1], k = 3 * tris[t + 2];
+    for (let axis = 0; axis < 3; axis++) {
+      a[axis] = verts[i + axis]; b[axis] = verts[j + axis]; c[axis] = verts[k + axis];
+    }
+    const n = normalOf(a, b, c), h = dot(n, sub(p, a)) / length(n);
     maxHeight = Math.max(maxHeight, h);
-    if (h > 0) nearest = Math.min(nearest, triangleDistanceSq(p, a, b, c, n, h));
-  });
+    if (h * h < nearest) nearest = Math.min(nearest, triangleDistanceSq(p, a, b, c, n, h));
+  }
   return maxHeight <= 0 ? maxHeight : Math.sqrt(nearest);
 }
 
@@ -344,7 +504,12 @@ function bestSplit(piece, maxVerts) {
 
 function volumeReference(mesh, singleVolume) {
   const closed = isClosed(mesh);
-  const solid = closed ? volume(mesh) : volume(mesh, [0, 0, 0]);
+  let origin;
+  if (!closed) {
+    const { lo, hi } = bounds(pointsOf(mesh.verts));
+    origin = boxCenter(lo, hi);
+  }
+  const solid = volume(mesh, origin);
   return { solid, denominator: closed && solid > 0 ? solid : singleVolume };
 }
 
