@@ -1,4 +1,4 @@
-// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包、自适应采样对照的判法。
+// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包、自适应采样对照的判法与负对照。
 // 实跑要标准答案机的参考包（1920 × 1080、16 个种子），由命令行跑，不进测试。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, canDeriveWorldLightgroup, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
+import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -59,11 +59,12 @@ test('自适应采样的对照：阈值 0.01、最少样本数取参考采样数
   assert.deepEqual(adaptiveArgs(ADAPTIVE.negative), ['--adaptive-threshold', '0.5', '--adaptive-min-samples', '16']);
 });
 
-test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门只记不判、对照照样过；color 的 HDR-FLIP 超门、任一层能量出门、亮度分位不过都不过；不开的那一轮全判', () => {
+/** 自适应采样对照的测试材料：左暗右亮的渐变是收敛图；参考包各种子与核心各种子是它加上均值为 0 的噪声。clean 是参考包的种子挪一位，
+ *  「噪声超门」（loud）的那一份噪声大三倍，「亮」（bright）的那一份整幅乘 1.1 */
+function adaptiveFixture() {
   const w = 32, h = 32, n = 3 * w * h;
   let x = 5;
   const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
-  // 左暗右亮的渐变是收敛图；参考包各种子与核心各种子是它加上均值为 0 的噪声。核心「噪声超门」的那一份噪声大三倍，「亮」的那一份整幅乘 1.1
   const conv = Float32Array.from({ length: n }, (_, i) => 0.1 + 0.8 * ((Math.floor(i / 3) % w) / (w - 1)));
   const noisy = (amp, gain = 1) => conv.map((v) => gain * (v + amp * (rnd() - 0.5)));
   const seeds = Array.from({ length: 16 }, () => noisy(0.05));
@@ -73,6 +74,11 @@ test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门�
   const color = (cores) => judgeChannel('color', w, h, { cores, seeds, converged: conv, ref, packFloor: true, welch: false });
   const PASS = [1, 50, 99].map((p) => ({ p, pass: true }));
   const profile = (channels, percentiles = PASS) => ({ channels, percentiles, ok: channels.every((c) => c.ok) && percentiles.every((q) => q.pass) });
+  return { clean, loud, bright, sub, color, PASS, profile };
+}
+
+test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门只记不判、对照照样过；color 的 HDR-FLIP 超门、任一层能量出门、亮度分位不过都不过；不开的那一轮全判', () => {
+  const { clean, loud, bright, sub, color, PASS, profile } = adaptiveFixture();
   const off = profile([color(clean), sub(clean)]);
   assert.ok(off.ok, '不开的那一轮：核心与参考包的噪声一样大，全过');
 
@@ -95,11 +101,29 @@ test('自适应采样的对照只比被判的几项：子层的 HDR-FLIP 超门�
 
   const r6 = compareAdaptive(profile([color(clean), sub(loud)]), profile([color(clean), sub(loud, true)]));
   assert.deepEqual([r6.same, r6.ok, r6.off.ok, r6.on.ok], [true, false, false, true], '不开的那一轮全判：子层 HDR-FLIP 不过就不过，被判的几项一致也不算');
+});
 
-  // 负对照照开了的那一轮判：子层只是 HDR-FLIP 从过变成超门不算判出，能量出门或 color 的 HDR-FLIP 超门才算
-  assert.equal(lightNegativeCaught(sub(clean), quiet).caught, false);
-  assert.equal(lightNegativeCaught(sub(clean), sub(bright, true)).caught, true);
-  assert.equal(lightNegativeCaught(color(clean), color(loud)).caught, true);
+test('自适应采样的负对照逐项比：同一批种子不开时过、负对照不过的项算判出，亮度分位单独翻也算，前几个种子能量比出门挡不住 color 的 HDR-FLIP；子层的 HDR-FLIP 不算项；不开时就不过或算不出的项不算', () => {
+  const { clean, loud, bright, sub, color, PASS, profile } = adaptiveFixture();
+  const P99 = [...PASS.slice(0, 2), { p: 99, pass: false }];
+  const base = { ...profile([color(clean), sub(clean)]), firstSeedsPercentiles: PASS };
+  const caught = (b, neg) => adaptiveNegativeItems(b, neg).filter((i) => i.caught).map((i) => [i.item, i.name]);
+  assert.deepEqual(caught(base, profile([color(clean), sub(clean, true)])), [], '负对照和不开时一样：判不出');
+  assert.deepEqual(caught(base, profile([color(clean), sub(clean, true)], P99)), [['percentiles', 99]], '只有亮度 P99 从过变不过：判出');
+  assert.deepEqual(caught(base, profile([color(loud), sub(clean, true)])), [['flip', 'color']]);
+  assert.deepEqual(caught(base, profile([color(clean), sub(bright, true)])), [['energy', 'diffuseDirect']]);
+  assert.deepEqual(caught(base, profile([color(clean), sub(loud, true)])), [], '子层只是 HDR-FLIP 超门（只记）：不算项');
+  // 正式那一轮前 4 个种子的 color 能量比出门：这一项不开时就不过，不算；color 的 HDR-FLIP 照样单独判出（逐层判会一起挡掉）
+  const skewed = { ...color(clean) };
+  skewed.energySeeds = skewed.energySeeds.map((e, k) => (k < 4 ? 1.1 * e : e));
+  const items = adaptiveNegativeItems({ ...base, channels: [skewed, sub(clean)] }, profile([color(loud), sub(clean, true)]));
+  assert.equal(items.find((i) => i.item === 'energy' && i.name === 'color').before, false);
+  assert.deepEqual(items.filter((i) => i.caught).map((i) => [i.item, i.name]), [['flip', 'color']]);
+  assert.equal(lightNegativeCaught(skewed, color(loud)).caught, false);
+  // 不开时亮度 P99 就不过：不算；没记前几个种子的分位：算不出，不算
+  assert.deepEqual(caught({ ...base, firstSeedsPercentiles: P99 }, profile([color(clean), sub(clean, true)], P99)), []);
+  assert.deepEqual(adaptiveNegativeItems({ ...base, firstSeedsPercentiles: null }, profile([color(clean), sub(clean, true)], P99)).find((i) => i.item === 'percentiles' && i.name === 99),
+    { item: 'percentiles', name: 99, before: null, after: false, caught: false });
 });
 
 test('分位数照 numpy 的线性插值', () => {
@@ -118,6 +142,16 @@ test('亮度分位：核心整幅亮 2% 过，亮 4% 不过', () => {
   assert.ok(lumaPercentiles(scaled(1.02), ref).every((q) => q.pass));
   const bad = lumaPercentiles(scaled(1.04), ref);
   assert.ok(bad.every((q) => !q.pass && Math.abs(q.rel - 0.04) < 1e-5));
+});
+
+test('亮度分位另记正式那一轮前 4 个种子均值图的（自适应采样的负对照用）；种子不多于 4 个时不记', () => {
+  const n = 1000, ref = new Float32Array(3 * n);
+  for (let i = 0; i < 3 * n; i++) ref[i] = 0.01 + (i % 97) / 50;
+  const colors = Array.from({ length: 16 }, (_, k) => ref.map((x) => x * (k < 4 ? 1.04 : 1)));
+  const r = colorPercentiles(colors, ref);
+  assert.ok(r.percentiles.every((q) => q.pass && Math.abs(q.rel - 0.01) < 1e-5), '16 个种子的均值亮 1%：过');
+  assert.ok(r.firstSeedsPercentiles.every((q) => !q.pass && Math.abs(q.rel - 0.04) < 1e-5), '前 4 个种子的均值亮 4%：不过');
+  assert.equal(colorPercentiles(colors.slice(0, 4), ref).firstSeedsPercentiles, null);
 });
 
 test('亮度分位：世界对相机不可见、背景全黑时参考的低分位是 0，核心也是 0 才过', () => {
