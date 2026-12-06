@@ -4,6 +4,7 @@
 // 每个计时窗连打 --per 帧（默认 10）再除回去，稀释 performance.now() 的 0.1 ms 量化噪声；
 // 跑 N 次排序取中位数；没装 chromium 时退出码 2（跳过）。
 // 用法：node engine/look/ink.perf.mjs [--iters 30] [--warmup 5] [--per 10] [--json]
+/* global process */
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
