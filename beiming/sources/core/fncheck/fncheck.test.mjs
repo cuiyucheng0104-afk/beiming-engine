@@ -497,6 +497,8 @@ const NEW_NORMAL_PACK = ['packed_normal_encode', 'packed_normal_decode', 'packed
 const NEW_IMAGING = [
   'filter_func_box', 'filter_func_gaussian', 'filter_func_blackman_harris', 'filter_table_box', 'filter_table_gaussian', 'filter_table_blackman_harris',
   'filter_table_read_box', 'filter_table_read_gaussian', 'filter_table_read_blackman_harris', 'film_clamp_light',
+  // 自适应采样：样本分类、像素的误差、两趟扩张
+  'sample_is_class_A', 'film_adaptive_sampling_error', 'film_adaptive_sampling_filter_x', 'film_adaptive_sampling_filter_y',
 ];
 
 /** 端到端测试的公共前置：缺工具链时跳过（E2E=1 时抛出），返回 null */
@@ -1050,6 +1052,11 @@ test('端到端：成像一路故意改错一项，对应的函数报不过（�
   await breakOne(t, file, src, 'return (1.0 - t) * data0 + t * data1;', 'return (1.0 - t) * data0 + t * data0;', ['filter_table_read_box', 'filter_table_read_gaussian', 'filter_table_read_blackman_harris'], 1, 1);
   // 夹取：直接、间接按 bounce > 1 分（相机射线之后第一次弹射的直接光被当成间接光）
   await breakOne(t, file, src, 'select(sample_clamp_direct, sample_clamp_indirect, bounce > 0)', 'select(sample_clamp_direct, sample_clamp_indirect, bounce > 1)', ['film_clamp_light'], 6, 3);
+  // 自适应采样：样本分类改成双号是 A 类；误差的归一项开方的分界写成 0.5；扩张把前一个像素已收敛（标记 1）也当成还要采
+  const ad = 'shaders/adaptive.wgsl', asrc = await readFile(`${CORE}/${ad}`, 'utf8'), names = NEW_IMAGING.slice(-4);
+  await breakOne(t, ad, asrc, 'countOneBits(sample & 0xaaaaaaaau) & 1u', '(sample + 1u) & 1u', ['sample_is_class_A'], 1, 1, names);
+  await breakOne(t, ad, asrc, 'if (intensity < 1.0) {', 'if (intensity < 0.5) {', ['film_adaptive_sampling_error'], 7, 1, names);
+  await breakOne(t, ad, asrc, 'prev == 0.0 || flag == 0.0 || next == 0.0', 'prev <= 1.0 || flag == 0.0 || next == 0.0', ['film_adaptive_sampling_filter_x', 'film_adaptive_sampling_filter_y'], 16, 16, names);
   // 宿主一侧：三种滤波各改错一项，在源码的拷贝上改了再编（../chassis/build.mjs 的 inject，工作树不动）
   const pf = 'path/src/pixel_filter.rs';
   const inject = [

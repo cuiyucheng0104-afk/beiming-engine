@@ -807,6 +807,8 @@ fn prepare_inner(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f
                 ..Default::default()
             }
         },
+        // （北冥：不开自适应采样。要开的调用方在定好 film 之后换成 `KernelAdaptive::new`。）
+        adaptive: gpu::KernelAdaptive::default(),
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);

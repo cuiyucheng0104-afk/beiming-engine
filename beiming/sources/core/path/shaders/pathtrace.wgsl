@@ -46,6 +46,9 @@
 //                         （records.wgsl `TriAttrCompact`），内核经 `tri_attr` 读
 //   toon_closure          北冥：场景有卡通材质（`FEAT & F_TOON != 0`，场景包的 closure: "toon"）：卡通参数表的读法、外观脸
 //                         （shader.wgsl `toon_camera_face`）与 CLOSURE_BSDF_TOON；别的场景源码逐字不变
+//   adaptive_sampling     北冥：这次渲染开了自适应采样（gpu.rs `KernelVariant::adaptive_sampling`，照 Cycles）：全局参数多一块
+//                         `adaptive`，film 每个像素多两格，颜色样本先看收敛标记，另有三个入口 adaptive_check、adaptive_filter_x、
+//                         adaptive_filter_y（film.wgsl）；没开时内核里一样都没有
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -204,6 +207,15 @@ struct KernelN2Ext {
     reserved3: u32,
 };
 
+// 北冥：自适应采样（1 个 vec4，src/gpu.rs `KernelAdaptive`）。只在编译开关 adaptive_sampling 的变体里有，连同 Params 里的那一格：
+// 关着时全局参数的声明与加这一块之前逐字相同（Rust 一侧的缓冲照样多这 16 字节，内核不读）。
+@if(adaptive_sampling) struct KernelAdaptive {
+    @align(16) threshold: f32,      // 收敛的阈值：Cycles 内核的口径，界面上的噪声阈值乘 5
+    min_samples: u32,               // 最少样本数（宿主排检查点用，内核不读）
+    film_adaptive_first: u32,       // 自适应那两格在像素里的位置（film.wgsl 的 FILM_ADAPTIVE_*）
+    reserved: u32,
+};
+
 struct Params {
     cam_pos: vec4<f32>,   // w = tan(fov/2)
     cam_fwd: vec4<f32>,   // w = aspect
@@ -250,6 +262,7 @@ struct Params {
     table_first_ext: array<vec4<u32>, 2>,
     filter_table: KernelFilterTable, // 北冥：像素滤波的表（成像一路）
     n2: KernelN2Ext,                 // 北冥：扩展参数块（薄壁阴影 + 均质体积弹射与世界/物体体积标记）
+    @if(adaptive_sampling) adaptive: KernelAdaptive, // 北冥：自适应采样
 };
 
 // (`TriAttr`, a triangle's attributes: records.wgsl.)
