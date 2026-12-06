@@ -1018,23 +1018,42 @@ test('A15-23b 短超时（320 ms）下持锁者在首查后退出，仍可在截
 });
 
 test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不重，各进程都写完', { timeout: 60000 }, async t => {
-  const file = join(tempDir(t, 'slow-flush'), 'ledger.jsonl');
-  // 账本追加刷盘慢 25 ms，制造持续的锁竞争。拿锁路径上的刷盘（以前每次建锁都刷，竞争下会饿死等待者）只计次，必须为 0。
-  // 不拿等了多久作判据：这把锁不保证先来后到，机器越慢每次持锁越久，等得久是正常的；生产里等锁超时也只是账本行晚些补上（A15-20）。
-  // 连抢时先让出由 A15-24b 确定性地核对
+  const dir = mkdtempSync(join(tmpdir(), 'bm-a15-slow-flush-'));
+  const file = join(dir, 'ledger.jsonl');
+  const children = [];
+  // 先收掉还活着的子进程再删目录
+  t.after(async () => {
+    await Promise.all(children.filter(child => child.exitCode === null && child.signalCode === null).map(child => {
+      child.kill();
+      return once(child, 'exit');
+    }));
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  // 账本追加刷盘慢 25 ms，制造持续的锁竞争。拿锁路径（锁文件、暂存目录、.break）上的刷盘（以前每次建锁都刷，竞争下会饿死等待者）只计次，必须为 0。
+  // 不拿等了多久作判据：这把锁不保证先来后到，机器越慢每次持锁越久，等得久是正常的；
+  // 生产里队列结算等锁超时，结算先存在作业记录里，经队列读账、汇总时补行（A15-20）。连抢时先让出由 A15-24b 确定性地核对
   const script = `
     import fs from 'node:fs';
     const sab = new Int32Array(new SharedArrayBuffer(4));
     const origWrite = fs.writeFileSync;
     const origAppend = fs.appendFileSync;
+    const origFsync = fs.fsyncSync;
     let inAppend = false;
-    let lockFlushes = 0;
+    const counts = { appendFlushes: 0, lockFlushes: 0 };
+    const onLockPath = p => typeof p === 'string' && /\\.lock|[\\\\/]\\.write-/.test(p);
     fs.writeFileSync = (p, data, opts) => {
-      if (!inAppend && opts && opts.flush) lockFlushes += 1;
+      if (!inAppend && opts && opts.flush && onLockPath(p)) counts.lockFlushes += 1;
       return origWrite(p, data, opts);
     };
+    fs.fsyncSync = fd => {
+      if (!inAppend) counts.lockFlushes += 1;
+      return origFsync(fd);
+    };
     fs.appendFileSync = (p, data, opts) => {
-      if (opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      if (opts && opts.flush) {
+        counts.appendFlushes += 1;
+        Atomics.wait(sab, 0, 0, 25);
+      }
       inAppend = true;
       try {
         return origAppend(p, data, opts);
@@ -1044,22 +1063,33 @@ test('A15-24 慢刷盘下 4 进程并发追加：拿锁不刷盘，行不丢不�
     };
     const { appendJobLedger } = await import(${JSON.stringify(api)});
     const [target, name] = process.argv.slice(1);
-    for (let i = 0; i < 15; i += 1) {
-      appendJobLedger(target, { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 });
-    }
-    process.stdout.write(String(lockFlushes));
+    process.send('ready');
+    process.once('message', () => {
+      for (let i = 0; i < 15; i += 1) {
+        appendJobLedger(target, { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 });
+      }
+      process.stdout.write(JSON.stringify(counts));
+      process.disconnect();
+    });
   `;
-  const exits = await Promise.all(['a', 'b', 'c', 'd'].map(async name => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const name of ['a', 'b', 'c', 'd']) {
+    children.push(spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }));
+  }
+  const results = children.map(child => {
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
-    const [code] = await once(child, 'exit');
-    return [code, stderr, stdout];
-  }));
-  // 每项：退出码、错误输出、拿锁路径上的刷盘次数
-  assert.deepEqual(exits, [[0, '', '0'], [0, '', '0'], [0, '', '0'], [0, '', '0']]);
+    // close 在输出流都关上之后才来，读到的输出是完整的
+    return once(child, 'close').then(([code]) => [code, stderr, stdout]);
+  });
+  // 四个进程都加载好了再一起开始，竞争程度不随启动先后变
+  await Promise.all(children.map(child => once(child, 'message')));
+  children.forEach(child => child.send('start'));
+  const done = { appendFlushes: 15, lockFlushes: 0 };
+  // 每项：退出码、错误输出、带刷盘的账本追加次数与拿锁路径上的刷盘次数
+  assert.deepEqual((await Promise.all(results)).map(([code, stderr, stdout]) => [code, stderr, stdout && JSON.parse(stdout)]),
+    children.map(() => [0, '', done]));
   const rows = jobs.readJobLedger(file);
   assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 60 }, (_, index) => index + 1));
   assert.equal(new Set(rows.map(row => row.jobId)).size, 60);
@@ -1071,22 +1101,28 @@ test('A15-24b 刚在竞争中放了锁的进程紧接着再取同一把锁：先
   // 另一方持着锁（活着的进程号），第一次取锁要等；它在第 30 ms 放锁后本进程取得，放锁时记作「在竞争中取得」
   writeFileSync(lock, `${process.pid} other-holder\n`);
   let clock = 0;
-  const waits = [];
+  const events = [];
   t.mock.method(performance, 'now', () => clock);
   t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => {
-    waits.push({ ms, lockHeld: existsSync(lock) });
+    events.push({ type: 'wait', ms, lockHeld: existsSync(lock) });
     clock += ms;
     if (clock >= 30 && existsSync(lock) && readFileSync(lock, 'utf8').includes('other-holder')) rmSync(lock);
     return 'timed-out';
   });
+  const realLink = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to === lock) events.push({ type: 'link' });
+    return realLink(from, to);
+  });
   withFileLock(file, () => {}, 2000);
-  const firstCall = waits.length;
-  assert.ok(firstCall > 0, '第一次取锁应当等过另一方');
+  const firstCall = events.length;
+  assert.ok(events.some(event => event.type === 'wait' && event.lockHeld), '第一次取锁应当等过另一方');
   clock += 1;
   withFileLock(file, () => {}, 2000);
-  const secondCall = waits.slice(firstCall);
-  assert.ok(secondCall.length > 0 && !secondCall[0].lockHeld && secondCall[0].ms >= 20,
-    `锁空着也应先让出至少 20 ms 再取，留给别的等待者；实际 ${JSON.stringify(secondCall)}`);
+  const secondCall = events.slice(firstCall);
+  const linkAt = secondCall.findIndex(event => event.type === 'link');
+  assert.ok(linkAt > 0 && secondCall.slice(0, linkAt).some(event => event.type === 'wait' && !event.lockHeld && event.ms >= 20),
+    `锁空着也应先让出至少 20 ms 再去建锁，留给别的等待者；实际 ${JSON.stringify(secondCall)}`);
 });
 
 test('进程审计安全落地：严防符号链接越权写审计文件、严禁放进沙箱工作区', (t) => {
