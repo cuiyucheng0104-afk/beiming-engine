@@ -60,6 +60,26 @@
     "pitchYawWave"
    ]
   },
+  "engine/form/bvh.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildAdjacency",
+    "buildBvh",
+    "closestPoint",
+    "closestPtOnTri",
+    "countSelfIntersections",
+    "fromGeometry",
+    "hashMesh",
+    "makeMesh",
+    "mergeMeshes",
+    "meshBounds",
+    "meshStats",
+    "occluded",
+    "raycast",
+    "selfIntersectingTris",
+    "toGeometry"
+   ]
+  },
   "engine/form/curves.js": {
    "stability": "stable",
    "exports": [
