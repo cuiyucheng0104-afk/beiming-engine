@@ -173,6 +173,16 @@
     "shapeInside"
    ]
   },
+  "engine/form/uv.js": {
+   "stability": "experimental",
+   "exports": [
+    "atlasMetrics",
+    "buildAtlas",
+    "packCharts",
+    "segmentCharts",
+    "unwrapCharts"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
