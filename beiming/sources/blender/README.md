@@ -87,4 +87,4 @@ return {'entities': [{'name': 'body', 'class': 'part', 'objects': [body]}],
 
 支持 `kit-spec`、glTF、STL 和 `.blend` 资产。形状表和渲染前审计见[资产装载细则](DETAILS.md#资产装载)。
 
-`node --test beiming/sources/blender/*.test.mjs` 测装载、运行库与实渲；`node --test beiming/cards/blender-cards.test.mjs` 测机制卡与 `s01`。没有 Blender 只跳过实渲；按 `BEIMING_BLENDER`、macOS 应用目录、`PATH` 找可执行文件。CI 的 `blender` 任务装锁定的 Blender 实跑这一目录的测试，有测试因找不到 Blender 跳过就判失败（见 [tests/ci/README.md](../../../tests/ci/README.md)）。
+`node --test beiming/sources/blender/*.test.mjs` 测装载、运行库与实渲；`node --test beiming/cards/blender-cards.test.mjs` 测机制卡与 `s01`。没有 Blender 只跳过实渲；按 `BEIMING_BLENDER`、macOS 应用目录、`PATH` 找可执行文件。CI 的 `blender` 任务装锁定的 Blender 实跑这一目录的测试，没写原因、或原因不在 `tests/ci/blender-skips.mjs` 放行名单上的跳过都判失败；这里新加的跳过要写原因，与 Blender 无关、托管 Linux 上必然跳过的原因要登记进名单（见 [tests/ci/README.md](../../../tests/ci/README.md)）。
