@@ -42,11 +42,12 @@ function spec({ pkgSha, binSha }) {
   };
 }
 
-// 本机临时下载源：只认 /<包名>，记下请求次数
-async function serve(t, body) {
+// 本机临时下载源：只认 /<包名>，记下请求次数；onRequest 在收到请求那一刻调用（模拟下载期间别人动了目标目录）
+async function serve(t, body, onRequest) {
   const hits = [];
   const server = http.createServer((req, res) => {
     hits.push(req.url);
+    onRequest?.();
     if (req.url !== `/${PKG}`) { res.writeHead(404).end(); return; }
     res.writeHead(200, { 'content-length': body.length }).end(body);
   });
@@ -119,7 +120,7 @@ test('不是 linux-x64：明确报不支持，不下载', async (t) => {
   assert.deepEqual(hits, []);
 });
 
-test('目标目录已存在、非空、又没有本脚本的标记：拒绝（用法错误），原有文件一个不动，不下载', async (t) => {
+test('目标目录已存在且非空：拒绝（用法错误），原有文件一个不动，不下载', async (t) => {
   const { baseUrl, hits } = await serve(t, Buffer.from('不该被下载'));
   const parent = tmp(t), dir = path.join(parent, 'home');
   fs.mkdirSync(dir);
@@ -128,7 +129,7 @@ test('目标目录已存在、非空、又没有本脚本的标记：拒绝（�
   await assert.rejects(run(dir, spec({ pkgSha: '0'.repeat(64), binSha: sha(BIN_BODY) }), baseUrl), (e) => {
     assert.equal(e.code, 'usage.bad-value');
     assert.equal(e.exitCode, 2);
-    assert.match(e.message, /不是本脚本装的/);
+    assert.match(e.message, /已存在且非空/);
     return true;
   });
   assert.deepEqual(hits, []);
@@ -137,21 +138,30 @@ test('目标目录已存在、非空、又没有本脚本的标记：拒绝（�
   assert.deepEqual(fs.readdirSync(parent), ['home'], '上级目录里也不留下暂存目录');
 });
 
-test('有本脚本的标记、但主程序是旧版本（哈希不符）：重新下载并整体替换', { skip: NO_TAR_XZ }, async (t) => {
+test('以前装过、但主程序是旧版本（哈希不符）：也拒绝，旧安装里的文件一个不删，不再下载', { skip: NO_TAR_XZ }, async (t) => {
   const body = makePackage(t);
   const { baseUrl, hits } = await serve(t, body);
   const parent = tmp(t), dir = path.join(parent, 'blender');
   const s = spec({ pkgSha: sha(body), binSha: sha(BIN_BODY) });
-  // 先正常装一次，再把主程序换成旧版本、留一个旧文件
+  // 先正常装一次，再把主程序换成旧版本、放一个用户自己存的文件
   await run(dir, s, baseUrl);
   fs.writeFileSync(path.join(dir, 'blender'), '#!/bin/sh\necho "Blender 5.2.0 LTS"\n');
-  fs.writeFileSync(path.join(dir, 'old-only.txt'), '旧安装里才有');
-  const r = await run(dir, s, baseUrl);
-  assert.equal(r.reused, false);
-  assert.equal(fs.readFileSync(r.bin, 'utf8'), BIN_BODY);
-  assert.equal(fs.existsSync(path.join(dir, 'old-only.txt')), false, '旧安装整体换掉');
-  assert.deepEqual(hits, [`/${PKG}`, `/${PKG}`]);
+  fs.writeFileSync(path.join(dir, 'mine.blend'), '用户存在安装目录里的文件');
+  await assert.rejects(run(dir, s, baseUrl), (e) => e.exitCode === 2 && /已存在且非空/.test(e.message));
+  assert.equal(fs.readFileSync(path.join(dir, 'mine.blend'), 'utf8'), '用户存在安装目录里的文件');
+  assert.deepEqual(hits, [`/${PKG}`], '第二次没有发下载请求');
   assert.deepEqual(fs.readdirSync(parent), ['blender']);
+});
+
+test('下载期间有人往空的目标目录里写了文件：停下并保留那个文件，不覆盖', { skip: NO_TAR_XZ }, async (t) => {
+  const body = makePackage(t);
+  const parent = tmp(t), dir = path.join(parent, 'blender');
+  fs.mkdirSync(dir);
+  // 下载源被请求的那一刻（检查已过、收尾未到）往目标目录里放一个文件
+  const { baseUrl } = await serve(t, body, () => fs.writeFileSync(path.join(dir, 'late.txt'), '下载期间写入'));
+  await assert.rejects(run(dir, spec({ pkgSha: sha(body), binSha: sha(BIN_BODY) }), baseUrl), (e) => e.exitCode === 2 && /已存在且非空/.test(e.message));
+  assert.deepEqual(fs.readdirSync(dir), ['late.txt']);
+  assert.deepEqual(fs.readdirSync(parent), ['blender'], '暂存目录已清掉');
 });
 
 test('spec.json 的 package.file 只接受纯文件名：带斜杠、反斜杠、冒号或 . / .. 的都按没登记完整报错，不下载', async (t) => {

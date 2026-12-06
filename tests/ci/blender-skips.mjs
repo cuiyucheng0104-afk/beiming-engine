@@ -29,7 +29,7 @@ export function checkBlenderTap(text) {
     if (!m) continue;
     const reason = m[1] ?? '';
     skips.push({ line: line.trim(), reason });
-    if (!reason || !ALLOWED.some(a => a.re.test(reason))) bad.push({ line: line.trim(), reason });
+    if (!reason || /没有 Blender/.test(reason) || !ALLOWED.some(a => a.re.test(reason))) bad.push({ line: line.trim(), reason });
   }
   const problems = [];
   if (total === 0) problems.push('报告里没有用例（# tests 0 或没有汇总行）');
