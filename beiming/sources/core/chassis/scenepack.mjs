@@ -51,8 +51,9 @@ export function glb(meshes) {
 
 /**
  * 写出一个包。spec：{ manifest, meshes（同 glb 的输入，次序同 manifest.geometry.meshes）, rows（实例表的行，[网格, 材质, 实体, 镜像]）,
- * tables: { instances, camera, lights }（每张表按行主序摊平的数）, deform?（网格下标 → 它的变形表按行主序摊平的数，清单里那个网格要有
- * deform）, layout?（文件放在哪里照的清单，默认就是 manifest）}。
+ * tables: { instances, camera, lights, shutter?: { instances, camera } }（每张表按行主序摊平的数；shutter 是快门里的子帧状态表，
+ * 清单里要有 frames.shutter，见 withShutter）, deform?（网格下标 → 它的变形表按行主序摊平的数，清单里那个网格要有 deform）,
+ * layout?（文件放在哪里照的清单，默认就是 manifest）}。
  * 返回包里每个文件的 { path, bytes }，按路径排序。
  */
 export function writePack(dir, spec) {
@@ -66,6 +67,7 @@ export function writePack(dir, spec) {
     [m.frames.camera.file, f32(spec.tables.camera)],
     [m.frames.lights.file, f32(spec.tables.lights)],
     ...Object.entries(spec.deform ?? {}).map(([i, rows]) => [m.geometry.meshes[i].deform.file, f32(rows)]),
+    ...(m.frames.shutter ? ['instances', 'camera'].map((t) => [m.frames.shutter[t].file, f32(spec.tables.shutter[t])]) : []),
   ]);
   fs.rmSync(dir, { recursive: true, force: true });
   for (const [p, b] of files) {
@@ -73,6 +75,22 @@ export function writePack(dir, spec) {
     fs.writeFileSync(path.join(dir, p), b);
   }
   return [...files].map(([p, b]) => ({ path: p, bytes: b.length })).sort((a, b) => (a.path < b.path ? -1 : 1));
+}
+
+/**
+ * 给 spec 加上快门里的子帧状态表（场景包契约 3.8 `frames.shutter`）：第 k 帧第 j 个偏移那一时刻（k + offsets[j]）各实例的矩阵接成
+ * 一串是 instances(k, offsets[j])，相机的 mat16 与 fovY 是 camera(k, offsets[j])。原地改 spec 并返回它
+ */
+export function withShutter(spec, offsets, instances, camera) {
+  const { count } = spec.manifest.frames, n = spec.manifest.instances.shape[0];
+  spec.manifest.frames.shutter = {
+    offsets,
+    instances: { file: 'frames/shutter-instances.f32', shape: [count, offsets.length, n, 16], fields: ['mat16'] },
+    camera: { file: 'frames/shutter-camera.f32', shape: [count, offsets.length, 17], fields: ['mat16', 'fovY'] },
+  };
+  const rows = (f) => Array.from({ length: count }, (_, k) => offsets.flatMap((o) => f(k, o))).flat();
+  spec.tables.shutter = { instances: rows(instances), camera: rows(camera) };
+  return spec;
 }
 
 /** 一块斜板：在 xy 上 0.8 m 见方，z = -0.5 x，正面（逆时针）朝 (0.5, 0, 1) 那一侧；每角法线都是正面的单位法线 */
