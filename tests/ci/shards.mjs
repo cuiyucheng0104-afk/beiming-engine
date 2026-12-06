@@ -128,7 +128,8 @@ export const ROUTABLE = {
   'beiming/infer/': { domains: ['beiming'], halves: ['b'], golden: false },
   'beiming/bench/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'offscreen', 'tools'], golden: false },
   'beiming/cards/': { domains: BEIMING_CORE_DOMAINS, golden: false },
-  'beiming/sources/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  // （engine：tests/engine/toon-core-parity.test.mjs 拿核心底盘的 toon.mjs 与 engine/shade/toon.js 对）
+  'beiming/sources/': { domains: [...BEIMING_CORE_DOMAINS, 'engine'].sort(), golden: false },
   'beiming/verify/': { domains: BEIMING_CORE_DOMAINS, golden: false },
   'beiming/observe/': { domains: BEIMING_CORE_DOMAINS, golden: false },
   'tools/offscreen/': { domains: ['ci', 'offscreen'], golden: false },
