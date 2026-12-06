@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// 北冥 · 对拍阶梯第 7 级：运动镜头序列（判据在 GATES.md 第 9 节）。每段 48 帧，核心对标准答案机（Cycles 5.2.3）每帧一张 1024 spp
-// 的带噪图（seed00.exr），看降噪之后时间上闪不闪，再抽几帧看单帧对不对。
+// 北冥 · 对拍阶梯第 7 级：运动镜头序列。诊断工具，还没登记成门槛（GATES.md 里没有这一级）；阈值照对拍阶梯第 7 级的初始门，写在 GATE。
+// 每段 48 帧，核心对标准答案机（Cycles 5.2.3）每帧一张 1024 spp 的带噪图（seed00.exr），看降噪之后时间上闪不闪，再抽几帧看单帧对不对。
 //   参考根目录：seq/<段>/f<帧>/{seed00.exr, seed01.exr, converged.exr, ref.json}。ref.json 记这一帧的设置（分辨率、spp、种子、像素滤镜、
 //   反弹、夹取、滤光泽、是否开运动模糊与快门角）与它在源场景里是第几帧（source.frame，冻结的静止段每帧都是同一帧）。
 //   场景包：<场景包目录>/<段>/pack.json。ext 的 blender.sourceFrames 列出每一行是源场景的第几帧，参考那一帧在哪一行照它找。开快门的段
@@ -33,9 +33,10 @@
 //   （开快门的那一份）的 SHA-256。
 // 段首窗口：开快门的段另渲两帧——场景包第一行开快门必须被拒（那一行之前没有行）；场景包抄一份、第一行换成第二行（镜头开始前的状态冻成
 //   第一帧的），段首那一帧的颜色必须和原包的不同，说明窗口用到了镜头开始前那一行；两行本来就一样（参考在镜次开头把时间夹住了）时只记下。
-// 正式结论（report.ok）还要齐：FORMAL.segments 三段都判了、每段正好 FORMAL.frames 帧且帧号从 0 起连续、抽检帧都在、段的种类照
-//   FORMAL.moving（运动段每帧开快门、源帧号逐帧加 1；静止段不开快门、每帧同一个源帧、各帧种子都不同）、FORMAL.determinism 点名的
-//   帧数都比过；不齐的一轮只当诊断（report.formal 为 false）。
+// 渲染之前：读齐各段的参考帧，哪一帧的 seeds[0] 不是 32 位无符号整数就报错（不拿缺省种子顶）；核对各段是不是 FORMAL.segments 登记
+//   的那一段（源帧范围、快门角），对不上的这一轮只当诊断。
+// 正式结论（report.ok）还要齐：登记的三段都判了且都对得上登记、每段正好 FORMAL.frames 帧且帧号从 0 起连续、抽检帧都在（段内的问题见
+//   segmentProblems）、FORMAL.determinism 点名的帧数都比过；不齐的一轮只当诊断（report.formal 为 false）。
 //   node beiming/sources/core/chassis/level7.mjs --root <参考根目录> --packs <场景包目录> [--segments A,B,D] [--determinism D,A:8]
 //       [--shutter-samples 64] [--launcher gpu-slot] [--keep] [--out 报告.json]
 // 中间层写在 out/chassis/level7/ 下这一轮自己建的目录里，跑完只删这一个目录（--keep 留下）。
@@ -44,7 +45,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { readExr } from '../../../verify/exr/exr.mjs';
@@ -55,9 +55,9 @@ import { MATCH } from './level3.mjs';
 import { REF_FILTER } from './level5.mjs';
 
 const WORK = path.join(OUT, 'level7');
-/** GATES.md 第 9 节：核心对参考的闪烁中位数比、95 分位比的上限 */
+/** 对拍阶梯第 7 级的初始门：核心对参考的闪烁中位数比、95 分位比的上限 */
 export const GATE = { median: 1.2, p95: 1.5 };
-/** 共用掩码：深度相对变化上限、透明度下限（GATES.md 第 9 节） */
+/** 共用掩码：深度相对变化上限、透明度下限 */
 export const MASK = { depthJump: 0.05, alpha: 0.99 };
 /** 运动段逐像素时间标准差的窗口帧数（静止段取整段） */
 export const WINDOW = 5;
@@ -68,7 +68,12 @@ export const MOVED_SHIFT = 2;
 /** 每段抽检单帧的帧号（段内第几帧） */
 export const PROBE = [0, 24, 47];
 /** 正式结论要齐的：三段、每段帧数、确定性要比的帧数 */
-export const FORMAL = { segments: ['A', 'B', 'D'], frames: 48, moving: { A: true, B: true, D: false }, determinism: { D: 48, A: 8 } };
+/** 正式结论要齐的：登记的三段（源帧起点；快门角 0 是不开快门的静止段，每帧都是这一个源帧，否则源帧从起点逐帧加 1）、每段帧数、确定性要比的帧数 */
+export const FORMAL = {
+  segments: { A: { source: 720, shutterAngle: 180 }, B: { source: 192, shutterAngle: 180 }, D: { source: 720, shutterAngle: 0 } },
+  frames: 48, determinism: { D: 48, A: 8 },
+};
+const isU32 = (v) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
 export const HIST_BINS = 64;
 const HIST_MIN = -48, HIST_MAX = 24;
 const DEFAULT_STEPS = 64;
@@ -202,7 +207,19 @@ export function segmentFrames(root, seg) {
     return { k: ref.source?.k, frame: ref.source?.frame, dir: path.join(dir, d), ref };
   });
   if (frames.some((f) => !Number.isInteger(f.k) || !Number.isInteger(f.frame))) throw new Error(`seq/${seg} 里有 ref.json 缺 source.k 或 source.frame`);
+  const bad = frames.find((f) => !isU32(f.ref.seeds?.[0]));
+  if (bad) throw new Error(`seq/${seg} 第 ${bad.k} 帧的 ref.json 没给有效的种子：seeds[0] 要是 32 位无符号整数，是 ${JSON.stringify(bad.ref.seeds?.[0])}`);
   return frames.sort((a, b) => a.k - b.k);
+}
+
+/** 一段是不是登记的那一段：源帧范围与快门角对得上（渲染之前核对）；返回对不上的（空就是对得上） */
+export function formalSegmentProblems(seg, frames) {
+  const want = FORMAL.segments[seg];
+  if (!want) return [`${seg} 不是登记的段（${Object.keys(FORMAL.segments).join('、')}）`];
+  const out = [], count = (pred, what) => { const hit = frames.filter(pred); if (hit.length) out.push(`${hit.length} 帧${what}（第一处是第 ${hit[0].k} 帧）`); };
+  count((f) => f.frame !== want.source + (want.shutterAngle ? f.k : 0), `源帧对不上登记的（${want.shutterAngle ? `从 ${want.source} 起逐帧加 1` : `每帧都是 ${want.source}`}）`);
+  count((f) => (f.ref.motionBlur ? f.ref.shutterAngleDeg : 0) !== want.shutterAngle, `快门角不是登记的 ${want.shutterAngle} 度`);
+  return out;
 }
 
 /**
@@ -319,8 +336,8 @@ export function frozenLead(packDir, dest) {
 }
 
 /** 一段：渲、降噪、存闪烁要的层，单帧抽检、负对照、段首窗口；返回读数 */
-async function runSegment({ seg, root, packs, run, serve, oidnBin, steps, log }) {
-  const frames = segmentFrames(root, seg), packDir = path.join(packs, seg);
+async function runSegment({ seg, frames, formalIssues, packs, run, serve, oidnBin, steps, log }) {
+  const packDir = path.join(packs, seg);
   if (!fs.existsSync(path.join(packDir, 'pack.json'))) throw missing(`场景包目录里没有 ${seg}/pack.json`);
   const pack = JSON.parse(fs.readFileSync(path.join(packDir, 'pack.json'), 'utf8'));
   const problems = segmentProblems(frames), work = path.join(run, seg);
@@ -398,7 +415,7 @@ async function runSegment({ seg, root, packs, run, serve, oidnBin, steps, log })
   }
   const ok = problems.length === 0 && flicker.pass && probes.every((p) => p.pass) && negative.caught && (!lead || lead.pass);
   return {
-    seg, frames: frames.length, problems, moving, flicker, probes, negative, lead, ok,
+    seg, frames: frames.length, problems, formalIssues, moving, flicker, probes, negative, lead, ok,
     hashes, requests: frames.map((f) => ({ f, idx: packRow(pack, f.frame) })), packDir,
   };
 }
@@ -428,12 +445,12 @@ export function parseDeterminism(spec) {
 /** 正式结论齐不齐：返回缺的（空就是齐） */
 export function formalGaps(segments, determinism) {
   const gaps = [];
-  for (const s of FORMAL.segments) {
+  for (const s of Object.keys(FORMAL.segments)) {
     const r = segments.find((x) => x.seg === s);
     if (!r) { gaps.push(`没判 ${s} 段`); continue; }
     if (r.frames !== FORMAL.frames) gaps.push(`${s} 段是 ${r.frames} 帧，要 ${FORMAL.frames} 帧`);
     if (r.problems.length) gaps.push(`${s} 段不齐：${r.problems.join('；')}`);
-    if (r.moving !== FORMAL.moving[s]) gaps.push(`${s} 段要是${FORMAL.moving[s] ? '开快门的运动段' : '不开快门的静止段'}`);
+    if (r.formalIssues.length) gaps.push(`${s} 段对不上登记：${r.formalIssues.join('；')}`);
   }
   for (const [s, n] of Object.entries(FORMAL.determinism)) {
     const d = determinism.find((x) => x.seg === s);
@@ -442,9 +459,12 @@ export function formalGaps(segments, determinism) {
   return gaps;
 }
 
-export async function runLevel7({ root, packs, segments = FORMAL.segments, determinism = parseDeterminism('D,A:8'), steps = DEFAULT_STEPS, launcher = null, keep = false, log = () => {} }) {
+export async function runLevel7({ root, packs, segments = Object.keys(FORMAL.segments), determinism = parseDeterminism('D,A:8'), steps = DEFAULT_STEPS, launcher = null, keep = false, log = () => {} }) {
   if (!root || !fs.existsSync(root)) throw missing(`参考根目录 ${root ?? '（没给）'} 不在`);
   if (!packs || !fs.existsSync(packs)) throw missing(`场景包目录 ${packs ?? '（没给）'} 不在`);
+  // 渲染之前：读齐各段的参考帧（种子不合格在这里就报错），核对各段是不是登记的那一段（对不上只当诊断）
+  const plan = segments.map((seg) => { const frames = segmentFrames(root, seg); return { seg, frames, formalIssues: formalSegmentProblems(seg, frames) }; });
+  for (const p of plan) if (p.formalIssues.length) log(`${p.seg} 段对不上登记，这一轮只当诊断：${p.formalIssues.join('；')}`);
   const renderBin = buildRenderer().bin, oidnBin = buildOidnRenderer().bin;
   fs.mkdirSync(WORK, { recursive: true });
   // 这一轮自己的目录：跑完只删它，参考与场景包放在哪里都不会被删
@@ -453,7 +473,7 @@ export async function runLevel7({ root, packs, segments = FORMAL.segments, deter
   try {
     const serve = await startServe(renderBin, launcher);
     try {
-      for (const seg of segments) rows.push(await runSegment({ seg, root, packs, run, serve, oidnBin, steps, log }));
+      for (const p of plan) rows.push(await runSegment({ ...p, packs, run, serve, oidnBin, steps, log }));
     } finally {
       await serve.close();
     }
@@ -505,7 +525,7 @@ export const command = defineCommand({
     let report;
     try {
       report = await runLevel7({
-        root: ctx.opts.root, packs: ctx.opts.packs, segments: (ctx.opts.segments ?? FORMAL.segments.join(',')).split(',').map((s) => s.trim()).filter(Boolean),
+        root: ctx.opts.root, packs: ctx.opts.packs, segments: (ctx.opts.segments ?? Object.keys(FORMAL.segments).join(',')).split(',').map((s) => s.trim()).filter(Boolean),
         determinism: parseDeterminism(ctx.opts.determinism ?? 'D,A:8'), steps, launcher: ctx.opts.launcher ?? null, keep: Boolean(ctx.opts.keep), log: (s) => ctx.log.info(s),
       });
     } catch (e) {

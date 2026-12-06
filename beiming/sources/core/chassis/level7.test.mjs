@@ -1,5 +1,5 @@
 // 北冥 · 第 7 级（level7.mjs）的量具：直方图分位、窗口标准差与掩码、闪烁的判定与负对照、参考与场景包的对应、段首窗口的冻结副本、
-// 正式结论齐不齐、判据与 GATES.md 第 9 节一致。端到端（BEIMING_CHASSIS_E2E=1）：程序生成的会动的板与不动的板，参考由核心自己出，
+// 渲染之前的核对（种子、段对不上登记）、正式结论齐不齐。端到端（BEIMING_CHASSIS_E2E=1）：程序生成的会动的板与不动的板，参考由核心自己出，
 // 整套跑一遍——比值是 1、两种负对照判得出、两遍逐位相同、段首窗口用到了前一行、不齐的一轮只当诊断。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,16 +7,14 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import {
-  FORMAL, GATE, LogHist, MASK, MOVED_SHIFT, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, frozenLead, negativeCaught, packRow, parseDeterminism,
+  FORMAL, GATE, LogHist, MASK, MOVED_SHIFT, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
   renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats,
 } from './level7.mjs';
 import { MATCH } from './level3.mjs';
 import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-level7-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
 
@@ -186,6 +184,32 @@ test('参考根目录里一段的帧按 k 排，ref.json 缺 k 或帧号时报�
   fs.writeFileSync(path.join(root, 'seq', 'B', 'f0001', 'ref.json'), JSON.stringify({ source: {} }));
   assert.throws(() => segmentFrames(root, 'B'), /source\.k/);
   assert.throws(() => segmentFrames(root, 'C'), (e) => Boolean(e.missing));
+  // 种子要是 32 位无符号整数：缺了、空的、负的、超出、写成字符串都在读参考时就报错，不拿缺省种子顶
+  for (const [i, seeds] of [undefined, [], [-1], [2 ** 32], ['7'], [1.5]].entries()) {
+    const dir = path.join(root, 'seq', `S${i}`, 'f0000');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ref.json'), JSON.stringify({ ...REF, seeds, source: { k: 0, frame: 720 } }));
+    assert.throws(() => segmentFrames(root, `S${i}`), /有效的种子/, JSON.stringify(seeds));
+  }
+  const ok = path.join(root, 'seq', 'S-ok', 'f0000');
+  fs.mkdirSync(ok, { recursive: true });
+  fs.writeFileSync(path.join(ok, 'ref.json'), JSON.stringify({ ...REF, seeds: [2 ** 32 - 1], source: { k: 0, frame: 720 } }));
+  assert.equal(segmentFrames(root, 'S-ok')[0].ref.seeds[0], 2 ** 32 - 1);
+});
+
+test('渲染之前核对段对不上登记：源帧范围与快门角照 FORMAL.segments，放错段、快门角不对、不是登记的段都只当诊断', () => {
+  const run = (source, { blur = true, angle = 180, frames = 48 } = {}) => Array.from({ length: frames }, (_, k) => ({ k, frame: source + (blur ? k : 0), ref: { motionBlur: blur, shutterAngleDeg: angle } }));
+  assert.deepEqual(formalSegmentProblems('A', run(FORMAL.segments.A.source)), []);
+  assert.deepEqual(formalSegmentProblems('B', run(FORMAL.segments.B.source)), []);
+  assert.deepEqual(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false })), []);
+  // 缓推段的参考放进爆炸段：源帧对不上
+  assert.match(formalSegmentProblems('B', run(FORMAL.segments.A.source)).join(), /48 帧源帧对不上登记的/);
+  // 缓推段用了 90 度快门的参考
+  assert.match(formalSegmentProblems('A', run(FORMAL.segments.A.source, { angle: 90 })).join(), /48 帧快门角不是登记的 180 度/);
+  // 静止段开了快门；静止段某一帧换了源帧
+  assert.match(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false }).map((f) => (f.k === 9 ? { ...f, ref: { motionBlur: true, shutterAngleDeg: 180 } } : f))).join(), /1 帧快门角不是登记的 0 度（第一处是第 9 帧）/);
+  assert.match(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false }).map((f) => (f.k === 3 ? { ...f, frame: 721 } : f))).join(), /1 帧源帧对不上/);
+  assert.match(formalSegmentProblems('M', run(100)).join(), /不是登记的段/);
 });
 
 test('一段齐不齐：帧号从 0 起连续不重复、抽检帧都在、各帧分辨率一样；运动段源帧逐帧加 1，静止段同一个源帧、种子各不相同', () => {
@@ -205,17 +229,19 @@ test('一段齐不齐：帧号从 0 起连续不重复、抽检帧都在、各�
 });
 
 test('正式结论要齐：三段各 48 帧、确定性比够；少一段、帧数不够、确定性没比够都只当诊断', () => {
-  const segs = FORMAL.segments.map((seg) => ({ seg, frames: FORMAL.frames, problems: [], moving: FORMAL.moving[seg] }));
+  const segs = Object.keys(FORMAL.segments).map((seg) => ({ seg, frames: FORMAL.frames, problems: [], formalIssues: [] }));
   const det = Object.entries(FORMAL.determinism).map(([seg, frames]) => ({ seg, frames }));
   assert.deepEqual(formalGaps(segs, det), []);
-  assert.match(formalGaps(segs.slice(1), det).join(), new RegExp(`没判 ${FORMAL.segments[0]} 段`));
+  assert.match(formalGaps(segs.slice(1), det).join(), new RegExp(`没判 ${segs[0].seg} 段`));
   assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, frames: 47 })), det).join(), /47 帧/);
   assert.match(formalGaps(segs, det.map((d) => ({ ...d, frames: d.frames - 1 }))).join(), /确定性/);
   assert.match(formalGaps(segs, []).join(), /确定性/);
-  // 段里帧不齐（比如重复了一帧、缺一帧）也只当诊断；段的种类对不上（把静止的序列放成缓推段）也是
+  // 段里帧不齐（比如重复了一帧、缺一帧）也只当诊断；渲染之前核对出段对不上登记（放错段、快门角不对）也是
   assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, problems: ['第 47 个参考帧的 k 是 46'] })), det).join(), /不齐/);
-  assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, moving: false })), det).join(), /开快门的运动段/);
-  assert.deepEqual(FORMAL, { segments: ['A', 'B', 'D'], frames: 48, moving: { A: true, B: true, D: false }, determinism: { D: 48, A: 8 } });
+  assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, formalIssues: ['48 帧快门角不是登记的 180 度'] })), det).join(), /对不上登记/);
+  assert.deepEqual(FORMAL, {
+    segments: { A: { source: 720, shutterAngle: 180 }, B: { source: 192, shutterAngle: 180 }, D: { source: 720, shutterAngle: 0 } }, frames: 48, determinism: { D: 48, A: 8 },
+  });
 });
 
 test('--determinism 的写法：段名或「段名:帧数」', () => {
@@ -254,15 +280,6 @@ test('段首窗口的冻结副本：三张逐帧表的第一行换成第二行�
   const kept = fs.readFileSync(path.join(outsideDir, 'instances.f32'));
   assert.throws(() => frozenLead(dirLinked, path.join(TMP, 'lead-dirlinked-dst')), /不在副本目录里/);
   assert.deepEqual(fs.readFileSync(path.join(outsideDir, 'instances.f32')), kept);
-});
-
-test('判据与 GATES.md 第 9 节写的一致', () => {
-  const gates = fs.readFileSync(path.join(HERE, '..', 'GATES.md'), 'utf8');
-  const section = gates.slice(gates.indexOf('## 9. 第 7 级的闸'));
-  assert.ok(section.includes(`中位数比 ≤ ${GATE.median.toFixed(2)}`) && section.includes(`95 分位比 ≤ ${GATE.p95.toFixed(2)}`), '阈值和 GATES.md 第 9 节对不上');
-  assert.ok(section.includes(`相对深度变化超过 ${MASK.depthJump * 100}%`) && section.includes(`透明度低于 ${MASK.alpha}`), '掩码和 GATES.md 第 9 节对不上');
-  assert.ok(section.includes(`运动段的窗口是 ${WINDOW} 帧`) && section.includes(`亮度乘 ${PERTURB_GAIN}`), '窗口或负对照和 GATES.md 第 9 节对不上');
-  assert.ok(section.includes(`第 ${PROBE.join('、')} 帧`) && section.includes(`各 ${FORMAL.frames} 帧`), '抽检帧或帧数和 GATES.md 第 9 节对不上');
 });
 
 // 端到端：会动的板（开快门，场景包前后各多一帧）与不动的板（不开快门，冻结一帧、每帧换种子）；参考由核心自己出（seed00 用参考的
