@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.17，2026-12-04）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.18，2026-12-06）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -379,6 +379,15 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 **广义 Schlick 的两张反照率表**（1.2.0 加，占 `[0].z`、`[0].w`）：Cycles `scene/shader.tables` 的 `table_ggx_gen_schlick_ior_s`、`table_ggx_gen_schlick_s`，各 4096 个 f32（16×16×16），数据在 `../shaders/ggx_gen_schlick.tables`（`lib.rs` 的 `ggx_gen_schlick_tables` 读），在表缓冲里各占一段（`heap::Table::GgxGenSchlickIorS`、`GgxGenSchlickS`）。内核里按 float 读：`pathtrace.wgsl` 的 `lookup_table_fetch(i)`（i 是整个表缓冲里的第几个 float）与 `table_ggx_gen_schlick_ior_s()`、`table_ggx_gen_schlick_s()`（首地址乘 4），给 `../shaders/util.wgsl` 的 `lookup_table_read_3D` 用，对应 Cycles 的 `kernel_data_fetch(lookup_table, …)` 与 `kernel_data.tables.ggx_gen_schlick_*`。不放进常数数组：naga 生成 SPIR-V 时按运行时下标取常数数组，会先把整个数组拷进函数内的临时变量，这两张表放进去之后英伟达显卡上内核编译不出来。能量补偿的两张旧表（1056 个数）照旧在 `../shaders/ggx_tables.wgsl` 的常数数组里，量小没卡住，冻结只许加，没动。
 
+**`adaptive`**（`KernelAdaptive`，1 个 vec4，1.2.18 加，归成像）：自适应采样，照 Cycles。写的人：`KernelAdaptive::new(噪声阈值, 最少样本数, 采样数, &mut film)`（`render-pack` 照 `--adaptive-threshold`、`--adaptive-min-samples` 调，在定好 `film` 之后；别的入口与默认全 0，不开）。着色器里这一块与 `Params` 里的这一格只在编译开关 `adaptive_sampling` 的变体里声明：没开时全局参数的声明与加这一块之前逐字相同，Rust 一侧的缓冲照样多这 16 字节、内核不读。
+
+| 字段 | 类型 | 含义 | 状态 |
+|---|---|---|---|
+| `threshold` | f32 | 收敛的阈值，存**界面上的噪声阈值 × 5**（照 Cycles 宿主一侧 `scene/integrator.cpp:513-515` 的存法）；界面值 0 时先自动取 max(0.001, 1 / 采样数) | 已落地：入口 `adaptive_check` 读 |
+| `min_samples` | u32 | 最少样本数：界面值，0 时自动取 max(4, ⌈16 / 阈值^0.3⌉)（阈值 0.1、0.01、0.001 各是 32、64、128），再至少取 4 | 已落地：宿主排检查点用（`KernelAdaptive::need_filter`：样本号大于它、又是 16 的倍数减 1），内核不读 |
+| `film_adaptive_first` | u32 | 自适应那两格在像素里的位置（见「输出通道」）；0：不开 | 已落地：`FilmSwitches::of` 按它不是 0 打开 `adaptive_sampling` |
+| `reserved` | u32 | 预留 | 预留，0 |
+
 ### 物体扩展表 `ObjectExt`（进缓冲）
 
 定义：`shaders/pathtrace.wgsl` 的 `ObjectExt` 与读它的 `object_ext_at(object)`；Rust 一侧 `scene::GpuObjectExt`、`heap::Table::ObjectExt`。每个物体 2 个 vec4（`OBJECT_EXT_VEC4`），与上游的物体表同下标（着色点的 `object`），定长，首地址在 `table_first_ext` 的第 0 格。
@@ -552,6 +561,14 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 - `direct_light` 的返回值（逐盏的灯之外的那些：上游顶替的闭包、发光三角、环境）不分漫反射与光泽：光泽那一份取上游 `--signals` 一路记的 `state.legacy.dl_spec` 减去逐盏的灯加进去的那些，其余算漫反射（第 63 条）。
 - 表面颜色在相机射线第一次命中表面时写一次（已乘通量），照 Cycles 的 `kernel/film/data_passes.h`。读回（`Gpu::render`）：直接光、间接光是光的累加和除以同类表面颜色的累加和，样本数约掉，除法照 `kernel/film/read.h` 的读法与 `util/color.h` 的 `safe_divide_even_color`（`gpu::light_path_divide`：颜色是 0 的分量取 0，再用别的分量补成灰）；自发光、背景与三类表面颜色除以样本数。读回在 `Frame.light_paths`。
 
+**自适应采样**（1.2.18 加；照 Cycles 的 `kernel/film/adaptive_sampling.h`、`integrator/adaptive_sampling.cpp`）：
+
+- 只在开了自适应采样时有：`Params.adaptive = KernelAdaptive::new(…, &mut film)` 在定好的 `film` 之后（灯组后面）接两格，`film_adaptive_first` 是它们的起点，步长跟着放大（照旧取到 4 的倍数；不请求灯组时落在固定部分之后原本空着的第 10、11 格，步长仍是 12）。两格的位置两侧各一份（着色器 `FILM_ADAPTIVE_AUX`、`FILM_ADAPTIVE_FILTER`，Rust 一侧只有总长 `FILM_ADAPTIVE`）。
+- `FILM_ADAPTIVE_AUX`：xyz 是 A 类样本（`../shaders/adaptive.wgsl` 的 `sample_is_class_A`，Cycles `kernel/sample/pattern.h`）颜色累加和的 2 倍，加的是与颜色同一个值（`film_write_sample` 里，Cycles 的 `film_write_adaptive_buffer`）；w 是收敛标记，0 还要采、1 已收敛（Cycles 的 `pass_adaptive_aux_buffer`）。样本数就是 `FILM_COMBINED` 的 w（Cycles 的 `pass_sample_count`）。
+- `FILM_ADAPTIVE_FILTER`：x 是横向扩张那一趟的结果（`adaptive_filter_x` 写、`adaptive_filter_y` 读），yzw 不用。Cycles 的两趟扩张是一条线程顺着一行（一列）原地改，改出来的不往后传，等于每个像素看改之前的三个；这里一个像素一条线程，读一格、写另一格，结果相同（函数级比对拿 16 个像素的一行对 Cycles 的真函数，见「与 Cycles、与上游不一样的地方」第 70 条）。
+- 调度（`Gpu::render_uploaded`）：样本号 s（从 0 数）渲完、`KernelAdaptive::need_filter(s)` 为真（s 大于最少样本数，又是 16 的倍数减 1）时，在同一个命令编码器里接着依次调度入口 `adaptive_check`（没收敛的像素算误差 `film_adaptive_sampling_error`，小于阈值就标 1；已收敛的不再判）、`adaptive_filter_x`、`adaptive_filter_y`。颜色样本的入口 `main` 先看收敛标记，是 1 就不采（`film_need_sample_pixel`）；样本号取这个像素已经采了的样本数（`film_adaptive_sample`，Cycles 的 `film_write_sample` 交回的计数），所以被扩张拉回来的像素接着自己的序列采，不跳号：每个像素采了 n 个样本，颜色就与不开自适应采样、采 n 个样本的那一张逐位相同（库测试 `adaptive_sampling_stops_converged_pixels_and_keeps_their_sequences`）。
+- 读回不用改：各通道本来就按每个像素自己的样本数（`FILM_COMBINED` 的 w）除；`Frame::samples_mean` 记样本数的均值，`render-pack` 的统计写进 `adaptive.samplesMean`。还不能与快门（运动模糊分几步）一起开：`render_uploaded` 报错。
+
 几条写死的语义（通道的名字、单位、取法照仓库里已经冻结的通道契约，这里只定它们在缓冲里的位置）：
 
 - 深度是相机 Z 方向的平面深度，不是到相机的距离。什么都没打到：编号 0、深度 1e10、法线与运动全 0，命中点那一格全 0。
@@ -586,6 +603,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `film_write_sample(SampleResult)` | 样本结束时写其余通道。每个样本调一次。四格先都读出来再写回去（读一格写一格地交替，苹果显卡上稳态慢约 1%） | 已落地 |
 | `film_lp_shadow(L, dw, gw)`、`film_lp_forward(L, background)` | 光路通道：阴影射线的一次贡献（`dw`、`gw` 是这一次求值的漫反射、光泽份额，只在路径还没散射时用）；射线路上打到的发光与背景。都在 `film_add_light` 的同一处调，收同一个值 | 已落地（1.2.8），只在编译开关 `light_passes` 的变体里（与颜色同趟合流） |
 | `film_lp_scatter(kind, dw, gw)`、`film_lp_colors(diffuse, glossy, transmission)` | 光路通道：第一次散射定分类与份额（已经散射过就不改）；相机射线第一次命中处的三类表面颜色 | 同上 |
+| `film_adaptive_first()`、`film_adaptive_first_of(pixel)`、`film_need_sample_pixel()`、`film_adaptive_sample()` | 自适应采样（编译开关 `adaptive_sampling`）：这个像素（第 pixel 个像素，经 `film_pixel_first` 乘步长）自适应那两格的起点；收敛标记是 0 才采；这个像素已经采了的样本数（当样本号）。三个入口 `adaptive_check`、`adaptive_filter_x`、`adaptive_filter_y` 也在 `film.wgsl` 里 | 已落地（1.2.18） |
 | `film_lp_split(L, direct, dw, gw)`、`film_lp_add(slot, L)`、`film_lp_share(part, sum)` | 上面四个用的：按份额分进三类、加进那一块的一格（非有限的值不加）、逐分量的 part ÷ sum（sum 是 0 取 0） | 同上 |
 
 `SampleResult`（一个样本的结果）是模块级的私有变量 `film_sample`，随路径推进累加：
@@ -728,6 +746,10 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 69. Cycles 没有卡通闭包，这里照北冥自己的 engine/shade/toon.js（WebGL 三渲二那一路的卡通着色）做成内核里的一种闭包（1.2.17），两张脸：相机与镜面看到外观脸、别的射线看到代理脸（代理反照率的朗伯漫反射）。外观脸的颜色按参数绝对给定，不随灯的亮度变，同材质的自发光一样不进任何灯组；降噪反照率与光路通道的三类表面颜色取的是代理脸；主光的阴影是路径追踪真投的阴影射线，写实与卡通的物体都挡。与 toon.js 的不同：没有按 fwidth 加宽羽化的那一项（逐样本分档再在像素里平均就是抗锯齿）、没有边缘噪声（edgeNoise）、受光侧边缘光、下方补光与天空冷光（它们在 toon.js 里默认关着）；toon.js 只认第一盏投影的平行光当主光，这里由灯的 `toonRole` 标（没标时取第一盏平行光，再没有取功率最大的本地灯，主光可以是点光与矩形面光：方向取灯的中心，阴影射线打到灯的中心为止）。indirectGain 大于 0 时外观脸另接间接光：`CLOSURE_BSDF_TOON` 照漫反射采样、求值为 0；采出来的射线在别处真的散射之前（穿过透明面、跨过纯体积的边界不算），路上直接看到的灯、天空、太阳盘、矩形纯光、表面的自发光与介质的自发光都不收（积分主循环的 `toon_gather`，`film_add_forward` 也认它），只收在别的表面上或介质里散射过的光；拆漫反射、高光两层（`--signals`）时这部分归漫反射（这次采样的高光份额 `split_frac` 记 0）。
 
+**自适应采样**
+
+70. 自适应采样照 Cycles（1.2.18），差在几处，出的图不受影响或只在下面说的情形里有差：（1）两趟扩张一个像素一条线程、读一格写另一格，Cycles 是一行（一列）一条线程原地改；原地改出来的不往后传，两种写法结果相同，函数级比对拿 16 个像素的一行（一列）对 Cycles 的 `film_adaptive_sampling_filter_x`、`_y` 真函数逐个比（`../fncheck/registry.mjs`）。（2）不数还剩几个像素、全收敛之后不提前停：Cycles 在 `adaptive_check` 数出 0 个时停采；这里照旧调度到采样数，每个像素只读一格收敛标记就退出，出的图相同，多的只是几次空调度。（3）误差里的胶片曝光取 1：场景包不带 Cycles 的 `film.exposure`，它的缺省就是 1。（4）三个分量之和是负数时 Cycles 开方得非数、判不收敛，这里返回浮点最大值，判法相同（着色语言里负数开方的结果不确定）。（5）只在最终渲染的口径：`reset` 恒为假，没有视口里逐步降低阈值的那一套。（6）还不能与快门分几步的运动模糊一起开（各步是不同时刻的场景，全部步渲完之前停采会截断拖尾），开了报错。
+
 ## 编号登记表
 
 **要新号向核心帧源的负责人要；改登记表不算变更。** 拿到号之后：在这里登记，在着色器（与 Rust 一侧）加常数，运行 `freeze.mjs --update` 把新常数补进冻结标记。
@@ -823,6 +845,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
 | `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示），余 `reserved2..3` 空着 |
+| `adaptive`（`KernelAdaptive`） | 1 个 vec4（1.2.18 加），只在编译开关 `adaptive_sampling` 的变体里声明 | 核心帧源（成像） | `reserved` 一格 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。
 
@@ -854,10 +877,11 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | 9 | `FILM_AUX_PRIM` | 已落地（1.2.16） |
 | 10 起（请求了光路通道时） | 光路通道那一块 11 格：`FILM_LP_DIFFUSE_DIRECT`（0）、`FILM_LP_DIFFUSE_INDIRECT`（1）、`FILM_LP_GLOSSY_DIRECT`（2）、`FILM_LP_GLOSSY_INDIRECT`（3）、`FILM_LP_TRANSMISSION_DIRECT`（4）、`FILM_LP_TRANSMISSION_INDIRECT`（5）、`FILM_LP_EMISSION`（6）、`FILM_LP_ENVIRONMENT`（7）、`FILM_LP_DIFFUSE_COLOR`（8）、`FILM_LP_GLOSSY_COLOR`（9）、`FILM_LP_TRANSMISSION_COLOR`（10）；长度 `FILM_LIGHT_PATHS`（11）。数是从那一块的起点 `film_lightpath_first` 数的 | 已落地（1.2.8） |
 | 10 起（没请求光路通道时；请求了是 21 起） | 灯组，每组一格 | 已落地 |
+| 灯组之后（开了自适应采样时，2 格；不请求灯组与光路通道时是第 10、11 格） | 自适应采样：`FILM_ADAPTIVE_AUX`（0）、`FILM_ADAPTIVE_FILTER`（1），数是从起点 `Params.adaptive.film_adaptive_first` 数的 | 已落地（1.2.18） |
 
 ### 编译开关与入口
 
-内核的条件翻译开关（`@if`，`src/gpu.rs` 的 `KernelVariant::flags`，`pathtrace.wgsl` 开头有一份说明）与计算入口。开关名、入口名两侧各写一处（入口名在 `src/gpu.rs` 的 `COLOR_ENTRY`、`AUX_ENTRY`），库测试 `the_aux_switch_is_only_the_aux_layers` 查入口与开关的对应。
+内核的条件翻译开关（`@if`，`src/gpu.rs` 的 `KernelVariant::flags`，`pathtrace.wgsl` 开头有一份说明）与计算入口。开关名、入口名两侧各写一处（入口名在 `src/gpu.rs` 的 `COLOR_ENTRY`、`AUX_ENTRY`、`ADAPTIVE_ENTRIES`），库测试 `the_aux_switch_is_only_the_aux_layers` 查入口与开关的对应。
 
 | 名字 | 种类 | 状态 | 给谁 |
 |---|---|---|---|
@@ -872,6 +896,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `toon_closure` | 开关 | 已落地（1.2.17 加） | 卡通闭包：仅 `FEAT & F_TOON != 0` 时打开，编进卡通参数表的读法（`toon_material_at`）、外观脸（`toon_camera_face`）、`CLOSURE_BSDF_TOON` 与接间接光的几处（`toon_gather`：积分主循环与 `light.wgsl` 的 `film_add_forward`）；关着时没有卡通材质的场景着色器源码逐字不变。库测试 `the_toon_switch_is_only_the_toon_closure` 守着 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
+| `adaptive_sampling` | 开关 | 已落地（1.2.18 加） | 成像：这次渲染开了自适应采样（照 Cycles）。开了拼进 `../shaders/adaptive.wgsl`，全局参数多 `adaptive` 一块，`film` 每个像素多两格，颜色样本先看收敛标记、样本号取像素自己的样本数，多下面三个入口；关着时内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `adaptive.film_adaptive_first` 不是 0 决定；库测试 `the_adaptive_switch_is_only_adaptive_sampling` 守着 |
+| `adaptive_check`、`adaptive_filter_x`、`adaptive_filter_y` | 入口 | 已落地（1.2.18 加），只在 `adaptive_sampling` 的变体里 | 成像：自适应采样的检查点上依次调度：判收敛、横向扩张、纵向扩张（入口名在 `src/gpu.rs` 的 `ADAPTIVE_ENTRIES`） |
 
 再加开关或入口：先登记在这里，再加进 `KernelVariant::flags`（或两侧的入口名常数），并把它带进 `every_kernel_variant_generates_spirv_and_msl`。
 

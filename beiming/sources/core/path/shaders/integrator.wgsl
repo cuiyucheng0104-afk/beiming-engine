@@ -684,8 +684,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) { return; }
     let pix = gid.y * w + gid.x;
     state.render_pixel_index = pix;
+    // 北冥：自适应采样（film.wgsl）：已收敛的像素不采；样本号取这个像素自己的样本数（Cycles 的 init_from_camera.h:83-89）
+    @if(adaptive_sampling) if (!film_need_sample_pixel()) { return; }
     if (has(F_LISTS)) { lt_fb = LT_NONE; }
-    rng_start(gid.xy, P.size.z, P.integrator.seed, 0u);
+    @if(!adaptive_sampling) rng_start(gid.xy, P.size.z, P.integrator.seed, 0u);
+    @if(adaptive_sampling) rng_start(gid.xy, film_adaptive_sample(), P.integrator.seed, 0u);
     state.bounce = 0u;
     state.rng_offset = PRNG_BOUNCE_NUM;
     state.min_ray_pdf = 3.4028235e38;

@@ -436,6 +436,14 @@ Cycles 没有卡通闭包；这一块是北冥自己的，外观脸的式子照�
 
 - `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/integrator.wgsl`、`shaders/light.wgsl`、`src/{heap,scene,gpu,pack,merged,lib}.rs`：卡通参数表 `Table::ToonMaterials`（`table_first_ext[1].z`，`ToonMaterial` / `scene::GpuToonMaterial`，常数 `TOON_MATERIAL_VEC4`、`TOON_NO_KEY`）、闭包种类 `CLOSURE_BSDF_TOON`（12）、场景特性位 `F_TOON`（第 5 位，进 `F_SOURCE`）与编译开关 `toon_closure`；外观脸 `toon_camera_face`，接间接光的 `toon_gather`（积分主循环与 `film_add_forward`）；渲染准备重排灯表时卡通参数表登记的主光下标跟着换（`src/lib.rs`）。全部在编译开关之下，没有卡通材质的场景内核源码逐字不变。场景包读入器（`src/pack.rs`）登记 `toon` 闭包的参数与灯的 `toonRole`，材质记录建成代理脸，参数进卡通参数表。
 
+### 自适应采样（1.2.18）
+
+照 Cycles v5.2.3（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee`）移植自适应采样（最终渲染的口径）：
+
+- `../shaders/adaptive.wgsl`（新文件，Apache-2.0）：样本分类 `sample_is_class_A`（`kernel/sample/pattern.h:163-187`）、像素的误差 `film_adaptive_sampling_error`（`kernel/film/adaptive_sampling.h` 的 `film_adaptive_sampling_convergence_check` 里算误差的那一段，胶片曝光取缺省的 1；三个分量之和是负数时返回浮点最大值，判法同原式的非数）、扩张落在一个像素上的结果 `film_adaptive_sampling_dilate`（同文件的 `film_adaptive_sampling_filter_x`、`_y`，原文一行一条线程原地改，这里一个像素一条线程）与函数级比对用的 `film_adaptive_sampling_filter_row`。只拼进编译开关 `adaptive_sampling` 的内核。
+- `shaders/film.wgsl`、`shaders/integrator.wgsl`、`shaders/pathtrace.wgsl`：A 类样本的颜色乘 2 另加一份（`kernel/film/light_passes.h` 的 `film_write_adaptive_buffer`）；颜色样本先看收敛标记（`film_need_sample_pixel`），样本号取像素自己的样本数（`kernel/integrator/init_from_camera.h:83-89` 与 `film_write_sample` 交回的计数）；三个入口 `adaptive_check`、`adaptive_filter_x`、`adaptive_filter_y`（`kernel/device/gpu/kernel.h:715-793`）。全局参数追加 `KernelAdaptive` 一块，`film` 灯组后面接两格；都在编译开关之下，没开的内核逐字不变。
+- `src/gpu.rs`、`src/main.rs`、`src/lib.rs`：阈值与最少样本数照宿主一侧的 `Integrator::get_adaptive_sampling`（`scene/integrator.cpp:468-523`），检查点照 `AdaptiveSampling::need_filter`（`integrator/adaptive_sampling.cpp:44-55`），检查点的样本之后依次调度三个入口（`PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active` 的次序）；不数剩下的像素、全收敛之后不提前停（出的图相同）。`render-pack --adaptive-threshold`、`--adaptive-min-samples`。
+
 ## 沿用上游名字的地方
 
 - **环境变量**。内核读的开关仍叫上游的名字（`THREERT_` 开头），例如 `THREERT_SEED`（随机数种子）、`THREERT_HWRT`、`THREERT_MERGED`、`THREERT_LOOP_GUARD`、`THREERT_PIPELINE_CACHE`、`THREERT_INSTANCING` 等。这次不改：上游自带的 JavaScript 工具还在给它们赋值，改名要和场景入口一起换。

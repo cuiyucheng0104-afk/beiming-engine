@@ -19,13 +19,16 @@
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
 //!                         [--shutter-angle DEG [--shutter-samples N] [--shutter-position start|center|end]]
+//!                         [--adaptive-threshold X [--adaptive-min-samples N]]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
 //!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
 //!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
 //!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉；
 //!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），
 //!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter；
-//!                         --shutter-position：窗口从这一帧的起点打开（start，缺省）、以帧起点为中心（center）、在帧起点关上（end）)
+//!                         --shutter-position：窗口从这一帧的起点打开（start，缺省）、以帧起点为中心（center）、在帧起点关上（end）；
+//!                         --adaptive-threshold：开自适应采样，照 Cycles 的噪声阈值（0 到 1，0 是自动），--adaptive-min-samples：最少样本数
+//!                         （0 到 4096，0 或不给是自动），见 gpu::KernelAdaptive；还不能与快门一起开)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
@@ -109,6 +112,8 @@ struct CyclesFilm {
     sample_clamp_direct: f32,
     sample_clamp_indirect: f32,
     filter_glossy: f32,
+    /// 自适应采样：界面上的噪声阈值与最少样本数（0 都是自动，见 `gpu::KernelAdaptive::new`）；None：不开。
+    adaptive: Option<(f32, u32)>,
 }
 
 impl CyclesFilm {
@@ -598,6 +603,8 @@ struct PackOptions {
     shutter_angle: Option<f32>,
     shutter_samples: Option<u32>,
     shutter_position: Option<String>,
+    adaptive_threshold: Option<f32>,
+    adaptive_min_samples: Option<u32>,
     #[serde(skip)]
     stats: Option<PathBuf>,
 }
@@ -718,7 +725,20 @@ impl PackOptions {
         if self.light_paths && self.passes.is_none() {
             return Err(usage("--light-paths", "光路通道随 --passes 出层，要同时给 --passes DIR".into()));
         }
+        // 自适应采样：给了噪声阈值才开；两项的范围照 Blender 界面的（properties.py 的 adaptive_threshold、adaptive_min_samples）
+        let adaptive = match (self.adaptive_threshold, self.adaptive_min_samples) {
+            (None, Some(_)) => return Err(usage("--adaptive-min-samples", "最少样本数随自适应采样用，要同时给 --adaptive-threshold".into())),
+            (None, None) => None,
+            (Some(t), m) => {
+                let m = m.unwrap_or(0);
+                if m > 4096 {
+                    return Err(usage("--adaptive-min-samples", format!("{m} 不是 [0, 4096] 里的整数")));
+                }
+                Some((real("--adaptive-threshold", Some(t), 0.0, 1.0, 0.0)?, m))
+            }
+        };
         Ok(CyclesFilm {
+            adaptive,
             filter_table: gpu::KernelFilterTable::new(kind, width),
             sample_clamp_direct: real("--clamp-direct", self.clamp_direct, 0.0, 1e8, 0.0)? * 3.0,
             sample_clamp_indirect: real("--clamp-indirect", self.clamp_indirect, 0.0, 1e8, 0.0)? * 3.0,
@@ -748,6 +768,7 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
         shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?, shutter_position: flag("--shutter-position"),
+        adaptive_threshold: real("--adaptive-threshold")?, adaptive_min_samples: num("--adaptive-min-samples")?,
     };
     if cmd == "render-pack" {
         println!("{}", render_pack(args, presets, None)?);
@@ -1090,6 +1111,10 @@ fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(Stri
     } else if !job.lightgroups.is_empty() {
         params.film = gpu::KernelFilm::new(job.lightgroups.len() as u32);
     }
+    // 北冥：自适应采样那两格接在定好的 film 后面
+    if let Some((threshold, min_samples)) = job.cycles_film.as_ref().and_then(|f| f.adaptive) {
+        params.adaptive = gpu::KernelAdaptive::new(threshold, min_samples, job.spp.unwrap_or(sc.preset.native.spp), &mut params.film);
+    }
     Ok((prep, params))
 }
 
@@ -1253,6 +1278,10 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     }
     if let Some(n) = steps {
         stats["shutter"] = serde_json::json!({ "steps": n });
+    }
+    // 北冥：自适应采样：生效的噪声阈值（界面口径）、最少样本数与每个像素实际采了的样本数的均值
+    if params.adaptive.film_adaptive_first != 0 {
+        stats["adaptive"] = serde_json::json!({ "threshold": params.adaptive.threshold / 5.0, "minSamples": params.adaptive.min_samples, "samplesMean": frame.samples_mean });
     }
     if let Some(p) = &job.stats {
         std::fs::write(p, serde_json::to_vec_pretty(&stats)?)?;

@@ -27,7 +27,7 @@
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 // 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
 import { ulpOf } from './compare.mjs';
-export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl', 'shaders/sss.wgsl'];
+export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl', 'shaders/sss.wgsl', 'shaders/adaptive.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3], SSS = SHADERS[7];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
 /** 按输出字段给 abs：out 是 { 字段名: 分量数 }，per 是 { 字段名: abs }，没提到的字段是 0。返回每个输出分量各一个数的数组 */
@@ -451,6 +451,32 @@ FUNCTIONS.push(
     file: IMAGING, gen: clampIn, call: ([L, b, d, i]) => `film_clamp_light(${L}, i32(${b}), ${d}, ${i})`,
     branch: i => (Number.isFinite(i[0]) && Number.isFinite(i[1]) && Number.isFinite(i[2]) ? (i[3] > 0 ? '间接' : '直接') : '有非有限分量'),
   }),
+);
+// 自适应采样（shaders/adaptive.wgsl，内核在 path/shaders/film.wgsl 调）：样本分类、像素的误差、两趟扩张，标准答案调 Cycles 的真函数
+// （kernel/sample/pattern.h、kernel/film/adaptive_sampling.h，见 cycles/ref_imaging.h）。
+// 样本分类：样本号是整数，取到 2^24（float32 能精确表示的整数），rel 取 0；两边都把 A 类记 2、B 类记 1（不记 0：标准是 0 的组算不出相对误差）
+// 误差：真函数只交出收不收敛，标准答案一侧对阈值二分出它算的误差（ref_imaging.h 的 adaptive_error）。I 是全部样本颜色的累加和、A 是 A 类
+// 累加和的 2 倍、sample 是样本数：样本数对数均匀取在 1 到 65536；每个通道的均值对数均匀取在 1e-4 到 1e2（归一项开方与不开方两支都有），
+// A 对 I 的相对差对数均匀取在 1e-6 到 1、正负各半。三个绝对值之和没有相减抵消（I − A 两边都是正确舍入的同一个数），rel 照常
+// 扩张：一行（一列）16 个像素的收敛标记各取 0 或 1，每行的「还要采」的比例取 5%、20%、50%、80% 之一；被测是同一个逐像素的函数排成一行
+const ADAPTIVE = 'shaders/adaptive.wgsl';
+function adaptiveErrorIn(next) {
+  const sample = Math.max(1, Math.round(logU(next, [1, 65536])));
+  const I = [0, 1, 2].map(() => logU(next, [1e-4, 1e2]) * sample);
+  const A = I.map(x => x * (1 + (next() < 0.5 ? -1 : 1) * logU(next, [1e-6, 1])));
+  return { I, A, sample };
+}
+function adaptiveRowIn(next) {
+  const p = [0.05, 0.2, 0.5, 0.8][Math.floor(next() * 4)];
+  const flag = () => (next() < p ? 0 : 1);
+  return { a: [flag(), flag(), flag(), flag()], b: [flag(), flag(), flag(), flag()], c: [flag(), flag(), flag(), flag()], d: [flag(), flag(), flag(), flag()] };
+}
+const ROW = [['a', 'vec4f'], ['b', 'vec4f'], ['c', 'vec4f'], ['d', 'vec4f']];
+FUNCTIONS.push(
+  entry('sample_is_class_A', [['sample', 'f32']], 1, 0, { file: ADAPTIVE, rel: 0, gen: next => ({ sample: Math.floor(next() * 2 ** 24) }), call: ([s]) => `select(1.0, 2.0, sample_is_class_A(u32(${s})))` }),
+  entry('film_adaptive_sampling_error', [['I', 'vec3f'], ['A', 'vec3f'], ['sample', 'f32']], 1, 0, { file: ADAPTIVE, gen: adaptiveErrorIn }),
+  entry('film_adaptive_sampling_filter_x', ROW, 16, 0, { file: ADAPTIVE, wgsl: 'film_adaptive_sampling_filter_row', rel: 0, n: 100_000, gen: adaptiveRowIn }),
+  entry('film_adaptive_sampling_filter_y', ROW, 16, 0, { file: ADAPTIVE, wgsl: 'film_adaptive_sampling_filter_row', rel: 0, n: 100_000, gen: adaptiveRowIn }),
 );
 // 镜面峰上的平均偏差：抛光金属（alpha 0.005 到 0.1）、出射方向贴着镜面峰（半向量与法线的夹角在 0 到 2·alpha，在那一圈球冠上按面积
 // 均匀取）。逐组比不了：bsdf_D_ggx 的 1 − cos_NH² 在这里相消，cos_NH 差一个末位，D 就差 4·δcos/alpha²（alpha = 0.005 时 1e-2）。

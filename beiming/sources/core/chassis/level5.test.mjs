@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, canDeriveWorldLightgroup, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
+import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, canDeriveWorldLightgroup, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -50,6 +50,16 @@ test('核心照清单出图：夹取、滤光泽照清单，像素滤镜盒式�
     ['--clamp-direct', '0', '--clamp-indirect', '10', '--filter-glossy', '1', ...REF_FILTER, '--light-paths']);
   assert.deepEqual(REF_FILTER, ['--pixel-filter', 'box', '--filter-width', '1']);
   assert.deepEqual(judgedChannels({ channels: ['color', 'denoiseAlbedo', 'depth', 'emission', 'lightgroup:key', 'objectId'] }), ['color', 'emission', 'lightgroup:key']);
+});
+
+test('自适应采样的对照：阈值 0.01、最少样本数自动；负对照阈值 0.5、最少 16 个；开与不开每一层、每个分位的判定都一致而且都过才算过', () => {
+  assert.deepEqual(adaptiveArgs(ADAPTIVE), ['--adaptive-threshold', '0.01']);
+  assert.deepEqual(adaptiveArgs(ADAPTIVE.negative), ['--adaptive-threshold', '0.5', '--adaptive-min-samples', '16']);
+  const profile = (ok, colorOk = ok, p99 = true) => ({ ok, channels: [{ name: 'color', ok: colorOk }, { name: 'emission', ok: true }], percentiles: [{ p: 1, pass: true }, { p: 99, pass: p99 }] });
+  assert.deepEqual([compareAdaptive(profile(true), profile(true)).same, compareAdaptive(profile(true), profile(true)).ok], [true, true]);
+  assert.deepEqual([compareAdaptive(profile(true), profile(false)).same, compareAdaptive(profile(true), profile(false)).ok], [false, false], '开了不过');
+  assert.deepEqual([compareAdaptive(profile(false), profile(false)).same, compareAdaptive(profile(false), profile(false)).ok], [true, false], '一致但都不过不算');
+  assert.equal(compareAdaptive(profile(false, true, false), profile(false, false, true)).same, false, '整套都不过，但不过的层不同，判定不一致');
 });
 
 test('分位数照 numpy 的线性插值', () => {
