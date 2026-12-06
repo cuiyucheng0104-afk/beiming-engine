@@ -22,17 +22,20 @@
 //   运动模糊形状逐帧变化带来的差，两边都有；读数贴近地板时比值主要由它定。
 // 单帧：每段抽 PROBE 里那几帧，核心降噪前的颜色对参考 seed00 的 HDR-FLIP 平均 ≤ k × 地板（地板是参考 seed00 对 seed01，k 照阈值文件，
 //   和第 3、5 级同一个门）。
-// 负对照（判得出才算数：有有效的窗口、两个比值有限，并且越过 GATE）：
-//   运动段，位移置零：只看动态的窗口（沿位移推出去的总位移 ≥ MOVED_SHIFT 像素，终点双线性的四个邻点都不是锚点那一个），核心一侧改在
-//   锚点像素上原地取 W 帧，参考一侧照常沿位移取，两边同一份窗口。整帧都算时，缓推镜头大部分像素一帧挪不到 1 像素，每帧同一个种子、
-//   噪声钉在屏幕上，原地取反而比沿位移双线性取更稳，量不出；蓝图说的也是置零时动态区的闪烁暴涨。
-//   静止段，亮度扰动：核心降噪后中间那一帧（48 帧时是第 24 帧）的亮度乘 PERTURB_GAIN 再算闪烁，参考一侧照常。
+// 负对照（判得出才算数：同一份窗口上照常算时过门，换成负对照后有有效的窗口、两个比值有限，并且越过 GATE）：
+//   运动段，位移置零：只看动态的窗口（沿位移推出去的总位移 ≥ MOVED_SHIFT 像素，终点双线性的四个邻点都不是锚点那一个）。这批窗口上
+//   核心照常沿位移取一份（照常的那一读数，要过门），再改在锚点像素上原地取 W 帧一份（置零的那一读数，要越过 GATE），参考一侧都沿
+//   位移取。整帧都算时，缓推镜头大部分像素一帧挪不到 1 像素，每帧同一个种子、噪声钉在屏幕上，原地取反而比沿位移双线性取更稳，量不出；
+//   蓝图说的也是置零时动态区的闪烁暴涨。
+//   静止段，亮度扰动：核心降噪后中间那一帧（48 帧时是第 24 帧）的亮度乘 PERTURB_GAIN 再算闪烁，参考一侧照常；照常的那一读数就是正式
+//   闪烁读数。
 // 确定性：--determinism 点名的段（段名或「段名:帧数」，帧数默认整段），另起一个 serve 进程把这些帧再渲一遍，逐帧比 color.f32 与 motion.f32
 //   （开快门的那一份）的 SHA-256。
 // 段首窗口：开快门的段另渲两帧——场景包第一行开快门必须被拒（那一行之前没有行）；场景包抄一份、第一行换成第二行（镜头开始前的状态冻成
 //   第一帧的），段首那一帧的颜色必须和原包的不同，说明窗口用到了镜头开始前那一行；两行本来就一样（参考在镜次开头把时间夹住了）时只记下。
-// 正式结论（report.ok）还要齐：FORMAL.segments 三段都判了、每段正好 FORMAL.frames 帧且帧号从 0 起连续、抽检帧都在、FORMAL.determinism
-//   点名的帧数都比过；不齐的一轮只当诊断（report.formal 为 false）。
+// 正式结论（report.ok）还要齐：FORMAL.segments 三段都判了、每段正好 FORMAL.frames 帧且帧号从 0 起连续、抽检帧都在、段的种类照
+//   FORMAL.moving（运动段每帧开快门、源帧号逐帧加 1；静止段不开快门、每帧同一个源帧、各帧种子都不同）、FORMAL.determinism 点名的
+//   帧数都比过；不齐的一轮只当诊断（report.formal 为 false）。
 //   node beiming/sources/core/chassis/level7.mjs --root <参考根目录> --packs <场景包目录> [--segments A,B,D] [--determinism D,A:8]
 //       [--shutter-samples 64] [--launcher gpu-slot] [--keep] [--out 报告.json]
 // 中间层写在 out/chassis/level7/ 下这一轮自己建的目录里，跑完只删这一个目录（--keep 留下）。
@@ -65,7 +68,7 @@ export const MOVED_SHIFT = 2;
 /** 每段抽检单帧的帧号（段内第几帧） */
 export const PROBE = [0, 24, 47];
 /** 正式结论要齐的：三段、每段帧数、确定性要比的帧数 */
-export const FORMAL = { segments: ['A', 'B', 'D'], frames: 48, determinism: { D: 48, A: 8 } };
+export const FORMAL = { segments: ['A', 'B', 'D'], frames: 48, moving: { A: true, B: true, D: false }, determinism: { D: 48, A: 8 } };
 export const HIST_BINS = 64;
 const HIST_MIN = -48, HIST_MAX = 24;
 const DEFAULT_STEPS = 64;
@@ -180,8 +183,8 @@ export function flickerVerdict(core, ref, floor = null) {
   };
 }
 
-/** 负对照判得出：有有效的窗口、两个比值都有限，并且至少一个越过 GATE */
-export const negativeCaught = (v) => v.validWindows > 0 && Number.isFinite(v.medianRatio) && Number.isFinite(v.p95Ratio) && (v.medianRatio > GATE.median || v.p95Ratio > GATE.p95);
+/** 负对照判得出：同一份窗口上照常算时过门（base.pass），换成负对照后有有效的窗口、两个比值都有限，并且至少一个越过 GATE */
+export const negativeCaught = (v) => v.base?.pass === true && v.validWindows > 0 && Number.isFinite(v.medianRatio) && Number.isFinite(v.p95Ratio) && (v.medianRatio > GATE.median || v.p95Ratio > GATE.p95);
 
 /** 上下翻：n 分量一像素 */
 export function flipRows(src, w, h, n) {
@@ -202,13 +205,24 @@ export function segmentFrames(root, seg) {
   return frames.sort((a, b) => a.k - b.k);
 }
 
-/** 一段帧齐不齐：帧号从 0 起连续、不重复，抽检帧都在，每帧分辨率一样；返回问题清单（空就是齐） */
+/**
+ * 一段帧齐不齐：帧号从 0 起连续、不重复，抽检帧都在，每帧分辨率一样，各帧开不开快门一致；运动段源帧号逐帧加 1，静止段每帧同一个
+ * 源帧、各帧种子都不同。返回问题清单（空就是齐）
+ */
 export function segmentProblems(frames) {
   const out = [];
   frames.forEach((f, i) => { if (f.k !== i) out.push(`第 ${i} 个参考帧的 k 是 ${f.k}，帧号要从 0 起连续、不重复`); });
   for (const k of PROBE) if (!frames.some((f) => f.k === k)) out.push(`抽检帧第 ${k} 帧不在`);
   const res = frames.map((f) => String(f.ref.resolution));
   if (new Set(res).size > 1) out.push(`各帧分辨率不一样：${[...new Set(res)].join('、')}`);
+  const blur = new Set(frames.map((f) => Boolean(f.ref.motionBlur)));
+  if (blur.size > 1) out.push('有的帧开快门、有的不开');
+  else if (blur.has(true)) {
+    if (frames.some((f, i) => f.frame !== frames[0].frame + i)) out.push('运动段的源帧号要逐帧加 1');
+  } else if (frames.length) {
+    if (frames.some((f) => f.frame !== frames[0].frame)) out.push('静止段每帧要是同一个源帧');
+    if (new Set(frames.map((f) => f.ref.seeds?.[0])).size !== frames.length) out.push('静止段各帧的种子要都不同');
+  }
   return out;
 }
 
@@ -289,12 +303,16 @@ function probeGate(value, floor) {
 export function frozenLead(packDir, dest) {
   fs.rmSync(dest, { recursive: true, force: true });
   fs.cpSync(packDir, dest, { recursive: true });
-  const pack = JSON.parse(fs.readFileSync(path.join(dest, 'pack.json'), 'utf8'));
+  const pack = JSON.parse(fs.readFileSync(path.join(dest, 'pack.json'), 'utf8')), root = fs.realpathSync(dest);
   let same = true;
   for (const t of ['instances', 'camera', 'lights']) {
-    const spec = pack.frames[t], file = path.join(dest, spec.file), data = readF32(file), row = data.length / spec.shape[0];
+    const spec = pack.frames[t], file = path.join(dest, spec.file), dir = fs.realpathSync(path.dirname(file));
+    if (dir !== root && !dir.startsWith(root + path.sep)) throw new Error(`逐帧表 ${spec.file} 不在副本目录里，不改`);
+    const data = readF32(file), row = data.length / spec.shape[0];
     if (data.subarray(0, row).some((v, i) => v !== data[row + i])) same = false;
     data.copyWithin(0, row, 2 * row);
+    // 抄过来的表可能是指回原包的符号链接：先删掉链接本身再写新文件，不写穿到原包
+    fs.rmSync(file);
     fs.writeFileSync(file, new Uint8Array(data.buffer));
   }
   return { dir: dest, same };
@@ -350,19 +368,20 @@ async function runSegment({ seg, root, packs, run, serve, oidnBin, steps, log })
     return { coreY: g('coreY', Float32Array), refY: g('refY', Float32Array), baseY: g('baseY', Float32Array), alpha: g('alpha', Float32Array), id: g('id', Uint32Array), depth: g('depth', Float32Array), motion: g('motion', Float32Array) };
   };
   const [w, h] = [kept[0].w, kept[0].h], n = kept.length, window = moving ? WINDOW : n;
-  const coreHist = new LogHist(), refHist = new LogHist(), baseHist = new LogHist(), negCore = new LogHist(), negRef = new LogHist();
-  // 位移置零的负对照与正式读数同一遍算：同一份窗口里挑动态的，核心一侧原地取、参考一侧沿位移取
-  const moved = moving ? { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: negCore, fixed: true }, { key: 'refY', hist: negRef }] } : null;
+  const coreHist = new LogHist(), refHist = new LogHist(), baseHist = new LogHist(), negCore = new LogHist(), negRef = new LogHist(), negAligned = new LogHist();
+  // 位移置零的负对照与正式读数同一遍算：同一份窗口里挑动态的，核心照常沿位移取一份、原地取一份，参考沿位移取
+  const moved = moving ? { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: negAligned }, { key: 'coreY', hist: negCore, fixed: true }, { key: 'refY', hist: negRef }] } : null;
   const stats = windowStats(load, n, { w, h, window, sides: [{ key: 'coreY', hist: coreHist }, { key: 'refY', hist: refHist }, { key: 'baseY', hist: baseHist }], moved });
   const flicker = { ...flickerVerdict(coreHist, refHist, baseHist), window, validWindows: stats.valid };
+  const pick = ({ medianRatio, p95Ratio, pass }) => ({ medianRatio, p95Ratio, pass });
   let negative, lead = null;
   if (moving) {
-    negative = { kind: 'zero-motion', minShift: MOVED_SHIFT, ...flickerVerdict(negCore, negRef), validWindows: stats.moved };
+    negative = { kind: 'zero-motion', minShift: MOVED_SHIFT, base: pick(flickerVerdict(negAligned, negRef)), ...flickerVerdict(negCore, negRef), validWindows: stats.moved };
   } else {
-    // 亮度扰动只换核心一侧，参考一侧用上面那一份
+    // 亮度扰动只换核心一侧，参考一侧用上面那一份；照常的那一读数就是正式闪烁读数（同一份窗口）
     const at = Math.floor(n / 2), bumped = (j) => { const x = load(j); return j === at ? { ...x, coreY: x.coreY.map((v) => v * PERTURB_GAIN) } : x; };
     const neg = windowStats(bumped, n, { w, h, window, sides: [{ key: 'coreY', hist: negCore }] });
-    negative = { kind: 'brightness', frame: at, gain: PERTURB_GAIN, ...flickerVerdict(negCore, refHist), validWindows: neg.valid };
+    negative = { kind: 'brightness', frame: at, gain: PERTURB_GAIN, base: pick(flicker), ...flickerVerdict(negCore, refHist), validWindows: neg.valid };
   }
   negative.caught = negativeCaught(negative);
   if (moving) {
@@ -373,7 +392,7 @@ async function runSegment({ seg, root, packs, run, serve, oidnBin, steps, log })
     const changed = await serve.send({ ...renderRequest(f, frozen.dir, idx, steps), out: path.join(work, 'lead.png'), passes: path.join(work, 'lead') });
     if (!changed.ok) throw new Error(`${seg} 段首冻结前一行的那一帧 render-pack 失败：${JSON.stringify(changed.error ?? changed)}`);
     const differs = sha(fs.readFileSync(path.join(work, 'lead', 'color.f32'))) !== hashes[0].color;
-    const firstRowRejected = !before.ok && before.error?.code === 'usage.bad-argument';
+    const firstRowRejected = !before.ok && before.error?.code === 'usage.bad-argument' && before.error?.at === 'frame';
     lead = { packRow: idx, firstRowRejected, previousRowSame: frozen.same, differs, shutter: kept[0].shutter, pass: firstRowRejected && (frozen.same || differs) };
     for (const d of ['lead', 'lead-0', 'lead-pack']) fs.rmSync(path.join(work, d), { recursive: true, force: true });
   }
@@ -411,8 +430,10 @@ export function formalGaps(segments, determinism) {
   const gaps = [];
   for (const s of FORMAL.segments) {
     const r = segments.find((x) => x.seg === s);
-    if (!r) gaps.push(`没判 ${s} 段`);
-    else if (r.frames !== FORMAL.frames) gaps.push(`${s} 段是 ${r.frames} 帧，要 ${FORMAL.frames} 帧`);
+    if (!r) { gaps.push(`没判 ${s} 段`); continue; }
+    if (r.frames !== FORMAL.frames) gaps.push(`${s} 段是 ${r.frames} 帧，要 ${FORMAL.frames} 帧`);
+    if (r.problems.length) gaps.push(`${s} 段不齐：${r.problems.join('；')}`);
+    if (r.moving !== FORMAL.moving[s]) gaps.push(`${s} 段要是${FORMAL.moving[s] ? '开快门的运动段' : '不开快门的静止段'}`);
   }
   for (const [s, n] of Object.entries(FORMAL.determinism)) {
     const d = determinism.find((x) => x.seg === s);
@@ -501,7 +522,7 @@ export const command = defineCommand({
       for (const p of s.problems) ctx.out(`    ✗ 不齐：${p}`);
       for (const p of s.probes) ctx.out(`    ${p.pass ? '✓' : '✗'} 单帧第 ${p.k} 帧 HDR-FLIP ${x(p.value)}，门 ${x(p.threshold)}（地板 ${x(p.floor)}）`);
       const neg = s.negative, what = neg.kind === 'zero-motion' ? `总位移 ≥ ${neg.minShift} 像素的窗口位移置零` : `第 ${neg.frame} 帧亮度乘 ${neg.gain}`;
-      ctx.out(`    ${neg.caught ? '✓' : '✗'} 负对照（${what}）：中位数比 ${neg.medianRatio?.toFixed(3)}、95 分位比 ${neg.p95Ratio?.toFixed(3)}（有效窗口 ${neg.validWindows}）${neg.caught ? '，判不过' : '，没判出来'}`);
+      ctx.out(`    ${neg.caught ? '✓' : '✗'} 负对照（${what}，有效窗口 ${neg.validWindows}）：照常 ${neg.base.medianRatio?.toFixed(3)}/${neg.base.p95Ratio?.toFixed(3)}${neg.base.pass ? '过' : '不过'}，换上之后 ${neg.medianRatio?.toFixed(3)}/${neg.p95Ratio?.toFixed(3)}${neg.caught ? '，由过变不过' : '，没判出来'}`);
       if (s.lead) ctx.out(`    ${s.lead.pass ? '✓' : '✗'} 段首窗口：场景包第一行开快门${s.lead.firstRowRejected ? '被拒' : '没被拒'}；前一行${s.lead.previousRowSame ? '与段首同一状态（镜次从这一帧开始，只记）' : `换掉后段首那一帧${s.lead.differs ? '变了' : '没变'}`}`);
     }
     for (const d of report.determinism) ctx.out(`${d.ok ? '✓' : '✗'} 确定性 ${d.seg}：${d.same}/${d.frames} 帧 color 与 motion 两遍逐位相同`);
