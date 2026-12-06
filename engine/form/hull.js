@@ -225,14 +225,14 @@ function hullIds(faces) {
   return [...new Set(faces.flatMap(f => f.ids))].sort((a, b) => a - b);
 }
 
-function removableVertex(points, faces, ids, tol) {
+function removableVertex(points, faces, ids, tol, skip) {
   const rings = new Map(ids.map(i => [i, new Set()]));
   for (const { ids: [a, b, c] } of faces) {
     rings.get(a).add(b).add(c);
     rings.get(b).add(a).add(c);
     rings.get(c).add(a).add(b);
   }
-  return ids.find(i => nearConvex(points[i], Array.from(rings.get(i), j => points[j]), tol));
+  return ids.find(i => !skip.has(i) && nearConvex(points[i], Array.from(rings.get(i), j => points[j]), tol));
 }
 
 function farthestOutside(points, indices, faces, upper, tol) {
@@ -265,9 +265,15 @@ function growHull(points, indices, faces, maxFaces, tol, exact, history) {
   return faces;
 }
 
+// 顶点上限 256 对应的面数。求整件角点集时也不越过它：真实角点更多的形体本来就要按预算截断。
+const HARD_FACES = 2 * 256 - 4;
+
 function reducedHull(points, indices, faces, center, tol, exact) {
-  for (;;) {
-    const ids = hullIds(faces), redundant = removableVertex(points, faces, ids, tol);
+  // 「离邻居的凸组合不到一个壳厚」和「离重建后的壳超过一个壳厚」是两把尺子，同一个点可能删了又被纳入。
+  // 这样的点记下来不再试，轮数也有上限；任何一轮停下，手里都是一张完整的壳。
+  const kept = new Set();
+  for (let rounds = hullIds(faces).length + 8; rounds > 0; rounds--) {
+    const ids = hullIds(faces), redundant = removableVertex(points, faces, ids, tol, kept);
     if (redundant === undefined) return faces;
     const remaining = ids.filter(i => i !== redundant);
     if (remaining.length < 4) return [];
@@ -278,8 +284,10 @@ function reducedHull(points, indices, faces, center, tol, exact) {
       if (!initial.has(i)) faces = expandHull(points, faces, i, exact) ?? faces;
     }
     // 删除顶点后整壳重建，重新测原始输入，以免多次简化积累漏距。
-    faces = growHull(points, indices, faces, Infinity, tol, exact);
+    faces = growHull(points, indices, faces, HARD_FACES, tol, exact);
+    if (faces.some(f => f.ids.includes(redundant))) kept.add(redundant);
   }
+  return faces;
 }
 
 export function computeConvexHull(points, { maxVerts = 64 } = {}) {
@@ -305,7 +313,7 @@ export function computeConvexHull(points, { maxVerts = 64 } = {}) {
   let faces = growHull(pts, indices, seed, maxFaces, tol, exact, history);
   const capped = faces.length === maxFaces;
   if (!capped || history.some(i => ambiguousCorner(pts, i, center, tol))) {
-    if (capped) faces = growHull(pts, indices, faces, Infinity, tol, exact);
+    if (capped) faces = growHull(pts, indices, faces, HARD_FACES, tol, exact);
     faces = reducedHull(pts, indices, faces, center, tol, exact);
     if (!faces.length) return null;
     if (faces.length > maxFaces) {
@@ -506,7 +514,8 @@ function volumeReference(mesh, singleVolume) {
   const closed = isClosed(mesh);
   let origin;
   if (!closed) {
-    const { lo, hi } = bounds(pointsOf(mesh.verts));
+    // 只看被三角形用到的顶点：没被用到的不属于这件东西。
+    const { lo, hi } = bounds(Array.from(new Set(mesh.tris), i => vertex(mesh.verts, i)));
     origin = boxCenter(lo, hi);
   }
   const solid = volume(mesh, origin);

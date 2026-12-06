@@ -82,8 +82,9 @@ function globe(n) {
 }
 const worstGap = (hull, pts) => Math.max(...pts.map(p => hullSignedDistancePoint(hull, p)));
 function subsetOf(hull, pts) {
-  const keys = new Set(pts.map(p => p.join(',')));
-  for (const p of points(hull)) assert.ok(keys.has(p.join(',')), '凸包顶点必须取自输入点');
+  const key = p => p.map(v => Object.is(v, -0) ? '-0' : String(v)).join(',');   // 正负零也要分得开
+  const keys = new Set(pts.map(key));
+  for (const p of points(hull)) assert.ok(keys.has(key(p)), '凸包顶点必须取自输入点');
 }
 
 function planes(mesh) {
@@ -113,6 +114,9 @@ test('固定种子点云全部落在闭合凸包内，截断预算和退化输�
   for (const [x, y, z, d] of planes(hull)) for (let i = 0; i < input.length; i += 3) {
     assert.ok(x * input[i] + y * input[i + 1] + z * input[i + 2] <= d + 2 * SKIN);
   }
+  const cloud = Array.from({ length: 600 }, (_, i) => Array.from(input.subarray(3 * i, 3 * i + 3)));
+  assert.ok(worstGap(hull, cloud) <= 2 * skinOf(cloud), '棱和角外面也不许漏点');
+  subsetOf(hull, cloud);
   const small = computeConvexHull(input, { maxVerts: 12 });
   assert.equal(small.verts.length / 3, 12);
   closed(small);
@@ -306,4 +310,52 @@ test('不闭合网格的凹度不随网格在世界里的位置变化', () => {
     const moved = { ...open, verts: open.verts.map((v, i) => v + shift[i % 3]) };
     close(decomposeConvexHulls(moved, { maxHulls: 1 }).concavity, 1 / 12, 1e-9);
   }
+});
+
+test('删了又会被重新纳入的点不会让构壳停不下来', () => {
+  // 转过一个角度的立方体八个角，外加一个贴着一个面、略微鼓出去的点：
+  // 它离邻居不到一个壳厚（像是多余的），离八个角的壳又超过一个壳厚（必须纳入）。
+  const pts = [];
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) pts.push([0.6 * x - 0.8 * z, y, 0.8 * x + 0.6 * z]);
+  pts.push([-1.0625010681152343, -0.5, 0.2500008010864256]);
+  const hull = computeConvexHull(pts.flat(), { maxVerts: 32 });
+  closed(hull);
+  subsetOf(hull, pts);
+  assert.ok(hull.verts.length / 3 <= 9);
+  assert.ok(worstGap(hull, pts) <= 2 * skinOf(pts));
+  assert.deepEqual(computeConvexHull(pts.flat(), { maxVerts: 32 }), hull);
+});
+
+test('两万个点的球带一对几乎重合的离群点，小预算下不去求整件的壳', () => {
+  // 最先被选中的那个点旁边有个不到一个壳厚的孪生点，会被怀疑是多余的角；
+  // 这时也只许在顶点上限以内找角点，不能把两万个点的壳全部建出来。
+  const n = 20000, pts = [];
+  for (let i = 0; i < n; i++) {
+    const y = 1 - 2 * (i + 0.5) / n, r = Math.sqrt(1 - y * y), a = i * 2.399963229728653;
+    pts.push([r * Math.cos(a) + 3, y - 2, r * Math.sin(a) + 5]);
+  }
+  pts.push([4.001, -2, 5], [4.001, -2 + 2e-6, 5]);
+  const hull = computeConvexHull(pts.flat(), { maxVerts: 32 });
+  closed(hull);
+  subsetOf(hull, pts);
+  assert.equal(hull.verts.length / 3, 32);
+  const big = computeConvexHull(pts.flat(), { maxVerts: 256 });
+  closed(big);
+  assert.ok(big.verts.length / 3 <= 256);
+  assert.ok(worstGap(big, pts) <= worstGap(hull, pts), '预算加大，漏在外面的距离不增');
+});
+
+test('不闭合的分件网格：没被三角形用到的顶点不改变凹度', () => {
+  // 单位立方体去掉 x = 1 的两片三角形
+  const open = cube(), keep = [];
+  for (let t = 0; t < open.tris.length; t += 3) {
+    const tri = Array.from(open.tris.subarray(t, t + 3));
+    if (!tri.every(i => open.verts[3 * i] === 1)) keep.push(...tri);
+  }
+  const mesh = { verts: open.verts, tris: Uint32Array.from(keep), triPart: new Uint16Array(keep.length / 3), partNames: ['box'] };
+  // 多出来的点放在缺口朝着的那一侧：参考点要是被它带偏，估出来的体积就变了
+  const padded = { ...mesh, verts: Float64Array.from([...mesh.verts, 100, 0, 0]) };
+  const a = decomposeConvexHullsPerPart(mesh, { maxHulls: 1 }), b = decomposeConvexHullsPerPart(padded, { maxHulls: 1 });
+  close(a.concavity, 1 / 6);   // 从盒心看五个面各占六分之一，缺的那一面就是凹度
+  close(b.concavity, a.concavity);
 });
