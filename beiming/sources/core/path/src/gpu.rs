@@ -54,6 +54,10 @@ pub struct Gpu {
     /// Kernel variants by (feature mask, material-function code hash, 北冥：要不要辅助层, 入口): `FEAT` compiles out the
     /// features a scene does not use (they cost registers even when idle).
     pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, FilmSwitches, &'static str), wgpu::ComputePipeline>>,
+    /// 北冥：颜色样本走光线追踪管线（`GpuOptions::rt_pipeline`）：None 走计算着色器（缺省）；Some(重排)。
+    pub rt_pipeline: Option<bool>,
+    /// 北冥：光线追踪管线的颜色样本管线，键同 `pipelines`（不含入口）。
+    rt_pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, FilmSwitches), wgpu::RayTracingPipeline>>,
     layout: wgpu::BindGroupLayout,
     /// Group 1, the live viewport's: primary visibility (texture_2d<u32>), the radiance cache (`CacheBuffers`) and
     /// what the live passes read of a trace (`KernelBufs`). Offline renders bind `no_vis` (1x1 texture `no_vis_view`,
@@ -874,6 +878,13 @@ pub struct KernelVariant {
     /// 两样都开着时内核与没有这两项时逐字相同。
     pub caustics_reflective_off: bool,
     pub caustics_refractive_off: bool,
+    /// 北冥：颜色样本的入口编成光线追踪管线的光线生成着色器（`ray_generation_kernel`），内容与计算着色器的 `main` 相同。
+    /// 只在设备支持光线追踪管线时（`Gpu::rt_pipeline`）；没有它时内核与没有这一项时逐字相同。
+    pub rt_pipeline: bool,
+    /// 北冥：光线生成入口里每次反弹着色前按材质号重排调用（编译开关 `rt_reorder`，`reorderThread`）。只和 `rt_pipeline` 一起。
+    /// 已知问题：RTX 4060 笔记本（驱动 617.71）上，带 `n2_closures` 的内核（玻璃、薄壁一类场景）开了它会让显卡出错、设备丢失，
+    /// 不开重排的光线生成入口没有这个问题；原因还没查。
+    pub rt_reorder: bool,
 }
 
 /// 北冥：一次渲染按全局参数决定的七个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`、
@@ -917,7 +928,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 23] {
+    pub fn flags(&self) -> [(&'static str, bool); 24] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -943,6 +954,7 @@ impl KernelVariant {
             ("adaptive_sampling", self.adaptive_sampling),
             ("caustics_reflective_off", self.caustics_reflective_off),
             ("caustics_refractive_off", self.caustics_refractive_off),
+            ("rt_reorder", self.rt_reorder),
         ]
     }
 
@@ -984,11 +996,37 @@ pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     if v.caustics_reflective_off || v.caustics_refractive_off {
         src = format!("{src}\n{CAUSTICS}").into();
     }
+    assert!(v.rt_pipeline || !v.rt_reorder, "reordering is the ray tracing pipeline's");
     let mut out = try_wesl_wgsl(&src, &v.flags(), &v.constants())?;
     if v.guard.is_some() {
         guard_loops(&mut out);
     }
-    Ok(out.to_string())
+    let out = out.to_string();
+    Ok(if v.rt_pipeline { ray_generation_kernel(&out, v.rt_reorder) } else { out })
+}
+
+/// 北冥：颜色样本的管线（`Gpu::color_pipeline`）。
+#[derive(Clone)]
+pub enum ColorPipeline {
+    Compute(wgpu::ComputePipeline),
+    RayGeneration(wgpu::RayTracingPipeline),
+}
+
+/// 北冥：光线追踪管线的 miss 着色器与三角形命中组的最近命中着色器入口。内核不发 `traceRay`（求交仍走光线查询），从不调用
+/// 它们，只是管线必须有 miss，TLAS 的实例（命中组号 0）必须有一个命中组。wgpu 31 只有三角形命中组：有程序几何（AABB 的
+/// BLAS）的场景建不成这条管线。
+pub const RT_MISS_ENTRY: &str = "rt_miss";
+pub const RT_HIT_ENTRY: &str = "rt_hit";
+
+/// 北冥：`KernelVariant::rt_pipeline` 的内核：颜色样本的入口 `main` 由计算着色器换成光线生成着色器（调用号就是像素号，
+/// 函数体一字不改），加上管线要的扩展与空的 miss、最近命中着色器。其余入口（辅助样本、自适应）仍是计算着色器。
+fn ray_generation_kernel(wgsl: &str, reorder: bool) -> String {
+    const COMPUTE: &str = "@compute @workgroup_size(8, 8, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>)";
+    const RAYGEN: &str = "@ray_generation\nfn main(@builtin(ray_invocation_id) gid: vec3<u32>)";
+    assert_eq!(wgsl.matches(COMPUTE).count(), 1, "the color entry as the kernel writes it");
+    let reorder = if reorder { "enable wgpu_ray_tracing_invocation_reorder;\n" } else { "" };
+    let miss = format!("var<incoming_ray_payload> rt_payload: u32;\n\n@miss @incoming_payload(rt_payload)\nfn {RT_MISS_ENTRY}() {{}}\n\n@closest_hit @incoming_payload(rt_payload)\nfn {RT_HIT_ENTRY}() {{}}\n");
+    format!("enable wgpu_ray_tracing_pipeline;\n{reorder}{}\n{miss}", wgsl.replacen(COMPUTE, RAYGEN, 1))
 }
 
 /// A scene's functions as packages built before the kernel was WESL (#70) carry them: the scene library's hash
@@ -1191,6 +1229,9 @@ pub struct GpuOptions {
     /// A directory to keep compiled pipelines in between runs (pipeline_cache.rs). None: nothing is kept.
     pub pipeline_cache: Option<std::path::PathBuf>,
     pub kernel: KernelSwitches,
+    /// 北冥：颜色样本走光线追踪管线（`Gpu::rt_pipeline`）：None 走计算着色器（缺省）；Some(每次反弹着色前按材质号重排调用)。
+    /// 设备不支持时 `Gpu::new_with` 报错，不悄悄退回计算着色器。
+    pub rt_pipeline: Option<bool>,
 }
 
 impl GpuOptions {
@@ -1207,6 +1248,8 @@ impl GpuOptions {
             table_views: var("THREERT_TABLE_VIEWS").map(|v| v == "1"),
             pipeline_cache: var("THREERT_PIPELINE_CACHE").filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             kernel: KernelSwitches::from_vars(var, android),
+            // 北冥：BEIMING_CORE_RT_PIPELINE=1 走光线追踪管线，=reorder 另加调用重排；没设或别的值走计算着色器
+            rt_pipeline: var("BEIMING_CORE_RT_PIPELINE").and_then(|v| match v.as_str() { "1" => Some(false), "reorder" => Some(true), _ => None }),
         }
     }
 
@@ -2058,6 +2101,19 @@ impl Gpu {
         let hwrt = !merged && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var("THREERT_HWRT").map(|v| v != "0").unwrap_or(true);
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let mut features = if hwrt { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
+        let rt_pipeline = options.rt_pipeline;
+        if let Some(reorder) = rt_pipeline {
+            let mut rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES;
+            if reorder {
+                rt |= wgpu::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER;
+            }
+            if merged || !adapter.features().contains(rt) {
+                return Err(anyhow!("光线追踪管线：这台设备（{}，{:?}）不支持光线追踪管线{}", adapter_info.name, adapter_info.backend, if reorder { "或调用重排" } else { "" }));
+            }
+            features |= rt;
+            limits.max_ray_dispatch_count = al.max_ray_dispatch_count;
+            limits.max_ray_recursion_depth = al.max_ray_recursion_depth;
+        }
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
@@ -2068,8 +2124,8 @@ impl Gpu {
             label: Some("threert"),
             required_features: features,
             required_limits: limits,
-            // Ray queries are still flagged experimental in wgpu 31.
-            experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+            // Ray queries and ray tracing pipelines are still flagged experimental in wgpu 31.
+            experimental_features: if hwrt || rt_pipeline.is_some() { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             ..Default::default()
         }).await?;
         let pipeline_cache = cache_feature.and_then(|_| crate::pipeline_cache::PipelineCache::open(&device, options.pipeline_cache.as_ref()?, &adapter_info));
@@ -2079,10 +2135,15 @@ impl Gpu {
         let src = kernel_template();
         // Bounds checks are not needed: all indices come from our own BVH / scene builder.
         let module = unsafe {
-            let wgsl = kernel_wgsl(&src, &KernelVariant { merged, uniform_tables, whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(hwrt, switches, 0) });
+            let wgsl = kernel_wgsl(&src, &KernelVariant { merged, uniform_tables, whole_tables, guard: loop_guard_of(false), rt_pipeline: rt_pipeline.is_some(), rt_reorder: rt_pipeline == Some(true), ..KernelVariant::new(hwrt, switches, 0) });
             device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks())
         };
-        let [entries, vis_entries] = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: guard_room(hwrt) });
+        let [mut entries, mut vis_entries] = kernel_layout_entries(LayoutShape { hwrt, merged, uniform_tables, whole_tables, guard: guard_room(hwrt) });
+        if rt_pipeline.is_some() {
+            for e in entries.iter_mut().chain(vis_entries.iter_mut()) {
+                e.visibility |= wgpu::ShaderStages::RAY_GENERATION;
+            }
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
         let vis_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("vis"), entries: &vis_entries });
         let one = device.create_texture(&wgpu::TextureDescriptor {
@@ -2101,7 +2162,7 @@ impl Gpu {
         let no_vis_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
         let no_vis = vis_bind_group(&device, &vis_layout, &no_vis_view, &no_vis_bufs, true);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&vis_layout)], immediate_size: 0 });
-        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default(), #[cfg(test)] keep_blases: false })
+        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), rt_pipeline, rt_pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default(), #[cfg(test)] keep_blases: false })
     }
 
     /// 北冥：`core-render info --limits` 打的全文：适配器的信息、上限与特性，加上这台设备实际申请到的上限与特性
@@ -2164,9 +2225,33 @@ impl Gpu {
         })
     }
 
+    /// 北冥：颜色样本的管线：缺省是计算着色器的 `COLOR_ENTRY`；`rt_pipeline` 时是光线追踪管线，光线生成着色器是同一个 `main`。
+    pub fn color_pipeline(&self, k: &Kernel, film: FilmSwitches) -> ColorPipeline {
+        if self.rt_pipeline.is_none() {
+            return ColorPipeline::Compute(self.pipeline_of(k, film, COLOR_ENTRY));
+        }
+        let mut cache = self.rt_pipelines.lock().unwrap();
+        ColorPipeline::RayGeneration(cached(&mut cache, (k.features, k.hash, film), || {
+            let module = self.kernel_module(k, film);
+            let constants = k.constants();
+            let stage = |entry| wgpu::RayTracingStage { module: &module, entry_point: Some(entry), compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } };
+            let p = self.device.create_ray_tracing_pipeline(&wgpu::RayTracingPipelineDescriptor {
+                label: Some("pathtrace"),
+                layout: Some(&self.pipeline_layout),
+                ray_generation: stage(COLOR_ENTRY),
+                miss: stage(RT_MISS_ENTRY),
+                intersections: &[wgpu::RayTracingIntersectionDescriptor::Triangle { closest_hit: stage(RT_HIT_ENTRY), any_hit: None }],
+                max_recursion_depth: 1,
+                cache: self.cache(),
+            });
+            self.save_pipeline_cache();
+            p
+        }))
+    }
+
     /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
     pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
-        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), adaptive_sampling: film.adaptive_sampling, caustics_reflective_off: film.caustics_reflective_off, caustics_refractive_off: film.caustics_refractive_off, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), adaptive_sampling: film.adaptive_sampling, caustics_reflective_off: film.caustics_reflective_off, caustics_refractive_off: film.caustics_refractive_off, rt_pipeline: self.rt_pipeline.is_some(), rt_reorder: self.rt_pipeline == Some(true), ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
@@ -2200,7 +2285,7 @@ impl Gpu {
     /// 北冥：测试用：内核模板换成 `src`，共用的模块照它重编（比对两种内核写法渲出来是否逐位相同的测试用）。
     #[cfg(test)]
     pub(crate) fn with_template(mut self, src: String) -> Gpu {
-        let wgsl = kernel_wgsl(&src, &KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(self.hwrt, self.switches, 0) });
+        let wgsl = kernel_wgsl(&src, &KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), rt_pipeline: self.rt_pipeline.is_some(), rt_reorder: self.rt_pipeline == Some(true), ..KernelVariant::new(self.hwrt, self.switches, 0) });
         self.module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
         self.source = src;
         self
@@ -3052,7 +3137,7 @@ impl Gpu {
         };
         // 北冥：颜色与光路通道（请求了光路通道时）合在同一个管线里一趟出图，见 `FilmSwitches`
         let film = FilmSwitches::of(&base, aux);
-        let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
+        let pipeline = self.color_pipeline(&up.kernel, film);
         let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
         // 北冥：自适应采样（`KernelAdaptive`）：检查点的样本之后依次调度判收敛与两趟扩张。快门的各步是不同时刻的场景，全部步渲完之前停采会
         // 截断拖尾，这一版不接
@@ -3112,7 +3197,8 @@ impl Gpu {
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         // 北冥：设备支持 TIMESTAMP_QUERY 时为每批颜色 pass 按 2*count 槽一次性 resolve 硬件时间戳，零额外 submit/sync。
-        let gpu_timer = d.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+        // （光线追踪 pass 没有时间戳写入：走光线追踪管线时不量，只有 trace_ms。）
+        let gpu_timer = (d.features().contains(wgpu::Features::TIMESTAMP_QUERY) && self.rt_pipeline.is_none()).then(|| {
             let slots = capacity * 2;
             let bytes = u64::from(slots) * std::mem::size_of::<u64>() as u64;
             let query_set = d.create_query_set(&wgpu::QuerySetDescriptor {
@@ -3137,7 +3223,7 @@ impl Gpu {
         let mut gpu_trace_ticks: u128 = 0;
         let mut batch = fixed_batch.unwrap_or(4);
         // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 一趟渲出颜色与请求的分层
-        let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
+        let mut run = |up: &Uploaded, pipeline: &ColorPipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
             let mut s = start;
             while s < end {
                 let start = Instant::now();
@@ -3156,7 +3242,16 @@ impl Gpu {
                         beginning_of_pass_write_index: Some(k * 2),
                         end_of_pass_write_index: Some(k * 2 + 1),
                     });
-                    dispatch(&mut enc, pipeline, &up.bg, timestamp_writes);
+                    match pipeline {
+                        ColorPipeline::Compute(pipeline) => dispatch(&mut enc, pipeline, &up.bg, timestamp_writes),
+                        ColorPipeline::RayGeneration(pipeline) => {
+                            let mut pass = enc.begin_ray_tracing_pass(&wgpu::RayTracingPassDescriptor { label: None });
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, &up.bg, &[]);
+                            pass.set_bind_group(1, &self.no_vis, &[]);
+                            pass.trace_rays(w, h, 1);
+                        }
+                    }
                     // 北冥：自适应采样的检查点（Cycles 在这个样本渲完、下一个样本之前判收敛并扩张）
                     if let Some(passes) = adaptive.as_ref().filter(|_| p.adaptive.need_filter(s + k)) {
                         for pass in passes {
@@ -3235,13 +3330,17 @@ impl Gpu {
                     p.integrator.pass_kind = PASS_KIND_COLOR;
                     let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    run(moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
+                    run(moment, &self.color_pipeline(&moment.kernel, film), p, start, end, &mut submits, &mut syncs)?;
                 }
                 timings.push(("shutter_upload_ms".into(), upload_ms));
                 timings.push(("shutter_in_place".into(), f64::from(in_place)));
             }
         }
         timings.push(("trace_ms".into(), t1.elapsed().as_secs_f64() * 1000.0));
+        if let Some(reorder) = self.rt_pipeline {
+            // 北冥：颜色样本走的是光线追踪管线（1），且重排调用（2）
+            timings.push(("rt_pipeline".into(), if reorder { 2.0 } else { 1.0 }));
+        }
         if gpu_timer.is_some() {
             let period_ns = f64::from(self.queue.get_timestamp_period());
             if period_ns.is_finite() && period_ns > 0.0 {
@@ -4160,6 +4259,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 北冥：光线追踪管线的内核（`KernelVariant::rt_pipeline`）：只是颜色样本的入口换成光线生成着色器、加上扩展与空的 miss、
+    /// 最近命中着色器，其余一字不差；不开重排时没有 `reorderThread`，开了有且只有一处；两种求交、开不开重排都过 naga 的校验与
+    /// SPIR-V 后端的生成（这条管线只在 Vulkan 上，不生成 MSL）。不开 `rt_pipeline` 的内核里没有任何一样（计算着色器的内核不变由这一条守着）。
+    #[test]
+    fn the_ray_generation_kernel_is_the_color_kernel() {
+        let template = kernel_template();
+        for hwrt in [false, true] {
+            let compute = kernel_wgsl(&template, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
+            assert!(!compute.contains("reorderThread") && !compute.contains("ray_generation") && !compute.contains(RT_MISS_ENTRY));
+            let rt = kernel_wgsl(&template, &KernelVariant { rt_pipeline: true, ..KernelVariant::new(hwrt, KernelSwitches::default(), 0) });
+            assert_eq!(rt, ray_generation_kernel(&compute, false));
+            let reorder = kernel_wgsl(&template, &KernelVariant { rt_pipeline: true, rt_reorder: true, ..KernelVariant::new(hwrt, KernelSwitches::default(), 0) });
+            assert_eq!(without_comments(&reorder).matches("reorderThread(").count(), 1);
+            for wgsl in [&rt, &reorder] {
+                let m = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| panic!("{}", e.emit_to_string(wgsl)));
+                let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).unwrap_or_else(|e| panic!("{}", e.emit_to_string(wgsl)));
+                let (m, info) = naga::back::pipeline_constants::process_overrides(&m, &info, None, &Default::default()).expect("管线常数取默认值");
+                // 光线追踪管线要 SPIR-V 1.4（Vulkan 上 wgpu 也照这个版本生成）
+                let spv = naga::back::spv::Options { lang_version: (1, 4), fake_missing_bindings: true, ..Default::default() };
+                assert!(!naga::back::spv::write_vec(&m, &info, &spv, None).unwrap_or_else(|e| panic!("SPIR-V 后端生成不出来：{e}")).is_empty());
+            }
+        }
+    }
+
+    /// 北冥：光线追踪管线（`GpuOptions::rt_pipeline`）真的建得起来、渲得出来：同一个场景、同一个种子，光线生成入口（开不开
+    /// 重排）与计算入口渲出的颜色只差浮点次序：驱动把同一段代码按另一种着色器阶段编译，乘加的合并与次序不同，RTX 4060 上
+    /// 多数像素差在末几位，个别像素因此换了随机分支。所以比的是整帧均值（相对差不到千分之一）与差得明显的像素占比（不到 2%），
+    /// 不是逐位。设备不支持光线追踪管线（Metal、DX12、没有光追的显卡）时跳过：wgpu 31 只在 Vulkan 上有这条管线。
+    #[cfg(feature = "script-runtime")]
+    #[test]
+    fn the_ray_generation_entry_renders_the_compute_entrys_picture() {
+        let open = |rt_pipeline| Gpu::new_with(GpuOptions { rt_pipeline, ..Default::default() });
+        let (rt, reorder) = match (open(Some(false)), open(Some(true))) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return eprintln!("skipped: 这台设备没有光线追踪管线或调用重排（wgpu 31 只在 Vulkan 上有）：{e}"),
+        };
+        let host = crate::script::ScriptHost::new(LIGHTGROUPS_GAME).unwrap();
+        host.setup("room", None).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let shot = |g: &Gpu| {
+            let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+            let mut timings = vec![];
+            let prep = crate::prepare(g, &mut sc, &mut timings);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 4, false, &mut timings).unwrap();
+            f.color.iter().flatten().map(|&x| f64::from(x)).collect::<Vec<f64>>()
+        };
+        let compute = shot(&open(None).unwrap());
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        assert!(mean(&compute) > 0.0);
+        for (name, g) in [("光线生成入口", &rt), ("开了重排", &reorder)] {
+            let other = shot(g);
+            assert!((mean(&other) / mean(&compute) - 1.0).abs() < 1e-3, "{name}的整帧均值与计算入口差得超过千分之一");
+            let off = compute.iter().zip(&other).filter(|(a, b)| (*a - *b).abs() > 1e-3 * a.abs().max(1e-3)).count();
+            assert!(off * 50 < compute.len(), "{name}与计算入口差得明显的分量有 {off} 个（共 {}）", compute.len());
         }
     }
 

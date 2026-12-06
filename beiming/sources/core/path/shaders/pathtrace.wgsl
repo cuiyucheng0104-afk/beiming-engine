@@ -50,6 +50,8 @@
 //                         北冥：这次渲染照 Cycles 关反射焦散、关折射焦散（gpu.rs `KernelVariant` 的同名两项，`Params.n2.caustics_off`
 //                         的两位）：射线上一次散射是漫反射时，光泽反射一类、折射一类的闭包不建（shader.wgsl `caustics_diffuse_ray`）。
 //                         两样都开着（缺省）时源码逐字不变
+//   rt_reorder            北冥：光线追踪管线的光线生成入口里，每次反弹着色前按材质号重排调用（gpu.rs `KernelVariant::rt_reorder`，
+//                         `reorderThread`，只在 Vulkan 上）；没开时内核里没有这一句
 //   adaptive_sampling     北冥：这次渲染开了自适应采样（gpu.rs `KernelVariant::adaptive_sampling`，照 Cycles）：全局参数多一块
 //                         `adaptive`，film 每个像素多两格，颜色样本先看收敛标记，另有三个入口 adaptive_check、adaptive_filter_x、
 //                         adaptive_filter_y（film.wgsl）；没开时内核里一样都没有

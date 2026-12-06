@@ -1020,6 +1020,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         @if(n2_subsurface) let width = select(ray.cone_w + ray.cone_a * hit.t, sss_exit_width, sss_on_exit);
         // 北冥：材质求值分三步（shader.wgsl）：几何量、材质输入值、闭包。主循环碰材质只经 shader.wgsl 的这三步与
         // closure.wgsl 的 surface_shader_* 一组函数；读 legacy 的几处是登记过的例外（closure.wgsl「上游顶替」一节）。
+        // 北冥：光线追踪管线的入口（gpu.rs `KernelVariant::rt_reorder`）：着色前按命中的材质号重排调用，同材质的排到一起
+        @if(rt_reorder) {
+            var rt_hint = 0xffffu;
+            if (!is_proc(hit)) {
+                var a = tri_attr(hit.tri);
+                if (has(F_INST) && hit.inst != NO_INST) { a = inst_attr(instance_at(hit.inst), a); }
+                rt_hint = bitcast<u32>(a.uv.w) & 0xffffu;
+            }
+            reorderThread(rt_hint, 16u);
+        }
         var sd = ShadingPoint();
         shader_setup_from_hit(&sd, ray.P, ray.D, hit);
         let inputs = shader_eval_inputs(&sd, ray.P, ray.D, hit, width);
