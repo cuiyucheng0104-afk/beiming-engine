@@ -19,21 +19,25 @@ on:
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
+# 权限按 job 收紧：build 只要读仓库内容（下载 Release 预览用），pages: write 与 id-token: write 只给 deploy
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
   cancel-in-progress: true
 
+# 构建与发布必须是两个 job（GitHub Pages 的标准双 job 写法）：
+# upload-pages-artifact 只在 build 里跑，deploy-pages 只在 deploy 里跑。放在同一个 job 里时，
+# 重跑 deploy 会把 upload 再跑一遍，同一次 run 里就出现第二个 github-pages artifact，
+# deploy-pages 于是确定性失败（Multiple artifacts named "github-pages"）；反过来同一 job 里
+# 上传刚结束就调 deploy-pages，还可能撞上 artifact 列表的最终一致性（Found 0 artifact(s)）。
+# 拆开后，单独重跑 deploy 只会重新发布 build 留下的那一个 artifact，不会再上传第二个。
 jobs:
-  deploy:
+  build:
+    name: build
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -68,8 +72,23 @@ jobs:
           restore-keys: hover-
       - name: Build site
         run: python tools/build-showcase.py --out _site --previews-dir _previews --copy-previews
+      # 产物名保持默认的 github-pages：deploy job 的 deploy-pages 就按这个名字接手，不需要跨 job 传 artifact_id
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v5
