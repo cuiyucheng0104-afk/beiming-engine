@@ -5,6 +5,43 @@
 # for RTX 5090 conformance and headless Chromium (Vulkan/EGL) verification.
 
 ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04@sha256:6e43a6b02e5f16e4a715953be8b29c40acbe84aed11a61357ef0fc899967fbd9
+
+# 0. Build pinned Git >= 2.45 from official kernel.org source tarball
+#    (beiming/bench/takeover.mjs requires `git --no-lazy-fetch`, introduced in Git 2.45.0;
+#     Ubuntu 24.04 apt only provides Git 2.43.0).
+FROM ${BASE_IMAGE} AS git-builder
+ARG GIT_VERSION=2.56.1
+ARG GIT_SHA256=f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+ENV DEBIAN_FRONTEND=noninteractive
+RUN set -eux; \
+  apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gcc \
+    libc6-dev \
+    libcurl4-openssl-dev \
+    libexpat1-dev \
+    libpcre2-dev \
+    libssl-dev \
+    make \
+    perl \
+    xz-utils \
+    zlib1g-dev \
+  && rm -rf /var/lib/apt/lists/*; \
+  curl -fsSL --retry 3 "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" -o /tmp/git.tar.xz; \
+  echo "${GIT_SHA256}  /tmp/git.tar.xz" | sha256sum -c -; \
+  mkdir -p /tmp/git-src /tmp/git-root; \
+  tar -xJf /tmp/git.tar.xz -C /tmp/git-src --strip-components=1; \
+  make -C /tmp/git-src -j8 \
+    prefix=/usr/local \
+    USE_LIBPCRE2=YesPlease \
+    NO_RUST=YesPlease \
+    NO_TCLTK=YesPlease \
+    NO_GETTEXT=YesPlease \
+    INSTALL_SYMLINKS=1 \
+    all install DESTDIR=/tmp/git-root; \
+  rm -rf /tmp/git.tar.xz /tmp/git-src
+
 FROM ${BASE_IMAGE}
 
 ARG NODE_VERSION=24.23.0
@@ -121,6 +158,22 @@ RUN set -eux; \
   chown -R runner:runner /opt/actions-runner /opt/hostedtoolcache /runner-state /runner-work /home/runner
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint.sh
+
+# 5b. Replace Ubuntu 24.04 apt Git 2.43.0 with pinned Git >= 2.45 built in git-builder.
+COPY --from=git-builder /tmp/git-root/usr/local/ /usr/local/
+RUN set -eux; \
+  apt-get purge -y git git-man; \
+  ln -sf /usr/local/bin/git /usr/bin/git; \
+  test "$(command -v git)" = "/usr/local/bin/git"; \
+  git --version; \
+  /usr/bin/git --version; \
+  ! ldd /usr/local/bin/git /usr/local/libexec/git-core/git-remote-https | grep -q "not found"; \
+  test -z "$(find /usr/local/bin /usr/local/libexec/git-core -xtype l)"; \
+  tmp_repo="$(mktemp -d)"; \
+  git -C "${tmp_repo}" init -q; \
+  git -C "${tmp_repo}" -c user.name=ci -c user.email=ci@example.invalid commit --allow-empty -q -m init; \
+  git -C "${tmp_repo}" --no-replace-objects --no-lazy-fetch rev-parse --verify HEAD^{commit} >/dev/null; \
+  rm -rf "${tmp_repo}"
 
 # 6. Anti-cheat build-time assertion: resolved executable regular Blender binaries MUST NOT exist.
 RUN bash -euo pipefail -c ' \
