@@ -340,13 +340,19 @@ pub struct KernelN2Ext {
     pub has_transparent_shadow: u32,
     /// 均质体积场景相机近裁面距离（`f32::to_bits`，与 Cycles `camera_sample_perspective` 近平面起点对齐；无均质体积时为 0）。
     pub cam_near_bits: u32,
-    pub reserved2: u32,
+    /// 北冥：关焦散（`CAUSTICS_OFF_REFLECTIVE`、`CAUSTICS_OFF_REFRACTIVE` 两位，0 两样都开，Cycles 的缺省）。render-pack 照请求或
+    /// 场景包填；按它选编译开关 `caustics_reflective_off`、`caustics_refractive_off`（`FilmSwitches::of`），内核不读。
+    pub caustics_off: u32,
     pub reserved3: u32,
 }
 
+/// 北冥：`KernelN2Ext::caustics_off` 的两位：关反射焦散（Cycles `caustics_reflective` 关）、关折射焦散（`caustics_refractive` 关）。
+pub const CAUSTICS_OFF_REFLECTIVE: u32 = 1;
+pub const CAUSTICS_OFF_REFRACTIVE: u32 = 2;
+
 impl Default for KernelN2Ext {
     fn default() -> Self {
-        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 }
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, caustics_off: 0, reserved3: 0 }
     }
 }
 
@@ -766,6 +772,10 @@ const SVM: &str = include_str!("../../shaders/svm.wgsl");
 /// 北冥：照 Cycles 移植的自适应采样的判据与扩张。不在 `KERNEL_FILES` 里：只拼进 `adaptive_sampling` 的变体，没开的内核逐字不变。
 const ADAPTIVE: &str = include_str!("../../shaders/adaptive.wgsl");
 
+/// 北冥：关焦散用的共享函数（带开关的薄玻璃菲涅耳）。不在 `KERNEL_FILES` 里：只拼进 `caustics_reflective_off`、
+/// `caustics_refractive_off` 的变体，开着焦散的内核逐字不变。
+const CAUSTICS: &str = include_str!("../../shaders/caustics.wgsl");
+
 /// 把 `code` 换进 `src` 里一对 `// @<marker>-begin`、`// @<marker>-end` 标记之间（标记连同中间的原文一起换掉）；`code` 是空的就不动。
 fn splice(src: &str, marker: &str, code: &str) -> String {
     if code.is_empty() {
@@ -858,10 +868,15 @@ pub struct KernelVariant {
     /// 北冥：这次渲染开了自适应采样（编译开关 `adaptive_sampling`，`KernelAdaptive::film_adaptive_first` 不是 0）：拼进
     /// `../../shaders/adaptive.wgsl`，多三个入口 `ADAPTIVE_ENTRIES`，颜色样本先看收敛标记。没有它时内核与没有这一项时逐字相同。
     pub adaptive_sampling: bool,
+    /// 北冥：这次渲染照 Cycles 关反射焦散、关折射焦散（编译开关 `caustics_reflective_off`、`caustics_refractive_off`，
+    /// `KernelN2Ext::caustics_off` 的两位）：射线上一次散射是漫反射时，光泽反射一类、折射一类的闭包不建（shader.wgsl）。
+    /// 两样都开着时内核与没有这两项时逐字相同。
+    pub caustics_reflective_off: bool,
+    pub caustics_refractive_off: bool,
 }
 
-/// 北冥：一次渲染按全局参数决定的五个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`、
-/// `adaptive_sampling`）。不是显卡的开关：管线与着色器按它分开缓存。请求了光路通道时在同一个管线里一趟同时写出颜色与光路通道（不再跑第二趟）。
+/// 北冥：一次渲染按全局参数决定的七个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`、
+/// `adaptive_sampling`、`caustics_reflective_off`、`caustics_refractive_off`）。不是显卡的开关：管线与着色器按它分开缓存。请求了光路通道时在同一个管线里一趟同时写出颜色与光路通道（不再跑第二趟）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilmSwitches {
     pub aux: bool,
@@ -869,6 +884,8 @@ pub struct FilmSwitches {
     pub sample_clamp: bool,
     pub light_passes: bool,
     pub adaptive_sampling: bool,
+    pub caustics_reflective_off: bool,
+    pub caustics_refractive_off: bool,
 }
 
 impl FilmSwitches {
@@ -880,6 +897,8 @@ impl FilmSwitches {
             sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0,
             light_passes: p.film.film_lightpath_first != 0,
             adaptive_sampling: p.adaptive.film_adaptive_first != 0,
+            caustics_reflective_off: (p.n2.caustics_off & CAUSTICS_OFF_REFLECTIVE) != 0,
+            caustics_refractive_off: (p.n2.caustics_off & CAUSTICS_OFF_REFRACTIVE) != 0,
         }
     }
 }
@@ -897,7 +916,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 21] {
+    pub fn flags(&self) -> [(&'static str, bool); 23] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -921,6 +940,8 @@ impl KernelVariant {
             ("compact_attrs", compact_attrs(self.features) && !self.full_attrs),
             ("toon_closure", (self.features & F_TOON) != 0),
             ("adaptive_sampling", self.adaptive_sampling),
+            ("caustics_reflective_off", self.caustics_reflective_off),
+            ("caustics_refractive_off", self.caustics_refractive_off),
         ]
     }
 
@@ -958,6 +979,9 @@ pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     }
     if v.adaptive_sampling {
         src = format!("{src}\n{ADAPTIVE}").into();
+    }
+    if v.caustics_reflective_off || v.caustics_refractive_off {
+        src = format!("{src}\n{CAUSTICS}").into();
     }
     let mut out = try_wesl_wgsl(&src, &v.flags(), &v.constants())?;
     if v.guard.is_some() {
@@ -2140,7 +2164,7 @@ impl Gpu {
 
     /// The variant: this device's traversal, switches, layout and loop guard, this scene's features (`kernel_module`).
     pub(crate) fn kernel_variant(&self, k: &Kernel, film: FilmSwitches) -> KernelVariant {
-        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), adaptive_sampling: film.adaptive_sampling, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
+        KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, full_attrs: !k.compact_attrs(), adaptive_sampling: film.adaptive_sampling, caustics_reflective_off: film.caustics_reflective_off, caustics_refractive_off: film.caustics_refractive_off, ..KernelVariant::new(self.hwrt, self.switches, k.features & F_SOURCE) }
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
@@ -3583,6 +3607,15 @@ mod tests {
                 codegen_valid(&kernel_wgsl(&src, &v));
             }
         }
+        // 北冥：关焦散的两个开关在闭包组合图的玻璃、折射、原理化模板里也有；全部模板拼进去，单开、两个都开各编一遍
+        let all = closure_graph_helpers_for("closure_append_glass( closure_append_refraction( closure_append_principled( closure_thin_principled_shadow(");
+        assert_eq!(all.matches("caustics_diffuse_ray").count(), 9, "模板里关焦散的判断少了或多了");
+        k.closure_graph_functions = format!("{all}\n{cfns}\n{sfns}");
+        let src = kernel_source(&kernel_template(), &k);
+        for (refl, refr) in [(true, false), (false, true), (true, true)] {
+            let v = KernelVariant { caustics_reflective_off: refl, caustics_refractive_off: refr, ..KernelVariant::new(false, KernelSwitches::default(), F_CLOSURE_GRAPH | F_TRANSMISSION) };
+            codegen_valid(&kernel_wgsl(&src, &v));
+        }
     }
 
     fn naga_valid(src: &str) {
@@ -3694,6 +3727,50 @@ mod tests {
                     naga_valid(&on);
                     codegen_valid(&on);
                 }
+            }
+        }
+    }
+
+    /// 北冥：两个关焦散的编译开关管的是什么：`Params.n2.caustics_off` 的两位各开一个；开着的变体里才有 `caustics_diffuse_ray`
+    /// （射线上一次散射是漫反射）与原理化薄壁玻璃带开关的菲涅耳，两个都关着（缺省，各种特性、开不开辅助层与光路通道）时内核里
+    /// 一样都没有。开了的变体（单开、两个都开，含闭包组合图的模板）过校验与 SPIR-V、MSL 两个后端的代码生成。
+    #[test]
+    fn the_caustics_switches_are_only_the_caustics_filter() {
+        if std::env::var("THREERT_LOOP_GUARD").is_ok() {
+            return;
+        }
+        let with = |off: u32| {
+            let mut p = Params::default();
+            p.n2.caustics_off = off;
+            FilmSwitches::of(&p, false)
+        };
+        assert_eq!(with(0), FilmSwitches::default());
+        assert_eq!(with(CAUSTICS_OFF_REFLECTIVE), FilmSwitches { caustics_reflective_off: true, ..Default::default() });
+        assert_eq!(with(CAUSTICS_OFF_REFRACTIVE), FilmSwitches { caustics_refractive_off: true, ..Default::default() });
+        assert_eq!(with(CAUSTICS_OFF_REFLECTIVE | CAUSTICS_OFF_REFRACTIVE), FilmSwitches { caustics_reflective_off: true, caustics_refractive_off: true, ..Default::default() });
+        let template = kernel_template();
+        for hwrt in [false, true] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_CLOSURE_GRAPH, F_VOL_HOMO, F_SOURCE] {
+                let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
+                for off in [plain, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..plain }] {
+                    let off_src = kernel_wgsl(&template, &off);
+                    // 开着焦散的内核里除了全局参数 n2 那一格的名字（caustics_off，内核不读），一处跟焦散有关的都没有
+                    assert!(!off_src.replace("caustics_off", "").contains("caustics"), "开着焦散的内核里有关焦散的代码 (features={features:#x})");
+                    for (refl, refr) in [(true, false), (false, true), (true, true)] {
+                        let on = KernelVariant { caustics_reflective_off: refl, caustics_refractive_off: refr, ..off };
+                        let on_src = kernel_wgsl(&template, &on);
+                        assert!(on_src.contains("caustics_diffuse_ray"), "关了焦散的内核里没有 caustics_diffuse_ray (features={features:#x})");
+                        if features & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0 {
+                            assert!(on_src.contains("caustics_thin_glass_fresnel("), "关了焦散、有透射闭包的内核里没有带开关的薄壁菲涅耳 (features={features:#x})");
+                        }
+                    }
+                }
+            }
+            for (refl, refr) in [(true, false), (false, true), (true, true)] {
+                let v = KernelVariant { caustics_reflective_off: refl, caustics_refractive_off: refr, ..KernelVariant::new(hwrt, KernelSwitches::default(), F_SOURCE) };
+                let src = kernel_wgsl(&template, &v);
+                naga_valid(&src);
+                codegen_valid(&src);
             }
         }
     }
@@ -3981,7 +4058,7 @@ mod tests {
                 let vol_only = KernelVariant::new(hwrt, k, F_VOL_HOMO);
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 // （北冥：要辅助层的变体多一个入口 AUX_ENTRY，两个后端把每个入口都生成一遍。）
-                for v in [plain, vol_only, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, adaptive_sampling: true, ..all_features }] {
+                for v in [plain, vol_only, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, adaptive_sampling: true, ..all_features }, KernelVariant { aux: true, light_passes: true, caustics_reflective_off: true, caustics_refractive_off: true, ..all_features }] {
                     // （合并布局是浏览器的，那里没有硬件求交。）
                     if v.merged && v.hwrt {
                         continue;
@@ -3992,8 +4069,9 @@ mod tests {
             }
         }
         // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一；光路通道 light_passes 与 aux
-        // 一起开的两种，软件、硬件求交各一；另含纯均质体积单变体；自适应采样与上面几个开关、全部特性一起开的一种，软件、硬件求交各一。）
-        assert_eq!(n, 8 * 13 + 8 * 10);
+        // 一起开的两种，软件、硬件求交各一；另含纯均质体积单变体；自适应采样与上面几个开关、全部特性一起开的一种，软件、硬件求交各一；
+        // 两个关焦散的开关与辅助层、光路通道、全部特性一起开的一种，软件、硬件求交各一。）
+        assert_eq!(n, 8 * 14 + 8 * 11);
         let bad = "struct S { a: vec3<f32>, b: f32 };\nfn half(p: ptr<function, vec3<f32>>) { *p = *p * 0.5; }\n@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n@compute @workgroup_size(1) fn main() {\n    var s = S();\n    s.a = vec3<f32>(1.0);\n    half(&s.a);\n    out[0] = vec4<f32>(s.a, s.b);\n}\n";
         naga_valid(bad);
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");

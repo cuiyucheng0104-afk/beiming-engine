@@ -20,6 +20,7 @@
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
 //!                         [--shutter-angle DEG [--shutter-samples N] [--shutter-position start|center|end]]
 //!                         [--adaptive-threshold X [--adaptive-min-samples N]]
+//!                         [--no-caustics-reflective] [--no-caustics-refractive]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
 //!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
 //!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
@@ -28,7 +29,9 @@
 //!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter；
 //!                         --shutter-position：窗口从这一帧的起点打开（start，缺省）、以帧起点为中心（center）、在帧起点关上（end）；
 //!                         --adaptive-threshold：开自适应采样，照 Cycles 的噪声阈值（0 到 1，0 是自动），--adaptive-min-samples：最少样本数
-//!                         （0 到 4096，0 或不给是自动），见 gpu::KernelAdaptive；还不能与快门一起开)
+//!                         （0 到 4096，0 或不给是自动），见 gpu::KernelAdaptive；还不能与快门一起开；
+//!                         --no-caustics-reflective、--no-caustics-refractive：照 Cycles 关反射焦散、关折射焦散（不给时取场景包的
+//!                         integrator，都没有是开着），见 CyclesFilm::resolve_caustics)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
@@ -114,6 +117,20 @@ struct CyclesFilm {
     filter_glossy: f32,
     /// 自适应采样：界面上的噪声阈值与最少样本数（0 都是自动，见 `gpu::KernelAdaptive::new`）；None：不开。
     adaptive: Option<(f32, u32)>,
+    /// 关焦散：请求里给了的那一项（Cycles 的 caustics_reflective、caustics_refractive，界面上的「反射焦散」「折射焦散」）；
+    /// 没给的取场景包的 `integrator`（`resolve_caustics`），都没有就开着。
+    caustics_reflective: Option<bool>,
+    caustics_refractive: Option<bool>,
+    caustics_off: u32,
+}
+
+impl CyclesFilm {
+    /// 照场景包补上请求里没给的那一项关焦散：请求优先，其次场景包，都没有开着（Cycles 的缺省）
+    fn resolve_caustics(&mut self, pack: &pack::Pack) {
+        let reflective = self.caustics_reflective.unwrap_or(pack.caustics_reflective);
+        let refractive = self.caustics_refractive.unwrap_or(pack.caustics_refractive);
+        self.caustics_off = if reflective { 0 } else { gpu::CAUSTICS_OFF_REFLECTIVE } | if refractive { 0 } else { gpu::CAUSTICS_OFF_REFRACTIVE };
+    }
 }
 
 impl CyclesFilm {
@@ -123,6 +140,7 @@ impl CyclesFilm {
         p.integrator.sample_clamp_direct = self.sample_clamp_direct;
         p.integrator.sample_clamp_indirect = self.sample_clamp_indirect;
         p.integrator.filter_glossy = self.filter_glossy;
+        p.n2.caustics_off = self.caustics_off;
         p.filter_table = self.filter_table;
     }
 }
@@ -605,6 +623,8 @@ struct PackOptions {
     shutter_position: Option<String>,
     adaptive_threshold: Option<f32>,
     adaptive_min_samples: Option<u32>,
+    caustics_reflective: Option<bool>,
+    caustics_refractive: Option<bool>,
     #[serde(skip)]
     stats: Option<PathBuf>,
 }
@@ -743,6 +763,9 @@ impl PackOptions {
             sample_clamp_direct: real("--clamp-direct", self.clamp_direct, 0.0, 1e8, 0.0)? * 3.0,
             sample_clamp_indirect: real("--clamp-indirect", self.clamp_indirect, 0.0, 1e8, 0.0)? * 3.0,
             filter_glossy: if glossy == 0.0 { 0.0 } else { 1.0 / glossy },
+            caustics_reflective: self.caustics_reflective,
+            caustics_refractive: self.caustics_refractive,
+            caustics_off: 0,
         })
     }
 }
@@ -775,6 +798,8 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
         shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?, shutter_position: flag("--shutter-position"),
         adaptive_threshold: real("--adaptive-threshold")?, adaptive_min_samples: num("--adaptive-min-samples")?,
+        caustics_reflective: argv.iter().any(|a| a == "--no-caustics-reflective").then_some(false),
+        caustics_refractive: argv.iter().any(|a| a == "--no-caustics-refractive").then_some(false),
     };
     if cmd == "render-pack" {
         println!("{}", render_pack(args, presets, None)?);
@@ -851,6 +876,8 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     let t_total = Instant::now();
     // 清单没有钉住各个数据文件的摘要；每次重读，才能看到原目录里重新导出的包。
     let mut p = pack::load(&args.pack)?;
+    let mut film = film;
+    film.resolve_caustics(&p);
     let cold;
     let (g, init_ms) = match warm {
         Some((gpu, ms)) => (gpu?, ms),

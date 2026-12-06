@@ -90,6 +90,7 @@
 | `frames` | 对象 | 无 | 是 | 见 3.8 | 每帧状态表 |
 | `dynamic` | 数组 | 无 | 否 | 至少 1 项，`name` 不重复；每项见 3.9 | 动态网格 |
 | `source` | 对象 | 无 | 是 | 见 3.10 | 这个包是谁、从什么导出的 |
+| `integrator` | 对象 | 无 | 否 | 见 3.12 | 积分器的设置；不写是 Cycles 的缺省 |
 | `ext` | 对象 | 无 | 否 | 键带点分前缀 | 私有数据 |
 
 ### 3.3 `geometry`
@@ -440,6 +441,15 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | `after` | 字符串 | 无 | 是 | 同上 | `量的` | 把这个包读入、再写出之后的包哈希 |
 | `locked` | 字符串 | 无 | 否 | 同上 | `自报` | 锁文件里记的这个包的包哈希，从锁文件里直接抄出来 |
 
+### 3.12 `integrator`
+
+照 Cycles 的积分器设置（Blender 的 Render > Light Paths）。两项都可选，没写的按 Cycles 的缺省（开着）读；导出器只在关着时写这两项，整个包一份：Blender 里这两项打了关键帧、导出的各帧不一样时导出器报错。读这个包出图的帧源在渲染请求里没给对应的设置时取这里的值。
+
+| 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
+|---|---|---|---|---|---|
+| `causticsReflective` | 布尔 | 无 | 否 | | 反射焦散（Cycles 的 `caustics_reflective`）。`false`：射线上一次散射是漫反射（漫透射也算）时，打到的面不建光泽反射一类的闭包 |
+| `causticsRefractive` | 布尔 | 无 | 否 | | 折射焦散（Cycles 的 `caustics_refractive`）。`false`：射线上一次散射是漫反射（漫透射也算）时，打到的面不建折射一类的闭包 |
+
 ## 4. 不变量
 
 | 编号 | 条文 | 怎么查 | 反例文件 |
@@ -641,3 +651,4 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 2026-12-03 | 3.1、3.6 新增可选 `world.env` 等距柱状环境贴图（`file`、`size`、`strength` 及 Y 向上右手系投影口径）；SP1 `fileRefs` 与 SP8 字节数校验纳入 `world.env.file`；结构定义与例子（`world-env.json`、`check-world-env.json`）同步扩展。不变量数目与格式标识不变，版本不升 | 支持连线/程序化或 HDRI 世界光离线烘焙为等距柱状线性 `.f32` 环境贴图并复用背景重要性采样；照契约写法约定第 6 节，新增可选字段不算破坏，旧场景包与现有正反例完全兼容 |
 | 2026-12-04 | 2、3.1、3.3 新增网格的可选字段 `deform`（逐帧变形：每一帧每个顶点的位置与每角法线），3.8 列登记表加 `position`、`cornerNormal` 与「各张表的形状」一行，新增 5.13；SP1 的「怎么查」把 `deform.file` 算进引用，SP8 的条文与「怎么查」把 `deform` 的形状算进去，5.4 `raw` 的算法补一句变形的网格取这一帧的顶点；结构定义与例子（`deform.json`、`check-deform.json`）、反例 `SP8-deform-wrong-count.json` 同步。不变量数目与格式标识不变，版本不升 | 网格逐帧变形（骨骼、形状键）要进场景包，运动模糊与 motion 层要跟着三角形的顶点走；拓扑不变的变形与 `dynamic[]`（拓扑会变、写法待定）分开写。照契约写法约定第 6 节，加可选字段不算破坏，不带 `deform` 的包读法不变 |
 | 2026-12-04 | 3.5 参数登记表加 `toon` 闭包的 15 个参数（`shade1Color`、`shade2Color`、`step1`、`feather1`、`step2`、`feather2`、`shadowDepth`、`castShade`、`rimColor`、`rimAmt`、`rimPower`、`rimInside`、`rimDirK`、`indirectGain`、`proxyAlbedo`）与表后的写法，`graph`、`volume` 两行写明 `toon` 不得带；3.6 灯表加可选字段 `toonRole`；新加 5.14；第 6 节删掉「`toon` 闭包用哪些参数」一行；结构定义 `params` 加这 15 个键（`surface` 不收它们），`toon` 的条件分支，灯加 `toonRole`（至多一盏 `key`）；加例子 `toon.json`。不变量、判定函数、格式标识没动，版本不升 | 卡通材质与写实材质要在同一帧里互相投影、反射、溢色；`toon` 枚举早就收着，只差参数登记。照契约写法约定第 6 节，加可选字段不算破坏，不写这几项的包读法不变 |
+| 2026-12-06 | 3.2 加可选字段 `integrator`，新加 3.12：两项关焦散 `causticsReflective`、`causticsRefractive` | 帧源要能照 Cycles 关反射焦散、关折射焦散（第 7 级运动镜头的参考是关着焦散渲的）；加可选字段不算破坏，不写 `integrator` 的包读法不变 |

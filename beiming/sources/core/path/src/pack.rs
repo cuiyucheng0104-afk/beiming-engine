@@ -797,6 +797,10 @@ pub struct Pack {
     pub lights: Vec<Light>,
     pub world_color: [f64; 3],
     pub world_visible: bool,
+    /// 场景包 `integrator` 的两项关焦散（Cycles 的 caustics_reflective、caustics_refractive）；没写是开着。render-pack 在请求
+    /// 没给时取它们（main.rs `CyclesFilm::resolve_caustics`）
+    pub caustics_reflective: bool,
+    pub caustics_refractive: bool,
     pub world_volume: Option<Volume>,
     pub world_env_spec: Option<WorldEnvSpec>,
     pub world_env: Option<Arc<WorldEnv>>,
@@ -820,7 +824,7 @@ pub struct Pack {
 /// 只看清单（不碰文件）的解析与校验。`Pack` 里与文件有关的部分先留空，`load` 再填。
 pub fn parse_manifest(v: &Value) -> R<Pack> {
     let top = object(v, "")?;
-    only(top, "", &["format", "id", "units", "geometry", "instances", "materials", "lights", "world", "camera", "frames", "dynamic", "source", "ext"])?;
+    only(top, "", &["format", "id", "units", "geometry", "instances", "materials", "lights", "world", "camera", "frames", "dynamic", "source", "integrator", "ext"])?;
     for k in ["format", "id", "units", "geometry", "instances", "materials", "lights", "world", "camera", "frames", "source"] {
         need(top, "", k)?;
     }
@@ -954,6 +958,17 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
     let world_visible = boolean(need(w, "world", "visibleToCamera")?, "world.visibleToCamera")?;
     let world_volume = w.get("volume").map(|v| parse_volume(v, "world.volume")).transpose()?;
     let world_env_spec = w.get("env").map(|v| parse_world_env(v, "world.env")).transpose()?;
+
+    // integrator：可选，照 Cycles 的积分器设置（场景包契约 3.12）。现在只有两项关焦散，没写的开着
+    let (caustics_reflective, caustics_refractive) = match top.get("integrator") {
+        None => (true, true),
+        Some(i) => {
+            let i = object(i, "integrator")?;
+            only(i, "integrator", &["causticsReflective", "causticsRefractive"])?;
+            let flag = |k: &str| i.get(k).map(|v| boolean(v, &format!("integrator.{k}"))).transpose().map(|b| b.unwrap_or(true));
+            (flag("causticsReflective")?, flag("causticsRefractive")?)
+        }
+    };
 
     // camera
     let c = object(&top["camera"], "camera")?;
@@ -1092,6 +1107,8 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         world_volume,
         world_env_spec,
         world_env: None,
+        caustics_reflective,
+        caustics_refractive,
         near,
         far,
         sensor_height,
@@ -1844,6 +1861,68 @@ fn table_bytes(p: &Pack, file_max: u64, total_max: u64) -> R<[u64; 3]> {
 }
 
 /// 读一个场景包目录：清单、几何、实例表、三张每帧状态表，全部校验。
+/// 照契约通则「重复的键」（kernel/contracts/CONVENTIONS.md）：同一个对象里两个同名的键（转义解码以后比），整份不合法。
+/// serde_json 读进 Value 时取最后一个，这里逐层读、遇到重复就报错；别的读法（数、字符串、空值）与 serde_json 的 Value 相同。
+fn json_without_duplicate_keys(text: &[u8]) -> std::result::Result<Value, String> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    struct Strict;
+    impl<'de> DeserializeSeed<'de> for Strict {
+        type Value = Value;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+            d.deserialize_any(Strict)
+        }
+    }
+    impl<'de> Visitor<'de> for Strict {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON 值")
+        }
+        fn visit_bool<E>(self, b: bool) -> std::result::Result<Value, E> {
+            Ok(Value::Bool(b))
+        }
+        fn visit_i64<E>(self, n: i64) -> std::result::Result<Value, E> {
+            Ok(Value::Number(n.into()))
+        }
+        fn visit_u64<E>(self, n: u64) -> std::result::Result<Value, E> {
+            Ok(Value::Number(n.into()))
+        }
+        fn visit_f64<E>(self, n: f64) -> std::result::Result<Value, E> {
+            Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+        }
+        fn visit_str<E>(self, s: &str) -> std::result::Result<Value, E> {
+            Ok(Value::String(s.to_owned()))
+        }
+        fn visit_string<E>(self, s: String) -> std::result::Result<Value, E> {
+            Ok(Value::String(s))
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(x) = a.next_element_seed(Strict)? {
+                out.push(x);
+            }
+            Ok(Value::Array(out))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+            let mut out = Map::new();
+            while let Some(k) = a.next_key::<String>()? {
+                let v = a.next_value_seed(Strict)?;
+                if out.contains_key(&k) {
+                    return Err(serde::de::Error::custom(format!("同一个对象里有两个键 {k:?}")));
+                }
+                out.insert(k, v);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(text);
+    let v = Strict.deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
 pub fn load(dir: &Path) -> R<Pack> {
     let root = dir.canonicalize().map_err(|e| bad("", format!("包目录 {} 打不开：{e}", dir.display())))?;
     let mp = root.join("pack.json");
@@ -1852,7 +1931,7 @@ pub fn load(dir: &Path) -> R<Pack> {
         return Err(bad("pack.json", format!("{len} 字节，超过上限 {MANIFEST_MAX}")));
     }
     let text = std::fs::read(&mp).map_err(|e| bad("pack.json", format!("读不出来：{e}")))?;
-    let v: Value = serde_json::from_slice(&text).map_err(|e| bad("pack.json", format!("不是合法的 JSON：{e}")))?;
+    let v = json_without_duplicate_keys(&text).map_err(|e| bad("pack.json", format!("不是合法的 JSON：{e}")))?;
     let mut p = parse_manifest(&v)?;
     p.dir = root.clone();
     let m = &v;
@@ -7160,6 +7239,92 @@ mod tests {
         let (wv_rgb4, _) = run_world_vol(4, 32);
         assert!(wv_rgb4[1] > wv_rgb1[1] * 20.0, "透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：{wv_rgb1:?} vs {wv_rgb4:?}");
         assert!((wv_a1 - 0.8).abs() < 0.02, "透明面后彩色世界体积触顶时透明底 Alpha 应保留无衰减通道透射率（理论 0.8）：实测={wv_a1:.4}");
+    }
+
+    #[test]
+    fn integrator_caustics_switches() {
+        // 没写 integrator、写了空对象、只写一项：没写的那一项开着（Cycles 的缺省）
+        let p = parse_manifest(&manifest()).unwrap();
+        assert_eq!((p.caustics_reflective, p.caustics_refractive), (true, true));
+        for (given, want) in [(json!({}), (true, true)), (json!({ "causticsReflective": false }), (false, true)), (json!({ "causticsRefractive": false }), (true, false)),
+                              (json!({ "causticsReflective": false, "causticsRefractive": false }), (false, false)), (json!({ "causticsReflective": true, "causticsRefractive": true }), (true, true))] {
+            let mut v = manifest();
+            v["integrator"] = given.clone();
+            let p = parse_manifest(&v).unwrap();
+            assert_eq!((p.caustics_reflective, p.caustics_refractive), want, "{given}");
+        }
+        // 不是对象、多余的键、不是布尔值都拒
+        assert_eq!(err_of(|m| m["integrator"] = json!(false)).at, "integrator");
+        assert_eq!(err_of(|m| m["integrator"] = json!({ "filterGlossy": 0 })).at, "integrator.filterGlossy");
+        assert_eq!(err_of(|m| m["integrator"] = json!({ "causticsReflective": 0 })).at, "integrator.causticsReflective");
+    }
+
+    /// 清单里同一个对象的重复键整份拒（契约通则「重复的键」）：serde_json 会取最后一个，关焦散写 false 再写 true 就悄悄开着了。
+    /// 没有重复键的文本读出来与 serde_json 逐值相同
+    #[test]
+    fn manifest_duplicate_keys_are_refused() {
+        let text = serde_json::to_string(&manifest()).unwrap();
+        assert_eq!(json_without_duplicate_keys(text.as_bytes()).unwrap(), serde_json::from_str::<Value>(&text).unwrap());
+        let nums = br#"{"a":[0,-0,3,-7,1.5,-0.0,1e-7,18446744073709551615,-9007199254740991,1e300],"b":null,"c":"\u0061\n","d":[{},[]]}"#;
+        assert_eq!(json_without_duplicate_keys(nums).unwrap(), serde_json::from_slice::<Value>(nums).unwrap());
+        // 积分器里先关后开、转义写的同名键、套在数组里的对象：都拒
+        for bad_text in [
+            r#"{"integrator":{"causticsReflective":false,"causticsReflective":true}}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"x":[{"k":1,"k":1}]}"#,
+        ] {
+            let e = json_without_duplicate_keys(bad_text.as_bytes()).unwrap_err();
+            assert!(e.contains("两个键"), "{bad_text}: {e}");
+        }
+        assert!(json_without_duplicate_keys(b"{} {}").is_err());
+        // 读包：pack.json 里有重复键时整份拒，错误落在 pack.json
+        let dir = scratch("dup-keys");
+        let mut v = manifest();
+        v["integrator"] = json!({ "causticsReflective": false });
+        let text = serde_json::to_string(&v).unwrap().replacen(r#""causticsReflective":false"#, r#""causticsReflective":false,"causticsReflective":true"#, 1);
+        std::fs::write(dir.join("pack.json"), text).unwrap();
+        let e = load(&dir).unwrap_err();
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "pack.json"), "{}", e.message);
+        assert!(e.message.contains("causticsReflective"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 北冥：关焦散不滤上游顶替那一路（STRUCTURES.md 差异第 71 条），而关焦散只有 render-pack 开得了：场景包进来的材质一样都不能走到
+    /// 那一路。上游那一路看的几样（透明度、漫反射粗糙度、上游的透射与透射贴图、清漆）在每一种闭包的材质记录里都得是没有的值；给场景包
+    /// 加这几样参数之前，先把它们移出上游那一路
+    #[test]
+    fn pack_materials_never_take_the_upstream_closure() {
+        for (closure, params) in [
+            ("surface", json!({ "baseColor": [0.5, 0.5, 0.5], "metallic": 0.3, "roughness": 0.4, "specularIorLevel": 0.7, "transmissionWeight": 0.5, "ior": 1.45, "subsurfaceWeight": 0.2 })),
+            ("surface", json!({ "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.4, "transmissionWeight": 1.0, "thinWall": true })),
+            ("glass", json!({ "color": [1, 1, 1], "roughness": 0.1, "ior": 1.5 })),
+            ("refraction", json!({ "color": [1, 1, 1], "roughness": 0.1, "ior": 1.5 })),
+            ("translucent", json!({ "color": [0.3, 0.85, 0.2] })),
+            ("subsurface_scattering", json!({ "color": [0.9, 0.4, 0.2] })),
+            ("transparent", json!({ "color": [0.5, 0.5, 0.5] })),
+            ("emission", json!({ "color": [1, 1, 1], "strength": 2.0 })),
+            ("toon", json!({ "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1] })),
+        ] {
+            let mut v = manifest();
+            v["materials"][0] = json!({ "name": "s", "closure": closure, "params": params });
+            let parsed = parse_manifest(&v).unwrap();
+            let mut p = pack(0, false);
+            p.materials[0] = parsed.materials[0].clone();
+            let built = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+            let gm = built.scene.materials[built.scene.retained.materials[&1] as usize];
+            assert_eq!((gm.base_color[3], gm.diffuse_roughness, gm.layer[0], gm.layer[2], gm.uv[2]), (1.0, 0.0, 0.0, 0.0, 0.0), "{closure} {params}");
+        }
+        // 透射份额由节点图给（逐点算，params 里没有）：照样标 Cycles 口径的透射，不走上游那一路
+        let mut v = manifest();
+        v["materials"][0] = json!({ "name": "s", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.3 },
+            "graph": { "nodes": [{ "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.5, "b": 0.0, "c": 0.0 } }], "outputs": { "transmissionWeight": { "node": "m", "output": "value" } } } });
+        let parsed = parse_manifest(&v).unwrap();
+        let mut p = pack(0, false);
+        p.materials[0] = parsed.materials[0].clone();
+        let built = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+        let gm = built.scene.materials[built.scene.retained.materials[&1] as usize];
+        assert_ne!(gm.flags & scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, 0);
+        assert_eq!((gm.base_color[3], gm.diffuse_roughness, gm.layer[0], gm.layer[2], gm.uv[2]), (1.0, 0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]

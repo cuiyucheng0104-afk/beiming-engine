@@ -27,7 +27,7 @@
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 // 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
 import { ulpOf } from './compare.mjs';
-export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl', 'shaders/sss.wgsl', 'shaders/adaptive.wgsl'];
+export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl', 'shaders/sss.wgsl', 'shaders/adaptive.wgsl', 'shaders/caustics.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3], SSS = SHADERS[7];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
 /** 按输出字段给 abs：out 是 { 字段名: 分量数 }，per 是 { 字段名: abs }，没提到的字段是 0。返回每个输出分量各一个数的数组 */
@@ -1741,6 +1741,19 @@ FUNCTIONS.push(
   // OpenPBR 薄壁玻璃
   entry('bsdf_thin_glass_fresnel', [['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f'], ['ior', 'f32'], ['cos_theta_i', 'f32']], { reflectance: 3, transmittance: 3 }, 32 * ULP1, {
     gen: next => ({
+      reflection_tint: v3(next, 0, 1),
+      transmission_tint: next() < 0.05 ? [0, linU(next, UNIT), 1] : v3(next, 0, 1),
+      ior: logU(next, [1.01, 4]),
+      cos_theta_i: linU(next, [0.02, 1]),
+    }),
+  }),
+  // 关焦散：reflective、refractive 两个开关（输入里大于 0.5 为开）四种组合都取到
+  entry('bsdf_thin_glass_fresnel_caustics', [['reflective', 'f32'], ['refractive', 'f32'], ['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f'], ['ior', 'f32'], ['cos_theta_i', 'f32']], { reflectance: 3, transmittance: 3 }, 32 * ULP1, {
+    file: 'shaders/caustics.wgsl',
+    call: ([refl, refr, ...rest]) => `bsdf_thin_glass_fresnel_caustics(${refl} > 0.5, ${refr} > 0.5, ${rest.join(', ')})`,
+    gen: next => ({
+      reflective: next() < 0.5 ? 0 : 1,
+      refractive: next() < 0.5 ? 0 : 1,
       reflection_tint: v3(next, 0, 1),
       transmission_tint: next() < 0.05 ? [0, linU(next, UNIT), 1] : v3(next, 0, 1),
       ior: logU(next, [1.01, 4]),

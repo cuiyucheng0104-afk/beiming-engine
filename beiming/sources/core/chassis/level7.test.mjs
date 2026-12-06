@@ -160,6 +160,9 @@ test('参考的设置换成核心的请求：种子取 seed00 用的那个，开
   });
   const still = renderRequest({ ref: { ...REF, motionBlur: false } }, '/p', 0, 64);
   assert.equal('shutterAngle' in still, false);
+  // 参考关了焦散就照着关；没写的照 Cycles 的缺省开着
+  assert.deepEqual(Object.entries(renderRequest({ ref: { ...REF, caustics: { reflective: false, refractive: true } } }, '/p', 0, 64)).filter(([k]) => k.startsWith('caustics')), [['causticsReflective', false], ['causticsRefractive', true]]);
+  assert.equal('causticsReflective' in renderRequest({ ref: REF }, '/p', 0, 64), false);
   // 对齐用的辅助层：同一帧不开快门、每像素一个样本，别的照旧
   const { shutterAngle: _a, shutterSamples: _s, shutterPosition: _p, ...rest } = r;
   assert.deepEqual(alignRequest(r), { ...rest, spp: 1 });

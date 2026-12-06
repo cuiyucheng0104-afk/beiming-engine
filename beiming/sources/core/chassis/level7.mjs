@@ -262,6 +262,8 @@ export function renderRequest(f, packDir, packIndex, steps, position = 'center')
     pixelFilter: filter, filterWidth: Number(width), clampDirect: c.direct, clampIndirect: c.indirect, filterGlossy: r.filterGlossy ?? 0,
     override: { native: MATCH(r) },
     ...(r.motionBlur ? { shutterAngle: r.shutterAngleDeg, shutterSamples: steps, shutterPosition: position } : {}),
+    // 参考关了焦散（Cycles 的 caustics_reflective、caustics_refractive）就照着关
+    ...(r.caustics ? { causticsReflective: r.caustics.reflective !== false, causticsRefractive: r.caustics.refractive !== false } : {}),
   };
 }
 
