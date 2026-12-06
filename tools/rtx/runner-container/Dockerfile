@@ -20,6 +20,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # 1. Base utilities, Vulkan/EGL/GLVND runtime, Python 3 (for PTY registration and pure-stdlib tests).
 #    Intentionally omits Blender and mesa-vulkan-drivers (avoiding software Lavapipe ICD).
+#    python3-venv 是必需的：全量集成测试（node tools/run-tests.mjs --json）里的 audio / cli / tools 三组 Python 测试
+#    要 import numpy、scipy、numba、soundfile、soxr、PIL，缺了只会整组报 DEPS_MISSING（exit 3）；npm run setup
+#    没有 uv 时用 `python3 -m venv` 建仓库 .venv，Ubuntu 的 python3 不带 ensurepip，必须显式装 python3-venv。
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -37,6 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     locales \
     procps \
     python3 \
+    python3-venv \
     tar \
     tzdata \
     unzip \
@@ -45,6 +49,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
   && locale-gen en_US.UTF-8 \
   && rm -rf /var/lib/apt/lists/*
+
+# 1b. FFmpeg 8.1（与 .github/workflows/ci.yml 的 FFMPEG_URL / FFMPEG_SHA256 同一个锁定压缩包）。
+#     全量集成测试里 render / offscreen / film / qa 的用例要真的调 ffmpeg 与 ffprobe，缺了它们只会静默跳过；
+#     Ubuntu 24.04 自带的 6.1 低于 tools/env/spec.json 的 ffmpeg.minMajor 7，所以不用 apt 源。
+ARG FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n8.1.3-9-g29e619e767-linux64-gpl-8.1.tar.xz
+ARG FFMPEG_SHA256=97ce978979194b5cf7e06a5e68020dbdaa7a4f3294c5452b6a1bc347100dbb79
+RUN set -eux; \
+  curl -fsSL --retry 3 "${FFMPEG_URL}" -o /tmp/ffmpeg.tar.xz; \
+  echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum -c -; \
+  mkdir -p /opt/beiming-ffmpeg; \
+  tar -xJf /tmp/ffmpeg.tar.xz -C /opt/beiming-ffmpeg --strip-components=1; \
+  rm -f /tmp/ffmpeg.tar.xz; \
+  ln -sf /opt/beiming-ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg; \
+  ln -sf /opt/beiming-ffmpeg/bin/ffprobe /usr/local/bin/ffprobe; \
+  ffmpeg -hide_banner -version | head -n 1; \
+  ffprobe -hide_banner -version | head -n 1
 
 # 2. Dedicated non-root runner user matching host UID/GID for bind-mounted state/work dirs.
 RUN set -eux; \

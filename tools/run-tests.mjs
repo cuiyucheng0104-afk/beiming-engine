@@ -140,12 +140,16 @@ export const escapeRegExp = t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'
 // ───────────────────────── GitHub Actions 注解与汇总 ─────────────────────────
 
 export const inActions = () => process.env.GITHUB_ACTIONS === 'true';
+// --json 契约：stdout 只能有 finish() 写出的那一个 JSON 信封。注解改走 stderr——GitHub Actions 同样识别 stderr 里的 ::error::，
+// 所以注解与步骤汇总一个都不少，但 tools/nightly/rebuild.mjs 之类按 JSON.parse(stdout) 取结果的调用方不会再被注解文本打断。
+let jsonStdoutOnly = false;
+export function setJsonStdoutOnly(on) { jsonStdoutOnly = on === true; }
 const escData = s => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 const escProp = s => escData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
 export function annotate(level, message, { title, file, line, col } = {}) {
   if (!inActions()) return;
   const props = [file && `file=${escProp(file)}`, line && `line=${line}`, col && `col=${col}`, title && `title=${escProp(title)}`].filter(Boolean).join(',');
-  process.stdout.write(`::${level}${props ? ' ' + props : ''}::${escData(message)}\n`);
+  (jsonStdoutOnly ? process.stderr : process.stdout).write(`::${level}${props ? ' ' + props : ''}::${escData(message)}\n`);
 }
 export function stepSummary(markdown) {
   const f = process.env.GITHUB_STEP_SUMMARY;
@@ -989,10 +993,16 @@ export async function main(argv = process.argv.slice(2)) {
   };
   try { opts = parseArgs(argv, SPEC); } catch (e) {
     opts = { json: argv.includes('--json') };
+    setJsonStdoutOnly(opts.json);
     process.stderr.write(`${e.message}\n${e.hint}\n`);
     return finish(e.exitCode, {}, e);
   }
-  if (opts.help) { process.stdout.write(HELP + '\n'); return EXIT.OK; }
+  setJsonStdoutOnly(opts.json);
+  if (opts.help) {
+    if (opts.json) { process.stderr.write(HELP + '\n'); return finish(EXIT.OK, {}); }
+    process.stdout.write(HELP + '\n');
+    return EXIT.OK;
+  }
   if (opts.kind !== null && opts.kind !== 'node' && opts.kind !== 'python') {
     const e = usageError(`--kind 只能是 node 或 python，现在是「${opts.kind}」`);
     process.stderr.write(`${e.message}\n${e.hint}\n`);
