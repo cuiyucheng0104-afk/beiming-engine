@@ -54,6 +54,41 @@ test('未知参数 exit 2；--json 时 stdout 是唯一一个信封对象', asyn
   assert.equal(j.json.error.code, 'usage.unknown-option', '与 tools/lib/cli.mjs 同一套用法错误码');
 });
 
+test('--json 且 GITHUB_ACTIONS=true：fail / env / skip 三种状态都触发注解时 stdout 仍只有那一个可解析的 JSON 信封', async t => {
+  const missingNode = `import test from 'node:test';\nimport x from 'bm-not-installed-pkg';\ntest('x', () => x);\n`;
+  const { root, cleanup } = makeRepo({
+    'package.json': JSON.stringify({ name: 'x', private: true, devDependencies: { 'bm-not-installed-pkg': '1.0.0' } }),
+    'tests/fail/a.test.mjs': FAIL_NODE,
+    'tests/env/a.test.mjs': missingNode,
+    'tests/skip/suite.json': JSON.stringify({ requires: ['gpu'] }),
+    'tests/skip/g.test.mjs': BOOM,
+  });
+  t.after(cleanup);
+  const summary = path.join(root, 'step-summary.md');
+  const r = await runNode(RUN_TESTS, ['--root', root, '--json'], { env: { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary } });
+  assert.equal(r.code, 3, r.stderr);
+  assert.ok(r.json, `stdout 必须是单个 JSON：${r.stdout.slice(0, 400)}`);
+  assert.equal(r.json.error.code, 'DEPS_MISSING');
+  assert.deepEqual(r.json.suites.map(s => [s.id, s.status]).sort(), [['env:node', 'env'], ['fail:node', 'fail'], ['skip:node', 'skip']]);
+  assert.doesNotMatch(r.stdout, /::(error|notice|warning|group|endgroup)/, '注解不得写进 --json 的 stdout');
+  // 注解一个都不少，只是改走 stderr（GitHub Actions 同样识别 stderr 里的工作流命令）
+  assert.match(r.stderr, /::error title=环境缺依赖：env%3Anode::/);
+  assert.match(r.stderr, /::error [^\n]*title=测试失败：/);
+  assert.match(r.stderr, /::notice title=测试组跳过：skip%3Anode::/);
+  assert.ok(fs.existsSync(summary), '步骤汇总仍要写进 $GITHUB_STEP_SUMMARY');
+  assert.match(fs.readFileSync(summary, 'utf8'), /测试（run-tests）/);
+  // 不带 --json 时行为完全不变：注解回到 stdout
+  const plain = await runNode(RUN_TESTS, ['--root', root], { env: { GITHUB_ACTIONS: 'true' } });
+  assert.equal(plain.code, 3, plain.stderr);
+  assert.match(plain.stdout, /::error title=环境缺依赖：env%3Anode::/);
+  assert.match(plain.stdout, /::notice title=测试组跳过：skip%3Anode::/);
+  // --json --help：用法改走 stderr，stdout 仍是合法 JSON
+  const help = await runNode(RUN_TESTS, ['--help', '--json']);
+  assert.equal(help.code, 0);
+  assert.ok(help.json, `stdout 应是 JSON：${help.stdout.slice(0, 200)}`);
+  assert.match(help.stderr, /用法：node tools\/run-tests\.mjs/);
+});
+
 test('发现：跳过 cases/、films/、fixtures/、node_modules/ 与点开头的目录', async t => {
   const { root, cleanup } = passRepo();
   t.after(cleanup);
@@ -964,4 +999,52 @@ export async function resolve(specifier, context, next) {
   assert.equal(noFfmpeg.code, 3);
   assert.equal(noFfmpeg.json.error.code, 'ENV_MISSING');
   assert.match(noFfmpeg.json.error.message, /PATH 里没有 ffmpeg/);
+});
+
+test('--kind <node|python>：按类型过滤测试组，非法值 Fail-Closed 退出 2', async t => {
+  const { root, cleanup } = passRepo();
+  t.after(cleanup);
+
+  const help = await runNode(RUN_TESTS, ['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--kind <node\|python>/);
+
+  // 正向：--kind node 只列、只跑 Node 测试组，不要求 Python 解释器存在
+  const listNode = await runNode(RUN_TESTS, ['--root', root, '--kind', 'node', '--list', '--json']);
+  assert.equal(listNode.code, 0, listNode.stderr);
+  assert.deepEqual(listNode.json.suites.map(s => s.id), ['alpha:node', 'gamma:node', 'tools:node']);
+  assert.ok(listNode.json.suites.every(s => s.kind === 'node'));
+
+  const runNodeOnly = await runNode(RUN_TESTS, ['--root', root, '--only', 'tools', '--kind', 'node', '--python', path.join(root, 'no-python-here'), '--json']);
+  assert.equal(runNodeOnly.code, 0, runNodeOnly.stderr);
+  assert.deepEqual(runNodeOnly.json.suites.map(s => s.id), ['tools:node']);
+  assert.equal(runNodeOnly.json.suites[0].counts.pass, 4);
+
+  // 正向：--kind python 只列 Python 测试组
+  const listPy = await runNode(RUN_TESTS, ['--root', root, '--kind', 'python', '--list', '--json']);
+  assert.equal(listPy.code, 0, listPy.stderr);
+  assert.deepEqual(listPy.json.suites.map(s => s.id), ['beta:python', 'tools:python']);
+  assert.ok(listPy.json.suites.every(s => s.kind === 'python'));
+
+  if (python()) {
+    const runPyOnly = await runNode(RUN_TESTS, ['--root', root, '--only', 'tools', '--kind', 'python', '--json']);
+    assert.equal(runPyOnly.code, 0, runPyOnly.stderr);
+    assert.deepEqual(runPyOnly.json.suites.map(s => s.id), ['tools:python']);
+    assert.equal(runPyOnly.json.suites[0].counts.pass, 1);
+  }
+
+  // 交集为空：默认 exit 4（NO_TESTS），加 --if-present 退出 0 并写提示
+  const emptyStrict = await runNode(RUN_TESTS, ['--root', root, '--only', 'beta', '--kind', 'node', '--json']);
+  assert.equal(emptyStrict.code, 4);
+  assert.equal(emptyStrict.json.error.code, 'NO_TESTS');
+  const emptySoft = await runNode(RUN_TESTS, ['--root', root, '--only', 'beta', '--kind', 'node', '--if-present', '--json']);
+  assert.equal(emptySoft.code, 0, emptySoft.stderr);
+  assert.deepEqual(emptySoft.json.suites, []);
+
+  // 负向 Fail-Closed：非法值、大小写变体、空串与缺值均立刻退出 2
+  for (const args of [['--kind', 'invalid'], ['--kind', 'NODE'], ['--kind', 'py'], ['--kind='], ['--kind']]) {
+    const bad = await runNode(RUN_TESTS, ['--root', root, ...args, '--json']);
+    assert.equal(bad.code, 2, `${args.join(' ')} 应退出 2：${bad.stderr}`);
+    assert.match(bad.json.error.code, /^usage\./);
+  }
 });

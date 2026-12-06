@@ -1,6 +1,7 @@
 // 推理客户端：把作业校验、请求键、内容锁命中、适配器执行、物化进 CAS 与签发锁串起来，返回统一的 poolUsage。
 // 用法：const client = createInferClient({ cas: openInferCas(dir), adapters: [createOpenAiAdapter({ baseUrl }), createAsyncMediaAdapter({ baseUrl })] });
 //       const { lock, outputs, cacheHit, poolUsage } = await client.run(job, { lock, strictLock: true, adapter: 'openai', signal });
+import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ import { canonicalJson } from '../jobs/cache.mjs';
 import { abortError, badValue, InferError } from './errors.mjs';
 import { computeInferKey, INFER_LOCK_FORMAT, INFER_USAGE_UNITS, parseCasUri, sha256Hex, validateInferJob, validateInferLock, verifyInferLock } from './protocol.mjs';
 
-const NEVER = new AbortController().signal;
+const NEVER = new globalThis.AbortController().signal;
 const ROLE = /^[a-z][a-z0-9-]*$/;
 const MIME = /^[^\s/]+\/[^\s]+$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
@@ -199,6 +200,7 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
 }
 
 export { createAsyncMediaAdapter } from './adapters/async-media.mjs';
+export { createCode2VideoAsyncAdapter, probeEndpoint, reattachJob, toLedgerUsage, validateCode2VideoManifest } from './adapters/code2video-async.mjs';
 export { createOpenAiAdapter } from './adapters/openai.mjs';
 export { openInferCas } from './cache.mjs';
 export { InferError } from './errors.mjs';

@@ -432,7 +432,7 @@
     "violates": [
       "F28"
     ],
-    "why": "私有外部插件的能力声明把 outputs.meta 写成 true，声明自己交每帧元数据"
+    "why": "外部帧源插件的能力声明把 outputs.meta 写成 true，声明自己交每帧元数据"
   },
   {
     "file": "F29-three-declares-no-meta.json",
@@ -460,20 +460,48 @@
     "violates": [
       "F30"
     ],
-    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 conformance 写成 full，必须是 limited"
+    "why": "外部帧源插件 ext.sample 声明 granularity 为 range，但把 conformance 写成 full，必须是 limited"
   },
   {
     "file": "F30-ext-range-random-access.json",
     "violates": [
       "F30"
     ],
-    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 randomAccess 写成 true，必须是 false"
+    "why": "外部帧源插件 ext.sample 声明 granularity 为 range，但把 randomAccess 写成 true，必须是 false"
   },
   {
     "file": "F30-ext-range-declares-meta.json",
     "violates": [
       "F30"
     ],
-    "why": "私有外部插件 ext.sample 声明 granularity 为 range，但把 outputs.meta 写成 true，必须是 false"
+    "why": "外部帧源插件 ext.sample 声明 granularity 为 range，但把 outputs.meta 写成 true，必须是 false"
+  },
+  {
+    "file": "F29-ext-full-no-meta.json",
+    "violates": [
+      "F29"
+    ],
+    "why": "合规档 full 的外部帧源插件 ext.full-demo 把 outputs.meta 写成 false，声明自己交得出完整元数据却不交每帧元数据"
+  },
+  {
+    "file": "F4-ext-full-not-random-access.json",
+    "violates": [
+      "F4"
+    ],
+    "why": "合规档 full 的外部帧源插件 ext.full-demo 把 randomAccess 写成 false；只有 limited 档才免掉这一条"
+  },
+  {
+    "file": "F31-ext-full-missing-digest.json",
+    "violates": [
+      "F31"
+    ],
+    "why": "合规档 full 的外部帧源插件 ext.full-demo 没带执行器摘要 executorDigest，帧缓存无从区分不同版本的外部执行器"
+  },
+  {
+    "file": "F15-ext-output-not-registered.json",
+    "violates": [
+      "F15"
+    ],
+    "why": "合规档 full 的外部帧源插件 ext.full-demo 声明了输出通道契约 3.1 登记表里没有的输出 unregisteredChannel"
   }
 ]

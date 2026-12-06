@@ -368,6 +368,36 @@ test('只有允许 limited 的帧源可申请减免', () => {
   ['depth', 'object-id-meta', 'normal-space', 'camera-convention']);
 });
 
+test('合规档 full 的 ext.full-demo 一项不免：七项全查，缺哪项哪项红', () => {
+  const full = { source: 'ext.full-demo', conformance: 'full' };
+  const ok = direct(limits, full);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.rows.length, 7);
+  assert.ok(ok.rows.every((row) => row.status === 'pass'), 'full 档没有 exempt 行');
+
+  // 缺一项读数只红这一行，不被减免
+  for (const [field, id] of [
+    ['colorLinearityMaxRelErr', 'color-linearity'], ['colorZeroMaxAbsErr', 'color-linearity'], ['depthMedianRelErr', 'depth'],
+    ['objectIdMetaMinIou', 'object-id-meta'], ['normalMedianDeg', 'normal-space'], ['cameraAnchorMaxPx', 'camera-convention'],
+    ['shuffledPsnrDb', 'shuffled-order'], ['repeatPsnrDb', 'repeat-twice'],
+  ]) {
+    const { [field]: _dropped, ...rest } = limits;
+    const report = direct(rest, full);
+    assert.equal(report.ok, false, field);
+    assert.deepEqual(failures(report), [id], field);
+    assert.ok(report.rows.find((r) => r.id === id).reason);
+  }
+  // 读数全缺：七项全红，一行都不 exempt
+  const none = direct({}, full);
+  assert.equal(none.ok, false);
+  assert.equal(failures(none).length, 7);
+  assert.ok(none.rows.every((row) => row.status !== 'exempt'));
+  // 越线照红；哈希档的乱序、重复只认 MaxDiff
+  assert.deepEqual(failures(direct({ ...limits, objectIdMetaMinIou: 0.9 }, full)), ['object-id-meta']);
+  const hash = { source: 'ext.full-demo', conformance: 'full', determinism: 'hash-same-machine' };
+  assert.deepEqual(failures(direct({ ...limits, shuffledMaxDiff: 1, repeatMaxDiff: 0 }, hash)), ['shuffled-order']);
+});
+
 test('两种完整帧源的编号行要求三个具名的单独渲读数', () => {
   const objectIdMetaIous = { 'cube-near': 0.98, 'cube-mid': 0.95, 'cube-far': 1 };
   for (const source of ['three', 'blender']) {

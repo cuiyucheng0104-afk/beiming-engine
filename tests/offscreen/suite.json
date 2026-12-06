@@ -1,0 +1,5 @@
+{
+  "description": "离屏出片（engine/offscreen、tools/offscreen）：对拍、编码、宿主与预览工作台。要真的启动无头 Chrome 与 FFmpeg 的用例在缺它们时自行跳过；同一时刻只跑一个文件，免得多路浏览器与 NVENC 抢同一张卡的显存。",
+  "timeoutSec": 900,
+  "concurrency": 1
+}

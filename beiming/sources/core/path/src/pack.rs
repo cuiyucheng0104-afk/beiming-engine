@@ -274,7 +274,15 @@ pub enum Closure {
     SubsurfaceScattering,
     Translucent,
     VolumeOnly,
+    /// 卡通（场景包契约 3.5、5.14）：相机与镜面看到的是照 engine/shade/toon.js 分档的外观脸，别的射线看到的是代理反照率的漫反射。
+    Toon,
 }
+
+/// 卡通闭包才收的参数（场景包契约 3.5）。别的闭包写了报不支持，卡通闭包只收这些加 `baseColor` 与两项自发光。
+const TOON_KEYS: [&str; 15] = [
+    "shade1Color", "shade2Color", "step1", "feather1", "step2", "feather2", "shadowDepth", "castShade",
+    "rimColor", "rimAmt", "rimPower", "rimInside", "rimDirK", "indirectGain", "proxyAlbedo",
+];
 
 /// 均质体积种类（对应 Cycles Volume Absorption / Volume Scatter / Principled Volume 均质子集）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +364,22 @@ pub struct Params {
     pub subsurface_ior: Option<f64>,
     pub subsurface_anisotropy: Option<f64>,
     pub subsurface_method: Option<String>,
+    /// 卡通闭包的参数（场景包契约 3.5），名字与默认值照 engine/shade/toon.js 的 TOON_BASE。
+    pub shade1_color: Option<[f64; 3]>,
+    pub shade2_color: Option<[f64; 3]>,
+    pub step1: Option<f64>,
+    pub feather1: Option<f64>,
+    pub step2: Option<f64>,
+    pub feather2: Option<f64>,
+    pub shadow_depth: Option<f64>,
+    pub cast_shade: Option<f64>,
+    pub rim_color: Option<[f64; 3]>,
+    pub rim_amt: Option<f64>,
+    pub rim_power: Option<f64>,
+    pub rim_inside: Option<f64>,
+    pub rim_dir_k: Option<f64>,
+    pub indirect_gain: Option<f64>,
+    pub proxy_albedo: Option<[f64; 3]>,
 }
 
 /// 这个材质会不会各向异性：参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`（场景包契约 3.5：这时节点图必须接 `tangent`）。
@@ -483,6 +507,13 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
                 | scene::MATERIAL_FLAG_VOLUME_ONLY
                 | scene::MATERIAL_FLAG_HAS_VOLUME;
         }
+        Closure::Toon => {
+            // 记录本身是代理脸（world_at 建成代理反照率的漫反射）；外观脸的参数在卡通参数表（toon_record）
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_TOON << scene::MATERIAL_FLAG_CLASS_SHIFT);
+            if material_has_emission(m) {
+                g.flags |= scene::MATERIAL_FLAG_HAS_EMISSION;
+            }
+        }
     }
     if m.volume.is_some() {
         g.flags |= scene::MATERIAL_FLAG_HAS_VOLUME;
@@ -520,8 +551,44 @@ pub fn material_has_emission(m: &Material) -> bool {
                 .map(|c| c.has_emission)
                 .unwrap_or_else(|_| graph_nodes_may_emit(g))
         }),
+        Closure::Toon => m.params.emission_strength.is_some_and(|s| s > 0.0),
         _ => false,
     }
+}
+
+/// 卡通闭包外观脸的参数表项（内核 shader.wgsl 的 `toon_camera_face` 读）。没写的参数取 engine/shade/toon.js 的默认值（TOON_BASE）；
+/// 两道羽化照 toon.js 的 make 不小于 0.015；二档暗面色没写时是底色乘 toon.js 的默认色调 [0.36, 0.38, 0.58]。直接给的暗面色照
+/// toon.js 换成色调再乘底色（tintFrom：色调 = 暗面色 ÷ max(底色, 1e-4)），底色某个分量小于 1e-4 时暗面色的这个分量跟着按比例
+/// 变小（底色是 0 时是 0），别的时候就是给的值。`key`：主光在内核灯表里的下标（`scene::TOON_NO_KEY`：没有；渲染准备重排灯表时
+/// 跟着换，lib.rs 的 `prepare_inner`）。
+pub fn toon_record(p: &Params, key: u32) -> scene::GpuToonMaterial {
+    let base = p.base_color.unwrap_or([0.8; 3]);
+    // 底色 × (给的暗面色 ÷ max(底色, 1e-4))，写成 给的暗面色 × (底色 ÷ max(底色, 1e-4))：底色不小于 1e-4 时因子正好是 1
+    let given = |c: [f64; 3]| [0, 1, 2].map(|i| c[i] * (base[i] / base[i].max(1e-4)));
+    let shade1 = p.shade1_color.map_or([base[0] * 0.62, base[1] * 0.64, base[2] * 0.8], given);
+    let shade2 = p.shade2_color.map_or([base[0] * 0.36, base[1] * 0.38, base[2] * 0.58], given);
+    let rim = p.rim_color.unwrap_or([1.0; 3]);
+    let f = |x: f64| x as f32;
+    let feather = |x: Option<f64>, d: f64| f(x.unwrap_or(d).max(0.015));
+    scene::GpuToonMaterial {
+        lit: [f(base[0]), f(base[1]), f(base[2]), f(p.step1.unwrap_or(0.55))],
+        shade1: [f(shade1[0]), f(shade1[1]), f(shade1[2]), feather(p.feather1, 0.02)],
+        shade2: [f(shade2[0]), f(shade2[1]), f(shade2[2]), f(p.step2.unwrap_or(0.3))],
+        rim: [f(rim[0]), f(rim[1]), f(rim[2]), feather(p.feather2, 0.03)],
+        shape: [f(p.shadow_depth.unwrap_or(0.5)), f(p.cast_shade.unwrap_or(1.0)), f(p.rim_amt.unwrap_or(1.0)), f(p.rim_power.unwrap_or(0.2))],
+        more: [f(p.rim_inside.unwrap_or(0.42)).to_bits(), f(p.rim_dir_k.unwrap_or(0.3)).to_bits(), f(p.indirect_gain.unwrap_or(0.0)).to_bits(), key],
+    }
+}
+
+/// 卡通的主光（场景包契约 3.6 的 `toonRole`）：标了 key 的那一盏；没有就是第一盏平行光；再没有就是第 `k` 帧功率最大的本地灯
+/// （一样大取靠前的）。标了 none 的灯不当主光。返回灯在 `lights[]` 里的下标；没有能当主光的灯时返回 None（内核照 toon.js 取
+/// 固定的主光方向、不投影）。
+pub fn toon_key_light(p: &Pack, k: usize) -> Option<usize> {
+    let auto = |j: &usize| p.lights[*j].toon_role == ToonRole::Auto;
+    (0..p.lights.len())
+        .find(|&j| p.lights[j].toon_role == ToonRole::Key)
+        .or_else(|| (0..p.lights.len()).filter(auto).find(|&j| matches!(p.lights[j].kind, LightKind::Sun { .. })))
+        .or_else(|| (0..p.lights.len()).filter(auto).fold(None, |best: Option<usize>, j| if best.is_some_and(|b| p.watts(k, b) >= p.watts(k, j)) { best } else { Some(j) }))
 }
 
 /// 发光面要不要做直接光采样。场景包材质有自发光时不做：照 Cycles 材质的 emission_sampling = NONE，不进灯的列表，只在相机射线或
@@ -619,6 +686,17 @@ pub struct Light {
     pub link: Option<Vec<String>>,
     /// 分灯组名（不写时就是灯名；`Pack::lightgroups`）。
     pub group: String,
+    /// 卡通的主光标记（`toonRole`，场景包契约 3.6；`toon_key_light`）。
+    pub toon_role: ToonRole,
+}
+
+/// 灯对卡通材质的角色：没写（Auto，按 `toon_key_light` 的规矩挑）、`"key"`（就是主光）、`"none"`（Ignore：不当主光）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToonRole {
+    #[default]
+    Auto,
+    Key,
+    Ignore,
 }
 
 #[derive(Clone, Debug)]
@@ -865,6 +943,9 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         lights.push(light(l, &idx("lights", i), &names)?);
     }
     unique(lights.iter().enumerate().map(|(i, l)| (i, l.name.as_str())), "lights", "灯名")?;
+    if let Some(j) = lights.iter().enumerate().filter(|(_, l)| l.toon_role == ToonRole::Key).map(|(j, _)| j).nth(1) {
+        return Err(bad(&join(&idx("lights", j), "toonRole"), "卡通的主光（toonRole 为 key）至多一盏"));
+    }
 
     // world
     let w = object(&top["world"], "world")?;
@@ -1047,12 +1128,13 @@ fn table(v: &Value, at: &str) -> R<Table> {
 
 fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     let o = object(v, at)?;
-    only(o, at, &[
+    let keys = [
         "baseColor", "metallic", "roughness", "emissionColor", "emissionStrength",
         "specularIorLevel", "anisotropic", "anisotropicRotation",
         "ior", "transmissionWeight", "thinWall", "specularTint", "color", "strength", "distribution",
         "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
-    ])?;
+    ];
+    only(o, at, &[&keys[..], &TOON_KEYS[..]].concat())?;
     if min_one && o.is_empty() {
         return Err(bad(at, "至少要有 1 个参数"));
     }
@@ -1062,7 +1144,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
             "specularIorLevel", "anisotropic", "anisotropicRotation",
             "ior", "transmissionWeight", "thinWall", "specularTint", "color", "strength", "distribution",
             "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
-        ].into_iter().find(|k| o.contains_key(*k)) {
+        ].into_iter().chain(TOON_KEYS).find(|k| o.contains_key(*k)) {
             return Err(fail(UNSUPPORTED, &join(at, k), format!("图案节点 mix 混不了 {k}，内核不求值这一项")));
         }
     }
@@ -1112,6 +1194,21 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         subsurface_ior: o.get("subsurfaceIor").map(|x| ior_val(x, &join(at, "subsurfaceIor"))).transpose()?,
         subsurface_anisotropy: o.get("subsurfaceAnisotropy").map(|x| signed_unit(x, &join(at, "subsurfaceAnisotropy"))).transpose()?,
         subsurface_method,
+        shade1_color: o.get("shade1Color").map(|c| rgb(c, &join(at, "shade1Color"), true)).transpose()?,
+        shade2_color: o.get("shade2Color").map(|c| rgb(c, &join(at, "shade2Color"), true)).transpose()?,
+        step1: o.get("step1").map(|x| unit(x, &join(at, "step1"))).transpose()?,
+        feather1: o.get("feather1").map(|x| unit(x, &join(at, "feather1"))).transpose()?,
+        step2: o.get("step2").map(|x| unit(x, &join(at, "step2"))).transpose()?,
+        feather2: o.get("feather2").map(|x| unit(x, &join(at, "feather2"))).transpose()?,
+        shadow_depth: o.get("shadowDepth").map(|x| unit(x, &join(at, "shadowDepth"))).transpose()?,
+        cast_shade: o.get("castShade").map(|x| unit(x, &join(at, "castShade"))).transpose()?,
+        rim_color: o.get("rimColor").map(|c| rgb(c, &join(at, "rimColor"), true)).transpose()?,
+        rim_amt: o.get("rimAmt").map(|x| unit(x, &join(at, "rimAmt"))).transpose()?,
+        rim_power: o.get("rimPower").map(|x| unit(x, &join(at, "rimPower"))).transpose()?,
+        rim_inside: o.get("rimInside").map(|x| unit(x, &join(at, "rimInside"))).transpose()?,
+        rim_dir_k: o.get("rimDirK").map(|x| unit(x, &join(at, "rimDirK"))).transpose()?,
+        indirect_gain: o.get("indirectGain").map(|x| unit(x, &join(at, "indirectGain"))).transpose()?,
+        proxy_albedo: o.get("proxyAlbedo").map(|c| rgb(c, &join(at, "proxyAlbedo"), true)).transpose()?,
     };
     if let Some(c) = out.emission_color { check_rgb_f32_finite(c, &join(at, "emissionColor"))?; }
     if let Some(s) = out.emission_strength { check_f32_finite(s, &join(at, "emissionStrength"))?; }
@@ -1246,6 +1343,7 @@ fn material(v: &Value, at: &str) -> R<Material> {
     }
     let p = params(need(o, at, "params")?, &join(at, "params"), false)?;
     let pat_at = join(at, "params");
+    let given = object(need(o, at, "params")?, &pat_at)?;
     let volume = o.get("volume").map(|vv| parse_volume(vv, &join(at, "volume"))).transpose()?;
     match closure_str {
         "volume_only" => {
@@ -1377,7 +1475,22 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 }
             }
         }
+        "toon" => {
+            for k in ["baseColor", "shade1Color"] {
+                if !given.contains_key(k) {
+                    return Err(bad(&join(&pat_at, k), "缺必填字段（toon 闭包 baseColor 与 shade1Color 必填）"));
+                }
+            }
+            if let Some(k) = given.keys().find(|k| !TOON_KEYS.contains(&k.as_str()) && !["baseColor", "emissionColor", "emissionStrength"].contains(&k.as_str())) {
+                return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 toon 闭包，不收 {k} 参数")));
+            }
+        }
         _ => {}
+    }
+    if closure_str != "toon" {
+        if let Some(k) = TOON_KEYS.into_iter().find(|k| given.contains_key(*k)) {
+            return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 {closure_str} 闭包，不收卡通参数 {k}")));
+        }
     }
     let mut pattern = vec![];
     if let Some(pv) = o.get("pattern") {
@@ -1425,8 +1538,14 @@ fn material(v: &Value, at: &str) -> R<Material> {
         "subsurface_scattering" => Closure::SubsurfaceScattering,
         "translucent" => Closure::Translucent,
         "volume_only" => Closure::VolumeOnly,
+        "toon" => Closure::Toon,
         _ => return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure_str}：契约还没登记它的参数，这个读入器不收"))),
     };
+    if closure == Closure::Toon {
+        if let Some(k) = ["pattern", "graph", "volume"].into_iter().find(|k| o.contains_key(*k)) {
+            return Err(fail(UNSUPPORTED, &join(at, k), format!("材质 {name} 是 toon 闭包，不支持 {k}")));
+        }
+    }
     if closure != Closure::Surface && !pattern.is_empty() {
         return Err(fail(UNSUPPORTED, &join(at, "pattern"), format!("材质 {name} 是 {closure_str} 闭包，不支持图案节点 pattern（请用 graph）")));
     }
@@ -1486,7 +1605,8 @@ fn material(v: &Value, at: &str) -> R<Material> {
                     }
                 }
             }
-            Closure::VolumeOnly => {}
+            // （卡通闭包带节点图在上面已经报了不支持）
+            Closure::VolumeOnly | Closure::Toon => {}
         }
     }
     let m = Material { name, closure, params: p, pattern, graph, volume };
@@ -1586,7 +1706,7 @@ fn non_normal(v: &Value, at: &str) -> R<String> {
 
 fn light(v: &Value, at: &str, names: &[String]) -> R<Light> {
     let o = object(v, at)?;
-    only(o, at, &["name", "type", "size", "watts", "dir", "irradiance", "color", "visibleToCamera", "link", "group"])?;
+    only(o, at, &["name", "type", "size", "watts", "dir", "irradiance", "color", "visibleToCamera", "link", "group", "toonRole"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let ty = string(need(o, at, "type")?, &join(at, "type"))?;
     let color = rgb(need(o, at, "color")?, &join(at, "color"), false)?;
@@ -1660,7 +1780,15 @@ fn light(v: &Value, at: &str, names: &[String]) -> R<Light> {
             name.clone()
         }
     };
-    Ok(Light { name, kind, color, visible, link, group })
+    let toon_role = match o.get("toonRole") {
+        None => ToonRole::Auto,
+        Some(r) => match string(r, &join(at, "toonRole"))? {
+            "key" => ToonRole::Key,
+            "none" => ToonRole::Ignore,
+            other => return Err(bad(&join(at, "toonRole"), format!("{other:?} 不是 key 或 none"))),
+        },
+    };
+    Ok(Light { name, kind, color, visible, link, group, toon_role })
 }
 
 // ------------------------------------------------------------------------------------------ 文件
@@ -2352,6 +2480,14 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
                 [1.0; 3],
                 0.0,
             ),
+            // 卡通的代理脸：代理反照率（不写时是底色夹到 0.85 以内）的朗伯漫反射，高光等级 0（见下面的 specular_intensity）
+            Closure::Toon => (
+                m.params.proxy_albedo.unwrap_or(m.params.base_color.unwrap_or([0.8; 3]).map(|x| x.min(0.85))).map(|x| x as f32),
+                0.0,
+                1.0,
+                m.params.emission_color.unwrap_or([1.0; 3]).map(|x| x as f32),
+                m.params.emission_strength.unwrap_or(0.0) as f32,
+            ),
         };
         w.set_material(1 + i as u32, desc::Material {
             name: m.name.clone(),
@@ -2370,7 +2506,7 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
             metalness_map: None,
             ao_map: None,
             emissive_map: None,
-            specular_intensity: None,
+            specular_intensity: (m.closure == Closure::Toon).then_some(0.0),
             clearcoat: None,
             clearcoat_roughness: None,
             transmission: None,
@@ -2534,8 +2670,13 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     sc.camera = scene::camera_data(p.camera_matrix(k), &p.camera_desc(k, aspect));
     let links = p.light_links()?;
     let light0 = row_id(p.rows.len());
+    let toon_key = toon_key_light(p, k);
+    let mut toon_key_slot = scene::TOON_NO_KEY;
     for (slot, id) in sc.retained.light_nodes.clone().iter().enumerate() {
         let Some(j) = id.checked_sub(light0).map(|j| j as usize).filter(|j| *j < p.lights.len()) else { continue };
+        if toon_key == Some(j) {
+            toon_key_slot = slot as u32;
+        }
         let l = &p.lights[j];
         let Some(mut gl) = scene::gpu_light(&kernel_light(l, p.watts(k, j)), p.light_matrix(k, j), 1.0) else { continue };
         if let LightKind::Sun { dir, .. } = l.kind {
@@ -2550,6 +2691,15 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             gl.cy[3] &= !scene::SHADER_EXCLUDE_CAMERA;
         }
         sc.lights[slot] = gl;
+    }
+    // 卡通参数表：每个材质记录一项（内核按命中的材质号读），只在包里有卡通材质时建
+    if p.materials.iter().any(|m| m.closure == Closure::Toon) {
+        sc.toon_materials = vec![scene::GpuToonMaterial::default(); sc.materials.len()];
+        for (i, m) in p.materials.iter().enumerate().filter(|(_, m)| m.closure == Closure::Toon) {
+            if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+                sc.toon_materials[slot as usize] = toon_record(&m.params, toon_key_slot);
+            }
+        }
     }
 
     let mut placed = vec![];
@@ -3215,7 +3365,8 @@ mod tests {
             assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "geometry.file"), "{p}");
         }
         assert_eq!(err_of(|v| v["camera"]["type"] = json!("ortho")).code, UNSUPPORTED);
-        assert_eq!(err_of(|v| v["materials"][0]["closure"] = json!("toon")).code, UNSUPPORTED);
+        let e = err_of(|v| v["materials"][0]["closure"] = json!("toon"));
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "materials[0].params.shade1Color"), "卡通闭包登记了参数：缺必填的一档暗面色");
         assert_eq!(err_of(|v| v["frames"]["lights"]["shape"] = json!([1, 2, 17])).at, "frames.lights.shape");
         assert_eq!(err_of(|v| v["lights"][0]["link"] = json!(["nobody"])).at, "lights[0].link[0]");
         assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["by"] = json!("line")).at, "materials[0].pattern[1].by");
@@ -3225,6 +3376,128 @@ mod tests {
         v["instances"]["names"] = json!(["kit.ab", "kit.a"]);
         assert!(parse_manifest(&v).is_ok(), "kit.ab 不以「kit.a.」开头，两个都是叶子");
         assert_eq!(err_of(|v| { v["camera"].as_object_mut().unwrap().remove("sensorHeight"); }).at, "camera.sensorHeight");
+    }
+
+    /// 卡通闭包（场景包契约 3.5、3.6、5.14）：没写的参数取 engine/shade/toon.js 的默认值进卡通参数表，两道羽化不小于 0.015；
+    /// 必填、别的闭包的参数、图案节点 / 节点图 / 体积、卡通参数写在别的闭包上、值域、toonRole 的写法与两盏主光都报错；
+    /// 主光照 toonRole、第一盏平行光、功率最大的本地灯的次序挑，标了 none 的不挑。
+    #[test]
+    fn toon_materials_and_their_key_light() {
+        let toon = |params: Value| {
+            let mut v = manifest();
+            v["materials"][0] = json!({ "name": "m", "closure": "toon", "params": params });
+            v
+        };
+        let p = parse_manifest(&toon(json!({ "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1] }))).unwrap();
+        assert_eq!(p.materials[0].closure, Closure::Toon);
+        let f = |x: f64| x as f32;
+        let r = toon_record(&p.materials[0].params, 7);
+        assert_eq!(r.lit, [f(0.9), f(0.5), f(0.2), f(0.55)]);
+        assert_eq!(r.shade1, [f(0.5), f(0.2), f(0.1), f(0.02)]);
+        assert_eq!(r.shade2, [f(0.9 * 0.36), f(0.5 * 0.38), f(0.2 * 0.58), f(0.3)]);
+        assert_eq!(r.rim, [1.0, 1.0, 1.0, f(0.03)]);
+        assert_eq!(r.shape, [0.5, 1.0, 1.0, f(0.2)]);
+        assert_eq!(r.more, [f(0.42).to_bits(), f(0.3).to_bits(), 0f32.to_bits(), 7]);
+        // 直接给的暗面色照 toon.js 的 tintFrom 换算（色调 = 暗面色 ÷ max(底色, 1e-4)，再乘底色）：底色是 0 的分量暗面色也是 0
+        let p0 = parse_manifest(&toon(json!({ "baseColor": [0.0, 0.6, 0.2], "shade1Color": [0.4, 0.2, 0.1], "shade2Color": [0.3, 0.1, 0.05] }))).unwrap();
+        let r0 = toon_record(&p0.materials[0].params, 7);
+        assert_eq!((&r0.shade1[..3], &r0.shade2[..3]), (&[0.0, f(0.2), f(0.1)][..], &[0.0, f(0.1), f(0.05)][..]));
+        let all = json!({ "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1], "shade2Color": [0.2, 0.1, 0.3], "step1": 0.6, "feather1": 0.001,
+            "step2": 0.25, "feather2": 0.1, "shadowDepth": 0.75, "castShade": 0.5, "rimColor": [1, 0.9, 0.8], "rimAmt": 0.4, "rimPower": 0.5, "rimInside": 0.3,
+            "rimDirK": 0.1, "indirectGain": 0.2, "proxyAlbedo": [0.3, 0.3, 0.3], "emissionColor": [1, 1, 1], "emissionStrength": 0.5 });
+        let p = parse_manifest(&toon(all)).unwrap();
+        let r = toon_record(&p.materials[0].params, scene::TOON_NO_KEY);
+        assert_eq!((r.lit[3], r.shade1[3], r.shade2, r.rim), (f(0.6), 0.015, [f(0.2), f(0.1), f(0.3), f(0.25)], [1.0, f(0.9), f(0.8), f(0.1)]));
+        assert_eq!((r.shape, r.more), ([f(0.75), 0.5, f(0.4), 0.5], [f(0.3).to_bits(), f(0.1).to_bits(), f(0.2).to_bits(), scene::TOON_NO_KEY]));
+        assert!(material_has_emission(&p.materials[0]));
+        let mut g = scene::GpuMaterial::default();
+        material_record(&mut g, &p.materials[0]);
+        assert_eq!((g.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT, scene::MATERIAL_CLASS_TOON);
+        assert_ne!(g.flags & scene::MATERIAL_FLAG_HAS_EMISSION, 0);
+
+        let err = |v: Value| { let e = parse_manifest(&v).unwrap_err(); (e.code, e.at) };
+        let base = || json!({ "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1] });
+        assert_eq!(err(toon(json!({ "baseColor": [0.9, 0.5, 0.2] }))), (BAD_VALUE, "materials[0].params.shade1Color".into()));
+        let mut q = base();
+        q["metallic"] = json!(0);
+        assert_eq!(err(toon(q)), (UNSUPPORTED, "materials[0].params.metallic".into()));
+        let mut q = base();
+        q["step1"] = json!(1.5);
+        assert_eq!(err(toon(q)), (BAD_VALUE, "materials[0].params.step1".into()));
+        for k in ["pattern", "graph", "volume"] {
+            let mut v = toon(base());
+            v["materials"][0][k] = manifest()["materials"][0]["pattern"].clone();
+            if k == "graph" { v["materials"][0][k] = json!({ "nodes": [], "outputs": {} }); }
+            if k == "volume" { v["materials"][0][k] = json!({ "homogeneous": true, "kind": "absorption", "color": [1, 1, 1], "density": 1 }); }
+            assert_eq!(err(v), (UNSUPPORTED, format!("materials[0].{k}")), "{k}");
+        }
+        let e = err_of(|v| v["materials"][0]["params"]["rimAmt"] = json!(0.5));
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "materials[0].params.rimAmt"), "卡通参数写在 surface 上");
+        let e = err_of(|v| v["materials"][0]["pattern"][1]["set"]["step1"] = json!(0.5));
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "materials[0].pattern[1].set.step1"), "图案节点混不了卡通参数");
+        let e = err_of(|v| v["lights"][0]["toonRole"] = json!("rim"));
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "lights[0].toonRole"));
+        let e = err_of(|v| { v["lights"][0]["toonRole"] = json!("key"); v["lights"][1]["toonRole"] = json!("key"); });
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "lights[1].toonRole"));
+
+        // 主光：灯是 [矩形 100 W, 点光 40 W, 平行光]；功率读每帧的灯表（形状 [1, 3, 17]，watts 在第 16 列）
+        let key = |roles: [Option<&str>; 3], watts: [f32; 2]| {
+            let mut v = manifest();
+            for (j, r) in roles.iter().enumerate() {
+                if let Some(r) = r { v["lights"][j]["toonRole"] = json!(r); }
+            }
+            let mut p = parse_manifest(&v).unwrap();
+            p.frames_lights.data = vec![0.0; 3 * 17];
+            p.frames_lights.data[16] = watts[0];
+            p.frames_lights.data[17 + 16] = watts[1];
+            toon_key_light(&p, 0)
+        };
+        assert_eq!(key([None, None, None], [100.0, 40.0]), Some(2), "没标时取第一盏平行光");
+        assert_eq!(key([None, Some("key"), None], [100.0, 40.0]), Some(1), "标了 key 的优先");
+        assert_eq!(key([None, None, Some("none")], [100.0, 40.0]), Some(0), "平行光标了 none：功率最大的本地灯");
+        assert_eq!(key([None, None, Some("none")], [10.0, 40.0]), Some(1), "功率读这一帧的灯表");
+        assert_eq!(key([None, None, Some("none")], [40.0, 40.0]), Some(0), "一样大取靠前的");
+        assert_eq!(key([Some("none"), Some("none"), Some("none")], [100.0, 40.0]), None, "都标了 none：没有主光");
+    }
+
+    /// 卡通闭包建成内核的场景：材质记录是代理脸（底色是夹到 0.85 以内的底色、金属度 0、高光等级 0、闭包大类卡通），卡通参数表
+    /// 与材质表一样长、只有卡通材质那一项有数，主光登记的是内核灯表里的下标（没标时是平行光，标了 key 的是那一盏）；
+    /// 场景特性带 F_TOON。没有卡通材质的包没有这张表、特性也不带它。
+    #[test]
+    fn toon_packs_build_the_proxy_face_and_the_table() {
+        let plain = build(&pack(0, false), 0, (32, 32), None, &presets(), None).unwrap();
+        assert!(plain.scene.toon_materials.is_empty());
+        assert_eq!(crate::gpu::features_of(&plain.scene.materials, 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_TOON, 0);
+        for key_on_bulb in [false, true] {
+            let mut v = manifest();
+            v["materials"][0] = json!({ "name": "m", "closure": "toon", "params": { "baseColor": [0.9, 0.5, 0.2], "shade1Color": [0.5, 0.2, 0.1] } });
+            if key_on_bulb {
+                v["lights"][1]["toonRole"] = json!("key");
+            }
+            let parsed = parse_manifest(&v).unwrap();
+            let mut p = pack(0, false);
+            p.materials[0] = parsed.materials[0].clone();
+            p.lights = parsed.lights.clone();
+            let b = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+            let slot = b.scene.retained.materials[&1] as usize;
+            let gm = b.scene.materials[slot];
+            assert_eq!(gm.base_color[..3], [0.85, 0.5, 0.2], "代理反照率：底色夹到 0.85 以内");
+            assert_eq!((gm.params[0], gm.specular_ior_level), (0.0, 0.0), "代理脸是纯朗伯：金属度 0、高光等级 0");
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT, scene::MATERIAL_CLASS_TOON);
+            assert_ne!(crate::gpu::features_of(&b.scene.materials, 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_TOON, 0);
+            let t = &b.scene.toon_materials;
+            assert_eq!(t.len(), b.scene.materials.len());
+            assert!(t.iter().enumerate().all(|(i, r)| (i == slot) != (*r == scene::GpuToonMaterial::default())), "只有卡通材质那一项有数");
+            let key = t[slot].more[3] as usize;
+            // 灯记录 pos.w 是种类：0 平行光、1 点光
+            assert_eq!(b.scene.lights[key].pos[3], if key_on_bulb { 1.0 } else { 0.0 }, "主光：{}", if key_on_bulb { "标了 key 的点光" } else { "没标时取平行光" });
+            // 渲染准备把灯表重排（平行光排到最前，`crate::light_order`）：登记的下标跟着换，指的还是同一盏灯
+            let want = b.scene.lights[key];
+            let mut sc = b.scene;
+            crate::prepare_as(false, &mut sc, &mut vec![]);
+            let now = sc.toon_materials[slot].more[3] as usize;
+            assert_eq!(bytemuck::bytes_of(&sc.lights[now]), bytemuck::bytes_of(&want), "重排之后的主光（下标 {key} 换成 {now}）");
+        }
     }
 
     #[test]

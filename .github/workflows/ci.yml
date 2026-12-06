@@ -1,29 +1,47 @@
 # 北冥仓库 · 持续集成：每个 PR、每次推 main 都跑；release.yml 打标签发布前整套复用（workflow_call）。
 #   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke-matrix（run_render=false），
 #                  仅触及非跨平台文档/许可/作品站静态资源/样式元数据/案例说明的 PR 跳过 windows-paths-matrix（run_windows=false），
-#                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows）。
-#   unit-matrix    Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
-#                  tests-beiming（--only beiming）、tests-audio（--only audio）、tests-media（--only env,beiming-bench,film）、
-#                  其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；各片上传自己的报告 unit-node22-<part>。
-#                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。
+#                  纯文档/作品站或完全命中可分流区域/仅改测试且零触及 tools/env、依赖锁文件、工作流与根配置的 PR 跳过 env-smoke-matrix（run_env_smoke=false），
+#                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows 与 env-smoke）。
+#                  另按改动给出三个矩阵的分片计划 plan（分片表与分流规则只在 tests/ci/shards.mjs）：直接 PR 只改测试文件、或只改可分流区域里的受控文件
+#                  时只跑受影响的分片，且零直达/传递影响金标准 pixelPaths 时跳过 render (golden)；其余路径（根配置、工作流、共享脚本、未知目录、engine/……）、
+#                  空变更、读不到目标树一律全量（fail-closed）。仓库变量 CI_FULL_ONLY 设为字符串 "true" 时一律全量（回滚开关，不用回滚代码）。
+#                  另给出运行器路由 use_isolated_render / use_isolated_unit（兼容保留，unit-matrix 已固定使用免费零排队的托管 ubuntu-24.04）/ windows_runs_on（默认关闭，render 留在托管 ubuntu-24.04，
+#                  windows-paths-matrix 留在托管 ["windows-2025"]）：仓库变量 ENABLE_ISOLATED_CI_RUNNERS / ENABLE_ISOLATED_WIN_CI_RUNNERS 分别设为字符串 "true" 时，
+#                  仅直接触发（inputs.from_call 为空）且来源可信时分别路由到隔离自托管运行器 [self-hosted, linux, x64, ci-isolated-cpu] 与
+#                  [self-hosted, windows, x64, ci-isolated-win]：同仓维护者 PR（head 与本仓完全同名、作者是 User 且关联为
+#                  OWNER / MEMBER / COLLABORATOR）、push main 与 workflow_dispatch；任何 workflow_call 复用（release.yml，含 from_call=false）、
+#                  fork PR、Bot 与其余事件一律留在托管运行器。判定是 filter 的第一步（排在 checkout 与 classify 之前，纯内联 bash），但只是纵深防御
+#                  而非独立安全边界：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定。打开开关前必须三项并存：
+#                  仓库 Actions 设置启用 Require approval for all outside collaborators；维护者审批外部 PR 前核验 .github/workflows/ 未改；
+#                  自托管容器一次性即焚（--ephemeral）、非特权只读、零凭据，并在宿主机级做网络隔离。
+#   unit-matrix    固定托管 ubuntu-24.04，Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：
+#                  tests-beiming（--only beiming）、tests-audio（--only audio --kind node，38 个 Python 3.12 音频文件由 render 与 windows-paths 双平台 100% 覆盖）、
+#                  tests-media（--only env,beiming-bench,film）、其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；
+#                  仅 tests-media 与 tests-rest 生成演示字体子集；各片上传自己的报告 unit-node22-<part>。
+#                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。
 #   unit           汇总 unit-matrix 各片：都通过才绿，任一片失败、超时或被取消都失败；检查名沿用拆分前的 unit (Node 22)，分支保护只需要选它。
-#                  不挂 filter：文档类 PR 也始终跑这一项。
+#                  始终运行：文档类 PR 也跑这一项（plan 为全量）。
 #   unit-node24    Node 24、Python 3.12，轻量作业（不装浏览器、FFmpeg 与字体）：只跑不依赖浏览器与 FFmpeg 的纯单测域
 #                  （agent-layer、assets、ci、cli、governance、lab、pathtrace、routes），避免在重型渲染容器里重复安装浏览器与 FFmpeg；
-#                  与 render (tests-*) 五片合起来不重不漏覆盖 Node 24 全部测试域（由 tests/ci/workflows.test.mjs 程序化扫描守卫）。
+#                  与 render (tests-*) 各片合起来不重不漏覆盖 Node 24 全部测试域（由 tests/ci/workflows.test.mjs 程序化扫描守卫）。
 #   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit-matrix、unit-node24 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
 #                  导演规范、语法、更新日志；eslint 与 ruff 只报告告警数、不阻塞。
-#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8 + 按需锁定版本的 headless shell，六路并行（matrix.part，只装本路需要的环境）：
-#                  tests-beiming / tests-beiming-api / tests-beiming-bench / tests-engine / tests-rest  只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
-#                         beiming + audio 一片（浏览器 + FFmpeg），beiming-api 一片（浏览器 + FFmpeg），beiming-bench 一片（仅 FFmpeg，免装浏览器与字体），
-#                         engine + qa 一片（浏览器 + FFmpeg），其余媒体域（--skip 前四片与 unit-node24 纯单测域并集）一片（新增的域自动落进此片，不会漏）；
-#                  smoke  tests/ci/smoke-render.mjs：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，
-#                         《北冥》与 lab 静帧，与 linux-swiftshader 金标准比对（还没有清单时首次采集并上传工件）。
+#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8（自托管优先复用预装 /opt/ci-cache/beiming-ffmpeg）+ 按需锁定版本的 headless shell，十路按 LPT 耗时降序置顶并行（matrix.part，只装本路需要的环境），
+#                  矩阵取自 filter.outputs.plan（直接 PR 可只跑其中的分片）。最慢两路 golden 与 smoke 独立并行置顶：
+#                  golden tests/ci/smoke-render.mjs --only golden --golden-jobs 4：与 linux-swiftshader 金标准比对（独立 4 路截帧）；
+#                  smoke  tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming --parallel 2：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，《北冥》与 lab 静帧；
+#                  其余八路只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
+#                  tests-engine（engine + qa）、tests-render-env（render + env）、tests-beiming-b / tests-beiming-a（beiming 域按一级子目录分两片，由 tests/ci/shard-tests.mjs 执行）、
+#                  tests-rest（--skip 前面各片与 unit-node24 纯单测域并集，新增的域自动落进此片）、tests-audio（浏览器 + FFmpeg + 完整 38 个 Python 音频套件）、beiming-api、beiming-bench（仅 FFmpeg）。
+#                  运行器由 filter.outputs.use_isolated_render 决定：默认 GitHub 托管 ubuntu-24.04（apt 缓存 + --with-deps 装浏览器系统依赖），
+#                  路由到自托管隔离容器时无 sudo、不写 /etc/apt：系统共享库由不可变镜像预装，只用 playwright-core 装 headless shell。
 #   smoke-render   汇总 unit-node24 与 render 各路：都通过才绿。检查名与产物名（smoke-render，release.yml 取接触印与静帧）沿用拆分前，
 #                  分支保护只需要选它，不会漏掉任何一路。
 #   env-smoke      Linux、macOS、Windows 三平台：按锁文件一键装环境（tools/env/setup.mjs）并跑环境自检（tools/env/doctor.mjs）。
-#   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，四路并行（matrix.part）：由 filter.outputs.run_windows 门控，
-#                  测试按域分四片，tests-rest 一路另跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）。
+#   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，各路并行（matrix.part）：由 filter.outputs.run_windows 门控，
+#                  运行器由 filter.outputs.windows_runs_on 决定（默认 ["windows-2025"]）；测试按 LPT 耗时降序分九片（tests-audio-py-a/b 二分 38 个 audio:python 文件、tests-audio-node 跑 audio:node、tests-api-prod 承接 beiming-api/production/qa/governance/native/lab/assets/pathtrace/routes、tests-core-media 承接 engine/film/render/env/cli/c-style/comp/style/site、tests-offscreen 与 tests-api-prod 显式 needs_python: false 跳过 pip/字体），core 一路只跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）；
+#                  矩阵取自 filter.outputs.plan，直接 PR 至少跑 core 与命中改动域的测试片，其余情况十路全跑。
 #   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
 # 四个汇总门（unit、smoke-render、env-smoke、windows-paths）共用 tests/ci/gate-legs.mjs 逐路核对各路结果（按最新一次尝试判定；接口 5xx、429、网络错误有上限地重试，4xx 不重试）。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
@@ -84,54 +102,111 @@ jobs:
       docs_or_site_only: ${{ steps.classify.outputs.docs_or_site_only }}
       run_render: ${{ steps.classify.outputs.run_render }}
       run_windows: ${{ steps.classify.outputs.run_windows }}
+      run_env_smoke: ${{ steps.classify.outputs.run_env_smoke }}
+      plan: ${{ steps.classify.outputs.plan }}
+      use_isolated_render: ${{ steps.runner.outputs.use_isolated_render }}
+      use_isolated_unit: ${{ steps.runner.outputs.use_isolated_unit }}
+      windows_runs_on: ${{ steps.runner.outputs.windows_runs_on }}
     steps:
-      - name: 检出（仅直接 PR 触发时计算三点差异）
-        if: github.event_name == 'pull_request' && !inputs.from_call
+      # render、unit-matrix 与 windows-paths-matrix 的运行器路由（默认关闭，fail-closed，共用同一可信来源判定）：必须是 filter 的第一步，排在 checkout 与 classify 之前，判定时工作区零检出、
+      # 没有任何 PR 代码先执行过（不可能先污染 $GITHUB_ENV / $BASH_ENV）；纯内联 bash，不依赖检出，外部上下文一律先进 env
+      # （变量名避开平台保留的 GITHUB_*），不在 run 里展开。只有以下三条同时成立才路由到对应隔离运行器，其余一律留在托管运行器：
+      #   1) 对应仓库变量 ENABLE_ISOLATED_CI_RUNNERS / ENABLE_ISOLATED_WIN_CI_RUNNERS 恰为字符串 "true"（没设、false、TRUE、1 都算关）；
+      #   2) 直接触发：inputs.from_call 为空（任何非空值都按 workflow_call 复用处理，release.yml 发版始终留在托管权威基线）；
+      #   3) 触发来源可信：push main、workflow_dispatch，或 head 与本仓完全同名、作者是 User 且关联为 OWNER / MEMBER / COLLABORATOR 的 PR
+      #      （fork PR 与 Bot 一律不接）。
+      # 注意：公开仓 pull_request 的工作流文件取自 PR 合并树，能改本文件的 PR 同样能改这段判定，所以这一步只是纵深防御而非独立安全边界；
+      # 打开开关前必须三项并存（仓库 Actions 启用 Require approval for all outside collaborators、维护者审批外部 PR 前核验 .github/workflows/
+      # 未改、自托管容器 --ephemeral 一次性即焚且非特权只读零凭据并在宿主机级做网络隔离），见文件头的运行器路由说明。
+      - name: 判定 render、unit-matrix 与 windows-paths-matrix 是否路由到隔离的自托管运行器（默认关闭，只接同仓维护者 PR、push main 与手动触发）
+        id: runner
+        env:
+          ENABLE_ISOLATED_CI_RUNNERS: ${{ vars.ENABLE_ISOLATED_CI_RUNNERS }}
+          ENABLE_ISOLATED_WIN_CI_RUNNERS: ${{ vars.ENABLE_ISOLATED_WIN_CI_RUNNERS }}
+          EVENT_NAME: ${{ github.event_name }}
+          FROM_CALL: ${{ inputs.from_call }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          GIT_REF: ${{ github.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_USER_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          set -euo pipefail
+          trusted=false
+          if [ -z "$FROM_CALL" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              trusted=true
+            elif [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+              trusted=true
+            elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$REPO_FULL_NAME" ] && [ "$PR_HEAD_REPO" = "$REPO_FULL_NAME" ] && [ "$PR_USER_TYPE" = "User" ]; then
+              # PR_HEAD_REPO 为空、与本仓不完全相等（fork）、作者不是 User 或作者关联不在白名单，都落到 false
+              case "$PR_AUTHOR_ASSOC" in
+                OWNER|MEMBER|COLLABORATOR) trusted=true ;;
+              esac
+            fi
+          fi
+          use=false
+          if [ "$ENABLE_ISOLATED_CI_RUNNERS" = "true" ] && [ "$trusted" = "true" ]; then
+            use=true
+          fi
+          windows_runs_on='["windows-2025"]'
+          if [ "$ENABLE_ISOLATED_WIN_CI_RUNNERS" = "true" ] && [ "$trusted" = "true" ]; then
+            windows_runs_on='["self-hosted","windows","x64","ci-isolated-win"]'
+          fi
+          echo "use_isolated_render=$use" >> "$GITHUB_OUTPUT"
+          echo "use_isolated_unit=$use" >> "$GITHUB_OUTPUT"
+          echo "windows_runs_on=$windows_runs_on" >> "$GITHUB_OUTPUT"
+          if [ "$use" = true ]; then
+            echo "render → 隔离自托管运行器（self-hosted,linux,x64,ci-isolated-cpu）；unit-shard 固定托管 ubuntu-24.04"
+          else
+            echo "render → GitHub 托管 ubuntu-24.04（开关未开、workflow_call 复用或触发来源不在白名单）；unit-shard 固定托管 ubuntu-24.04"
+          fi
+          if [ "$windows_runs_on" = '["self-hosted","windows","x64","ci-isolated-win"]' ]; then
+            echo "windows-paths → 隔离自托管运行器（self-hosted,windows,x64,ci-isolated-win）"
+          else
+            echo "windows-paths → GitHub 托管 windows-2025（开关未开、workflow_call 复用或触发来源不在白名单）"
+          fi
+      # 任何触发都检出：classify 要跑仓库里的 tests/ci/ci-filter.mjs（只依赖 Node 内置模块，不用 npm ci）
+      - name: 检出（直接 PR 触发时计算三点差异，要完整历史）
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 判定路径分层触发条件（非直接 PR 一律跑全套）
+      - name: 判定路径分层触发条件与三个矩阵的分片计划（非直接 PR 一律全量）
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
           FROM_CALL: ${{ inputs.from_call }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_FULL_ONLY: ${{ vars.CI_FULL_ONLY }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FROM_CALL" = "true" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
-            echo "docs_or_site_only=false" >> "$GITHUB_OUTPUT"
-            echo "run_render=true" >> "$GITHUB_OUTPUT"
-            echo "run_windows=true" >> "$GITHUB_OUTPUT"
+          # 仓库变量 CI_FULL_ONLY 恰为字符串 "true"：不分流的回滚开关
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -n "$FROM_CALL" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ] || [ "$CI_FULL_ONLY" = "true" ]; then
+            node tests/ci/ci-filter.mjs --full >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD >> "$GITHUB_OUTPUT"
 
   unit-matrix:
     name: unit-shard (${{ matrix.part }})
+    needs: filter
+    # 固定使用免费零排队的 GitHub 托管 ubuntu-24.04，释放自托管 ci-isolated-cpu 槽位给 render
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false   # 一片红了其他片照样跑完，各片的结果都要看到
+      # 四片由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        # 按 run-tests 报告里各域的实际耗时配平（Node 组各域顺序跑，Python 组与之并行；每片测试部分约 3 到 4 分钟）：
-        #   beiming 216 秒；audio 的 Python 组约 245 秒；env 89 + beiming-bench 89 + film 43；其余各域合计约 180 秒。
-        #   新增的域自动落进 tests-rest，不会漏
-        include:
-          - part: tests-beiming
-            tests_args: --only beiming
-          - part: tests-audio
-            tests_args: --only audio
-          - part: tests-media
-            tests_args: --only env,beiming-bench,film
-          - part: tests-rest
-            tests_args: --skip beiming,audio,env,beiming-bench,film
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit }}
     steps:
+      # tests-rest 需完整历史（work-plan 与 golden CLI 核对历史提交），其余分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -150,13 +225,14 @@ jobs:
           if [ -f requirements.lock ]; then python -m pip install --require-hashes -r requirements.lock
           else python -m pip install -r requirements.txt; fi
       - name: 生成测试所需的演示字体
+        if: matrix.part == 'tests-media' || matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
           node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
-      - name: 测试（四片合起来 = npm test）
+      - name: 测试（Node 22 全量单测；tests-audio 仅跑 --kind node）
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           TESTS_ARGS: ${{ matrix.tests_args }}
@@ -171,10 +247,10 @@ jobs:
           retention-days: 14
 
   # 汇总：矩阵各片的检查名是 unit-shard (tests-*)，这里收成沿用旧名的 unit (Node 22)，分支保护只需要选它。
-  # 不挂路径过滤：文档类 PR 也始终跑这一项（与拆分前一致）
+  # 始终运行：文档类 PR 也跑这一项（plan 为全量）；这次该跑哪几片由 filter 的计划给出，逐路核对
   unit:
     name: unit (Node 22)
-    needs: unit-matrix
+    needs: [filter, unit-matrix]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -200,11 +276,7 @@ jobs:
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
           GATE_PREFIX: unit-shard
-          EXPECTED_LEGS: |
-            unit-shard (tests-beiming)
-            unit-shard (tests-audio)
-            unit-shard (tests-media)
-            unit-shard (tests-rest)
+          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan || '{}').unit_gate }}
         run: |
           set -euo pipefail
           echo "unit-matrix: $UNIT_RESULT"
@@ -226,7 +298,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -315,55 +387,38 @@ jobs:
     name: render (${{ matrix.part }})
     needs: filter
     if: needs.filter.outputs.run_render == 'true'
-    runs-on: ubuntu-24.04
+    # 默认 GitHub 托管 ubuntu-24.04；filter 判定可路由时才用中性标签的隔离自托管容器（纯 CPU，无显卡）
+    runs-on: ${{ needs.filter.outputs.use_isolated_render == 'true' && fromJSON('["self-hosted","linux","x64","ci-isolated-cpu"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false   # 一路红了另一路照样跑完，两边的结果都要看到（拆分前 smoke 一步也是 if: always()）
+      # 各路由 filter.outputs.plan 给出（分片表见 tests/ci/shards.mjs；直接 PR 可只跑其中的分片）。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        include:
-          - part: tests-beiming
-            tests_args: --only beiming,audio
-            setup_browser: true
-            require_caps: browser,ffmpeg,python
-          - part: tests-beiming-api
-            tests_args: --only beiming-api
-            setup_browser: true
-            require_caps: browser,ffmpeg,python
-          - part: tests-beiming-bench
-            tests_args: --only beiming-bench
-            setup_browser: false
-            require_caps: ffmpeg,python
-          - part: tests-engine
-            tests_args: --only engine,qa
-            setup_browser: true
-            require_caps: browser,ffmpeg,python
-          - part: tests-rest
-            tests_args: --skip beiming,beiming-api,beiming-bench,audio,engine,qa,agent-layer,assets,ci,cli,governance,lab,pathtrace,routes
-            setup_browser: true
-            require_caps: browser,ffmpeg,python
-          - part: smoke
-            setup_browser: true
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').render }}
     env:
       # 没有显卡：Chrome 的 WebGL 走 ANGLE + SwiftShader；金标准的平台键因此是 linux-swiftshader
       BEIMING_ANGLE: swiftshader
       # 渲染器 v2 默认拒绝软件渲染，这里显式放行（旧渲染器不认这个变量）
       BEIMING_GPU: software-ok
     steps:
+      # golden 与 tests-rest 需完整历史（golden / work-plan 核对历史提交），其余分片（含 smoke）仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'golden' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements*
+          cache: ${{ runner.environment != 'self-hosted' && 'pip' || '' }}
+          cache-dependency-path: ${{ runner.environment != 'self-hosted' && 'requirements*' || '' }}
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 安装 Python 依赖（有 requirements.lock 时按哈希装）
@@ -371,71 +426,121 @@ jobs:
           if [ -f requirements.lock ]; then python -m pip install --require-hashes -r requirements.lock
           else python -m pip install -r requirements.txt; fi
       - name: 缓存 FFmpeg
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/beiming-ffmpeg
           key: ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}
       - name: 安装 FFmpeg（静态构建，校验 sha256）
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          dir="$HOME/.cache/beiming-ffmpeg"
-          if [ ! -x "$dir/bin/ffmpeg" ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
-            echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
-            mkdir -p "$dir"
-            tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
-            rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+          prebaked="${CI_PREBAKED_FFMPEG_DIR:-/opt/ci-cache/beiming-ffmpeg}"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -f "$prebaked/.sha256" ] && [ "$(tr -d '[:space:]' < "$prebaked/.sha256")" = "$FFMPEG_SHA256" ] && [ -f "$prebaked/bin/ffmpeg" ] && [ -x "$prebaked/bin/ffmpeg" ] && [ -f "$prebaked/bin/ffprobe" ] && [ -x "$prebaked/bin/ffprobe" ]; then
+            dir="$prebaked"
+          else
+            dir="$HOME/.cache/beiming-ffmpeg"
+            if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
+              echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+              rm -rf "$dir"
+              mkdir -p "$dir"
+              tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
+              rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+            fi
           fi
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
           echo "$dir/bin" >> "$GITHUB_PATH"
-          "$dir/bin/ffmpeg" -hide_banner -version | head -n 1
+          ver="$("$dir/bin/ffmpeg" -hide_banner -version)"
+          printf '%s\n' "${ver%%$'\n'*}"
       # A 路线的字体子集要锁定的 OFL 原始字体（约 24 MB，进 .cache/fonts，不进 git）；fetch.mjs 逐字节核对 sha256
       - name: 缓存字体
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/fonts
           key: fonts-${{ hashFiles('fonts/fonts.lock.json') }}
       - name: 取锁定的 OFL 字体（= npm run fonts:fetch）
         if: matrix.setup_browser
-        run: node tools/fonts/fetch.mjs
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          prebaked_fonts="${CI_PREBAKED_FONTS_DIR:-/opt/ci-cache/fonts}"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ] && [ -d "$prebaked_fonts" ] && node tools/fonts/fetch.mjs --cache "$prebaked_fonts" --check; then
+            echo "BEIMING_FONT_CACHE=$prebaked_fonts" >> "$GITHUB_ENV"
+            echo "复用自托管预装字体缓存：$prebaked_fonts（sha256 已核对）"
+          else
+            node tools/fonts/fetch.mjs
+          fi
       - name: 生成 WonderX 字体子集
-        if: matrix.part == 'tests-rest' || matrix.part == 'tests-engine'
+        if: matrix.part == 'tests-rest' || matrix.part == 'tests-render-env' || matrix.part == 'tests-engine'
         run: node tools/fonts/subset.mjs films/wonderx-m0
+      # 缓存键带 runner.environment：GitHub 托管与自托管容器的基础镜像不同，不共用同一份浏览器缓存；自托管改用镜像预装缓存，跳过云端读写
       - name: 缓存 Playwright 浏览器
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('package-lock.json') }}
       # --with-deps 要 apt 装字体与 Mesa（约 32 MB）：Ubuntu 镜像实测忽快忽慢（p50 26 秒，p95 136 到 284 秒，最长 528 秒），
-      # 把 apt 的下载缓存指到可缓存目录，命中时 apt 直接用本地 .deb；包的版本与 Playwright 要求的完全一致，只是不走镜像
+      # 把 apt 的下载缓存指到可缓存目录，命中时 apt 直接用本地 .deb；包的版本与 Playwright 要求的完全一致，只是不走镜像。
+      # 以下四步只面向 GitHub 托管 runner：自托管隔离容器无 sudo、/etc/apt 只读，系统共享库由镜像预装，改走下面单独的安装步骤
       - name: 记下 runner 镜像版本（apt 缓存键）
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         id: image
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: 准备 apt 下载缓存目录
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         run: |
           sudo install -d -m 777 /tmp/beiming-apt /tmp/beiming-apt/partial
           echo 'Dir::Cache::archives "/tmp/beiming-apt";' | sudo tee /etc/apt/apt.conf.d/99beiming-archives >/dev/null
       - name: 缓存 apt 包（Chromium 的系统依赖）
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/beiming-apt/*.deb
           key: apt-chromium-${{ steps.image.outputs.version }}-${{ hashFiles('package-lock.json') }}
       - name: 安装 headless shell（playwright-core 锁定版本自带的那一版）与系统依赖
-        if: matrix.setup_browser
+        if: matrix.setup_browser && runner.environment != 'self-hosted'
         run: ./node_modules/.bin/playwright-core install --with-deps chromium-headless-shell
+      - name: 安装 headless shell（自托管隔离容器，系统依赖已由镜像预装）
+        if: matrix.setup_browser && runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          prebaked="${CI_PREBAKED_PLAYWRIGHT_DIR:-/opt/ci-cache/ms-playwright}"
+          if [ "${PLAYWRIGHT_BROWSERS_PATH:-}" != "0" ] && [ -d "$prebaked" ]; then
+            target="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
+            for rev_dir in "$prebaked"/chromium_headless_shell-*; do
+              [ -d "$rev_dir" ] || continue
+              rev_name="$(basename "$rev_dir")"
+              if [ ! -d "$target/$rev_name" ]; then
+                mkdir -p "$target"
+                cp -a "$rev_dir" "$target/$rev_name"
+                chmod -R u+w "$target/$rev_name"
+              fi
+            done
+            for extra in "$prebaked"/.links "$prebaked"/ffmpeg-*; do
+              [ -e "$extra" ] || continue
+              extra_name="$(basename "$extra")"
+              if [ ! -e "$target/$extra_name" ]; then
+                mkdir -p "$target"
+                cp -a "$extra" "$target/$extra_name"
+                chmod -R u+w "$target/$extra_name"
+              fi
+            done
+          fi
+          ./node_modules/.bin/playwright-core install chromium-headless-shell
       - name: 生成 WonderX Phase 2 字体子集
-        if: matrix.part == 'tests-rest' || matrix.part == 'tests-engine'
+        if: matrix.part == 'tests-rest' || matrix.part == 'tests-render-env' || matrix.part == 'tests-engine'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/fonts/subset.mjs films/wonderx
       # R35 在 SwiftShader 下要 60 秒以上（3840×2080 再 2 倍超采样），超过测试里 page.goto 的 30 秒默认时限；
       # 已向 engine/look 的属主提请求，测试自己按软件渲染缩小尺寸后删掉这里的 --skip-grep（tests/ci/README.md「已知问题」）
       - name: 媒体与渲染测试（FFmpeg 在场，需浏览器的分片加装无头浏览器与软件渲染；纯单测域已拆到 unit-node24）
-        if: startsWith(matrix.part, 'tests')
+        if: startsWith(matrix.part, 'tests') && !matrix.shard
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           TESTS_ARGS: ${{ matrix.tests_args }}
@@ -443,6 +548,18 @@ jobs:
           BEIMING_B20_TRACE: ${{ matrix.part == 'tests-beiming-bench' && format('{0}/out/ci/b20-media.jsonl', github.workspace) || '' }}
         run: >-
           node tools/run-tests.mjs --parallel --timeout 900 --require "$REQUIRE_CAPS" $TESTS_ARGS
+          --skip-grep "R35 墨线：宽线"
+          --report out/ci/render-${{ matrix.part }}.json
+      # beiming 域的 a / b 两片（tests/ci/shards.mjs 的 BEIMING_SPLIT）：run-tests 只按域选测试，这两片由分片执行器按文件跑；
+      # --timeout / --require / --skip-grep / 报告与上一步一致，串行名单与两阶段的时限也沿用 run-tests 的规矩
+      - name: 媒体与渲染测试（beiming 域分片）
+        if: matrix.shard
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
+          SHARD: ${{ matrix.shard }}
+          REQUIRE_CAPS: ${{ matrix.require_caps }}
+        run: >-
+          node tests/ci/shard-tests.mjs --domain beiming --part "$SHARD" --timeout 900 --require "$REQUIRE_CAPS"
           --skip-grep "R35 墨线：宽线"
           --report out/ci/render-${{ matrix.part }}.json
       - name: 上传测试报告
@@ -453,12 +570,12 @@ jobs:
           path: out/ci/
           if-no-files-found: ignore
           retention-days: 14
-      - name: 冒烟出片与金标准（tests/ci/smoke-render.mjs）
+      - name: 冒烟出片（tests/ci/smoke-render.mjs）
         if: matrix.part == 'smoke'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
           STILLS_SIZE: ${{ inputs.stills-size || '384x208' }}
-        run: node tests/ci/smoke-render.mjs --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
+        run: node tests/ci/smoke-render.mjs --only a,c,b,b-render,d-render,beiming --parallel 2 --out out/ci/smoke --size-beiming "$STILLS_SIZE" --timeout 1200 --report out/ci/smoke/report.json
       - name: 上传冒烟产物（成片、静帧、接触印、报告）
         if: always() && matrix.part == 'smoke'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -469,15 +586,28 @@ jobs:
             !out/ci/smoke/golden-capture/
           if-no-files-found: ignore
           retention-days: 14
+      - name: 金标准比对（tests/ci/smoke-render.mjs --only golden）
+        if: matrix.part == 'golden'
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
+        run: node tests/ci/smoke-render.mjs --only golden --golden-jobs 4 --out out/ci/golden --timeout 1200 --report out/ci/golden/report.json
+      - name: 上传金标准报告
+        if: always() && matrix.part == 'golden'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: render-golden
+          path: out/ci/golden/report.json
+          if-no-files-found: ignore
+          retention-days: 14
       # 只在 tests/golden/linux-swiftshader/manifest.json 还不存在时产生：在仓库根目录用
       #   gh run download <run-id> -n golden-capture-linux-swiftshader -D .
       # 取回，按 tests/ci/README.md「金标准首次采集」只提交清单
       - name: 上传金标准首次采集结果
-        if: always() && matrix.part == 'smoke'
+        if: always() && matrix.part == 'golden'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: golden-capture-linux-swiftshader
-          path: out/ci/smoke/golden-capture/
+          path: out/ci/golden/golden-capture/
           if-no-files-found: ignore
           retention-days: 30
 
@@ -515,12 +645,7 @@ jobs:
           GATE_PREFIX: render
           EXPECTED_LEGS: |
             unit-node24
-            render (tests-beiming)
-            render (tests-beiming-api)
-            render (tests-beiming-bench)
-            render (tests-engine)
-            render (tests-rest)
-            render (smoke)
+            ${{ fromJSON(needs.filter.outputs.plan || '{}').render_gate }}
         run: |
           set -euo pipefail
           echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, unit-node24: $UNIT_NODE24_RESULT, render: $RENDER_RESULT"
@@ -542,7 +667,7 @@ jobs:
   env-smoke-matrix:
     name: env-smoke (${{ matrix.os }})
     needs: filter
-    if: needs.filter.outputs.run_render == 'true'
+    if: needs.filter.outputs.run_env_smoke == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -556,7 +681,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -570,31 +695,64 @@ jobs:
       - name: 一键装环境（= npm run setup）
         if: hashFiles('tools/env/setup.mjs') != ''
         run: node tools/env/setup.mjs
-      # setup.mjs 不装系统工具：FFmpeg 按环境自检给出的装法装。Linux、Windows 用与 smoke-render 同一版 BtbN 静态构建并核对 sha256，macOS 用 Homebrew
+      # setup.mjs 不装系统工具：FFmpeg 按环境自检给出的装法装。Linux、Windows 复用与 render 一致的 sha256 锁定缓存（命中跳过下载、仍核对可执行文件），macOS 用 Homebrew
+      - name: 缓存 FFmpeg（Linux）
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/beiming-ffmpeg
+          key: ffmpeg-linux64-${{ env.FFMPEG_SHA256 }}
       - name: 安装 FFmpeg（Linux）
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
-          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/ffmpeg"
-          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
-          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          dir="$HOME/.cache/beiming-ffmpeg"
+          if [ ! -x "$dir/bin/ffmpeg" ] || [ ! -x "$dir/bin/ffprobe" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$FFMPEG_URL"
+            echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$dir" --strip-components=1
+            rm -f "$RUNNER_TEMP/ffmpeg.tar.xz"
+          fi
+          test -x "$dir/bin/ffmpeg" && test -x "$dir/bin/ffprobe"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          ver="$("$dir/bin/ffmpeg" -hide_banner -version)"
+          printf '%s\n' "${ver%%$'\n'*}"
       - name: 安装 FFmpeg（macOS）
         if: runner.os == 'macOS'
         run: brew install ffmpeg
+      - name: 缓存 FFmpeg（Windows）
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/beiming-ffmpeg
+          key: ffmpeg-win64-${{ env.FFMPEG_WIN_SHA256 }}
       - name: 安装 FFmpeg（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
-          curl.exe -fsSL --retry 3 -o $zip $env:FFMPEG_WIN_URL
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包的 sha256 与锁定值不符' }
-          $dir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
-          Expand-Archive $zip -DestinationPath $dir
-          $exe = Get-ChildItem $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $HOME 'AppData\Local\beiming-ffmpeg'
+          $exe = if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1 } else { $null }
+          $probe = if ($exe) { Join-Path $exe.DirectoryName 'ffprobe.exe' } else { $null }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+            curl.exe -fsSL --retry 3 -o $zip $env:FFMPEG_WIN_URL
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包的 sha256 与锁定值不符' }
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            Remove-Item -LiteralPath $zip -Force
+            $exe = Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+            $probe = if ($exe) { Join-Path $exe.DirectoryName 'ffprobe.exe' } else { $null }
+          }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw 'FFmpeg 缓存或解压目录缺少 ffmpeg.exe / ffprobe.exe' }
           $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $exe.FullName -hide_banner -version | Select-Object -First 1
+          $ver = & $exe.FullName -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver | Select-Object -First 1
       - name: 环境自检（= npm run env:doctor，A 与 C 路线；B 路线要原生运行时，CI 上没有）
         if: hashFiles('tools/env/doctor.mjs') != ''
         run: |
@@ -634,11 +792,11 @@ jobs:
         run: |
           echo "::error::工作流已取消，env-smoke 汇总门不得通过"
           exit 1
-      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+      - name: env-smoke 三平台都要通过（纯文档/作品站或未触及环境/依赖的可分流 PR 按 run_env_smoke=false 跳过时放行；任一路取消必拒）
         if: always() && !cancelled()
         env:
           FILTER_RESULT: ${{ needs.filter.result }}
-          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
+          RUN_ENV_SMOKE: ${{ needs.filter.outputs.run_env_smoke }}
           ENV_RESULT: ${{ needs.env-smoke-matrix.result }}
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
@@ -649,13 +807,13 @@ jobs:
             env-smoke (windows-2025)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
+          echo "filter: $FILTER_RESULT, run_env_smoke: $RUN_ENV_SMOKE, env-smoke-matrix: $ENV_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac
           test "$FILTER_RESULT" = success
-          if [ "$RUN_RENDER" = false ] && [ "$ENV_RESULT" = skipped ]; then
-            echo "纯文档或作品站 PR，已跳过 env-smoke 三平台自检"
+          if [ "$RUN_ENV_SMOKE" = false ] && [ "$ENV_RESULT" = skipped ]; then
+            echo "PR 仅触及纯文档/作品站或未触及环境/依赖/工作流/根配置的可分流路径（run_env_smoke=false），已跳过 env-smoke-matrix 并放行必需汇总门"
             exit 0
           fi
           test "$ENV_RESULT" = success
@@ -667,51 +825,70 @@ jobs:
     name: windows-paths (${{ matrix.part }})
     needs: filter
     if: needs.filter.outputs.run_windows == 'true'
-    runs-on: windows-2025
+    # 默认 GitHub 托管 ["windows-2025"]；filter 在 ENABLE_ISOLATED_WIN_CI_RUNNERS=true 且来源可信时输出隔离自托管标签
+    runs-on: ${{ fromJSON(needs.filter.outputs.windows_runs_on || '["windows-2025"]') }}
     timeout-minutes: 25
     strategy:
       fail-fast: false   # 一路红了其他路照样跑完
+      # 十路（core + 九片测试，按 LPT 耗时降序置顶）由 filter.outputs.plan 给出；配平与分片表见 tests/ci/shards.mjs。
+      # 计划是对象数组，必须挂在 include 下：strategy.matrix 本身只能是键值映射，直接赋数组会在展开时报错
       matrix:
-        # 按 GitHub windows-2025 上的实测耗时配平（Node 组各域顺序跑，Python 组与之并行）：
-        #   audio 的 Python 组约 414 秒；beiming 253 + offscreen 136；beiming-bench 183 + agent-layer 145；
-        #   其余各域合计约 230 秒，再加检查约 72 秒、路径与编码约 42 秒。新增的域自动落进 tests-rest，不会漏
-        include:
-          - part: tests-audio
-            tests_args: --only audio
-          - part: tests-beiming
-            tests_args: --only beiming,offscreen
-          - part: tests-bench
-            tests_args: --only beiming-bench,agent-layer
-          - part: tests-rest
-            tests_args: --skip audio,beiming,offscreen,beiming-bench,agent-layer
+        include: ${{ fromJSON(needs.filter.outputs.plan || '{}').windows }}
     defaults:
       run:
         shell: pwsh
     steps:
-      # 按 Windows 开发机的默认设置检出（runner 的 core.autocrlf=true），用来核对 .gitattributes 是否让文本保持 LF
+      # 托管机在检出前排除 Windows Defender 实时扫描，降低检出、依赖安装与测试 I/O 开销；无 Defender 权限的环境容错降级
+      - name: 排除 Windows Defender 实时扫描（仅托管机）
+        if: runner.environment != 'self-hosted'
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:LOCALAPPDATA\npm-cache", "$env:LOCALAPPDATA\pip" -ErrorAction Stop
+          } catch {
+            Write-Output "::warning::Defender exclusion skipped: $_"
+          }
+      # 按 Windows 开发机的默认设置检出（runner 的 core.autocrlf=true），用来核对 .gitattributes 是否让文本保持 LF；
+      # core 与 tests-rest 需完整历史（check-all / work-plan / golden CLI），其余测试分片仅需浅克隆（注意 GHA 表达式里 0 为 falsy，须写 != ... && 1 || 0）
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part != 'core' && matrix.part != 'tests-rest' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          cache: npm
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
       - id: py
+        if: matrix.needs_python != false
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements*
+          cache: ${{ runner.environment != 'self-hosted' && 'pip' || '' }}
+          cache-dependency-path: ${{ runner.environment != 'self-hosted' && 'requirements*' || '' }}
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
-      - name: 安装 Python 依赖（有 requirements.lock 时按哈希装）
+      - name: 安装 Python 依赖（有 requirements.lock 时按哈希装，优先 uv 加速）
+        if: matrix.needs_python != false
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
-          if (Test-Path requirements.lock) { python -m pip install --require-hashes -r requirements.lock }
-          else { python -m pip install -r requirements.txt }
+          if (Get-Command uv -ErrorAction SilentlyContinue) {
+            if (Test-Path requirements.lock) { uv pip install --python "$env:BEIMING_PY" --require-hashes -r requirements.lock }
+            else { uv pip install --python "$env:BEIMING_PY" -r requirements.txt }
+          } else {
+            if (Test-Path requirements.lock) { python -m pip install --require-hashes -r requirements.lock }
+            else { python -m pip install -r requirements.txt }
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 缓存字体
+        if: runner.environment != 'self-hosted' && (matrix.part == 'core' || matrix.part == 'tests-core-media' || matrix.part == 'tests-rest')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/fonts
+          key: fonts-win-${{ hashFiles('fonts/fonts.lock.json') }}
       - name: 生成离线演示的字体子集并核对哈希
+        if: matrix.part == 'core' || matrix.part == 'tests-core-media' || matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
@@ -726,18 +903,100 @@ jobs:
         run: |
           $sh = Get-Command sh -ErrorAction SilentlyContinue
           if ($sh) { Write-Output "::warning title=sh 仍在 PATH 里::$($sh.Source)" } else { Write-Output 'sh 不在 PATH 里（与只有 PowerShell 的工作站一致）' }
+      - name: 为真实音频回归安装锁定的 FFmpeg
+        if: matrix.part == 'tests-audio-py-a' || matrix.part == 'tests-audio-py-b'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = $null
+          $probe = $null
+          $prebaked = if ($env:CI_PREBAKED_FFMPEG_DIR) { $env:CI_PREBAKED_FFMPEG_DIR.Trim() } else { '' }
+          if (($env:RUNNER_ENVIRONMENT -eq 'self-hosted') -and $prebaked -and (Test-Path -LiteralPath $prebaked -PathType Container)) {
+            $shaFile = Join-Path $prebaked '.sha256'
+            $shaOk = $false
+            if (Test-Path -LiteralPath $shaFile -PathType Leaf) {
+              try {
+                $raw = Get-Content -LiteralPath $shaFile -Raw
+                if ($null -ne $raw -and ([string]$raw).Trim() -ne '' -and ([string]$raw).Trim() -ieq $env:FFMPEG_WIN_SHA256) {
+                  $shaOk = $true
+                }
+              } catch {
+                $shaOk = $false
+              }
+            }
+            if ($shaOk) {
+              $directExe = Join-Path $prebaked 'ffmpeg.exe'
+              $candExe = if (Test-Path -LiteralPath $directExe -PathType Leaf) {
+                Get-Item -LiteralPath $directExe
+              } else {
+                Get-ChildItem -LiteralPath $prebaked -Recurse -Filter ffmpeg.exe -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              }
+              $candProbe = if ($candExe) { Join-Path $candExe.DirectoryName 'ffprobe.exe' } else { $null }
+              if ($candExe -and (Test-Path -LiteralPath $candProbe -PathType Leaf)) {
+                $exeOk = $false
+                $probeOk = $false
+                try {
+                  $preVer = & $candExe.FullName -hide_banner -version
+                  $exeOk = ($LASTEXITCODE -eq 0) -and (($preVer | Select-Object -First 1) -match '^ffmpeg version\b')
+                  if ($exeOk) {
+                    $probeVer = & $candProbe -hide_banner -version
+                    $probeOk = ($LASTEXITCODE -eq 0) -and (($probeVer | Select-Object -First 1) -match '^ffprobe version\b')
+                  }
+                } catch {
+                  $exeOk = $false
+                  $probeOk = $false
+                }
+                if ($exeOk -and $probeOk) {
+                  $exe = $candExe
+                  $probe = $candProbe
+                  Write-Output "Reusing prebaked FFmpeg from $($exe.DirectoryName)"
+                } else {
+                  Write-Output "::warning::Prebaked FFmpeg verification failed under $prebaked; falling back to download"
+                }
+              } else {
+                Write-Output "::warning::Prebaked FFmpeg binaries missing under $prebaked; falling back to download"
+              }
+            } else {
+              Write-Output "::warning::Prebaked FFmpeg .sha256 missing or mismatch under $prebaked; falling back to download"
+            }
+          }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) {
+            $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid()))
+            $zip = Join-Path $dir.FullName 'package.zip'
+            curl.exe -fsSL --retry 3 -o $zip $env:FFMPEG_WIN_URL
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:FFMPEG_WIN_SHA256) { throw 'FFmpeg 压缩包校验失败' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir.FullName -Force
+            Remove-Item -LiteralPath $zip -Force
+            $exe = Get-ChildItem -LiteralPath $dir.FullName -Recurse -Filter ffmpeg.exe -File | Select-Object -First 1
+            $probe = if ($exe) { Join-Path $exe.DirectoryName 'ffprobe.exe' } else { $null }
+          }
+          if (-not $exe -or -not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw '缺少 ffmpeg 或 ffprobe' }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $ver = & $exe.FullName -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver | Select-Object -First 1
       # PowerShell 调 npm.ps1 时会吞掉单独的 --，参数传不到脚本里，所以直接用 node 调入口（与 npm test / npm run check 等价）
-      - name: 测试（= npm test 的这一路，分片见本 job 的 matrix）
+      - name: 测试（= npm test 的这一路，分片见 tests/ci/shards.mjs；core 一路不跑测试，带 shard 的音频 Python 分片走分片执行器）
+        if: matrix.part != 'core' && !matrix.shard
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/run-tests.mjs --parallel ${{ matrix.tests_args }} --report out/ci/windows-unit-${{ matrix.part }}.json
+      - name: 测试（audio Python 域内二分分片，分片见 tests/ci/shards.mjs）
+        if: matrix.shard
+        env:
+          BEIMING_PY: ${{ steps.py.outputs.python-path }}
+          SHARD: ${{ matrix.shard }}
+        run: node tests/ci/shard-tests.mjs --domain audio --kind python --part "$env:SHARD" --parallel --report out/ci/windows-unit-${{ matrix.part }}.json
+      # 检查与路径编码挪到单独的 core 一路：直接 PR 按改动只跑命中的测试片时，这两项仍然必跑
       - name: 检查（= npm run check，不依赖 sh）
-        if: always() && matrix.part == 'tests-rest'
+        if: always() && matrix.part == 'core'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/check-all.mjs --skip tests --report out/ci/windows-check.json
       - name: 路径与编码（目录联接、中文与空格路径、GBK 管道）
-        if: always() && matrix.part == 'tests-rest'
+        if: always() && matrix.part == 'core'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tests/ci/windows-paths.mjs --report out/ci/windows-paths.json
@@ -750,7 +1009,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # 汇总：矩阵各路的检查名是 windows-paths (tests-*)，这里收成沿用旧名的 windows-paths，分支保护只需要选它
+  # 汇总：矩阵各路的检查名是 windows-paths (core|tests-*)，这里收成沿用旧名的 windows-paths，分支保护只需要选它
   windows-paths:
     name: windows-paths
     needs: [filter, windows-paths-matrix]
@@ -781,11 +1040,7 @@ jobs:
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
           GATE_PREFIX: windows-paths
-          EXPECTED_LEGS: |
-            windows-paths (tests-audio)
-            windows-paths (tests-beiming)
-            windows-paths (tests-bench)
-            windows-paths (tests-rest)
+          EXPECTED_LEGS: ${{ fromJSON(needs.filter.outputs.plan || '{}').windows_gate }}
         run: |
           set -euo pipefail
           echo "filter: $FILTER_RESULT, run_windows: $RUN_WINDOWS, windows-paths-matrix: $WINDOWS_RESULT"

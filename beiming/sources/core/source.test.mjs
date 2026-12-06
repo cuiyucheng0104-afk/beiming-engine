@@ -19,7 +19,9 @@ import { caps } from './caps.mjs';
 import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
 import { IDENTITY, MOVING, glb, movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
 import { runProbe } from './probe.mjs';
-import { admitBudget, planRender, startSource } from './source.mjs';
+import { STOP_CLOSE_GRACE_MS, admitBudget, planRender, startSource } from './source.mjs';
+
+export const BEIMING_TEST_SERIAL = 'stop() 等进程退出的上界按墙钟计时，和别的测试同时跑会互相挤占处理器';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -444,9 +446,34 @@ test('外部场景包连续五帧：冷启与常驻的总耗时、各帧 upload_
     serve: { total_ms: end - mid, upload_ms: replies.map((r) => r.stats.timings_ms.upload_ms) } }));
 });
 
+/** 占管道的进程在渲染进程被宿主收尸之后，接着占住输出管道的毫秒数 */
+const HOLD_MS = 1500;
+
 /** 可控的常驻进程：用同一个进程号识别复用，把挂住、崩溃与显卡速度解耦。 */
 function fakeServe() {
   const bin = path.join(fresh('worker'), 'core-render');
+  // 占管道的进程（包里有 leak 标记时起）：不在渲染进程的进程树里，看门狗收不到它
+  fs.writeFileSync(path.join(path.dirname(bin), 'hold-pipes'), `
+const fs = require('node:fs'), { spawn } = require('node:child_process');
+const [renderPid, marker, stage] = process.argv.slice(2);
+// stage 是 leak（占 HOLD_MS 毫秒就放）或 leak-forever（一直占着不放）
+// 现在还是渲染进程的直接子进程；另起一个自己顶上、自己退出，顶上的那个改认 1 号进程
+if (stage !== 'hold') {
+  fs.writeFileSync(marker + '.pid', String(spawn(process.execPath, [__filename, renderPid, marker, 'hold'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid));
+  process.exit(0);
+}
+const alive = () => { try { process.kill(Number(renderPid), 0); return true; } catch { return false; } };
+const poll = () => {
+  // 没人收尸时它是僵尸，kill(pid, 0) 照样算活着：宿主收了尸，退出事件才算送到了
+  if (!alive()) {
+    if (fs.readFileSync(marker + '.mode', 'utf8') === 'leak-forever') return setInterval(() => {}, 1000);
+    fs.writeFileSync(marker + '.released', '');
+    return setTimeout(() => process.exit(0), ${HOLD_MS});
+  }
+  setTimeout(poll, 20);
+};
+poll();
+`);
   fs.writeFileSync(bin, `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
 const [cmd, dir] = process.argv.slice(2);
@@ -464,6 +491,14 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   if (!fs.existsSync(pack)) return answer({ ok: false, error: { code: 'contract.bad-value', at: '', message: '包目录打不开' } });
   if (op === 'pack-info') return answer({ info: [{ frames: 1 }] });
   if (fs.existsSync(path.join(pack, 'crash'))) process.exit(11);
+  const leak = ['leak', 'leak-forever'].find((mark) => fs.existsSync(path.join(pack, mark)));
+  if (leak) {
+    process.on('SIGTERM', () => {});
+    fs.writeFileSync(path.join(pack, 'pids'), JSON.stringify([process.pid]));
+    fs.writeFileSync(path.join(pack, 'holder.mode'), leak);
+    require('node:child_process').spawn(process.execPath, [path.join(__dirname, 'hold-pipes'), String(process.pid), path.join(pack, 'holder')], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    return;
+  }
   if (fs.existsSync(path.join(pack, 'hang'))) {
     process.on('SIGTERM', () => {});
     const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -512,4 +547,50 @@ test('墙钟预算到点杀整棵树，新作业能出帧；坏包保留进程�
   assert.notEqual(next, first);
   await src.stop();
   assert.equal(processIsAlive(next), false);
+});
+
+test('墙钟预算到点后渲染进程退了、输出管道还被别的进程占着：stop 等管道关了再结算 timeout.budget，事件循环不等空', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const bin = fakeServe(), dir = fresh('leaky-pipes'), marker = path.join(dir, 'holder');
+  writePack(dir, platesPack());
+  fs.writeFileSync(path.join(dir, 'leak'), '');
+  const limited = await startSource({ bin, maxWallMs: 2000 });
+  t.after(limited.stop);
+  t.after(() => {
+    // 断言没走到、渲染进程还活着的异常路径上，别把占管道的进程留在机器上
+    if (!fs.existsSync(`${marker}.released`) && fs.existsSync(`${marker}.pid`)) {
+      try { process.kill(Number(fs.readFileSync(`${marker}.pid`, 'utf8')), 'SIGKILL'); } catch { /* 已经退出 */ }
+    }
+  });
+  const session = await limited.open(inputOf(dir), envOf());
+  await assert.rejects(session.render(0, {}, ['color']), { code: 'timeout.budget' });
+  assert.ok(fs.existsSync(`${marker}.released`), '结算之前等到了占管道的进程退出，管道已经关了');
+  assert.equal(processIsAlive(JSON.parse(fs.readFileSync(path.join(dir, 'pids'), 'utf8'))[0]), false, '渲染进程早就退了');
+});
+
+test('输出管道被一直占着：stop 等到宽限期就收掉管道、放开进程句柄，不挂着宿主；宽限期出值域报 usage.bad-argument', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const bin = fakeServe(), dir = fresh('stuck-pipes'), marker = path.join(dir, 'holder');
+  writePack(dir, platesPack());
+  fs.writeFileSync(path.join(dir, 'leak-forever'), '');
+  for (const bad of [0, 1.5, Infinity, '5', 2 ** 31]) {
+    await assert.rejects(startSource({ bin, stopGraceMs: bad }), (e) => e.code === 'usage.bad-argument', `stopGraceMs ${String(bad)}`);
+  }
+  assert.equal(STOP_CLOSE_GRACE_MS, 5000);
+  // 渲染进程被预算杀掉之后，别的进程接着占着输出管道不放：close 永远等不到
+  const src = await startSource({ bin, maxWallMs: 2000, stopGraceMs: 400 });
+  t.after(() => {
+    // 占管道的进程不自己退出：测试收尾时收掉它
+    if (fs.existsSync(`${marker}.pid`)) {
+      try { process.kill(Number(fs.readFileSync(`${marker}.pid`, 'utf8')), 'SIGKILL'); } catch { /* 已经退出 */ }
+    }
+  });
+  const session = await src.open(inputOf(dir), envOf());
+  const started = performance.now();
+  await assert.rejects(session.render(0, {}, ['color']), { code: 'timeout.budget' }, '结算之前 stop 有界地返回了，预算照报');
+  assert.ok(performance.now() - started < 12_000, '没等到占管道的进程退出');
+  assert.equal(fs.existsSync(`${marker}.released`), false, '占管道的进程一直占着，没有放');
+  assert.equal(processIsAlive(Number(fs.readFileSync(`${marker}.pid`, 'utf8'))), true, '占管道的进程还活着：宿主没等它，也没误杀它');
+  // 再 stop 一次同样有界地返回
+  const again = performance.now();
+  await src.stop();
+  assert.ok(performance.now() - again < 4000);
 });

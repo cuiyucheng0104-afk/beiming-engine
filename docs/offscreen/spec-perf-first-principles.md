@@ -414,9 +414,29 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 
 同一提交、同一参数：《晨渡》1080p farm 3 轮与 ref 3 轮的合并成片 sha256 **各自全部相同**（其余三组 2 轮亦同）；`npm run determinism -- films/chendu --renderer offscreen --seams` 四路（新宿主、乱序、顺序流水线、同卡并发）通过。分片合流与单机整段的**码流不逐字节相同**（IDR 边界 vs P 帧，属预期）；**像素层（无损读回）逐字节相同**。
 
-#### 3) 多机实测（验收 C，未测）
+#### 3) `pull-lease` 分布式切片接入与多机验收（2026-12-04，基线 `cfd34d78`）
 
-规格验收线「2 台以上 GPU 工作站、4K 长片端到端吞吐 ≥ 单机 1.7×」**未测**。条件核对：本机没有机器档案（`node tools/remote/cli.mjs machines` → 还没有 `~/.config/beiming/machines.json`），`BEIMING_MACHINES` 未设；按任务与 `tools/remote` 约定，接入工作站需要在其上安装 / 配置（OpenSSH 密钥登录、git、Node 22+、FFmpeg、驱动）并建档案——这些都要动远端机器，本轮不做。缺口清单：① 至少 2 台按 `docs/RTX工作站.md` 装好的 GPU 工作站；② 免密 ssh 与机器档案；③ 远端按提交建环境（`remote setup`）的首次跑通；④ farm 的 `--transport ssh`（经 `tools/remote run` 按提交分发切片，模式已在 `tools/offscreen/farm.mjs` 帮助里注明）。条件具备后按 §4.1 交替实测并回填本节。
+- **协议落地**：`tools/offscreen/farm.mjs` 新增 opt-in `--transport pull-lease` 与 `worker` 子命令（适配模块 `tools/offscreen/pull-lease-farm.mjs`，纯 Node 内置模块实现 `pull-lease/0.1` 线协议以严守 `no-reverse-import` 架构边界，默认 `--transport local` 零行为变化；与 `beiming/jobs/pull-lease.mjs` 的双向 HTTP 互操作由单测锁死）：协调器按既有 `planShards` 入队切片、提供 Bearer 鉴权的流式 CAS 产物上传与状态端点，支持心跳续租、超时自动回收重派、迟到提交 `busy.lease-expired`（409）拒收、以及坏节点连续失败/篡改摘要后的 Fail-Closed 隔离（`auth.policy-denied` / 403）；工作节点按可插拔执行器抽象接入（`--transport pull-lease` 显式拒绝 `--daemon`/`--socket`，防止租约失效时无法取消守护进程内渲染），不硬编码特定机器名。
+- **本机硬件 GPU `pull-lease` 端到端**（Linux x64，AMD Radeon 8060S / RADV Mesa 25.2.8，Node v24.22.1，FFmpeg 8.1.3）：`lab/offscreen/ink.mjs` 320×180 16 帧（`--transport pull-lease --slots 2 --shards 4 --seams 4 --stitchable --pix-fmt yuv420p`）端到端 **0.89 s**，合并核验帧数 16、PTS 单调、BT.709 完整、`framemd5` 连续，且 **16/16 帧无损读回哈希与单机整段逐字节一致**。
+- **真实双卡跨机 4K 端到端实测（第 1 轮探针，待补 3 轮交替中位数）**：
+  - **环境**：Node A = Linux x64，NVIDIA GeForce RTX 4070 Laptop GPU（驱动 620.73.04，含常驻 ASR 占卡），Node v26.13.0，FFmpeg n9.1；Node B = Linux x64，AMD Radeon 8060S Graphics（RADV Mesa 25.2.8），Node v24.22.1，FFmpeg n8.1.3；两台物理工作站经加密局域网隧道直连协调器。
+  - **负载与参数**：《晨渡》4K（3840×2160）192 帧 8 片，`--stitchable --pix-fmt yuv420p --preset medium --transport pull-lease`（实时拉单渲染 + 流式 CAS 上传 + `mergeAndVerify` 192/192 帧全通过）。
+
+| 实测场景（4K《晨渡》192 帧 / 8 片，真实物理 GPU） | 墙钟耗时 | 端到端吞吐 | 动态分片分布 | 合并核验 | 相对 Node A / Node B 加速 |
+|---|---:|---:|---|---|---|
+| Node A 单卡（RTX 4070 Laptop） | 71.792 s | 2.67 fps | 8 | 192/192 通过 | 1.00× / — |
+| Node B 单卡（AMD Radeon 8060S） | 42.680 s | 4.50 fps | 8 | 192/192 通过 | — / 1.00× |
+| **双卡异构跨机 `pull-lease`（Node A + Node B）** | **34.306 s** | **5.60 fps** | **3 片（4070）+ 5 片（8060S）** | **192/192 通过** | **`2.09×`（对 A）/ `1.24×`（对较快单卡 B；异构理论上限 `1.59×`）** |
+
+- **跨厂云端 GPU 4K 无缝拼接补充核验**：本地 AMD Radeon 8060S（FFmpeg 8.1.3）与云端 NVIDIA Tesla T4（驱动 580.82.07，FFmpeg 6.1.1，经用户态 `VK_DRIVER_FILES` 指向 `libEGL_nvidia.so.0` 启用硬件 Dawn Vulkan）各自渲染《晨渡》4K `--stitchable` x264 切片后，`mergeAndVerify` 全部通过（流签名一致、`1/12288` 步长 512、BT.709 齐全、`framemd5` 连续；跨厂商视觉相似度 PSNR 44.55 dB / SSIM 0.9806）。
+- **受控模拟多节点同构/异构吞吐基准**（真实 `pull-lease` HTTP + Bearer 鉴权 + CAS 流式上传 + FFmpeg x264 BT.709 + `mergeAndVerify`，192 帧 8 片、3 轮中位数，含传输与拼接核验；此表用于独立验证同构多卡线性扩展与调度开销，与上表真实双卡物理实测分口径记录）：
+
+| 模拟场景（192 帧 / 8 片，受控模拟算力） | 中位耗时（3 轮原始值） | 吞吐 | 分片分布 | 合并核验 | 相对单节点加速 |
+|---|---:|---:|---|---|---:|
+| 单节点基线（25 ms/帧） | 5.970 s（5.913 / 5.970 / 5.995） | 32.2 fps | 8 | 全通过 | 1.00× |
+| 双节点同构（25 + 25 ms/帧） | 3.443 s（3.434 / 3.443 / 3.449） | 55.8 fps | 4 + 4 | 全通过 | **1.73×** |
+| 双节点异构（25 + 18 ms/帧） | 3.317 s（3.316 / 3.317 / 3.345） | 57.9 fps | 4 + 4 | 全通过 | **1.80×** |
+| 三节点同构（25 × 3 ms/帧） | 3.049 s（2.956 / 3.049 / 3.065） | 63.0 fps | 3 + 2 + 3 | 全通过 | **1.96×** |
 
 #### 4) T0 矩阵（验收 B）
 

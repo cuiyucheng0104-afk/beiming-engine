@@ -109,6 +109,7 @@
 | `new` | `tools/new-film.mjs` | 治理骨架 | 已接入（支持 `--backend webgpu` 生成 A/C 同源离屏作品，D12） |
 | `check:repo` | `tools/repo-check.mjs` | 治理骨架 | 已接入 |
 | `check:fence` | `tools/check-fence.mjs` | 治理骨架 | 已接入（改动围栏硬门禁：自 `--base` 以来已提交、未提交、未跟踪的改动都要在 `--fence` 内、`--forbidden` 外；围栏越界、碰 forbidden、围栏没填或契约写法不对、零改动、有 assume-unchanged / skip-worktree 隐藏改动退出 4，git 执行失败退出 1；不接进 `check`，PR 作者自检用） |
+| `check:pre-push` | `tools/pre-push-check.mjs` | 治理骨架 | 已接入（推送前硬包：架构守卫、CI 分流单测、合规扫描（暂存区与待推送提交各扫一遍）、待检 `.mjs` 的 eslint、轨道策略并行跑，任一条不过、子进程超预算被终止或总耗时超预算退出 4；硬超时默认 `--budget-ms 15000`，总耗时超过 3000ms 快轨软告警线只记 `slowWarning`、不影响退出码；有待检 `.mjs` 却找不到 eslint 时判失败；CI 分流单测的 `skipped` 必须是 0；规范见 [dev-pre-push-and-gpu-smoke.md](dev-pre-push-and-gpu-smoke.md)） |
 | `plan:check`、`plan:next` | `tools/work-plan.mjs --check`、`--ready` | 治理骨架 | 已接入 |
 | `setup` | `tools/env/setup.mjs` | 环境 | 已接入 |
 | `standalone:build` | `tools/standalone/build.mjs` | 离线单文件演示 | 已接入 |
@@ -139,7 +140,7 @@
 | `eval:bank`、`eval:prepare`、`eval:drive`、`eval:reply`、`eval:finish`、`eval:status`、`eval:clean` | `tools/eval/run.mjs <子命令>` | 评测 | 已接入 |
 | `eval:gates`、`eval:score`、`eval:summary`、`eval:selftest` | `tools/eval/gates.mjs`、`tools/eval/score.mjs run`、`summary`、`--self-test` | 评测 | 已接入 |
 | `test:env`、`test:qa`、`test:comp`、`test:eval` | `node --test "tests/<域>/*.test.mjs"` | 各域属主 | 例外（不适用）：参数由 Node 的测试运行器解释；总入口 `npm test` 已接入 |
-| `audio:sfx` | `tools/sfx_library.py` 经 `tools/env/py.mjs` | 声音 | 商用音效库的索引、检索与按需拉取（`manifest\|search\|info\|fetch\|backfill-gids\|index`）；已用 `engine/audio/_cli` 的 `run` 与信封，经 `py.mjs` 启动的写法契约测试还认不出，帮助页缺「用法」「退出码」两段，登记为已知例外 |
+| `audio:sfx` | `tools/sfx_library.py` 经 `tools/env/py.mjs` | 声音 | 通用 BYO 音效库配置、扫盘建本地 FTS5 索引、检索与解析（`init-config\|scan\|status\|search\|info\|fetch\|manifest\|index`）；已用 `engine/audio/_cli` 的 `run` 与信封，经 `py.mjs` 启动的写法契约测试还认不出，帮助页缺「用法」「退出码」两段，登记为已知例外 |
 | `cases:list`、`cases:check`、`cases:restore`、`cases:index`、`cases:rights` | `tools/casebook.py` 经 `tools/env/py.mjs` | 案例库 | `casebook.py` 已接入 `cli.py`；经 `py.mjs` 启动的写法契约测试还认不出，登记为已知例外 |
 | `site:build`、`site:qa` | `tools/build-showcase.py`、`tools/site-qa.mjs` | 作品站会话 | 待改造（作品站维护）：`site:build` 会重建 `out/site`，`site:qa` 的 `--json` 信封未接入 |
 

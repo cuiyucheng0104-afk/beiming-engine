@@ -22,6 +22,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs';
+import { resolveDaemonTarget } from '../offscreen/daemon.mjs';
 import { MASTER_CQ, resolveEncode } from '../offscreen/encode.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -125,8 +126,201 @@ export const legacyOut = ctx => [...new Set([
   ...(ctx.film.pathBase ? [path.join(ctx.film.pathBase, 'out')] : []),
 ])];
 const dialoguePathOf = ctx => path.join(ctx.film.dir, 'dialogue.json');
+const audioLockPathOf = ctx => path.join(ctx.film.dir, 'audio.lock.json');
 const hasDialogueSpec = ctx => ctx.audio.mode === 'script' && ctx.film.raw?.audio?.dialogue !== false && fs.existsSync(dialoguePathOf(ctx));
 const shouldRunAudioQa = ctx => ctx.kind === 'build' && !ctx.opts.noQa && !ctx.sizeWork && ctx.film.raw?.audio?.qa !== false;
+const hasFile = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isFile());
+const hasDir = p => Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
+const isTruthyEnv = v => ['1', 'true', 'yes', 'on'].includes(String(v ?? '').trim().toLowerCase());
+const isWithinDir = (target, dir) => {
+  const r = path.relative(path.resolve(dir), path.resolve(target));
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+};
+function failContract(ctx, code, message, hint = null) {
+  if (typeof ctx?.fail === 'function') ctx.fail(4, code, message, hint);
+  throw Object.assign(new Error(message), { exitCode: 4, code: `contract.${code}`, short: code });
+}
+function resolveContainedPath(baseDir, raw) {
+  if (typeof raw !== 'string' || !raw || raw.includes('\0')) return { ok: false, reason: '路径非法' };
+  if (path.isAbsolute(raw) || path.posix.isAbsolute(raw) || path.win32.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw)) return { ok: false, reason: '不允许绝对路径' };
+  const parts = raw.replaceAll('\\', '/').split('/').filter(Boolean);
+  if (!parts.length) return { ok: false, reason: '路径非法' };
+  const baseAbs = path.resolve(baseDir), baseReal = fs.existsSync(baseAbs) ? fs.realpathSync(baseAbs) : baseAbs;
+  const cand = path.resolve(baseAbs, ...parts);
+  if (!isWithinDir(cand, baseAbs) || cand === baseAbs) return { ok: false, reason: '路径逃逸允许目录' };
+  try {
+    const real = fs.realpathSync(cand);
+    if (!isWithinDir(real, baseReal) || real === baseReal) return { ok: false, reason: '符号链接逃逸允许目录' };
+    return { ok: true, path: real, exists: true, rel: path.relative(baseReal, real).split(path.sep).join('/') };
+  } catch (e) {
+    if (e?.code !== 'ENOENT') return { ok: false, reason: `路径无法解析（${e?.code || e?.message}）` };
+    try {
+      if (fs.lstatSync(cand).isSymbolicLink() && !isWithinDir(path.resolve(path.dirname(cand), fs.readlinkSync(cand)), baseReal)) {
+        return { ok: false, reason: '符号链接逃逸允许目录' };
+      }
+    } catch { /* 目标确实不存在 */ }
+    let cur = path.dirname(cand);
+    while (!fs.existsSync(cur) && path.dirname(cur) !== cur) cur = path.dirname(cur);
+    if (fs.existsSync(cur) && !isWithinDir(fs.realpathSync(cur), baseReal)) return { ok: false, reason: '符号链接逃逸允许目录' };
+    return { ok: true, path: cand, exists: false, rel: path.relative(baseAbs, cand).split(path.sep).join('/') };
+  }
+}
+function resolveFilmInput(ctx, raw, code, label) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const res = resolveContainedPath(ctx.film.pathBase || ctx.film.dir, raw);
+  if (!res.ok) failContract(ctx, code, `${label}路径不合法（${res.reason}）：${raw}`, '路径必须位于作品目录内，禁止绝对路径、.. 或符号链接逃逸');
+  return res;
+}
+function dialogueRecordingHashes(ctx, dlgFile) {
+  let doc;
+  try { doc = JSON.parse(fs.readFileSync(dlgFile, 'utf8')); } catch { return null; }
+  const items = Array.isArray(doc?.lines) ? doc.lines : (Array.isArray(doc?.entries) ? doc.entries : []);
+  const baseDir = path.dirname(dlgFile), byRel = new Map();
+  for (const ln of items) {
+    if (ln?.audio == null || ln.audio === '') continue;
+    if (typeof ln.audio !== 'string') failContract(ctx, 'dialogue-audio-path', `dialogue.json 录音路径必须是字符串：${String(ln.audio)}`);
+    const res = resolveContainedPath(baseDir, ln.audio);
+    if (!res.ok) failContract(ctx, 'dialogue-audio-outside', `dialogue.json 录音路径不合法（${res.reason}）：${ln.audio}`, '录音路径必须是相对 dialogue.json 所在目录的子路径，不允许绝对路径、.. 或符号链接逃逸');
+    if (!byRel.has(res.rel)) byRel.set(res.rel, res.exists && hasFile(res.path) ? ctx.fileHash(res.path) : null);
+  }
+  return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+}
+function audioStemHashes(ctx, stemsRes, cuesRes) {
+  const baseAbs = path.resolve(ctx.film.pathBase || ctx.film.dir);
+  const baseReal = fs.existsSync(baseAbs) ? fs.realpathSync(baseAbs) : baseAbs;
+  const runReal = ctx.run?.dir ? (fs.existsSync(ctx.run.dir) ? fs.realpathSync(ctx.run.dir) : path.resolve(ctx.run.dir)) : null;
+  const cands = [];
+  if (stemsRes?.exists) cands.push(stemsRes.path);
+  if (ctx.audio.mode === 'wav' && ctx.audio.path && isWithinDir(ctx.audio.path, baseAbs)) {
+    cands.push(path.join(path.dirname(ctx.audio.path), 'stems'));
+  }
+  if (cuesRes?.path) cands.push(path.join(path.dirname(cuesRes.path), 'stems'));
+  const seen = new Set(), byRel = new Map();
+  for (const d of cands) {
+    if (!hasDir(d)) continue;
+    let real;
+    try { real = fs.realpathSync(d); } catch { continue; }
+    if (!isWithinDir(real, baseReal) || real === baseReal || (runReal && isWithinDir(real, runReal)) || seen.has(real)) continue;
+    seen.add(real);
+    const key = ctx.rel(real);
+    if (!byRel.has(key)) byRel.set(key, ctx.hashTree(real));
+  }
+  return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+}
+const PY_SOURCE_SKIP = new Set(['out', '.cache', '__pycache__', 'node_modules', '.git', 'media', 'review']);
+function filmPySources(ctx) {
+  if (!hasDir(ctx.film.dir)) return null;
+  const entries = [];
+  const walk = (dir, prefix) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.isDirectory()) { if (!PY_SOURCE_SKIP.has(e.name)) walk(path.join(dir, e.name), rel); }
+      else if (e.isFile() && e.name.endsWith('.py')) entries.push([rel, ctx.fileHash(path.join(dir, e.name))]);
+    }
+  };
+  walk(ctx.film.dir, '');
+  return entries.length ? ctx.hashJson(entries) : null;
+}
+const JS_AUDIO_EXTS = new Set(['.mjs', '.js', '.cjs']);
+const JS_DEP_SUFFIXES = ['', '.mjs', '.js', '.cjs', '.json'];
+const JS_DIR_INDEXES = ['index.mjs', 'index.js', 'index.cjs', 'index.json'];
+const JS_REL_IMPORT_RE = /(?<![.$\w])(?:import|export)(?:\s+|\s*(?=[{*]))[^;='"`()]+?\bfrom\s*(['"])(\.\.?\/[^'"\r\n]*)\1|(?<![.$\w])import\s*(['"])(\.\.?\/[^'"\r\n]*)\3|(?<![.$\w])(?:import|require)\s*\(\s*(['"])(\.\.?\/[^'"\r\n]*)\5\s*[,)]/g;
+const stripJsComments = s => s.replace(/`(?:\\[\s\S]|[^\\`])*`|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, m => (m[0] === '/' ? ' ' : m));
+function resolveJsAudioDep(fromFile, spec, filmReal) {
+  const clean = spec.split(/[?#]/, 1)[0];
+  if (!clean) return null;
+  const base = path.resolve(path.dirname(fromFile), clean);
+  const cands = clean.endsWith('/')
+    ? JS_DIR_INDEXES.map(idx => path.join(base, idx))
+    : [...JS_DEP_SUFFIXES.map(ext => `${base}${ext}`), ...JS_DIR_INDEXES.map(idx => path.join(base, idx))];
+  for (const cand of cands) {
+    if (!hasFile(cand)) continue;
+    let real;
+    try { real = fs.realpathSync(cand); } catch { continue; }
+    if (isWithinDir(real, filmReal)) return real;
+  }
+  return null;
+}
+function filmJsAudioDeps(ctx) {
+  if (ctx.audio.mode !== 'script' || !hasFile(ctx.audio.path) || !hasDir(ctx.film.dir)) return null;
+  if (!JS_AUDIO_EXTS.has(path.extname(ctx.audio.path).toLowerCase())) return null;
+  let filmReal, entryReal;
+  try { filmReal = fs.realpathSync(ctx.film.dir); entryReal = fs.realpathSync(ctx.audio.path); } catch { return null; }
+  if (!isWithinDir(entryReal, filmReal)) return null;
+  const visited = new Set([entryReal]), queue = [entryReal], byRel = new Map();
+  while (queue.length) {
+    const cur = queue.shift();
+    let src;
+    try { src = stripJsComments(fs.readFileSync(cur, 'utf8')); } catch { continue; }
+    for (const m of src.matchAll(JS_REL_IMPORT_RE)) {
+      const dep = resolveJsAudioDep(cur, m[2] || m[4] || m[6], filmReal);
+      if (!dep || visited.has(dep)) continue;
+      visited.add(dep);
+      byRel.set(ctx.rel(dep), ctx.fileHash(dep));
+      if (JS_AUDIO_EXTS.has(path.extname(dep).toLowerCase())) queue.push(dep);
+    }
+  }
+  return byRel.size ? Object.fromEntries([...byRel.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : null;
+}
+function effectiveJsonFile(ctx, artPath, fallbackName) {
+  if (hasFile(artPath)) return artPath;
+  if (fallbackName === 'kinematics.json' && ctx.run?.dir && hasFile(path.join(ctx.run.dir, fallbackName))) return path.join(ctx.run.dir, fallbackName);
+  const filmFile = path.join(ctx.film.dir, fallbackName);
+  return hasFile(filmFile) ? filmFile : null;
+}
+function profileAudioConfig(ctx) {
+  const pid = ctx.profile?.custom ? (ctx.profile?.base || 'web-1080p24') : (ctx.profile?.id || null);
+  let pa = null;
+  try {
+    const doc = JSON.parse(fs.readFileSync(path.join(ROOT, 'engine/production/profiles.json'), 'utf8'));
+    pa = doc?.profiles?.[pid || doc?.default || 'web-1080p24']?.audio || null;
+  } catch { /* 兜底只取 ctx.profile 数值 */ }
+  const lo = pa?.loudness || {};
+  return { id: ctx.profile?.custom ? null : pid, integrated: ctx.profile?.lufs ?? lo.integrated ?? null, tolerance: ctx.profile?.lufsTol ?? lo.tolerance ?? null, truePeak: ctx.profile?.truePeak ?? lo.truePeak ?? null, sampleRate: pa?.sampleRate ?? null, channels: pa?.channels ?? null };
+}
+export function usesOffscreenDaemon(ctx) {
+  if (ctx?.opts?.renderer !== 'offscreen') return false;
+  const target = resolveDaemonTarget(ctx?.opts?.daemon, { env: ctx?.env || process.env });
+  if (target.mode === 'off') return false;
+  return target.mode === 'required' || process.platform === 'win32' || Boolean(target.socket && fs.existsSync(target.socket));
+}
+const abortErrorOf = ctx => {
+  const r = ctx?.signal?.reason;
+  if (r instanceof Error) return r;
+  const err = new Error(typeof r === 'string' && r ? r : '步骤已中止（AbortSignal）');
+  err.name = 'AbortError';
+  return err;
+};
+const assertNotAborted = ctx => { if (ctx?.signal?.aborted) throw abortErrorOf(ctx); };
+const signalOpt = ctx => (ctx?.signal ? { signal: ctx.signal } : {});
+
+function filmAudioSpec(ctx) {
+  const raw = ctx.film?.raw;
+  if (!raw || typeof raw !== 'object') return null;
+  const shots = Array.isArray(raw.shots)
+    ? raw.shots.map(s => ({
+      id: s?.id ?? null,
+      in: s?.in ?? null,
+      out: s?.out ?? null,
+      dur: s?.dur ?? null,
+      frames: s?.frames ?? null,
+      audio: s?.audio ?? null,
+    }))
+    : null;
+  return {
+    dur: raw.dur ?? null,
+    fps: raw.output?.fps ?? raw.fps ?? null,
+    frames: raw.output?.frameCount ?? raw.frames ?? null,
+    audio: raw.audio ?? null,
+    cuecheck: raw.cuecheck ?? null,
+    events: raw.events ?? null,
+    foregroundEvents: raw.foregroundEvents ?? null,
+    timeline: raw.timeline ?? null,
+    tempo: raw.tempo ?? null,
+    cues: raw.cues ?? null,
+    shots,
+  };
+}
 
 function placeEventsForLegacy(ctx) {
   // C 路线 mix.py / cuecheck 只认作品目录里的 events.json、timeline.json（及可选 kinematics.json）：临时放一份，运行结束还原
@@ -154,6 +348,7 @@ async function runDialogueBuild(ctx, audioDir) {
     stallSec: ctx.opts.stall || 300,
     quiet: true,
     okCodes: [0, 3, 4],
+    ...signalOpt(ctx),
   });
   let env;
   try { env = JSON.parse(String(r.stdout || '').trim()); } catch { env = null; }
@@ -185,6 +380,7 @@ async function runAudioQa(ctx, wavFile, audioDir) {
     quiet: true,
     sweep: false,
     okCodes: [0, 4],
+    ...signalOpt(ctx),
   });
   let env;
   try { env = JSON.parse(String(r.stdout || '').trim()); } catch { env = null; }
@@ -214,25 +410,70 @@ async function runAudioQa(ctx, wavFile, audioDir) {
 
 export const mix = {
   id: 'mix', title: '声音',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'audio',
   when: ctx => (ctx.audio.mode === 'none' ? '无声片（audio.mode = none）' : true),
   key: ctx => {
     const dlgFile = dialoguePathOf(ctx);
     const useDlg = hasDialogueSpec(ctx);
+    const lockFile = audioLockPathOf(ctx);
+    const hasLock = hasFile(lockFile);
+    const env = ctx.env || process.env;
+    const sfxConfig = String(env.BEIMING_SFX_CONFIG ?? '').trim() || null;
+    const sfxRoot = String(env.BEIMING_SFX_ROOT ?? '').trim() || null;
+    const sfxOffline = isTruthyEnv(env.BEIMING_SFX_OFFLINE);
+    const audioSubDir = path.join(ctx.film.dir, 'audio');
+    const cuesRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.cues, 'audio-cues-outside', 'audio.cues ');
+    const fgRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.foregroundEvents, 'audio-foreground-events-outside', 'audio.foregroundEvents ');
+    const stemsRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.stems, 'audio-stems-outside', 'audio.stems ');
+    const dialogueRecordings = useDlg ? dialogueRecordingHashes(ctx, dlgFile) : null;
+    // 无 audio.lock.json 且启用 BYO 环境变量（非离线）时跳过 mix 缓存读/写，防止复用陈旧程序化或外部录制
+    if (ctx.audio.mode === 'script' && !hasLock && (sfxConfig || sfxRoot) && !sfxOffline) return null;
+    const eventsFile = effectiveJsonFile(ctx, ctx.art?.events, 'events.json');
+    const timelineFile = effectiveJsonFile(ctx, ctx.art?.timeline, 'timeline.json');
+    const kinematicsFile = effectiveJsonFile(ctx, ctx.art?.kinematics, 'kinematics.json');
+    const dlgSize = useDlg
+      ? (ctx.filmEffective?.path
+        ? [ctx.width, ctx.height]
+        : [ctx.film?.width ?? ctx.film?.raw?.output?.width ?? ctx.film?.raw?.size?.[0] ?? ctx.width,
+          ctx.film?.height ?? ctx.film?.raw?.output?.height ?? ctx.film?.raw?.size?.[1] ?? ctx.height])
+      : null;
     return ctx.hashJson({
-      step: 'mix@2', mode: ctx.audio.mode, path: ctx.rel(ctx.audio.path), audio: ctx.fileHash(ctx.audio.path),
-      scriptDir: ctx.audio.mode === 'script' && !ctx.audio.path.startsWith(ctx.film.dir + path.sep) ? ctx.hashTree(path.dirname(ctx.audio.path), { exclude: ['out', 'check', 'stems', 'samples'] }) : null,
-      film: ctx.hashTree(ctx.film.dir, { exclude: FILM_EXCLUDE }), engineAudio: ctx.hashTree(path.join(ROOT, 'engine/audio')),
-      events: ctx.art.events ? ctx.fileHash(ctx.art.events) : null, timeline: ctx.art.timeline ? ctx.fileHash(ctx.art.timeline) : null,
-      kinematics: ctx.art.kinematics ? ctx.fileHash(ctx.art.kinematics) : null,
-      dialogue: fs.existsSync(dlgFile) && ctx.film.raw?.audio?.dialogue !== false ? ctx.fileHash(dlgFile) : null,
+      step: 'mix@3',
+      mode: ctx.audio.mode,
+      path: ctx.audio.path ? ctx.rel(ctx.audio.path) : null,
+      audio: ctx.audio.path ? ctx.fileHash(ctx.audio.path) : null,
+      audioLock: hasLock ? ctx.fileHash(lockFile) : null,
+      sfxEnv: ctx.audio.mode === 'script' && !hasLock ? { config: sfxConfig, root: sfxRoot, offline: sfxOffline } : null,
+      audioSubtree: hasDir(audioSubDir) ? ctx.hashTree(audioSubDir, { exclude: ['out', 'stems', 'samples'] }) : null,
+      filmPySources: ctx.audio.mode === 'script' ? filmPySources(ctx) : null,
+      filmJsAudioDeps: filmJsAudioDeps(ctx),
+      audioCues: cuesRes?.exists && hasFile(cuesRes.path) ? ctx.fileHash(cuesRes.path) : null,
+      audioForegroundEvents: fgRes?.exists && hasFile(fgRes.path) ? ctx.fileHash(fgRes.path) : null,
+      audioStems: audioStemHashes(ctx, stemsRes, cuesRes),
+      scriptDir: ctx.audio.mode === 'script' && ctx.audio.path && !isWithinDir(ctx.audio.path, ctx.film.dir)
+        ? ctx.hashTree(path.dirname(ctx.audio.path), { exclude: ['out', 'check', 'stems', 'samples'] })
+        : null,
+      filmAudioSpec: filmAudioSpec(ctx),
+      engineAudio: ctx.hashTree(path.join(ROOT, 'engine/audio')),
+      events: eventsFile ? ctx.fileHash(eventsFile) : null,
+      timeline: timelineFile ? ctx.fileHash(timelineFile) : null,
+      kinematics: kinematicsFile ? ctx.fileHash(kinematicsFile) : null,
+      dialogue: useDlg ? ctx.fileHash(dlgFile) : null,
+      dialogueRecordings,
       dialogueProvider: useDlg && ctx.kind === 'animatic' ? 'synthetic' : null,
-      python: ctx.tools.python || null, samples: process.env.BEIMING_SAMPLES || null, frames: ctx.frames, fps: ctx.fps,
-      profile: ctx.profile.custom ? null : ctx.profile.id, // 响度/真峰值门限随档位变，audio/qa.json 不能跨档位复用
+      dialogueSize: dlgSize,
+      python: ctx.tools?.python || null,
+      samples: process.env.BEIMING_SAMPLES || null,
+      frames: ctx.frames,
+      fps: ctx.fps,
+      profileAudio: profileAudioConfig(ctx),
     });
   },
   outputs: ctx => ({
     mix: 'audio/mix.wav',
     onsets: 'audio/score_onsets.json',
+    foregroundEvents: 'audio/foreground_events.json',
     audioQa: 'audio/qa.json',
     stems: listRel(ctx.run.dir, 'audio/stems'),
     dialogue: listRel(ctx.run.dir, 'audio/dialogue'),
@@ -250,6 +491,7 @@ export const mix = {
     for (const msg of meta?.audioQa?.qaWarnings || []) ctx.warn('audio-qa-warn', msg);
   },
   async run(ctx) {
+    assertNotAborted(ctx);
     const audioDir = path.join(ctx.run.dir, 'audio');
     const stemsDir = path.join(audioDir, 'stems');
     fs.mkdirSync(audioDir, { recursive: true });
@@ -257,12 +499,13 @@ export const mix = {
     if (ctx.audio.mode === 'wav') {
       fs.copyFileSync(ctx.audio.path, out);
       const wavMeta = await checkWav(ctx, out, { source: ctx.rel(ctx.audio.path) });
+      assertNotAborted(ctx);
       const audioQa = shouldRunAudioQa(ctx) ? await runAudioQa(ctx, out, audioDir) : null;
       return { ...wavMeta, ...(audioQa ? { audioQa } : {}) };
     }
     const script = ctx.audio.path, ext = path.extname(script).toLowerCase();
     const outs = legacyOut(ctx);
-    for (const o of outs) for (const n of ['mix.wav', 'stems', 'score_onsets.json']) ctx.legacy.protect(path.join(o, n));
+    for (const o of outs) for (const n of ['mix.wav', 'stems', 'score_onsets.json', 'foreground_events.json']) ctx.legacy.protect(path.join(o, n));
     placeEventsForLegacy(ctx);
     let dialogueDir = '';
     let dialogueMeta = null;
@@ -271,8 +514,10 @@ export const mix = {
       dialogueDir = dlgRes.dir;
       dialogueMeta = dlgRes.data;
     }
+    assertNotAborted(ctx);
     const kinFile = ctx.art.kinematics || path.join(ctx.run.dir, 'kinematics.json');
     const kinPath = fs.existsSync(kinFile) ? kinFile : '';
+    const lockFile = audioLockPathOf(ctx);
     const env = {
       ...ctx.env,
       BEIMING_FILM: ctx.film.dir, BEIMING_RUN: ctx.run.dir, BEIMING_AUDIO_OUT: out,
@@ -281,16 +526,19 @@ export const mix = {
       BEIMING_DUR: String(ctx.frames / ctx.fps), BEIMING_FPS: String(ctx.fps), BEIMING_FRAMES: String(ctx.frames),
       BEIMING_WIDTH: String(ctx.width), BEIMING_HEIGHT: String(ctx.height), BEIMING_PROFILE: ctx.profile.id,
     };
+    delete env.BEIMING_AUDIO_LOCK;
+    if (hasFile(lockFile)) env.BEIMING_AUDIO_LOCK = path.resolve(lockFile);
     const t0 = Date.now() - 2000;
     const isMirrorRepoScript = ctx.film.mirror?.paths === 'repo'
-      && !path.resolve(script).startsWith(path.resolve(ctx.film.dir) + path.sep);
+      && !isWithinDir(script, ctx.film.dir);
     const scriptArgs = isMirrorRepoScript ? [] : [ctx.film.dir];
     const [cmd, args] = ext === '.py' ? ctx.py([script, ...scriptArgs])
       : ext === '.sh' ? [ctx.sh || 'sh', [script]]
         : ['.mjs', '.js'].includes(ext) ? [process.execPath, [script, ...scriptArgs]]
           : [null, null];
     if (!cmd) ctx.fail(4, 'audio-script-type', `声音脚本只支持 .py / .sh / .mjs：${ctx.rel(script)}`);
-    await ctx.exec(cmd, args, { label: `声音脚本 ${ctx.rel(script)}`, env, timeoutSec: ctx.opts.timeout || 1800, stallSec: ctx.opts.stall || 600 });
+    await ctx.exec(cmd, args, { label: `声音脚本 ${ctx.rel(script)}`, env, timeoutSec: ctx.opts.timeout || 1800, stallSec: ctx.opts.stall || 600, ...signalOpt(ctx) });
+    assertNotAborted(ctx);
     if (!fs.existsSync(out)) {
       const hit = outs.map(o => path.join(o, 'mix.wav')).find(f => fs.existsSync(f) && fs.statSync(f).mtimeMs >= t0);
       if (!hit) ctx.fail(1, 'mix-no-output', `声音脚本跑完了，但没有写出 mix.wav`, `脚本应写到 $BEIMING_AUDIO_OUT（${ctx.rel(out)}），或按旧约定写 <作品>/out/mix.wav`);
@@ -298,6 +546,9 @@ export const mix = {
       const dir = path.dirname(hit);
       if (!fs.existsSync(path.join(audioDir, 'score_onsets.json')) && fs.existsSync(path.join(dir, 'score_onsets.json'))) {
         fs.copyFileSync(path.join(dir, 'score_onsets.json'), path.join(audioDir, 'score_onsets.json'));
+      }
+      if (!fs.existsSync(path.join(audioDir, 'foreground_events.json')) && fs.existsSync(path.join(dir, 'foreground_events.json'))) {
+        fs.copyFileSync(path.join(dir, 'foreground_events.json'), path.join(audioDir, 'foreground_events.json'));
       }
       if (!listRel(ctx.run.dir, 'audio/stems').length && fs.existsSync(path.join(dir, 'stems'))) {
         fs.cpSync(path.join(dir, 'stems'), stemsDir, { recursive: true });
@@ -307,6 +558,10 @@ export const mix = {
       if (!fs.existsSync(path.join(audioDir, 'score_onsets.json'))) {
         const onsetHit = outs.map(o => path.join(o, 'score_onsets.json')).find(f => fs.existsSync(f) && fs.statSync(f).mtimeMs >= t0);
         if (onsetHit) fs.copyFileSync(onsetHit, path.join(audioDir, 'score_onsets.json'));
+      }
+      if (!fs.existsSync(path.join(audioDir, 'foreground_events.json'))) {
+        const fgHit = outs.map(o => path.join(o, 'foreground_events.json')).find(f => fs.existsSync(f) && fs.statSync(f).mtimeMs >= t0);
+        if (fgHit) fs.copyFileSync(fgHit, path.join(audioDir, 'foreground_events.json'));
       }
       if (!listRel(ctx.run.dir, 'audio/stems').length) {
         const stemHit = outs.map(o => path.join(o, 'stems')).find(d => fs.existsSync(d) && fs.statSync(d).mtimeMs >= t0);
@@ -320,7 +575,7 @@ export const mix = {
 };
 
 async function checkWav(ctx, file, extra) {
-  const r = await ctx.exec(ctx.media.FFPROBE(), ['-v', 'error', '-show_entries', 'stream=codec_type,sample_rate,channels:format=duration', '-of', 'json', file], { label: 'ffprobe mix.wav', quiet: true, sweep: false });
+  const r = await ctx.exec(ctx.media.FFPROBE(), ['-v', 'error', '-show_entries', 'stream=codec_type,sample_rate,channels:format=duration', '-of', 'json', file], { label: 'ffprobe mix.wav', timeoutSec: 60, quiet: true, sweep: false, ...signalOpt(ctx) });
   let j = {};
   try { j = JSON.parse(r.stdout); } catch { /* 下面判 */ }
   const a = (j.streams || []).find(s => s.codec_type === 'audio');
@@ -334,13 +589,24 @@ async function checkWav(ctx, file, extra) {
 
 export const cuecheck = {
   id: 'cuecheck', title: '声画拍点核对（engine.audio.cuecheck）',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'audio',
   when: ctx => (!ctx.film.cuecheck ? 'film.json 没有 cuecheck' : !ctx.art.mix ? '没有混音' : !ctx.art.timeline ? '页面没有导出 window.TIMELINE' : true),
-  key: ctx => ctx.hashJson({
-    step: 'cuecheck@1', cfg: ctx.film.cuecheck, frames: ctx.frames, fps: ctx.fps, events: ctx.fileHash(ctx.art.events), timeline: ctx.fileHash(ctx.art.timeline),
-    mix: ctx.fileHash(ctx.art.mix), onsets: ctx.art.onsets ? ctx.fileHash(ctx.art.onsets) : null, code: ctx.hashTree(path.join(ROOT, 'engine/audio')),
-  }),
+  key: ctx => {
+    const eventsFile = effectiveJsonFile(ctx, ctx.art?.events, 'events.json');
+    const timelineFile = effectiveJsonFile(ctx, ctx.art?.timeline, 'timeline.json');
+    const cuesRes = resolveFilmInput(ctx, ctx.film.raw?.audio?.cues, 'audio-cues-outside', 'audio.cues ');
+    return ctx.hashJson({
+      step: 'cuecheck@2', cfg: ctx.film.cuecheck, frames: ctx.frames, fps: ctx.fps,
+      events: eventsFile ? ctx.fileHash(eventsFile) : null, timeline: timelineFile ? ctx.fileHash(timelineFile) : null,
+      filmEvents: ctx.film.raw?.events ?? null, filmTimeline: ctx.film.raw?.timeline ?? null, qaSync: ctx.film.raw?.qa?.sync ?? null,
+      audioCues: cuesRes?.exists && hasFile(cuesRes.path) ? ctx.fileHash(cuesRes.path) : null,
+      mix: ctx.fileHash(ctx.art.mix), onsets: ctx.art.onsets ? ctx.fileHash(ctx.art.onsets) : null, code: ctx.hashTree(path.join(ROOT, 'engine/audio')),
+    });
+  },
   outputs: () => ({ cuecheckLog: 'audio/cuecheck.txt' }),
   async run(ctx) {
+    assertNotAborted(ctx);
     placeEventsForLegacy(ctx);
     const fo = path.join(ctx.film.dir, 'out');
     ctx.legacy.place(path.join(fo, 'mix.wav'), ctx.art.mix);
@@ -350,7 +616,9 @@ export const cuecheck = {
     if (c.grid) a.push('--grid', String(c.grid));
     if (c.tolMs != null) a.push('--tol-ms', String(c.tolMs));
     if (c.quietDb != null) a.push('--quiet-db', String(c.quietDb));
-    const r = await ctx.exec(...ctx.py(a), { label: '拍点核对', timeoutSec: 600, okCodes: [0, 1] });
+    const r = await ctx.exec(...ctx.py(a), { label: '拍点核对', timeoutSec: 600, okCodes: [0, 1, 4], ...signalOpt(ctx) });
+    assertNotAborted(ctx);
+    fs.mkdirSync(path.join(ctx.run.dir, 'audio'), { recursive: true });
     fs.writeFileSync(path.join(ctx.run.dir, 'audio', 'cuecheck.txt'), r.stdout);
     if (r.code !== 0 || !/CUECHECK OK/.test(r.stdout)) ctx.fail(4, 'cuecheck-failed', '声画拍点核对不通过（CUECHECK FAIL）', `逐条偏差见 ${ctx.rel(path.join(ctx.run.dir, 'audio', 'cuecheck.txt'))}；改 timeline.js 的打点或 mix.py 的起音`);
     return { ok: true };
@@ -364,6 +632,7 @@ const offscreenEncode = ctx => resolveEncode({ mode: ctx.opts.mode, encoder: ctx
 // 离屏出片（--renderer offscreen）：同画幅、同帧率、同查询串，产物同样是 work/video.mp4，后面的封装、网页版、QA 不变。
 // 帧数、画幅、帧率照样核对；GPU 记 Dawn 报告的适配器。
 async function offscreenVideo(ctx) {
+  assertNotAborted(ctx);
   if (!fs.existsSync(offscreenEntry(ctx))) ctx.fail(2, 'no-offscreen-entry', `--renderer offscreen 要作品目录里有 offscreen.mjs：${path.relative(process.cwd(), offscreenEntry(ctx))} 不存在`, '作品要写成双实现（A 路线页面与离屏共用场景），做法见 docs/offscreen/README.md 7.11；不是双实现就去掉 --renderer');
   const out = path.join(ctx.run.work, 'video.mp4');
   // 显卡秒：离屏渲染器写 --usage 计量文件（口径见 lib/usage.mjs），出片编排在它确认退出后只认定稿（tools/film/lib/session.mjs 的 addUsageRecord 同一做法）
@@ -371,7 +640,8 @@ async function offscreenVideo(ctx) {
   (ctx.usageRecords ??= []).push(usage);
   // --usage 不进 offscreenArgs：那是缓存键的一部分，计量文件的位置每次不同。ipcStop：停止时先发 IPC 停止通知、等它写完定稿
   const r = await ctx.exec(process.execPath, [OFFSCREEN_CLI, ...offscreenArgs(ctx), '--out', out, '--usage', usage, '--json'],
-    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300, ipcStop: true });
+    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300, ipcStop: true, ...signalOpt(ctx) });
+  assertNotAborted(ctx);
   let offData = null;
   try { offData = JSON.parse(String(r?.stdout ?? '').trim()).data ?? null; } catch { /* --json 的 stdout 只有信封；读不到就只记离屏 */ }
   const adapter = offData?.adapter ?? null;
@@ -402,6 +672,9 @@ const PAGE_VIDEO_FILES = [
 
 const video = {
   id: 'video', title: '逐帧渲染（engine/render/video.mjs，或 --renderer offscreen 时 engine/offscreen/cli.mjs）',
+  parallelGroup: 'audio-video',
+  parallelBranch: 'video',
+  parallelWhen: ctx => !usesOffscreenDaemon(ctx),
   key: ctx => {
     if (ctx.opts.renderer !== 'offscreen') {
       return ctx.hashJson({
@@ -426,6 +699,7 @@ const video = {
   // 整步复用缓存：这一轮没渲，不登记用量记录（出片编排据此记 0）
   restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; },
   async run(ctx) {
+    assertNotAborted(ctx);
     // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里（离屏渲染器写 --usage 计量文件），
     // 出片编排在渲染器确认退出后读定稿（tools/film/lib/session.mjs）；起渲染器之前先登记记录的位置
     if (ctx.opts.renderer === 'offscreen') return offscreenVideo(ctx);
@@ -437,11 +711,12 @@ const video = {
       const qaFilm = ctx.filmEffective?.path || path.join(ctx.film.dir, 'film.json');
       await ctx.exec(process.execPath, [R('video.mjs'), ctx.film.pageDir, ...videoArgs(ctx), '--out', out, '--qa-records', ctx.run.work, '--qa-film', qaFilm],
         // ipcStop：停止时先发 IPC 停止通知、等它自己收尾写完定稿（跨平台，Windows 上不能靠信号），等不到再结束进程树
-        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300, ipcStop: true });
+        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300, ipcStop: true, ...signalOpt(ctx) });
     } finally {
       // video.mjs 在部分失败路径上会留下 .segs-*（加固计划 TOOLS-08）：段目录只会出现在输出旁，这里统一扫掉
       for (const n of fs.existsSync(ctx.run.work) ? fs.readdirSync(ctx.run.work) : []) if (n.startsWith('.segs-')) fs.rmSync(path.join(ctx.run.work, n), { recursive: true, force: true });
     }
+    assertNotAborted(ctx);
     const gpu = renderedGpu(out) || ctx.meta.probe?.gpu || null;
     const info = await ctx.media.probe(ctx.exec, out);
     const bad = [];

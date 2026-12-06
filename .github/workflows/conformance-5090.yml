@@ -111,7 +111,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          cache: npm
+          package-manager-cache: false
       - id: check-no-blender
         name: 核查运行器无 Blender 隔离边界（防作弊：PATH 与常见路径不得存在可执行 Blender 文件）
         run: |
@@ -198,7 +198,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          cache: npm
+          package-manager-cache: false
       - name: 下载上游小卷考试报告与锁定采集日期
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -230,6 +230,17 @@ jobs:
         with:
           path: .nightly-state
           key: ${{ steps.prep.outputs.restore_key }}
+      - id: prep-integration-env
+        name: 准备全量集成测试环境（仓库 .venv 按 requirements.lock 装齐，Python 依赖与 ffmpeg / 浏览器 / sh 缺任一项直接红灯，并生成演示作品的字体子集）
+        run: |
+          set -euo pipefail
+          npm ci
+          node tools/env/setup.mjs --skip-npm --skip-browser --no-hooks
+          node tools/run-tests.mjs --require python:numpy+scipy+numba+soundfile+soxr+PIL+fontTools+brotli --require ffmpeg --require browser --require sh --list
+          # 与 ci.yml 同口径：style 等域要 films/wonderx-m0、films/wonderx 的字体子集（子集化用上面的仓库 .venv）
+          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+          node tools/fonts/subset.mjs films/wonderx-m0
+          node tools/fonts/subset.mjs films/wonderx
       - id: nightly
         name: 夜间重建（完整 5 阶段串行流水线：接入上游 exam 结果、全量集成测试、探针终渲、三部已发布作品 5090 容差校验、治理遥测采集与实验室状态汇总）
         env:

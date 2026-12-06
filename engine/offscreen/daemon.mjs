@@ -389,10 +389,13 @@ export async function executeOffscreenJob({
       });
       const total = params.to - params.from;
       const hashes = params.hashFrames ? [] : null;
+      const cacheStats = { rendered: 0, reused: 0 };
+      const noCache = Boolean(params.noCache);
       let done = 0;
       const t1 = process.hrtime.bigint();
       await renderFrames({
         host, work, from: params.from, to: params.to, inflight: params.inflight, format: pixFmt, gpuMeter, signal,
+        noCache, stats: cacheStats,
         onFrame: async (f, px) => {
           if (params.hashFrames) hashes.push(sha16(px));
           await enc.write(px);
@@ -409,11 +412,13 @@ export async function executeOffscreenJob({
       }
       fs.renameSync(partial, params.out);
       const data = {
-        frames: total, from: params.from, to: params.to, width: params.width, height: params.height, fps: params.fps,
+        frames: total, renderedFrames: cacheStats.rendered, reusedFrames: cacheStats.reused, noCache,
+        from: params.from, to: params.to, width: params.width, height: params.height, fps: params.fps,
         pixFmt, encoder, mode: encodeMode, cq, qp, profile: encPick.profile, reason: encPick.reason,
         seconds: +seconds(t0).toFixed(2), renderFps: +(total / Math.max(renderS, 1e-6)).toFixed(1), adapter, frameHashes: hashes,
       };
-      humanLines.push(`完成 ${repoRel(params.out).startsWith('..') ? params.out : repoRel(params.out)}  ${total} 帧（${params.from}–${params.to - 1}）  ${params.width}×${params.height} ${params.fps} fps  ${data.seconds}s（渲染+编码 ${data.renderFps} 帧/秒）`);
+      const reuseNote = cacheStats.reused > 0 ? `  复用 ${cacheStats.reused}/${total} 帧` : '';
+      humanLines.push(`完成 ${repoRel(params.out).startsWith('..') ? params.out : repoRel(params.out)}  ${total} 帧（${params.from}–${params.to - 1}）  ${params.width}×${params.height} ${params.fps} fps  ${data.seconds}s（渲染+编码 ${data.renderFps} 帧/秒）${reuseNote}`);
       return {
         data,
         outputs: [{ path: params.out, sha256: shaHex(fs.readFileSync(params.out)), kind: 'video' }],

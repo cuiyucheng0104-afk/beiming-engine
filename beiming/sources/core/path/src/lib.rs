@@ -661,6 +661,12 @@ fn prepare_inner(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f
     if sc.retained.light_nodes.len() == order.len() {
         sc.retained.light_nodes = order.iter().map(|&i| sc.retained.light_nodes[i].clone()).collect();
     }
+    // 北冥：卡通参数表登记的主光是重排前的下标（pack.rs `toon_record`），跟着换成重排后的（没有主光的 TOON_NO_KEY 不动）
+    for t in &mut sc.toon_materials {
+        if let Some(k) = order.iter().position(|&i| i as u32 == t.more[3]) {
+            t.more[3] = k as u32;
+        }
+    }
     let n_dir = sc.lights.iter().filter(|l| l.pos[3] == 0.0).count() as u32;
     let first_shadowed = sc.lights.iter().position(|l| class(l) == 2).unwrap_or(sc.lights.len()) as u32;
     timings.push(("sky_ms".into(), t.elapsed().as_secs_f64() * 1000.0));

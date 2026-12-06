@@ -126,7 +126,7 @@ test('settings.json：在项目级禁用全局风格库插件，并排除归档�
 test('仓库 skill：头信息、中文触发词、入口流程与红线', () => {
   const dir = path.join(ROOT, '.claude', 'skills');
   const names = fs.readdirSync(dir).filter(n => fs.statSync(path.join(dir, n)).isDirectory()).sort();
-  assert.deepEqual(names, ['beiming-film', 'beiming-review']);
+  assert.deepEqual(names, ['beiming-film', 'beiming-review', 'sound-design']);
   for (const n of names) {
     const text = read(`.claude/skills/${n}/SKILL.md`);
     const fm = text.match(/^---\n([\s\S]*?)\n---\n/);
@@ -144,8 +144,34 @@ test('仓库 skill：头信息、中文触发词、入口流程与红线', () =>
     'cases/vendor/', 'lemo-opuscar', '~/lemo-my-styles', '上游资料', 'routes/c-style/STYLES.md', '用户原话']) {
     assert.ok(film.includes(must), `beiming-film 正文缺「${must}」`);
   }
+  assert.ok(film.includes('.claude/skills/sound-design/SKILL.md'), 'beiming-film 正文应指向内置 sound-design 技能');
   const review = read('.claude/skills/beiming-review/SKILL.md');
   for (const must of ['代理检查通过', 'ebur128', 'bt709', '用户原话', 'films/<名字>/out/']) assert.ok(review.includes(must), `beiming-review 正文缺「${must}」`);
+  const sound = read('.claude/skills/sound-design/SKILL.md');
+  const soundFm = sound.match(/^---\n([\s\S]*?)\n---\n/);
+  const soundDesc = soundFm[1].match(/^description: (.+)$/m)?.[1] ?? '';
+  assert.doesNotMatch(soundDesc, /^[>|]/, 'sound-design 的 description 须为单行，不能用 YAML 折叠/字面块');
+  assert.ok(soundDesc.length >= 20 && soundDesc.length <= 1024, 'sound-design 的 description 长度须在 20..1024 字符之间');
+  for (const w of ['北冥仓库', '声音', '音效', '混音']) assert.ok(soundDesc.includes(w), `sound-design 的描述缺触发词「${w}」`);
+  for (const must of ['engine/audio/resolve_sfx.py', 'real_first', 'gpu_bne_first', 'audio.lock.json', 'BEIMING_AUDIO_LOCK', 'references/five-stage-recipes.md']) {
+    assert.ok(sound.includes(must), `sound-design 正文缺「${must}」`);
+  }
+  const recipes = read('.claude/skills/sound-design/references/five-stage-recipes.md');
+  for (const must of ['sfx_library', 'resolve_sfx', 'prepare_audio_lock', 'resolve_from_lock_only']) {
+    assert.ok(recipes.includes(must), `sound-design recipes 缺「${must}」`);
+  }
+  const cleanRoomForbidden = [
+    [new RegExp('\\bmag' + 'pie\\b', 'i'), '不应包含第三方私有 MCP 前缀'],
+    [new RegExp('\\bgd' + 'rive\\b|drive\\.google\\.com', 'i'), '不应包含云盘静态索引假设'],
+    [/\b[a-z0-9-]+\.(?:internal|lan|corp|ts\.net)\b/i, '不应包含内网/私有主机名'],
+    [new RegExp('\\br' + 'og-\\d{3,4}\\b', 'i'), '不应包含私有工作站主机名'],
+    [/(?<![0-9.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}(?![0-9.])/, '不应包含 RFC1918 或 CGNAT 内网 IP'],
+  ];
+  for (const [label, doc] of [['sound-design/SKILL.md', sound], ['sound-design/references/five-stage-recipes.md', recipes]]) {
+    for (const [re, reason] of cleanRoomForbidden) {
+      assert.doesNotMatch(doc, re, `${label} Clean-Room 校验失败：${reason}`);
+    }
+  }
 });
 
 test('.ignore：默认跳过历史归档与第三方快照，其余目录都能搜', () => {
@@ -193,7 +219,8 @@ test('本机装了 Claude Code 时：claude doctor 不报项目设置无效（�
     fs.mkdirSync(path.join(dir, '.claude'));
     fs.copyFileSync(path.join(ROOT, '.claude', 'settings.json'), path.join(dir, '.claude', 'settings.json'));
     const r = spawnSync('claude', ['doctor'], { cwd: dir, encoding: 'utf8', timeout: 120000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    const text = `${r.stdout ?? ''}${r.stderr ?? ''}`.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    const escRe = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, 'g');
+    const text = `${r.stdout ?? ''}${r.stderr ?? ''}`.replace(escRe, '');
     assert.match(text, /Claude Code doctor/, `claude doctor 没有正常输出：${text.slice(0, 300)}`);
     // macOS 的临时目录是符号链接（/var → /private/var），doctor 可能打印任一种写法；两种都认。
     const names = [...new Set([dir, fs.realpathSync(dir)].flatMap(d => [path.join(d, '.claude', 'settings.json'), `${d.split(path.sep).join('/')}/.claude/settings.json`]))];

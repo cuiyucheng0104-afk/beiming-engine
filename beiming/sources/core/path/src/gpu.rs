@@ -840,7 +840,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 19] {
+    pub fn flags(&self) -> [(&'static str, bool); 20] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -862,6 +862,7 @@ impl KernelVariant {
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
             ("compact_attrs", compact_attrs(self.features) && !self.full_attrs),
+            ("toon_closure", (self.features & F_TOON) != 0),
         ]
     }
 
@@ -1269,6 +1270,7 @@ fn rest_key(scene: &Scene, prep: &crate::Prepared) -> [u8; 32] {
     put(bytemuck::cast_slice(&scene.object_ext));
     put(bytemuck::cast_slice(&scene.patterns));
     put(bytemuck::cast_slice(&scene.cycles_volumes));
+    put(bytemuck::cast_slice(&scene.toon_materials));
     put(bytemuck::cast_slice(&scene.gpu_vcolors));
     put(&crate::texpack::set_key(&scene.textures).to_le_bytes());
     // 两张表与 TLAS 的长度，每个实例用哪个网格，网格在池里的位置（BLAS 照它们建）
@@ -1622,6 +1624,9 @@ pub const F_SUBSURFACE: u32 = 1 << 2;
 pub const F_VOL_HOMO: u32 = 1 << 3;
 /// 北冥：Cycles 独立自发光 / 透明 / 多闭包组合图。与 `F_TRANSMISSION`、`F_SUBSURFACE` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
 pub const F_CLOSURE_GRAPH: u32 = 1 << 4;
+/// 北冥：有卡通材质（材质记录的闭包大类是 `MATERIAL_CLASS_TOON`，场景包的 `closure: "toon"`）。进 `F_SOURCE` 开启 WESL
+/// `toon_closure` 变体位：卡通的外观脸、参数表的读法、`CLOSURE_BSDF_TOON` 只编进这种场景的内核，别的场景源码逐字不变。
+pub const F_TOON: u32 = 1 << 5;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1695,7 +1700,7 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 pub const RIS_EXACT: usize = 8;
 /// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`). 北冥：贴图、材质函数、
 /// 不透明粒子也在内（它们都没有的内核用紧凑的三角形属性，`compact_attrs`）。
-pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE_GRAPH | F_TEX | F_FUNC | F_PEMIT;
+pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE_GRAPH | F_TOON | F_TEX | F_FUNC | F_PEMIT;
 
 /// 北冥：内核读三角形属性里的贴图坐标、切线、贴图取级常数与粒子面积，只在贴图（`F_TEX`）、材质函数（`F_FUNC`）、不透明粒子
 /// （`F_PEMIT`）之下。三样都没有的场景，三角形属性用紧凑的存法（`scene::GpuTriAttrCompact`，每个三角形 48 字节，原来 96 字节；
@@ -1803,6 +1808,9 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     }
     if ms.iter().any(|m| m.flags & crate::scene::MATERIAL_FLAG_ANISOTROPIC != 0) {
         f |= F_ANISOTROPIC;
+    }
+    if ms.iter().any(|m| (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT == crate::scene::MATERIAL_CLASS_TOON) {
+        f |= F_TOON;
     }
     if ms.iter().any(|m| {
         let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
@@ -2310,6 +2318,7 @@ impl Gpu {
             (Table::Patterns, bytemuck::cast_slice(&scene.patterns)),
             (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables())),
             (Table::CyclesVolumes, bytemuck::cast_slice(&scene.cycles_volumes)),
+            (Table::ToonMaterials, bytemuck::cast_slice(&scene.toon_materials)),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| p.1.len() as u64)), limit)?;
@@ -3364,7 +3373,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_VOL_HOMO", F_VOL_HOMO), ("F_CLOSURE_GRAPH", F_CLOSURE_GRAPH), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_VOL_HOMO", F_VOL_HOMO), ("F_CLOSURE_GRAPH", F_CLOSURE_GRAPH), ("F_TOON", F_TOON), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -3570,6 +3579,32 @@ mod tests {
                 let clamp_fn = clamped_code.split("fn film_clamp_contribution(").nth(1).expect("film_clamp_contribution").split("fn ").next().unwrap();
                 assert!(clamp_fn.contains("P.integrator.sobol_index_mask == 0u"), "film_clamp_contribution 应使用保值运行期掩码");
                 assert!(!clamp_fn.contains("3.0e38"), "film_clamp_contribution 不得使用会翻转 FLT_MAX 最低位的阈值");
+            }
+        }
+    }
+
+    /// 北冥：编译开关 `toon_closure` 管的是什么：场景有卡通材质（F_TOON）时内核里才有卡通参数表的读法、外观脸、CLOSURE_BSDF_TOON
+    /// 与接间接光的那几处；别的场景（各种特性、开不开光路通道与辅助层）里一样都没有，源码与加这个开关之前逐字相同。开了的变体
+    /// 过校验与 SPIR-V、MSL 两个后端的代码生成（不带 n2_closures 的这几种 every_kernel_variant_generates_spirv_and_msl 里没有）。
+    #[test]
+    fn the_toon_switch_is_only_the_toon_closure() {
+        if std::env::var("THREERT_LOOP_GUARD").is_ok() {
+            return;
+        }
+        let template = kernel_template();
+        for hwrt in [false, true] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_CLOSURE_GRAPH, F_VOL_HOMO, F_SOURCE & !F_TOON] {
+                let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
+                let toon = KernelVariant::new(hwrt, KernelSwitches::default(), features | F_TOON);
+                for (off, on) in [(plain, toon), (KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, ..toon })] {
+                    let (off, on) = (kernel_wgsl(&template, &off), kernel_wgsl(&template, &on));
+                    for gone in ["toon_camera_face", "toon_material_at", "ToonMaterial", "CLOSURE_BSDF_TOON", "TOON_NO_KEY", "toon_gather", "P.table_first_ext[1].z"] {
+                        assert!(!off.contains(gone), "没有卡通材质的内核里有 {gone} (features={features:#x})");
+                        assert!(on.contains(gone), "有卡通材质的内核里没有 {gone} (features={features:#x})");
+                    }
+                    naga_valid(&on);
+                    codegen_valid(&on);
+                }
             }
         }
     }

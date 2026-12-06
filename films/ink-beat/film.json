@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 2,
+  "id": "ink-beat",
+  "title": "墨拍",
+  "route": "a",
+  "backend": "webgpu",
+  "entry": "offscreen.mjs",
+  "output": {
+    "profile": "web-1080p24",
+    "width": 1920,
+    "height": 1080,
+    "fps": 24,
+    "frameCount": 144
+  },
+  "shots": [
+    {
+      "id": "S1",
+      "in": 0,
+      "out": 72,
+      "module": "offscreen.mjs",
+      "evaluation": "absolute",
+      "lookPreset": "beiming-original@v1/wide",
+      "note": "一拍二建立镜：青墨群峰与浮石印台全画幅一拍二律动（墨线 boilHold=2、颗粒 holdFrames=2、2D 朱印标尺同步量化），72 帧实渲 36 帧"
+    },
+    {
+      "id": "S2",
+      "in": 72,
+      "out": 120,
+      "module": "offscreen.mjs",
+      "evaluation": "absolute",
+      "lookPreset": "beiming-original@v1/hero",
+      "note": "顿拍冲刺 + 1 秒定格（Hitstop）：72–95 帧一拍二蓄力上扬（实渲 12 帧），96–119 帧整画幅顿拍定格锁死在冲击帧 96（实渲 1 帧、复用 23 帧）"
+    },
+    {
+      "id": "S3",
+      "in": 120,
+      "out": 144,
+      "module": "offscreen.mjs",
+      "evaluation": "absolute",
+      "lookPreset": "beiming-original@v1/wide",
+      "transition": "continuous",
+      "note": "一拍一收镜对照段：镜头与光感每帧连续缓推，stateKey 按 Fail-Closed 返回 null，24 帧全部实渲零误复用"
+    }
+  ],
+  "events": [
+    {
+      "id": "beat-start",
+      "frame": 0,
+      "shot": "S1",
+      "visual": "monolith-rise",
+      "note": "一拍二节拍起拍"
+    },
+    {
+      "id": "cut-thrust",
+      "frame": 72,
+      "shot": "S2",
+      "visual": "hero-cut",
+      "note": "切至近景英雄机位，开始蓄力上扬"
+    },
+    {
+      "id": "hitstop-lock",
+      "frame": 96,
+      "shot": "S2",
+      "visual": "seal-impact",
+      "note": "印石落定冲击帧：96–119 帧整画幅定格停顿 1 秒"
+    },
+    {
+      "id": "release-pull",
+      "frame": 120,
+      "shot": "S3",
+      "visual": "continuous-release",
+      "note": "定格释放，切回一拍一连续缓推收尾"
+    }
+  ],
+  "audio": {
+    "mode": "none"
+  },
+  "deliveries": [
+    "web-1080p24"
+  ],
+  "style": {
+    "id": "beiming-original",
+    "version": 1,
+    "lock": "../../engine/style/beiming-original.v1.json",
+    "baseline": "../../media/shot_1.6.jpg",
+    "note": "画风 beiming-original@v1，配合一拍二墨线沸腾与一拍二颗粒（grainHold=2）作为 WP2.3 stateKey(f) 真实离屏样板"
+  },
+  "assets": [
+    "paper"
+  ],
+  "credits": [
+    {
+      "what": "《墨拍》全程序化 WebGPU TSL 场景、一拍二/定格时间表与 Fail-Closed stateKey 实现",
+      "owner": "北冥引擎 Beiming Engine",
+      "license": "随本仓分发（LICENSE）",
+      "source": "films/ink-beat/offscreen.mjs"
+    }
+  ],
+  "aigc": {
+    "contains": false,
+    "note": "全部三维造型、着色、动画与显示层均由确定性代码程序化生成，不含 AI 生成素材。"
+  },
+  "gates": {
+    "look": "required",
+    "animatic": "required",
+    "final": "required"
+  },
+  "qa": {
+    "intentional": [
+      {
+        "kind": "freeze",
+        "from": 96,
+        "to": 120,
+        "shot": "S2",
+        "reason": "S2 印石落定冲击帧（96–119 帧）1 秒刻意顿拍定格（Hitstop）"
+      }
+    ]
+  }
+}

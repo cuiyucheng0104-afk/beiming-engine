@@ -354,6 +354,27 @@ class Units(unittest.TestCase):
                            ('command', {'argv': ['x', '{rate}']}, {'argv': ['x', '{rate}'], 'rate': None}), ('say', {'rate': 180}, {})):
             self.assertNotEqual(PV.get(name, 'v', None, a).identity(), PV.get(name, 'v', None, b).identity(), (name, a, b))
 
+    def test_recorded_audio_path_containment_and_leading_space(self):
+        td = H.tmpdir('voice-path')
+        self.addCleanup(shutil.rmtree, td, True)
+        film = os.path.join(td, 'film')
+        H.film_json(film, frames=120, fps=FPS)
+        outside = os.path.join(td, 'outside.wav')
+        t = np.arange(H.N(0.4)) / 48000.0
+        sf.write(outside, 0.2 * np.sin(2 * np.pi * 440 * t), 48000, subtype='PCM_16')
+        link_p = os.path.join(film, 'link.wav')
+        os.symlink(outside, link_p)
+        for bad in ('../outside.wav', outside, 'link.wav'):
+            dialogue(film, lines=[{'id': 'B1', 'speaker': 'narrator', 'text': '越界', 'at': 0, 'audio': bad}])
+            with self.assertRaises(DL.DialogueError) as cm:
+                DL.build(film, out=os.path.join(td, 'out-bad'))
+            self.assertEqual(cm.exception.code, 'contract.voice-audio-path', bad)
+        spaced = os.path.join(film, ' take.wav')
+        sf.write(spaced, 0.2 * np.sin(2 * np.pi * 440 * t), 48000, subtype='PCM_16')
+        dialogue(film, lines=[{'id': 'S1', 'speaker': 'narrator', 'text': '空格文件名', 'at': 0, 'audio': ' take.wav'}])
+        res = DL.build(film, out=os.path.join(td, 'out-ok'))
+        self.assertEqual(res['lines'][0]['provider']['file'], ' take.wav')
+
 
 if __name__ == '__main__':
     unittest.main()

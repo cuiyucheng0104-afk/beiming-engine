@@ -156,6 +156,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `WORKERS_4K` | 渲染（engine/render） | `build.sh --4k` 时并行的浏览器数 | 8 |
 | `BEIMING_USAGE_RECEIPT` | 渲染（engine/render） | 远端派发代理或编排器传给渲染命令的独立固定大小用量回执文件路径（原子写入最终显卡秒、`costGap` 与已核验批次小计，不受 stdout 截断或工作树清理影响；由工具设置，不要手动设） | 不设 |
 | `BEIMING_OUTPUTS_MANIFEST` | 渲染（engine/render） | 远端派发代理传给仓库命令行的独立完整产物清单文件路径（原子写入信封 `outputs` 列表，防止海量静帧撑爆 stdout 尾部缓冲导致产物无法核验；由工具设置，不要手动设） | 不设 |
+| `BEIMING_PIPELINE_SERIAL` | 出片编排（tools/film） | 设为 `1` / `true` / `yes` 时关闭出片管线内 `(mix -> cuecheck)` 与 `video`/`pathtrace` 的并发支路，强制按步骤顺序串行执行（排障与回归比对用） | 不设（默认允许相邻分支并发） |
 | `BEIMING_OFFSCREEN_DAEMON` | 离屏出片（engine/offscreen） | 控制 `offscreen render/stills/probe/profile` 是否连本机常驻守护进程（`1`/`auto` 连不上退回冷启动，`on`/`required` 必须连上，或写 socket 路径）；CLI `--daemon` 优先 | 不设（默认 `off`，一次性进程） |
 | `BEIMING_OFFSCREEN_SOCKET` | 离屏出片（engine/offscreen） | 覆写离屏守护进程默认的本机 Unix Domain Socket / Windows Named Pipe 路径；类 Unix 上父目录须为本人所有、非符号链接、权限 0700，否则守护进程拒绝监听 | `$XDG_RUNTIME_DIR/beiming-offscreen.sock`（无则 `<临时目录>/beiming-offscreen-<uid>/daemon.sock`；Windows 为带仓库与用户名哈希的命名管道，只有系统默认访问控制） |
 | `BEIMING_SHADER_CACHE` | 离屏出片（engine/offscreen） | 驱动级着色器磁盘缓存开关；设为 `0`/`off`/`false` 时不自动配置到仓库 `.cache/` | 启用（不设则自动配置） |
@@ -178,6 +179,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_CJK_FONT` | 声音 | 声音自检图（`engine/audio/scope.py`）用的中文字体文件；找不到系统中文字体时设它 | 按 macOS、Windows（`%WINDIR%\Fonts`）、Linux 的常见位置查找 |
 | `BEIMING_AUDIO_OUT` | 声音 | 统一出片传给作品声音脚本的输出 wav 路径（`out/<运行号>/audio/mix.wav`），不要手动设 | 由统一出片设置；单独跑 `sound.py` / `mix.py` 时写 `films/<名>/out/mix.wav` |
 | `BEIMING_AUDIO_STEMS` | 声音 | 统一出片传给作品声音脚本的分轨输出目录（`out/<运行号>/audio/stems`），不要手动设 | 由统一出片设置；单独跑声音脚本时写 `<mix.wav 所在目录>/stems` |
+| `BEIMING_AUDIO_LOCK` | 声音 | 统一出片在作品目录存在 `audio.lock.json` 时传给声音脚本的锁定文件路径，不要手动设 | 由统一出片设置（作品目录无 `audio.lock.json` 时不设） |
 | `BEIMING_DIALOGUE_DIR` | 声音 | 统一出片自动合成 `dialogue.json` 后传给作品声音脚本的对白产物目录（含 `voice.wav`、`voice.json`），不要手动设 | 由统一出片设置（没有对白时为空） |
 | `BEIMING_KINEMATICS` | 声音 | 统一出片开启 `audio.telemetry` 时传给作品声音脚本的逐帧画面遥测路径（`out/<运行号>/kinematics.json`），不要手动设 | 由统一出片设置（未开启遥测时为空） |
 | `BEIMING_ACESTEP_URL` | 声音（ACE-Step 1.5） | `npm run audio:music`（`engine.audio.music_gen`）的 ACE-Step 1.5 Cover 配乐服务端地址；`--endpoint` 优先，未设时可用 `--ssh` 建临时本地端口转发 | 不设（离线导引轨 `--provider guide` 不需要） |
@@ -197,9 +199,11 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `FREESOUND_TOKEN` | 声音（Freesound） | Freesound API Key；仅在用 `tools/fetch_sfx.py` 搜索或下载 CC0 真实录音音效（供 `audio/mix.py --real-sfx`）时需要 | 不设（默认合成音效不需要） |
 | `MINIMAX_API_KEY` | 声音（MiniMax） | MiniMax 云端语音合成（`engine.audio.voice`，`provider=minimax`）的 API Key；也可存入系统钥匙串 `beiming-minimax` | 不设（离线 `synthetic`/`say`/`command` 不需要） |
 | `BEIMING_MINIMAX_KEY` | 声音（MiniMax） | `MINIMAX_API_KEY` 的备用名；未设 `MINIMAX_API_KEY` 时由 MiniMax 配音适配层读取 | 不设 |
-| `BEIMING_SFX_ROOT` | 声音 | 音效库可选本机挂载根目录（向后兼容；解析顺序优先本机缓存，再查此目录，最后按需拉取） | 不设 |
-| `BEIMING_SFX_CACHE` | 声音 | 音效库本机缓存目录（`tools/sfx_library.py` 的 `--cache-dir` 优先） | `~/.cache/beiming/sfx` |
-| `BEIMING_SFX_REMOTE` | 声音 | 音效库按需拉取使用的 rclone 远端名（`--remote` 优先；未设时回退到索引清单配置） | 不设（按清单配置或 gid 直链拉取） |
+| `BEIMING_SFX_CONFIG` | 声音 | 通用 BYO 音效库配置文件路径（支持多目录 `roots`、许可白名单与缓存目录设置） | `~/.config/beiming/sfx.json` |
+| `BEIMING_SFX_ROOT` | 声音 | BYO 音效库本地/内网共享盘根目录覆盖（优先级高于 `sfx.json`；支持多路径分隔） | 不设 |
+| `BEIMING_SFX_CACHE` | 声音 | 音效库本地 SQLite FTS5 索引与音频缓存目录（`tools/sfx_library.py` 的 `--cache-dir` 优先） | `~/.cache/beiming/sfx` |
+| `BEIMING_SFX_POLICY` | 声音 | 统一声源路由层（`resolve_sfx`）默认路由策略：`real_first`（默认）或 `gpu_bne_first`（非法值 Fail-Closed） | `real_first` |
+| `BEIMING_SFX_OFFLINE` | 声音 | 设为 `1` 时强制统一声源路由层离线运行，跳过 `tier2_freesound` 等在线拉取源并平滑回退 | 不设（默认仅在显式提供在线源时触发） |
 | `BEIMING_FONT_CACHE` | 字体（tools/fonts） | 原始 OFL 字体的缓存目录（`fetch` 下载、`subset` 子集化都读它）；多个检出可以共用一份 | 仓库根的 `.cache/fonts`（已被 git 忽略） |
 | `BEIMING_SH` | 过渡期 sh | POSIX sh 的完整路径（Windows 上 Git for Windows 装在非默认位置时用）；常规出片已默认走 Node / Python，仅直接调用 `.sh` 兼容壳或 `.sh` 声音脚本时需要 | PATH 里的 sh；Windows 上自动查找 Git for Windows 的 `bin\sh.exe` |
 | `RAEA_BIN` | B 路线 | 原生运行时可执行文件的完整路径；安装包要保留 `bin/` 与 `share/` | 不设（B 路线必需） |

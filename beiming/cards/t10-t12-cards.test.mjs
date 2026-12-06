@@ -233,7 +233,7 @@ frames = [0, 3, 5, 7, 11]
 def render(f):
     scene.frame_set(f)
     loader.state(f, 0, {})
-    readings = loader.meta(f)
+    readings = loader.meta(f)['readings']
     assert readings['fit.distance'] > 0
     assert readings['schedule.partCount'] == 1
     assert (readings['shake.shakeM'] > 0) == (f >= 4)

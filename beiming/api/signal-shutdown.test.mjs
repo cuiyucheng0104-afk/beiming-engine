@@ -976,10 +976,12 @@ test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线�
   const receiptFile = join(dir, 'live-ckpt.receipt.json');
   const account = issueAccountToken(dataDir, { name: 'acct-live-ckpt' });
 
-  // 仅在 --internal-worker 内于第 2 帧渲染前同步阻塞 700ms（模拟第 1 帧完成后 EXR 写入/组包阻塞主线程），不伪造任何 IPC 用量消息
+  // 仅在 --internal-worker 内于第 2 帧渲染前同步阻塞 700ms（模拟第 1 帧完成后 EXR 写入/组包阻塞主线程），不伪造任何 IPC 用量消息。
+  // 阻塞结束后同步写一行 SYNC_BLOCK_ENDED 到 stderr：这是因果标记，主线程活过这 700ms 才写得出来，测试据此断言强退早于阻塞结束，不看墙钟。
   const preloadFile = join(dir, 'block-after-frame1.mjs');
   const pwUrl = import.meta.resolve('playwright-core');
   writeFileSync(preloadFile, `
+    import { writeSync } from 'node:fs';
     import { chromium } from ${JSON.stringify(pwUrl)};
     if (process.argv.includes('--internal-worker')) {
       const origConnect = chromium.connect;
@@ -997,6 +999,7 @@ test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线�
                 process.stdout.write('SYNC_BLOCK_AFTER_FRAME\\n');
                 const until = performance.now() + 700;
                 while (performance.now() < until) {}
+                writeSync(2, 'SYNC_BLOCK_ENDED\\n');
               }
             }
             return origEval(fn, arg);
@@ -1048,14 +1051,26 @@ test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线�
   assert.ok(browserPids.length > 0, '阻塞瞬间应存在真实浏览器子进程');
 
   const t0 = performance.now();
-  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  // 等进程退出且 stdout/stderr 管道关掉再读 stderr：标记是在主线程里同步写的，进程被 SIGKILL 就永远写不出来。
+  // 管道万一被别的进程拖着不关，退出 5 秒后也按已收集的 stderr 判，不让测试挂着；closed 记下走的是正常关管道还是这个兜底。
+  const exited = new Promise((resolve) => {
+    let done = false, timer = null;
+    const finish = (code, signal, closed) => { if (done) return; done = true; clearTimeout(timer); resolve({ code, signal, closed }); };
+    child.once('close', (code, signal) => finish(code, signal, true));
+    child.once('exit', (code, signal) => { timer = setTimeout(() => finish(code, signal, false), 5000); });
+  });
   process.kill(child.pid, 'SIGTERM');
   const exitRes = await exited;
   const elapsed = performance.now() - t0;
 
   assert.equal(exitRes.signal, null, stderr);
   assert.equal(exitRes.code, 143, stderr);
-  assert.ok(elapsed < 450, `80ms 硬截止必须在 700ms 主线程阻塞结束前强退，实测 ${elapsed.toFixed(1)}ms`);
+  // 管道跟着进程一起关掉才算干净退出：走了 5 秒兜底说明有子进程还拖着 stdout/stderr 没放
+  assert.equal(exitRes.closed, true, `退出后 5 秒内 stdout/stderr 管道没有关掉（退出用时 ${elapsed.toFixed(1)}ms）\n${stderr}`);
+  // 因果断言而不是墙钟上界：80ms 硬截止强退的是被阻塞的工作进程，它活不过 700ms 的同步循环；出现 SYNC_BLOCK_ENDED 就说明强退晚于阻塞结束。
+  // 监督进程退出前还要起 node 写兜底回执，并发负载下这段耗时没有可靠上界，不再用固定毫秒死线判。
+  assert.ok(!stderr.includes('SYNC_BLOCK_ENDED'), `80ms 硬截止必须在 700ms 主线程阻塞结束前强退，但工作进程活到了阻塞结束（退出用时 ${elapsed.toFixed(1)}ms）\n${stderr}`);
+  assert.ok(elapsed >= 60, `不应早于 80ms 截止点：${elapsed.toFixed(1)}ms`);
   assert.equal(await waitPidsExit(browserPids, 3000), true, `强退后真实浏览器进程必须退出 (${browserPids.join(',')})`);
 
   const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));

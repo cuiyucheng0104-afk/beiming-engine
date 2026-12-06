@@ -7,8 +7,10 @@
 // 计时只用单调时钟量耗时（记成本用），不进任何产物的内容。
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import process from 'node:process';
+import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timers';
 import { promisify } from 'node:util';
 import { loadQueue, openShotCache } from '../jobs/index.mjs';
 import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
@@ -18,7 +20,7 @@ import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutSc
 import { artifactUrl } from './client.mjs';
 import { ROUTES } from './contract.mjs';
 import { DELEGATE_HARD_TOKEN_CAP } from './delegate.mjs';
-import { ApiError, diagnostic, isRegistered } from './envelope.mjs';
+import { ApiError, diagnostic, isRegistered, registeredCode } from './envelope.mjs';
 import {
   deliverBundle, entitiesOf, frameSummary, layerL1, layerL2, layerL3, layerL5, measureMaster, readIndex, renderPlan, reviewKeyframeNumbers, reviewMaterials,
   sourcePool, writeIndex, writeVerification,
@@ -26,6 +28,8 @@ import {
 import { blenderImage, blenderInfo, ensureLut, ensureViewChain, monotonicMs, threeImage } from './runtime.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
+// 交付六件套进产物库时的 MIME：film.lock 与两份 json 同属 application/json
+const DELIVERY_MIME = { 'master.mp4': 'video/mp4', 'web.mp4': 'video/mp4', 'contact.png': 'image/png', 'report.json': 'application/json', 'run.json': 'application/json', 'film.lock': 'application/json' };
 const METRICS = {
   deliverSpec, audioLoudness, blackFreezeDup, cutYdif, cutScene,
   noiseResidual: videoNoiseResidual, aliasEdge: videoAliasEdge,
@@ -109,6 +113,7 @@ async function probeHasAudio(filePath) {
 }
 
 const bad = (message, extra) => new ApiError('usage.bad-argument', message, extra);
+const isPlainRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const r3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : v ?? null);
 
 /** 剥除错误消息里的文件系统路径（含带空格目录）、URL 与令牌，保留可诊断的业务失败原因。 */
@@ -132,6 +137,17 @@ export function sanitizeErrorText(raw) {
   return text.length > 240 ? `${text.slice(0, 240)}…` : text;
 }
 
+/** 只进服务端日志的错误文本：任何拒绝值都不会再抛（Symbol、无原型的对象、带抛错 getter 的对象转字符串会抛 TypeError），实在转不了给一句占位 */
+export function formatErrorForLog(e) {
+  try {
+    const own = sanitizeErrorText(e?.message);
+    if (own) return own;
+    return String(e);
+  } catch {
+    return '（无法转成文本的异常）';
+  }
+}
+
 /** 草稿档默认抽哪些帧：每个镜头的首、中、尾帧，加上落在镜头里的切点邻帧（够出切点条带） */
 export function samplePlan(film, shots) {
   const cuts = (film.transitions ?? []).map((t) => t.at);
@@ -142,8 +158,29 @@ export function samplePlan(film, shots) {
   });
 }
 
+/** 严格校验 shots / frames 的类型与非负整数约束：拒绝非数组、稀疏数组、负数、浮点数、NaN、非字符串镜头号等，fail-closed 抛 contract.bad-value（422） */
+export function assertValidPlanArgs({ shots, frames } = {}) {
+  if (shots !== undefined) {
+    if (!Array.isArray(shots)) throw new ApiError('contract.bad-value', 'shots 必须是非空字符串数组');
+    for (let i = 0; i < shots.length; i++) {
+      if (!Object.hasOwn(shots, i) || typeof shots[i] !== 'string' || !shots[i]) {
+        throw new ApiError('contract.bad-value', 'shots 的每一项必须是非空字符串');
+      }
+    }
+  }
+  if (frames !== undefined) {
+    if (!Array.isArray(frames)) throw new ApiError('contract.bad-value', 'frames 必须是非负整数数组');
+    for (let i = 0; i < frames.length; i++) {
+      if (!Object.hasOwn(frames, i) || !Number.isSafeInteger(frames[i]) || frames[i] < 0) {
+        throw new ApiError('contract.bad-value', 'frames 的每一项必须是非负整数');
+      }
+    }
+  }
+}
+
 /** 一次渲染要出哪些帧：[{ shot: 镜头 id, frames: [全片帧号] }]。点了帧就按帧分到镜头；没点时草稿档抽样、终渲档全出 */
-export function planOf(film, { shots, frames, tier }) {
+export function planOf(film, { shots, frames, tier } = {}) {
+  assertValidPlanArgs({ shots, frames });
   const wanted = shots?.length
     ? [...new Set(shots)].map((id) => film.shots.find((s) => s.id === id) ?? (() => { throw bad(`镜头 ${id} 不在片子里`, { hint: `片子里的镜头：${film.shots.map((s) => s.id).join('、')}` }); })())
     : film.shots;
@@ -185,13 +222,44 @@ export async function pickView(lock, shots, { chain, lut: lutOf }) {
   return { lutPath: lut?.path };
 }
 
+/** 把目录下的这几个文件逐个存进产物库：交回 { stored: { 文件名: { uri, bytes } }, unstored: [{ name, code }] }。
+ *  输入流自己管：产物库同步抛错、异步拒收或者收下后没读完，都在 finally 里关掉，不留文件描述符；存不进去的只记登记过的码（EN4） */
+export async function putDeliveryArtifacts(artifacts, dir, names) {
+  const stored = {};
+  const unstored = [];
+  for (const n of names) {
+    let stream;
+    try {
+      stream = createReadStream(join(dir, n));
+      // 销毁或读盘出错时流会发 error：先挂一个空监听，免得它变成没人接的 error 事件
+      stream.on('error', () => {});
+      const { uri, bytes } = await artifacts.put(stream, { mime: DELIVERY_MIME[n] });
+      stored[n] = { uri, bytes };
+    } catch (e) {
+      unstored.push({ name: n, code: registeredCode(e?.code) });
+    } finally {
+      stream?.destroy();
+    }
+  }
+  return { stored, unstored };
+}
+
 /**
  * 建这台服务器的重动词。store 是数据目录，library 是卡库，reviewer 是审片适配器（可以是 null），scheduler 不给就用 jobs 的默认调度器。
- * 交回 { submit, submitDelegate, view, wait, cancel, cancelAll, usageSummary, observeQuery, observeSheet, observeMetrics, review }。
+ * registry 是可选的 ExecutorRegistry（不给时帧源池用内建的 three、blender、core），infer 是可选的推理客户端（挂在执行器的 cx 上），
+ * artifacts 是可选的 ArtifactStore（给了时交付六件套再存一份进产物库，逐件的 uri 记在结论的 data.artifactStore 里）。
+ * 交回 { submit, preadmit, submitDelegate, view, wait, cancel, cancelAll, usageSummary, observeQuery, observeSheet, observeMetrics, review }。
  */
+const writeJsonAtomic = (file, target) => {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(`${file}.tmp`, jsonText(target));
+  renameSync(`${file}.tmp`, file);
+};
+
 export function createWork({
   store, library, reviewer, scheduler, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint,
-  createSourcePool = sourcePool, runDeliverBundle = deliverBundle,
+  createSourcePool = sourcePool, runDeliverBundle = deliverBundle, openQueue = loadQueue, writeDelegateJob = writeJsonAtomic,
+  registry = null, infer = null, artifacts = null,
 } = {}) {
   const queues = new Map();
   const running = new Map();
@@ -199,6 +267,7 @@ export function createWork({
   const waiters = new Set();
   const activeReviews = new Set();
   const sessionUsage = [];
+  const admissions = new Map(); // 作业号 → 准入方给的 { poolTarget, onSettle }；执行器跑完后换成待发的收尾通知 { onSettle, pending }
   const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
   let closing = false;
   let shutdownDeadline = null;
@@ -206,6 +275,16 @@ export function createWork({
   let shutdownGap = null;
   const assertNotClosing = () => {
     if (closing) throw new ApiError('busy.rev-conflict', '服务端正在关停，不再接受新作业', { status: 503 });
+  };
+  /** 发一次收尾通知 onSettle(jobOutcome, ledgerRow)：每个作业只有一条路径调到这里，所以恰好一次。它抛错只进日志，不动已落盘的东西，也不留未处理的 rejection */
+  const settle = (jobId, onSettle, outcome, ledgerRow = null) => {
+    admissions.delete(jobId);
+    if (typeof onSettle !== 'function') return;
+    try {
+      Promise.resolve(onSettle(outcome, ledgerRow)).catch((e) => globalThis.console.error(`[onSettle] 作业 ${jobId} 的收尾通知抛出异常：${formatErrorForLog(e)}`));
+    } catch (e) {
+      globalThis.console.error(`[onSettle] 作业 ${jobId} 的收尾通知抛出异常：${formatErrorForLog(e)}`);
+    }
   };
   const emitCheckpoint = () => {
     if (typeof onUsageCheckpoint === 'function') {
@@ -424,7 +503,7 @@ export function createWork({
   /* ---------------- 作业 ---------------- */
 
   function queue(id) {
-    if (!queues.has(id)) queues.set(id, loadQueue(store.filmDir(id), { handlers, ...(scheduler ? { scheduler } : {}) }));
+    if (!queues.has(id)) queues.set(id, openQueue(store.filmDir(id), { handlers, ...(scheduler ? { scheduler } : {}) }));
     return queues.get(id);
   }
 
@@ -437,6 +516,7 @@ export function createWork({
 
   const handler = (name, run) => async (cx) => {
     const { job, signal, snapshot } = cx;
+    const admission = admissions.get(job.id) ?? {};
     const { film: id, rev } = job.payload;
     const dir = jobDir(id, job.id);
     rmSync(dir, { recursive: true, force: true });
@@ -451,6 +531,7 @@ export function createWork({
       budget: job.payload.budget,
       signal,
       stopTimeoutMs: stopLimit,
+      ...(registry ? { registry } : {}),
     });
     const pool = makePool();
     let outcome, crash, cleanup;
@@ -473,7 +554,7 @@ export function createWork({
         if (lock.assets[`asset:exam-${film.exam}@1`] !== `sha256:${sha256File(examFile)}`) throw new ApiError('env.lock-required', '考题材料与修订锁不一致');
         meta.question = JSON.parse(readFileSync(examFile, 'utf8'));
       }
-      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, makePool, acc, film, lock, lockFile, lutPath, viewChain, meta });
+      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, makePool, acc, film, lock, lockFile, lutPath, viewChain, meta, ...(infer ? { infer } : {}) });
     } catch (e) {
       crash = true;
       const known = isRegistered(e?.code);
@@ -543,20 +624,38 @@ export function createWork({
     };
     sessionUsage.push(usageRecord);
     progress.delete(job.id);
+    // 结论与账本各自记下有没有真的落盘：收尾通知只交落了盘的那一份（见 submit 的 then）
     let persistError = null;
+    let outcomePersisted = false;
     try {
       writeOutcomeAtomic(dir, outcome);
+      outcomePersisted = true;
     } catch (e) {
       persistError = { kind: 'outcome-write-failed', error: e };
     }
+    const ledgerRow = {
+      step: `job.${name}`, job: job.id, rev, status, ok: !signal.aborted && outcome.ok, wallMs, gpuSeconds,
+      tokens: 0, modelTokens: acc.tokens, frames: acc.frames, renderedFrames: acc.frames, cachedFrames: acc.cachedFrames, sourceRenders: pool.renders,
+      ...(!usageComplete ? { usageComplete: false, costGap } : {}),
+    };
+    let ledgerPersisted = false;
     try {
-      store.ledger(id, {
-        step: `job.${name}`, job: job.id, rev, status, ok: !signal.aborted && outcome.ok, wallMs, gpuSeconds,
-        tokens: 0, modelTokens: acc.tokens, frames: acc.frames, renderedFrames: acc.frames, cachedFrames: acc.cachedFrames, sourceRenders: pool.renders,
-        ...(!usageComplete ? { usageComplete: false, costGap } : {}),
-      });
+      store.ledger(id, ledgerRow);
+      ledgerPersisted = true;
     } catch (e) {
       persistError ??= { kind: 'ledger-write-failed', error: e };
+    }
+    // 收尾通知等队列把作业记录落成终态再发（见 submit 的 then）：这里先把结论与账本行记下，后面计量落盘失败抛出去也不丢。
+    // 落盘失败时执行器会抛出去，作业记录最终是 failed 而不是这里预判的状态：终态由 submit 的 then 按作业记录核对后再通知。
+    // 等的人已经先收到过通知（执行器被中止后拖过了收尾宽限期），这里不再登记，免得留下没人发的条目
+    if (typeof admission.onSettle === 'function' && admissions.has(job.id)) {
+      admissions.set(job.id, {
+        onSettle: admission.onSettle,
+        pending: {
+          jobOutcome: { job: job.id, film: id, kind: name, rev, status, ok: !signal.aborted && outcome.ok, wallMs, outcome: outcomePersisted ? outcome : null, poolTarget: admission.poolTarget ?? null },
+          ledgerRow: ledgerPersisted ? ledgerRow : null,
+        },
+      });
     }
     if (persistError) {
       const persistGap = costGap ?? persistError.kind;
@@ -777,6 +876,8 @@ export function createWork({
       if (names.length !== 6 || Object.keys(kinds).some(n => !Object.hasOwn(verified.files, n))) {
         throw new ApiError('contract.delivery-mismatch', '交付产物没有齐备六件');
       }
+      // 注入了 ArtifactStore 时把六件套再存一份进产物库（内容寻址，磁盘布局不变）。存不进去不算交付失败，但在结论里如实列出，不藏
+      const { stored, unstored } = artifacts ? await step('artifacts', () => putDeliveryArtifacts(artifacts, bundle.dir, names)) : { stored: {}, unstored: [] };
       store.updateMeta(id, (m) => { m.lastDeliver = { job: job.id, rev, dir: `deliver/${job.id}/bundle`, ok: pass }; });
       // 保留策略：终稿每个镜头只留最近用过的一版，放了七天的条目清掉；清不动不影响已经出齐的六件套
       try { shotCache(id).prune(); } catch { /* 下一次交付再清 */ }
@@ -794,6 +895,8 @@ export function createWork({
         review: { status: l5.status, ...(l5.reason ? { reason: l5.reason } : {}), ...(l5.stoppedReason ? { stoppedReason: l5.stoppedReason } : {}) },
         unresolvedReviewOpinions,
         harvest,
+        // 逐件的 uri 放进 data 而不是 outputs：envelope/0.1 的 outputs 只带 kind、url、sha256
+        ...(artifacts ? { artifactStore: { stored: Object.keys(stored).length, uris: Object.fromEntries(names.map((n) => [n, stored[n]?.uri ?? null])), ...(unstored.length ? { failed: unstored } : {}) } } : {}),
       };
       const outputs = names.map((n) => ({ kind: kinds[n] ?? 'file', url: url(id, `${job.id}/bundle/${n}`), sha256: verified.files[n].sha256 }));
       if (!pass) {
@@ -804,11 +907,23 @@ export function createWork({
     }),
   };
 
-  /** 提交作业并开跑：kind 是 render | verify | deliver，payload 进作业记录。交回作业号。
-   *  草稿档的渲染作业里有核心帧源的镜头、片子里有核心镜头的草稿档核验作业，走 core 道：同一个调度器（一块卡）上同时只跑一个，第二个排队 */
-  function submit(id, kind, payload) {
+  /** 作业的本地准入检查与预算归一化，不建作业、不入队：停机状态、委托作业的 brief 与预算、含核心镜头的 final 档 verify（contract.unsupported-mode）、
+   *  核心 render 的 admitBudget（帧源接口契约 5.15 的码）；草稿档的核心核验作业不要求声明预算，墙钟取这一档的上限，由服务端填进作业记录，执行器照它收 core-render。
+   *  交回 { payload: 归一化后的, lane }。preadmit 与 submit 共用这一份：服务端在镜像进队列之前先跑一遍，镜像与本地作业消费同一份有效预算。
+   *  opts.preadmitted：调用方刚对同一份 payload、同一个修订跑过 preadmit，停机与道的推导照做，只是核心预算 admitBudget 不再跑第二遍
+   *  （它同步起 core-render pack-info，一次请求只挡事件循环一次） */
+  function checkAdmission(id, kind, payload, { preadmitted = false } = {}) {
     assertNotClosing();
     const tier = payload.tier;
+    if (kind === 'delegate') {
+      // 与编排器入口同一口径：预算三项都是可选的正整数；wallSeconds 要能折成整数毫秒进队列
+      const { brief, budget = {} } = payload;
+      if (typeof brief !== 'string' || !brief.trim()) throw bad('委托模式要 brief（需求原文）');
+      if (!isPlainRecord(budget) || !['tokens', 'gpuSeconds', 'wallSeconds'].every((k) => budget[k] === undefined || (Number.isSafeInteger(budget[k]) && budget[k] > 0))) {
+        throw bad('委托预算 tokens、gpuSeconds、wallSeconds 必须是正整数');
+      }
+      return { payload, lane: 'delegate' };
+    }
     const film = store.readFilm(id);
     // 写了 renderer 时出帧的是它那一套（片子描述契约 3.3）：和签锁、出片链同一口径
     const isCore = (shot) => Boolean(shot) && renderingOf(shot).source === 'core';
@@ -825,10 +940,9 @@ export function createWork({
     const core = kind === 'render' ? tier !== 'final' && (payload.plan ?? []).some((p) => isCore(film.shots.find((s) => s.id === p.shot)))
       : kind === 'verify' && film.shots.some(isCore);
     const lane = core ? 'core' : kind === 'verify' ? 'verify' : tier === 'final' ? 'final' : 'draft';
-    // 核验作业不要求声明预算：墙钟取这一档的上限，由服务端填进作业记录，执行器照它收 core-render
     if (core && kind === 'verify' && WALL_MAX[tier] !== undefined) payload = { ...payload, budget: { maxWallMs: WALL_MAX[tier] } };
-    // 核心作业入队之前过准入：没声明预算、声明的采样超档位上限、场景包的三角形数超声明，都不进队列（帧源接口契约 5.15 的码）
-    if (lane === 'core' && kind === 'render') {
+    // 核心作业入队之前过准入：没声明预算、声明的采样超档位上限、场景包的三角形数超声明，都不进队列（服务端镜像之前刚跑过的，这里不再跑第二遍）
+    if (lane === 'core' && kind === 'render' && !preadmitted) {
       const shots = payload.plan.flatMap((p) => {
         const shot = film.shots.find((s) => s.id === p.shot);
         return isCore(shot) ? [{ shot, frames: p.frames.map((f) => f - shot.in) }] : [];
@@ -840,14 +954,64 @@ export function createWork({
         throw new ApiError(e.code, e.message, { diagnostics: [diagnostic({ code: e.code, message: e.message })] });
       }
     }
+    return { payload, lane };
+  }
+
+  /** 预准入：只跑 checkAdmission，交回归一化后的 payload。给服务端在把作业镜像进外部队列之前用，镜像与之后的 submit（带 preadmitted）看到的是同一份准入结果与预算，
+   *  核心预算只在这一次跑 */
+  function preadmit(id, kind, payload) {
+    return checkAdmission(id, kind, payload).payload;
+  }
+
+  /** 提交作业并开跑：kind 是 render | verify | deliver，payload 进作业记录。交回作业号。
+   *  admission 是准入方给的 { poolTarget, onSettle }：池目标随作业记录落盘，作业记录落成终态后通知一次 onSettle(jobOutcome, ledgerRow)。
+   *  草稿档的渲染作业里有核心帧源的镜头、片子里有核心镜头的草稿档核验作业，走 core 道：同一个调度器（一块卡）上同时只跑一个，第二个排队。
+   *  本地准入在这里再跑一遍（服务端镜像之前的预准入挡不住绕过它的调用方）。opts.preadmitted 只给服务端镜像之前刚跑过 preadmit 的那一条路：
+   *  停机与道的推导照做，核心预算（admitBudget）不跑第二遍；不传的调用方照旧跑完整准入 */
+  function submit(id, kind, payload, admission = {}, { preadmitted = false } = {}) {
+    let lane;
+    ({ payload, lane } = checkAdmission(id, kind, payload, { preadmitted }));
     const jobId = store.nextJobId(id);
     const q = queue(id);
-    q.enqueue({ id: jobId, kind: lane, handler: kind, payload: { film: id, ...payload }, rev: payload.rev });
-    const done = q.runJob(jobId).then(() => {
-      // 排队时取消不会进入执行器，仍然留下这次作业的终态账目。
-      if (q.getJob(jobId).status === 'canceled' && !existsSync(join(jobDir(id, jobId), 'outcome.json'))) {
-        store.ledger(id, { step: `job.${kind}`, job: jobId, rev: payload.rev, status: 'canceled', ok: false, wallMs: 0, gpuSeconds: 0, tokens: 0, modelTokens: 0, frames: 0 });
+    // 准入方给的池目标随作业记录落盘（纯 JSON）；收尾通知留在进程里，按作业号取
+    admissions.set(jobId, admission);
+    // 入队或启动失败就不留这条准入记录（否则没人会替它发收尾通知）
+    let jobRun;
+    try {
+      q.enqueue({ id: jobId, kind: lane, handler: kind, payload: { film: id, ...payload, ...(admission?.poolTarget ? { poolTarget: admission.poolTarget } : {}) }, rev: payload.rev });
+      jobRun = q.runJob(jobId);
+    } catch (e) {
+      admissions.delete(jobId);
+      throw e;
+    }
+    const done = Promise.resolve(jobRun).then(() => {
+      const entry = admissions.get(jobId) ?? {};
+      // 执行器跑完了：作业记录刚落成终态，这时才通知，钩子回头查作业看到的就是终态
+      if (entry.pending) {
+        // 终态以落盘的作业记录为准：结论或账本写不了盘时执行器会抛出去，记录是 failed，不是执行器预判的状态；ok 严格跟着终态走
+        const state = q.getJob(jobId).status;
+        const jobOutcome = { ...entry.pending.jobOutcome, status: state, ok: state === 'succeeded' && entry.pending.jobOutcome.ok };
+        settle(jobId, entry.onSettle, jobOutcome, entry.pending.ledgerRow);
+        return;
       }
+      // 排队时取消不会进入执行器，仍然留下这次作业的终态账目。
+      const state = q.getJob(jobId).status;
+      const saved = join(jobDir(id, jobId), 'outcome.json');
+      if (state === 'canceled' && !existsSync(saved)) {
+        const ledgerRow = { step: `job.${kind}`, job: jobId, rev: payload.rev, status: 'canceled', ok: false, wallMs: 0, gpuSeconds: 0, tokens: 0, modelTokens: 0, frames: 0 };
+        let ledgerPersisted = false;
+        try {
+          store.ledger(id, ledgerRow);
+          ledgerPersisted = true;
+        } catch { /* 账本写不了盘：通知照发，账本行交 null */ }
+        settle(jobId, entry.onSettle, { job: jobId, film: id, kind, rev: payload.rev, status: 'canceled', ok: false, wallMs: 0, outcome: null, poolTarget: entry.poolTarget ?? null }, ledgerPersisted ? ledgerRow : null);
+      } else if (TERMINAL.has(state)) {
+        // 执行器没走到记账那一步就到了终态（记账前抛了，或者被中止后拖过了收尾宽限期、作业先被判 canceled）：没有可交的结论与账本行，照样通知一次
+        settle(jobId, entry.onSettle, { job: jobId, film: id, kind, rev: payload.rev, status: state, ok: false, wallMs: 0, outcome: null, poolTarget: entry.poolTarget ?? null }, null);
+      }
+    }).finally(() => {
+      // 无论通知发没发成或 runJob 是否 reject，这条准入记录到此为止，不在进程里留着
+      admissions.delete(jobId);
     });
     running.set(jobId, done);
     done.then(() => running.delete(jobId), () => running.delete(jobId));
@@ -899,28 +1063,46 @@ export function createWork({
     return job;
   }
 
-  /** 提交委托作业：run({ signal, onTokens }) 交回编排结论 { status, stoppedReason?, stoppedAt?, failedAt?, bestRev, cost, outputs }。交回作业号 */
-  function submitDelegate(id, run) {
+  /** 提交委托作业：run({ signal, onTokens }) 交回编排结论 { status, stoppedReason?, stoppedAt?, failedAt?, bestRev, cost, outputs }。交回作业号。
+   *  admission 同 submit：{ poolTarget, onSettle } */
+  function submitDelegate(id, run, admission = {}) {
     assertNotClosing();
     const jobId = store.nextJobId(id);
-    const file = queue(id).jobFile(jobId);
-    const job = { format: 'job/0.1', id: jobId, request: { kind: 'delegate', vramMB: 0 }, handler: 'delegate', payload: { film: id, rev: store.rev(id) }, keep: 'none',
-      status: 'running', attempt: 1, events: [], steps: [] };
-    const event = (type, details) => job.events.push({ seq: job.events.length + 1, attempt: 1, type, ...details });
-    const save = () => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(`${file}.tmp`, jsonText(job)); renameSync(`${file}.tmp`, file); };
-    const finish = (status, reason) => {
-      const step = job.steps[0];
+    let file, job, runningJob;
+    const event = (target, type, details) => target.events.push({ seq: target.events.length + 1, attempt: 1, type, ...details });
+    const save = (target = job) => writeDelegateJob(file, target);
+    // 终态始终基于 running 基线构造并先写盘、写成了才换掉内存里的记录：写不了盘时内存与磁盘保持一致，兜底重写也不会产生重复终态事件
+    const finish = (status, reason, errorMessage) => {
+      const draft = globalThis.structuredClone(runningJob);
+      if (errorMessage !== undefined) draft.error = errorMessage;
+      const step = draft.steps[0];
       step.status = status === 'succeeded' || status === 'failed' ? status : 'stopped';
-      step.endEvent = event('step-end', { name: step.name, status: step.status });
-      job.status = status;
-      event(status, reason && { reason });
-      save();
+      step.endEvent = event(draft, 'step-end', { name: step.name, status: step.status });
+      draft.status = status;
+      event(draft, status, reason && { reason });
+      save(draft);
+      job = draft;
     };
-    event('queued');
-    event('running');
-    job.steps.push({ name: 'orchestrate', attempt: 1, startEvent: event('step-start', { name: 'orchestrate' }) });
-    save();
-    const controller = new AbortController();
+    admissions.set(jobId, admission);
+    try {
+      const poolTarget = admission?.poolTarget;
+      file = queue(id).jobFile(jobId);
+      job = {
+        format: 'job/0.1', id: jobId, request: { kind: 'delegate', vramMB: 0 }, handler: 'delegate',
+        payload: { film: id, rev: store.rev(id), ...(poolTarget ? { poolTarget } : {}) }, keep: 'none',
+        status: 'running', attempt: 1, events: [], steps: [],
+      };
+      event(job, 'queued');
+      event(job, 'running');
+      job.steps.push({ name: 'orchestrate', attempt: 1, startEvent: event(job, 'step-start', { name: 'orchestrate' }) });
+      runningJob = globalThis.structuredClone(job);
+      save();
+    } catch (e) {
+      // 第一笔记录落盘前任何步骤抛错：这个作业没有开始过，不留准入记录
+      admissions.delete(jobId);
+      throw e;
+    }
+    const controller = new globalThis.AbortController();
     const acc = { gpuSeconds: 0, frames: 0, tokens: 0, start: monotonicMs() };
     delegates.set(jobId, controller);
     progress.set(jobId, acc);
@@ -929,35 +1111,68 @@ export function createWork({
       try {
         res = await run({ signal: controller.signal, onTokens: (n) => { if (Number.isFinite(n) && n > 0) acc.tokens += Math.round(n); } });
       } catch (e) { res = { status: 'failed', message: sanitizeErrorText(e?.message) || '委托编排失败' }; }
+      let wallMs = 0, ledgerRev = job.payload.rev, delegateTokens = 0;
+      let ledgerPersisted = false;
       try {
         if (controller.signal.aborted) res = { ...res, status: 'canceled' };
         else if (!TERMINAL.has(res?.status)) res = { status: 'failed', message: '委托编排没有交回结论' };
-        const { status, cost = {}, delegateTokens = cost.tokens ?? 0, outputs = [], message, ...data } = res;
-        const wallMs = Math.round(monotonicMs() - acc.start);
+        const { status, cost = {}, delegateTokens: tokens = cost.tokens ?? 0, outputs = [], message, ...data } = res;
+        delegateTokens = tokens;
+        ledgerRev = data.bestRev ?? job.payload.rev;
+        wallMs = Math.round(monotonicMs() - acc.start);
         const outcome = status === 'failed'
           ? { ok: false, code: 'contract.bad-value', message: message ?? `委托出片没有完成（${data.failedAt ?? '未知步骤'}）`, data, outputs, next: [{ verb: `GET /v1/films/${id}/ledger`, why: '看花了多少、停在哪' }] }
           : { ok: true, data, outputs, next: [{ verb: `GET /v1/films/${id}/ledger`, why: '看这部片花了多少' }] };
         outcome.cost = { tokens: cost.tokens ?? 0, gpuSeconds: r3(cost.gpuSeconds ?? 0), wallMs };
         outcome.frames = 0;
         mkdirSync(jobDir(id, jobId), { recursive: true });
-        writeFileSync(join(jobDir(id, jobId), 'outcome.json'), jsonText(outcome));
-        store.ledger(id, { step: 'job.delegate', job: jobId, rev: data.bestRev ?? job.payload.rev, status, ok: outcome.ok, wallMs, gpuSeconds: 0, tokens: 0, modelTokens: delegateTokens, frames: 0 });
-        if (status === 'failed') job.error = outcome.message;
-        finish(status, status === 'canceled' ? 'canceled' : data.stoppedReason);
+        writeOutcomeAtomic(jobDir(id, jobId), outcome);
+        // 先确认 job.json 终态落盘再追加只增不减的 ledger.jsonl：避免首次 finish() 瞬时失败而兜底 finish('failed') 成功时
+        // 留下 ledger.jsonl=succeeded 与 job.json=failed 的状态分裂
+        finish(status, status === 'canceled' ? 'canceled' : data.stoppedReason, status === 'failed' ? outcome.message : undefined);
+        const ledgerRow = { step: 'job.delegate', job: jobId, rev: ledgerRev, status, ok: outcome.ok, wallMs, gpuSeconds: 0, tokens: 0, modelTokens: delegateTokens, frames: 0 };
+        store.ledger(id, ledgerRow);
+        ledgerPersisted = true;
+        // 记录落成终态、结论与账本都在盘上，这时才通知；ok 只在终态是 succeeded 时为真（stopped、canceled 的结论 ok 是 true，但作业没成）
+        settle(jobId, admission?.onSettle, { job: jobId, film: id, kind: 'delegate', rev: ledgerRow.rev, status, ok: status === 'succeeded', wallMs, outcome, poolTarget: admission?.poolTarget ?? null }, ledgerRow);
       } catch (e) {
-        // 结论、账本或记录写不了盘：记录尽量收在 failed，等的人才不会一直轮询。这个 promise 没人接，不能 reject。
+        // 结论、记录或账本写不了盘：记录尽量收在 failed，等的人才不会一直轮询。这个 promise 没人接，不能 reject。
+        const settleWallMs = wallMs || Math.round(monotonicMs() - acc.start);
+        let failedPersisted = false, persistError = null;
         try {
-          if (TERMINAL.has(job.status)) save();
-          // 结论可能已经写下、账本没写上：删掉它，免得 failed 的记录配一份说成功的结论
-          else { job.error = sanitizeErrorText(e?.message) || '委托结论落盘失败'; finish('failed'); rmSync(join(jobDir(id, jobId), 'outcome.json'), { force: true }); }
-        } catch { /* 盘还是写不了：记录留在 running */ }
+          // 结论可能已经写下、记录或账本没写上：先落 failed 终态再清掉过期结论，免得 failed 记录配一份说成功的结论
+          const errMsg = sanitizeErrorText(e?.message) || '委托结论落盘失败';
+          finish('failed', undefined, errMsg);
+          failedPersisted = true;
+          try { rmSync(join(jobDir(id, jobId), 'outcome.json'), { force: true }); } catch {}
+        } catch (persist) {
+          // 盘还是写不了：内存与磁盘上的记录保持原样
+          persistError = persist;
+        }
+        // 终态以落盘的记录为准（persisted terminal state guard）：failed 落了盘才补记一致的 failed 账本并通知。
+        // 连 failed 都写不上盘时 job.json 仍是 running，不提前追加账本也不向策略钩子谎报结案：只记服务端日志，
+        // 磁盘上遗留的 running 记录归重启后的恢复（recoverDelegate）收敛
+        if (failedPersisted) {
+          let failedLedgerRow = null;
+          if (!ledgerPersisted) {
+            const row = { step: 'job.delegate', job: jobId, rev: ledgerRev, status: 'failed', ok: false, wallMs: settleWallMs, gpuSeconds: 0, tokens: 0, modelTokens: delegateTokens, frames: 0 };
+            try {
+              store.ledger(id, row);
+              failedLedgerRow = row;
+            } catch { /* 账本写不了盘：通知照发，账本行交 null */ }
+          }
+          settle(jobId, admission?.onSettle, { job: jobId, film: id, kind: 'delegate', rev: ledgerRev, status: 'failed', ok: false, wallMs: settleWallMs, outcome: null, poolTarget: admission?.poolTarget ?? null }, failedLedgerRow);
+        } else {
+          globalThis.console.error(`[delegate] 作业 ${jobId} 的结论落盘失败（${formatErrorForLog(e)}），failed 终态也写不了盘（${formatErrorForLog(persistError)}）：作业记录仍是 ${job.status}，不发收尾通知`);
+        }
       } finally {
         delegates.delete(jobId);
         progress.delete(jobId);
+        admissions.delete(jobId);
       }
     })();
     running.set(jobId, done);
-    done.then(() => running.delete(jobId));
+    done.then(() => running.delete(jobId), () => running.delete(jobId));
     return jobId;
   }
 
@@ -1292,7 +1507,7 @@ export function createWork({
     let renderedFrames = 0;
     let gpuSeconds = 0;
     let costGap = null;
-    const controller = new AbortController();
+    const controller = new globalThis.AbortController();
     const reviewEntry = {
       film: id,
       controller,
@@ -1358,6 +1573,7 @@ export function createWork({
               blenderBin: blenderInfo()?.bin,
               signal: controller.signal,
               stopTimeoutMs: stopLimit,
+              ...(registry ? { registry } : {}),
             });
             const { records } = await renderPlan({
               film: reviewFilm,
@@ -1568,7 +1784,8 @@ export function createWork({
   }
 
   return {
-    submit, submitDelegate, view, wait, cancel, beginClosing, isClosing: () => closing, cancelAll, usageSummary, recordLedgerWriteGap,
+    submit, preadmit, submitDelegate, view, wait, cancel, beginClosing, isClosing: () => closing, cancelAll, usageSummary, recordLedgerWriteGap,
+    pendingAdmissions: () => admissions.size,
     observeQuery, observeSheet, observeMetrics, review,
   };
 }

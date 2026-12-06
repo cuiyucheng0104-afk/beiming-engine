@@ -426,6 +426,15 @@
       ]
     },
     {
+      "name": "BEIMING_PIPELINE_SERIAL",
+      "group": "出片编排（tools/film）",
+      "purpose": "设为 1 / true / yes 时关闭出片管线内 (mix -> cuecheck) 与 video/pathtrace 的并发支路，强制按步骤顺序串行执行（排障与回归比对用）",
+      "default": "不设（默认允许相邻分支并发）",
+      "readBy": [
+        "tools/film/lib/pipeline.mjs"
+      ]
+    },
+    {
       "name": "BEIMING_OFFSCREEN_DAEMON",
       "group": "离屏出片（engine/offscreen）",
       "purpose": "控制 offscreen render/stills/probe/profile 默认是否连本机常驻守护进程：1/auto 连不上退回冷启动，on/required 必须连上，或直接写 socket 路径；CLI --daemon 优先",
@@ -653,6 +662,15 @@
       ]
     },
     {
+      "name": "BEIMING_AUDIO_LOCK",
+      "group": "声音",
+      "purpose": "统一出片在作品目录存在 audio.lock.json 时传给声音脚本的锁定文件路径（工具设置，不要手动设）",
+      "default": "由统一出片设置（作品目录无 audio.lock.json 时不设）",
+      "readBy": [
+        "engine/render/build.mjs"
+      ]
+    },
+    {
       "name": "BEIMING_DIALOGUE_DIR",
       "group": "声音",
       "purpose": "统一出片自动合成 dialogue.json 后传给作品声音脚本的对白产物目录（含 voice.wav、voice.json；工具设置，不要手动设）",
@@ -834,9 +852,18 @@
       "external": "MiniMax"
     },
     {
+      "name": "BEIMING_SFX_CONFIG",
+      "group": "声音",
+      "purpose": "通用 BYO 音效库配置文件路径（支持多目录 roots、许可白名单与缓存目录设置）",
+      "default": "~/.config/beiming/sfx.json",
+      "readBy": [
+        "engine/audio/sfx_library.py"
+      ]
+    },
+    {
       "name": "BEIMING_SFX_ROOT",
       "group": "声音",
-      "purpose": "音效库可选本机挂载根目录（向后兼容；解析顺序优先本机缓存，再查此目录，最后按需拉取）",
+      "purpose": "BYO 音效库本地/内网共享盘根目录覆盖（优先级高于 sfx.json；支持多路径分隔）",
       "default": "不设",
       "readBy": [
         "engine/audio/sfx_library.py"
@@ -845,19 +872,28 @@
     {
       "name": "BEIMING_SFX_CACHE",
       "group": "声音",
-      "purpose": "音效库本机缓存目录（tools/sfx_library.py 的 --cache-dir 优先）",
+      "purpose": "音效库本地 SQLite FTS5 索引与音频缓存目录（tools/sfx_library.py 的 --cache-dir 优先）",
       "default": "~/.cache/beiming/sfx",
       "readBy": [
         "engine/audio/sfx_library.py"
       ]
     },
     {
-      "name": "BEIMING_SFX_REMOTE",
+      "name": "BEIMING_SFX_POLICY",
       "group": "声音",
-      "purpose": "音效库按需拉取使用的 rclone 远端名（--remote 优先；未设时回退到索引清单 sfx_library_manifest.json 配置）",
-      "default": "不设（按清单配置或 gid 直链拉取）",
+      "purpose": "统一声源路由层（resolve_sfx）默认路由策略：real_first（默认）或 gpu_bne_first（非法值 Fail-Closed）",
+      "default": "real_first",
       "readBy": [
-        "engine/audio/sfx_library.py"
+        "engine/audio/resolve_sfx.py"
+      ]
+    },
+    {
+      "name": "BEIMING_SFX_OFFLINE",
+      "group": "声音",
+      "purpose": "设为 1 时强制统一声源路由层离线运行，跳过 tier2_freesound 等在线拉取源并平滑回退",
+      "default": "不设（默认仅在显式提供在线源时触发）",
+      "readBy": [
+        "engine/audio/resolve_sfx.py"
       ]
     },
     {

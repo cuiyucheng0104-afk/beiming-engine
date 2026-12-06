@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { clearTimeout, setTimeout } from 'node:timers';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { answerQuery, clipStats, lumaStats, measureEntity } from '../../host/page/measure.js';
@@ -64,10 +65,13 @@ function failure(stderr, cmd, code) {
 
 const budgetError = (e) => Object.assign(new SourceError('timeout.budget', 'timeout.budget：核心作业用完了声明的墙钟预算 maxWallMs'), { killed: e?.killed ?? [], survivors: e?.survivors ?? [] });
 
+/** stop() 等进程退出最多这么久（毫秒）：到点还没等到 close（后代还攥着输出管道），就收掉管道、放开进程句柄，不让宿主挂着 */
+export const STOP_CLOSE_GRACE_MS = 5000;
+
 /** 看门狗从进程启动管到退出，握手、两次请求之间的空闲都算进同一个作业的墙钟预算。
  *  北冥：帧源只交场景包，常驻进程一律以 `--pack-only` 起（纯数据模式）：游戏作业与别的 op 由 core-render 答 contract.pack-only-violation，
  *  渲染进程照常活着（`request` 里带码的应答不 stop()），后面的场景包作业不受影响。 */
-function serve(bin, deadline) {
+function serve(bin, deadline, graceMs = STOP_CLOSE_GRACE_MS) {
   const left = deadline === undefined ? undefined : Math.ceil(deadline - performance.now());
   if (left <= 0) throw budgetError();
   const watchdog = createJobWatchdog({ quotas: left === undefined ? {} : { frameTimeoutMs: Math.min(2 ** 31 - 1, left) } });
@@ -117,7 +121,19 @@ function serve(bin, deadline) {
         watchdog.close(); // 主动停止已发出，等退出期间不再触发墙钟超时。
       }
       child.ref();
-      await gone;
+      // 等退出这一段，三根管道也要撑住事件循环：退出事件一到进程句柄就关了，管道要到对端全关才到 EOF，常晚几拍。
+      // close 之后句柄都没了，不用再 unref。
+      for (const pipe of child.stdio) pipe.ref();
+      // 等退出有上限：到点管道还没关（别的进程接着占着）就收掉管道、放开进程句柄，宿主照常退出；之后 close 真到了 closed 照样置上
+      let timer;
+      try {
+        const waited = await Promise.race([gone.then(() => true), new Promise((resolve) => { timer = setTimeout(() => resolve(false), graceMs); })]);
+        if (waited) return;
+      } finally {
+        clearTimeout(timer);
+      }
+      for (const pipe of child.stdio) pipe.destroy();
+      child.unref();
     }
   };
   return {
@@ -344,10 +360,12 @@ export function admitBudget({ budget, tier, filmDir, shots, bin }) {
 /**
  * 起帧源。bin 是渲染程序 core-render（不给时取环境变量 BEIMING_CORE_RENDER，再没有就按 chassis/build.mjs 现编或取编好的那份）。
  * maxWallMs 是作业声明的墙钟预算：从起帧源算起，这个帧源起的每个 core-render 进程到点就被看门狗杀掉（timeout.budget）；不给不限时。
- * 返回 { caps, open, stop }；stop 强杀这个帧源还在跑的 core-render 进程树（作业取消、测试收尾时不留孤儿进程）。
+ * 返回 { caps, open, stop }；stop 强杀这个帧源还在跑的 core-render 进程树（作业取消、测试收尾时不留孤儿进程），
+ * 等它退出最多 stopGraceMs 毫秒（缺省 STOP_CLOSE_GRACE_MS）：到点还有别的进程占着输出管道，就收掉管道返回，不挂着宿主。
  */
-export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWallMs } = {}) {
+export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWallMs, stopGraceMs = STOP_CLOSE_GRACE_MS } = {}) {
   if (maxWallMs !== undefined && (!Number.isSafeInteger(maxWallMs) || maxWallMs < 1)) throw bad(`maxWallMs 必须是正整数，给的是 ${show(maxWallMs)}`);
+  if (!Number.isSafeInteger(stopGraceMs) || stopGraceMs < 1 || stopGraceMs > 2 ** 31 - 1) throw bad(`stopGraceMs 必须是不超过 2³¹−1 的正整数，给的是 ${show(stopGraceMs)}`);
   const deadline = maxWallMs === undefined ? undefined : performance.now() + maxWallMs;
   if (!bin) {
     try { bin = buildRenderer().bin; } catch (e) { throw e.missing ? new SourceError('env.missing-tool', `编不出渲染程序 core-render：${e.message}`) : e; }
@@ -358,7 +376,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
   function request(body) {
     const next = queue.then(() => {
       if (stopped) throw bad('帧源已经停止');
-      if (!worker || worker.exited) worker = serve(bin, deadline);
+      if (!worker || worker.exited) worker = serve(bin, deadline, stopGraceMs);
       return worker.request(body);
     });
     queue = next.catch(() => {});

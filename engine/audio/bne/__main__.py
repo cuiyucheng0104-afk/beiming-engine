@@ -4,7 +4,7 @@
 用法：
   单层资产：python -m engine.audio.bne --in pack.bne --out out.wav [--seed N] [--no-shape] [--json]
   两层资产：python -m engine.audio.bne --tex texture.bne --evt event.bne --out out.wav [--seed N] [--no-shape] [--json]
-退出码：0 成功、2 用法错误（坏包、缺键、调性资产、seed 越界）、3 缺依赖（输入文件不存在）。
+退出码：0 成功、2 用法错误（坏包、缺键、参数非法、seed 越界）、3 缺依赖（输入文件不存在）。
 同种子同包重渲染逐样本一致；--seed 覆盖包内噪声种子（0 到 2^31-1 的整数）。
 """
 import os
@@ -18,7 +18,7 @@ from .render import full_render, ms_to_lr, render_layer
 def make_parser():
     p = ArgumentParser(prog='python -m engine.audio.bne',
                        description='回放 .bne 参数拟合音效包 → 48 kHz 立体声 WAV（PCM_24）：退出码 0 成功、2 用法错误、3 缺依赖')
-    p.add_argument('--in', dest='inp', help='单层资产 .bne（与 --tex/--evt 二选一）')
+    p.add_argument('--in', dest='inp', help='单层资产 .bne（含宽带与调性 ton_f 资产，与 --tex/--evt 二选一）')
     p.add_argument('--tex', help='两层资产的纹理层 .bne（须与 --evt 一起给）')
     p.add_argument('--evt', help='两层资产的事件层 .bne（须与 --tex 一起给）')
     p.add_argument('--out', required=True, help='输出 WAV（48 kHz、立体声、PCM_24）')

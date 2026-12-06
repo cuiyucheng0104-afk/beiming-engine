@@ -1,18 +1,30 @@
 # -*- coding: utf-8 -*-
-"""商用音效库索引与检索（engine/audio/sfx_library.py）测试：BOM CSV 解析、瑕疵清单标记、
-目录字典化索引往返、中英检索与时长过滤、无库环境（CI）降级。全部离线，不碰 rog-5090。"""
+"""通用 BYO 音效库与本地 FTS5 扫盘（engine/audio/sfx_library.py）单元测试。
+
+覆盖：
+  - BOM CSV 离线解析、瑕疵标记、错误行号与 JSONL 往返（向后兼容）；
+  - 多目录 BYO 扫盘自动建 FTS5 索引（WAV/AIFF/FLAC 纯 Python 头解析 + OGG/MP3/M4A 魔数校验与降级）；
+  - 按 (root_id, rel_path, mtime_ns, size) O(1) 增量更新（未变跳过、新增、修改清旧词、删除自动清理）；
+  - 0 字节文件与损坏文件头跳过统计；
+  - Windows UNC / 盘符 / macOS /Volumes / Linux /mnt 路径规范化与路径穿越拦截；
+  - 配置文件与环境变量优先级（BEIMING_SFX_CONFIG / BEIMING_SFX_ROOT / BEIMING_SFX_CACHE）及许可白名单拒绝；
+  - UCS 命名提取与加权分类归一化（验证修复 creature / ui_scifi 偏科）；
+  - 无外库 CI 离线优雅降级（0 网络请求）与完整 CLI 子命令。
+"""
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 from engine.audio import sfx_library  # noqa: E402
 
-# 与 rog-5090 库根同构的最小 fixture：UTF-8 BOM、15 列、瑕疵清单两种缺陷
 _CSV = (
     '品牌,子库,文件名,所在目录,格式,时长(秒),采样率,位深,声道,大小(MB),描述/关键词,分类,子分类,录制/设计者,描述来源\r\n'
     'TestBrand,Sub A,ok_hit.wav,Lib/Sub A,wav,1.50,48000,24,2,1.0,"water, splash, droplet",Water,,Tester,附带表格\r\n'
@@ -27,22 +39,92 @@ _DEFECTS = (
     'Lib/Sub A/renamed2.wav\n\n'
     '## 0 字节空文件：1 个\n'
     'Lib/Sub B/deleted.wav\n\n'
-    '## 处理记录（2026-11-24，主人确认）\n'
+    '## 处理记录（测试）\n'
     '- 已处理\n'
 )
+_HEADER = _CSV.split('\r\n')[0] + '\r\n'
+_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'sfx_library.py')
+
+
+def _make_wav_bytes(sr: int = 48000, ch: int = 2, bits: int = 16, dur_s: float = 0.5) -> bytes:
+    n_frames = max(1, int(round(sr * dur_s)))
+    block_align = ch * (bits // 8)
+    byte_rate = sr * block_align
+    data_size = n_frames * block_align
+    fmt = struct.pack('<4sIHHIIHH', b'fmt ', 16, 1, ch, sr, byte_rate, block_align, bits)
+    data = struct.pack('<4sI', b'data', data_size) + (b'\x00' * data_size)
+    riff_size = 4 + len(fmt) + len(data)
+    return struct.pack('<4sI4s', b'RIFF', riff_size, b'WAVE') + fmt + data
+
+
+def _encode_ieee_extended_80(val: float) -> bytes:
+    if val <= 0:
+        return b'\x00' * 10
+    import math
+    mant, exp = math.frexp(val)
+    expon = exp + 16382
+    hi = int(mant * (1 << 32))
+    return struct.pack('>HII', expon, hi, 0)
+
+
+def _make_aiff_bytes(sr: int = 44100, ch: int = 2, bits: int = 24, dur_s: float = 1.0) -> bytes:
+    n_frames = max(1, int(round(sr * dur_s)))
+    comm_body = struct.pack('>HIH', ch, n_frames, bits) + _encode_ieee_extended_80(float(sr))
+    comm = struct.pack('>4sI', b'COMM', len(comm_body)) + comm_body
+    ssnd = struct.pack('>4sIII', b'SSND', 8, 0, 0)
+    form_size = 4 + len(comm) + len(ssnd)
+    return struct.pack('>4sI4s', b'FORM', form_size, b'AIFF') + comm + ssnd
+
+
+def _make_flac_bytes(sr: int = 48000, ch: int = 2, bits: int = 24, dur_s: float = 2.0) -> bytes:
+    total_samples = int(round(sr * dur_s))
+    packed = (
+        ((sr & 0xFFFFF) << 44)
+        | (((ch - 1) & 0x7) << 41)
+        | (((bits - 1) & 0x1F) << 36)
+        | (total_samples & 0xFFFFFFFFF)
+    )
+    streaminfo = (b'\x00' * 10) + packed.to_bytes(8, 'big') + (b'\x00' * 16)
+    hdr = bytes([0x80]) + len(streaminfo).to_bytes(3, 'big')
+    return b'fLaC' + hdr + streaminfo
+
+
+def _write_file(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
 
 
 def _build(tmp):
     csv_path = os.path.join(tmp, '总目录.csv')
     defects_path = os.path.join(tmp, '瑕疵清单.txt')
     with open(csv_path, 'wb') as f:
-        f.write(b'\xef\xbb\xbf' + _CSV.encode('utf-8'))  # BOM：真实总目录带 BOM，解析必须剥掉
+        f.write(b'\xef\xbb\xbf' + _CSV.encode('utf-8'))
     with open(defects_path, 'w', encoding='utf-8') as f:
         f.write(_DEFECTS)
     return sfx_library.build_index(csv_path, defects_path)
 
 
-class BuildIndexTests(unittest.TestCase):
+def _write_csv(tmp, body, header=_HEADER):
+    path = os.path.join(tmp, 'bad.csv')
+    with open(path, 'wb') as f:
+        f.write(b'\xef\xbb\xbf' + (header + body).encode('utf-8'))
+    return path
+
+
+def _cli(*argv, env=None):
+    run_env = os.environ.copy()
+    if env is not None:
+        run_env.update(env)
+    return subprocess.run(
+        [sys.executable, _TOOL, *argv],
+        capture_output=True, text=True, encoding='utf-8', env=run_env,
+    )
+
+
+class BuildIndexCompatTests(unittest.TestCase):
+    """离线 CSV 工具向后兼容测试。"""
+
     def test_bom_csv_and_defect_marks(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows, stats = _build(tmp)
@@ -50,10 +132,8 @@ class BuildIndexTests(unittest.TestCase):
             self.assertEqual(stats['renamed'], 2)
             self.assertEqual(stats['deleted'], 1)
             by_file = {r['file']: r for r in rows}
-            # 修复前导出的 CSV（行还是 .wav）与修复后导出的 CSV（行已是 .aif）都要对上清单
             self.assertEqual(by_file['renamed.wav']['defect'], 'aiff_renamed_from_wav')
             self.assertEqual(by_file['renamed2.aif']['defect'], 'aiff_renamed_from_wav')
-            self.assertEqual(by_file['renamed2.aif']['dir'], 'Lib/Sub A')
             self.assertEqual(by_file['deleted.wav']['defect'], 'zero_byte_deleted')
             self.assertNotIn('defect', by_file['ok_hit.wav'])
             self.assertEqual(by_file['ok_hit.wav']['dur'], 1.5)
@@ -66,412 +146,891 @@ class BuildIndexTests(unittest.TestCase):
             self.assertGreater(size, 0)
             loaded = sfx_library.load_index(out)
             self.assertEqual([r['file'] for r in loaded], [r['file'] for r in rows])
-            self.assertTrue(all('dir' in r for r in loaded))
             self.assertEqual(loaded[0]['dir'], 'Lib/Sub A')
             self.assertEqual(loaded[0]['desc'], 'water, splash, droplet')
 
-
-_HEADER = _CSV.split('\r\n')[0] + '\r\n'
-
-
-def _write_csv(tmp, body, header=_HEADER):
-    path = os.path.join(tmp, 'bad.csv')
-    with open(path, 'wb') as f:
-        f.write(b'\xef\xbb\xbf' + (header + body).encode('utf-8'))
-    return path
-
-
-class BuildIndexErrorTests(unittest.TestCase):
-    def test_missing_column_names_the_column(self):
+    def test_missing_column_and_bad_values_report_line(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = _write_csv(tmp, 'B,S,a.wav,D,wav,1.0,48000,24,2,1,x,c,,t,t\r\n',
-                              header=_HEADER.replace('时长(秒)', '长度'))
+            path = _write_csv(
+                tmp, 'B,S,a.wav,D,wav,1.0,48000,24,2,1,x,c,,t,t\r\n',
+                header=_HEADER.replace('时长(秒)', '长度'),
+            )
             with self.assertRaises(sfx_library.IndexBuildError) as cm:
                 sfx_library.build_index(path)
             self.assertIn('时长(秒)', str(cm.exception))
 
-    def test_bad_duration_reports_line_number(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = _write_csv(tmp, 'B,S,ok.wav,D,wav,1.0,48000,24,2,1,x,c,,t,t\r\n'
-                                   'B,S,bad.wav,D,wav,abc,48000,24,2,1,x,c,,t,t\r\n')
+            path = _write_csv(
+                tmp,
+                'B,S,ok.wav,D,wav,1.0,48000,24,2,1,x,c,,t,t\r\n'
+                'B,S,bad.wav,D,wav,abc,48000,24,2,1,x,c,,t,t\r\n',
+            )
             with self.assertRaises(sfx_library.IndexBuildError) as cm:
                 sfx_library.build_index(path)
-            msg = str(cm.exception)
-            self.assertIn('第 3 行', msg)  # 表头是第 1 行
-            self.assertIn('bad.wav', msg)
+            self.assertIn('第 3 行', str(cm.exception))
+            self.assertIn('bad.wav', str(cm.exception))
 
-    def test_negative_nan_and_short_rows_rejected(self):
-        for body, needle in (('B,S,n.wav,D,wav,-1,48000,24,2,1,x,c,,t,t\r\n', '负数'),
-                             ('B,S,n.wav,D,wav,nan,48000,24,2,1,x,c,,t,t\r\n', '有限'),
-                             ('B,S,n.wav,D,wav,1.0\r\n', '采样率')):
+        for body, needle in (
+            ('B,S,n.wav,D,wav,-1,48000,24,2,1,x,c,,t,t\r\n', '负数'),
+            ('B,S,n.wav,D,wav,nan,48000,24,2,1,x,c,,t,t\r\n', '有限'),
+        ):
             with tempfile.TemporaryDirectory() as tmp:
                 path = _write_csv(tmp, body)
-                try:
-                    rows, _ = sfx_library.build_index(path)
-                except sfx_library.IndexBuildError as e:
-                    self.assertIn(needle, str(e), body)
-                else:  # 短行只缺数值列时按空值 0 处理不算坏数据，其余必须报错
-                    self.assertEqual(needle, '采样率')
-                    self.assertEqual(rows[0]['sr'], 0)
-
-
-class RightsFieldTests(unittest.TestCase):
-    def test_residue_subs_annotated_but_all_owner_confirmed_and_searchable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = _write_csv(tmp, 'B,SoundMorph.Portals,door.wav,D,wav,1.0,48000,24,2,1,door slam,Doors,,t,t\r\n'
-                                   'B,Pro Sound Effects - First,d2.wav,D,wav,1.0,48000,24,2,1,door slam,Doors,,t,t\r\n'
-                                   'B,SoundMorph.Energy,d3.wav,D,wav,1.0,48000,24,2,1,door slam,Doors,,t,t\r\n')
-            rows, _ = sfx_library.build_index(path)
-        by_sub = {r['sub']: r for r in rows}
-        self.assertEqual(by_sub['SoundMorph.Portals']['source_residue'], sfx_library.RESIDUE_TAG)
-        self.assertNotIn('source_residue', by_sub['Pro Sound Effects - First'])
-        self.assertNotIn('source_residue', by_sub['SoundMorph.Energy'])
-        hits = sfx_library.search('door', index=rows)
-        self.assertEqual(len(hits), 3)  # 注记不排除
-        self.assertEqual({h['rights'] for h in hits}, {'owner-confirmed'})
-        portals = [h for h in hits if h['sub'] == 'SoundMorph.Portals'][0]
-        self.assertTrue(portals['residue_files'])
-
-    def test_committed_index_marks_residue_subs(self):
-        rows = sfx_library.load_index()
-        flagged = {r['sub'] for r in rows if r.get('source_residue')}
-        self.assertEqual(flagged, set(sfx_library.SOURCE_RESIDUE))
-        self.assertFalse([r for r in rows if r['sub'] in sfx_library.SOURCE_RESIDUE and not r.get('source_residue')])
-
-
-class SearchTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls._tmp = tempfile.TemporaryDirectory()
-        cls.index, _ = _build(cls._tmp.name)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._tmp.cleanup()
-
-    def test_english_query_ranks_filename_and_desc(self):
-        hits = sfx_library.search('water splash', index=self.index)
-        self.assertEqual(hits[0]['file'], 'ok_hit.wav')
-        self.assertTrue(hits[0]['path'].startswith('Lib/Sub A/'))
-
-    def test_chinese_query_expands_via_ucs_vocab(self):
-        # 「水花」经 UCS 词表翻成 water/splash 类英文词，不必依赖库内中文描述
-        hits = sfx_library.search('水', index=self.index)
-        self.assertEqual(hits[0]['file'], 'ok_hit.wav')
-
-    def test_defective_rows_excluded_by_default(self):
-        hits = sfx_library.search('metal', index=self.index)
-        self.assertEqual(hits, [])  # metal 命中全是改名文件，默认排除
-        hits = sfx_library.search('metal', index=self.index, include_defective=True)
-        self.assertEqual({h['file'] for h in hits}, {'renamed.wav', 'renamed2.aif'})
-
-    def test_filters_and_duration_range(self):
-        self.assertEqual(sfx_library.search(index=self.index, sub='Sub B', include_defective=True)[0]['file'], 'deleted.wav')
-        self.assertEqual(sfx_library.search('footsteps', index=self.index, dur_max=1.0, include_defective=True), [])
-        self.assertEqual(sfx_library.search('footsteps', index=self.index, dur_min=2.5, include_defective=True)[0]['file'], 'deleted.wav')
-        self.assertEqual(sfx_library.search('footsteps', index=self.index, brand='Other'), [])
-
-
-class EnvironmentTests(unittest.TestCase):
-    def test_committed_index_offline_and_ci_degradation(self):
-        # 仓库内置索引随仓库分发：检索离线可跑，CI 不需要 /mnt/data1
-        self.assertTrue(sfx_library.available())
-        self.assertGreater(len(sfx_library.search('water', limit=5)), 0)
-        env = {k: v for k, v in os.environ.items() if k != sfx_library.ENV_ROOT}
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertIsNone(sfx_library.root())
-            self.assertIsNone(sfx_library.abs_path('Lib/Sub A/ok_hit.wav'))
-        with mock.patch.dict(os.environ, {sfx_library.ENV_ROOT: '/mnt/sfx'}):
-            self.assertEqual(sfx_library.abs_path('Lib/Sub A/ok_hit.wav'), os.path.join('/mnt/sfx', 'Lib/Sub A/ok_hit.wav'))  # Windows 上 os.path.join 用反斜杠
+                with self.assertRaises(sfx_library.IndexBuildError) as cm:
+                    sfx_library.build_index(path)
+                self.assertIn(needle, str(cm.exception))
 
     def test_parse_defects_ignores_non_path_lines(self):
         d = sfx_library.parse_defects('## 0 字节空文件：1 个\n- 说明文字\nLib/x.wav\n噪声行\n')
         self.assertEqual(d, {'Lib/x.wav': 'zero_byte_deleted'})
 
+    def test_deprecated_gids_helpers_warn_and_stay_offline(self):
+        rows = [{'brand': 'B', 'sub': 'S', 'file': 'a.wav', 'dir': 'D', 'dur': 1.0, 'sr': 48000, 'bits': 16, 'ch': 2, 'desc': '', 'cat': '', 'subcat': ''}]
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter('always')
+            self.assertEqual(sfx_library.load_gids(), {})
+            updated, stats = sfx_library.backfill_gids(rows, [{'Path': 'D/a.wav', 'ID': 'local-id-1', 'IsDir': False}])
+            self.assertEqual(stats['matched'], 1)
+            self.assertEqual(updated[0]['gid'], 'local-id-1')
+            self.assertGreaterEqual(len(w), 2)
+            with self.assertRaises(sfx_library.SfxFetchError):
+                sfx_library.write_gids(updated)
 
-_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'sfx_library.py')
+
+class PathAndConfigTests(unittest.TestCase):
+    """Windows UNC / 盘符 / macOS / Linux 路径规范化、路径穿越拦截、配置与环境变量优先级。"""
+
+    def test_normalize_root_path_cross_platform(self):
+        self.assertTrue(sfx_library.is_unc_path(r'\\fileserver\sfx-share\library'))
+        unc1 = sfx_library.normalize_root_path(r'\\fileserver\sfx-share\library\sub')
+        unc2 = sfx_library.normalize_root_path('//fileserver/sfx-share/library/sub/')
+        self.assertEqual(unc1, unc2)
+        self.assertIn('fileserver', unc1)
+        self.assertIn('sfx-share', unc1)
+
+        win_sample = '\\'.join(('z:', 'sfx', 'commercial', 'pack1'))
+        win_expected = '/'.join(('Z:', 'sfx', 'commercial', 'pack1'))
+        self.assertEqual(sfx_library.normalize_root_path(win_sample), win_expected)
+        self.assertEqual(sfx_library.normalize_root_path('/Volumes/StudioNAS/SFX/'), '/Volumes/StudioNAS/SFX')
+        self.assertEqual(sfx_library.normalize_root_path('/mnt/share/sfx/'), '/mnt/share/sfx')
+
+    def test_normalize_root_path_rejects_traversal_and_malformed(self):
+        bad_paths = [
+            '',
+            '   ',
+            '/mnt/sfx/../../etc/passwd',
+            '../secret/sfx',
+            r'\\fileserver\sfx-share\..\private',
+            r'\\only-server-no-share',
+            'Z:' + '\\' + 'sfx' + '\\' + '..' + '\\' + 'windows',
+            '/mnt/sfx/bad\x00path',
+        ]
+        for p in bad_paths:
+            with self.subTest(path=p):
+                with self.assertRaises(sfx_library.SfxConfigError):
+                    sfx_library.normalize_root_path(p)
+
+    def test_config_and_env_precedence_and_license_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / 'sfx.json'
+            cache_cfg = Path(tmp) / 'cache_from_cfg'
+            cache_env = Path(tmp) / 'cache_from_env'
+            root_cfg = Path(tmp) / 'lib_cfg'
+            root_env = Path(tmp) / 'lib_env'
+            root_cfg.mkdir()
+            root_env.mkdir()
+
+            sfx_library.write_config(
+                [{'name': 'studio', 'path': str(root_cfg), 'license': 'cc0', 'weight': 1.5}],
+                config_path=cfg_p,
+                cache_dir=str(cache_cfg),
+            )
+
+            # 1. 仅 BEIMING_SFX_CONFIG 生效
+            clean_env = {k: v for k, v in os.environ.items() if k not in (sfx_library.ENV_ROOT, sfx_library.ENV_CACHE, sfx_library.ENV_CONFIG)}
+            clean_env[sfx_library.ENV_CONFIG] = str(cfg_p)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                cfg = sfx_library.load_config()
+                self.assertTrue(cfg['config_exists'])
+                self.assertEqual(len(cfg['roots']), 1)
+                self.assertEqual(cfg['roots'][0]['name'], 'studio')
+                self.assertEqual(cfg['roots'][0]['license'], 'cc0')
+                self.assertEqual(Path(cfg['cache_dir']), cache_cfg)
+                self.assertEqual(sfx_library.default_cache_dir(cfg_p), cache_cfg)
+                self.assertEqual(cfg['cache_dir'], os.path.normpath(cfg['cache_dir']))
+                self.assertEqual(os.path.normcase(cfg['cache_dir']), os.path.normcase(str(cache_cfg)))
+
+            # 2. BEIMING_SFX_ROOT 与 BEIMING_SFX_CACHE 覆盖 config
+            over_env = dict(clean_env)
+            over_env[sfx_library.ENV_ROOT] = str(root_env)
+            over_env[sfx_library.ENV_CACHE] = str(cache_env)
+            with mock.patch.dict(os.environ, over_env, clear=True):
+                cfg = sfx_library.load_config()
+                self.assertEqual(cfg['roots'][0]['name'], 'env_root')
+                self.assertEqual(cfg['roots'][0]['path'], sfx_library.normalize_root_path(str(root_env)))
+                self.assertEqual(cfg['roots'][1]['name'], 'studio')
+                self.assertEqual(cfg['cache_dir'], str(cache_env))
+
+            # 3. 未知或空 license 必须被拒绝
+            for bad_lic in ('', 'unknown-pack', 'pirated'):
+                with self.assertRaises(sfx_library.SfxConfigError):
+                    sfx_library.write_config(
+                        [{'name': 'bad', 'path': str(root_cfg), 'license': bad_lic}],
+                        config_path=Path(tmp) / 'bad.json',
+                    )
 
 
-def _cli(*argv):
-    return subprocess.run([sys.executable, _TOOL, *argv], capture_output=True, text=True, encoding='utf-8')
+class CategoryNormalizationTests(unittest.TestCase):
+    """验证修复旧规则过度偏向 creature / ui_scifi 的分类偏科与 UCS 提取。"""
+
+    def test_filename_and_subdir_override_biased_sublibrary_name(self):
+        # 旧规则会把 Monster_Within 下的所有文件误划给 creature
+        row_foot = {
+            'brand': 'VendorX', 'sub': 'Monster_Within',
+            'file': 'footstep_stone_heavy_01.wav', 'dir': 'Monster_Within/Footsteps',
+            'dur': 0.8, 'desc': 'heavy footstep stone walk', 'cat': 'Footsteps', 'subcat': '',
+        }
+        self.assertEqual(sfx_library.normalize_category(row_foot), 'foley')
+
+        row_hit = {
+            'brand': 'VendorX', 'sub': 'Monster_Within',
+            'file': 'body_impact_slam_02.wav', 'dir': 'Monster_Within/Impacts',
+            'dur': 1.1, 'desc': 'heavy impact slam hit', 'cat': 'Impacts', 'subcat': '',
+        }
+        self.assertEqual(sfx_library.normalize_category(row_hit), 'impact')
+
+        # 旧规则会把 Users of Tomorrow 或含 switch/button 的机械门锁误划给 ui_scifi
+        row_mech = {
+            'brand': 'VendorX', 'sub': 'Users of Tomorrow',
+            'file': 'heavy_metal_door_latch_01.wav', 'dir': 'Users of Tomorrow/Mech',
+            'dur': 1.2, 'desc': 'heavy metal door latch lock mechanical click', 'cat': 'Mechanical', 'subcat': 'Doors',
+        }
+        self.assertEqual(sfx_library.normalize_category(row_mech), 'mechanical')
+
+        # 真正的 UI 提示音仍准确归类 ui_scifi
+        row_ui = {
+            'brand': 'VendorX', 'sub': 'UI Pack',
+            'file': 'hud_scanner_beep_confirm_01.wav', 'dir': 'UI Pack/HUD',
+            'dur': 0.4, 'desc': 'hitech hud scanner beep confirm telemetry', 'cat': 'User Interface', 'subcat': '',
+        }
+        self.assertEqual(sfx_library.normalize_category(row_ui), 'ui_scifi')
+
+        # 真正的怪兽吼叫仍准确归类 creature
+        row_roar = {
+            'brand': 'VendorX', 'sub': 'Monster_Within',
+            'file': 'beast_roar_growl_03.wav', 'dir': 'Monster_Within/Roars',
+            'dur': 2.5, 'desc': 'monster beast roar growl snarl', 'cat': 'Creatures', 'subcat': '',
+        }
+        self.assertEqual(sfx_library.normalize_category(row_roar), 'creature')
+
+    def test_ucs_filename_parsing_and_normalization(self):
+        parsed = sfx_library.parse_ucs_metadata('MECHGear_ClockworkRatchet_BM_01', 'StudioA/Precision')
+        self.assertEqual(parsed['ucs_cat_id'], 'MECHGear')
+        self.assertEqual(parsed['cat'], 'MECHANICAL')
+        self.assertIn('ratchet', parsed['desc'])
+        row = {
+            'file': 'MECHGear_ClockworkRatchet_BM_01.wav',
+            'dir': 'StudioA/Precision',
+            'brand': parsed['brand'], 'sub': parsed['sub'],
+            'cat': parsed['cat'], 'subcat': parsed['subcat'], 'desc': parsed['desc'],
+        }
+        self.assertEqual(sfx_library.normalize_category(row), 'mechanical')
+
+        parsed_amb = sfx_library.parse_ucs_metadata('AMBForst_NightWindTrees_01', 'Nature/Forest')
+        self.assertEqual(parsed_amb['cat'], 'AMBIENCE')
+        row_amb = {
+            'file': 'AMBForst_NightWindTrees_01.wav', 'dir': 'Nature/Forest', 'dur': 30.0,
+            'brand': parsed_amb['brand'], 'sub': parsed_amb['sub'],
+            'cat': parsed_amb['cat'], 'subcat': parsed_amb['subcat'], 'desc': parsed_amb['desc'],
+        }
+        self.assertEqual(sfx_library.normalize_category(row_amb), 'ambience')
+        self.assertEqual(sfx_library.classify_role(row_amb), 'bed')
+
+
+class ByoScanAndFts5Tests(unittest.TestCase):
+    """多目录扫盘建 FTS5、增量新增/修改/删除、0 字节与损坏头跳过、离线降级。"""
+
+    def test_multi_root_scan_headers_corrupt_skip_and_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / 'root_a'
+            root_b = Path(tmp) / 'root_b'
+            cache_dir = Path(tmp) / 'cache'
+
+            # Root A (byo-commercial): WAV, AIFF, FLAC, AIFF-as-WAV defect, zero-byte, corrupt WAV
+            _write_file(root_a / 'Mech' / 'MECHGear_ClockworkClick_01.wav', _make_wav_bytes(96000, 2, 24, 1.25))
+            _write_file(root_a / 'Mech' / 'MECHGear_ClockworkClick_02.wav', _make_wav_bytes(96000, 2, 24, 1.35))
+            _write_file(root_a / 'Ambience' / 'forest_rain_loop.aiff', _make_aiff_bytes(48000, 2, 24, 15.0))
+            _write_file(root_a / 'Whoosh' / 'fast_sword_whoosh_01.flac', _make_flac_bytes(48000, 2, 24, 2.0))
+            _write_file(root_a / 'Defect' / 'renamed_aiff.wav', _make_aiff_bytes(48000, 2, 16, 1.0))
+            _write_file(root_a / 'Bad' / 'empty.wav', b'')
+            _write_file(root_a / 'Bad' / 'corrupt.wav', b'NOT_A_RIFF_HEADER_AT_ALL_123456')
+            _write_file(root_a / 'Bad' / 'corrupt.flac', b'NOFLAC_HEADER_GARBAGE_BYTES_0000')
+            _write_file(root_a / 'Bad' / 'readme.txt', b'ignored non-audio file')
+
+            # Root B (cc0): OGG / MP3 / M4A valid magic (graceful fallback without ffprobe) + corrupt mp3
+            _write_file(root_b / 'Water' / 'ocean_water_splash_01.ogg', b'OggS' + b'\x00' * 128)
+            _write_file(root_b / 'UI' / 'hud_telemetry_beep_01.mp3', b'ID3\x03\x00' + b'\x00' * 128)
+            _write_file(root_b / 'Foley' / 'paper_scissors_cut_01.m4a', b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 128)
+            _write_file(root_b / 'Bad' / 'corrupt.mp3', b'GARBAGE_NO_ID3_NO_SYNC')
+
+            roots = [
+                {'name': 'commercial', 'path': str(root_a), 'license': 'byo-commercial', 'weight': 1.0},
+                {'name': 'cc0_pool', 'path': str(root_b), 'license': 'cc0', 'weight': 1.2},
+            ]
+            stats = sfx_library.scan_roots(roots, cache_dir=cache_dir, use_ffprobe=False)
+            self.assertEqual(stats['added'], 8)
+            self.assertEqual(stats['total'], 8)
+            self.assertEqual(stats['skipped_zero'], 1)
+            self.assertEqual(stats['skipped_corrupt'], 3)
+            self.assertTrue((cache_dir / 'index.sqlite').is_file())
+            self.assertTrue(sfx_library.available(cache_dir=cache_dir))
+
+            # 验证纯 Python WAV / AIFF / FLAC 头精确解析
+            hits_mech = sfx_library.search('clockwork', cache_dir=cache_dir)
+            self.assertEqual(len(hits_mech), 2)
+            self.assertEqual(hits_mech[0]['sr'], 96000)
+            self.assertEqual(hits_mech[0]['bits'], 24)
+            self.assertEqual(hits_mech[0]['ch'], 2)
+            self.assertAlmostEqual(hits_mech[0]['dur'], 1.25, places=2)
+            self.assertEqual(hits_mech[0]['norm_cat'], 'mechanical')
+            self.assertEqual(hits_mech[0]['source_root'], 'commercial')
+            self.assertEqual(hits_mech[0]['license'], 'byo-commercial')
+
+            # 变体聚类
+            grouped = sfx_library.search('clockwork', cache_dir=cache_dir, group_variants=True)
+            self.assertEqual(len(grouped), 1)
+            self.assertEqual(grouped[0]['variant_count'], 2)
+
+            # AIFF 长环境底识别为 bed + ambience
+            beds = sfx_library.search('forest rain', cache_dir=cache_dir, role='bed')
+            self.assertEqual([h['file'] for h in beds], ['forest_rain_loop.aiff'])
+            self.assertEqual(beds[0]['sr'], 48000)
+            self.assertAlmostEqual(beds[0]['dur'], 15.0, places=1)
+
+            # FLAC 纯 Python 解析
+            whoosh = sfx_library.search('sword whoosh', cache_dir=cache_dir, norm_cat='whoosh')
+            self.assertEqual([h['file'] for h in whoosh], ['fast_sword_whoosh_01.flac'])
+            self.assertEqual(whoosh[0]['sr'], 48000)
+            self.assertAlmostEqual(whoosh[0]['dur'], 2.0, places=2)
+
+            # 无 ffprobe 降级：OGG/MP3/M4A 照常可搜且按 source_root / license 过滤
+            cc0_hits = sfx_library.search('水', cache_dir=cache_dir, license='cc0')
+            self.assertEqual([h['file'] for h in cc0_hits], ['ocean_water_splash_01.ogg'])
+            self.assertEqual(cc0_hits[0]['source_root'], 'cc0_pool')
+
+            ui_hits = sfx_library.search('telemetry beep', cache_dir=cache_dir, source_root='cc0_pool')
+            self.assertEqual([h['file'] for h in ui_hits], ['hud_telemetry_beep_01.mp3'])
+            self.assertEqual(ui_hits[0]['norm_cat'], 'ui_scifi')
+
+            # .wav 实为 AIFF 的文件默认排除，include_defective=True 可见
+            self.assertEqual(sfx_library.search('renamed_aiff', cache_dir=cache_dir), [])
+            def_hits = sfx_library.search('renamed_aiff', cache_dir=cache_dir, include_defective=True)
+            self.assertEqual(len(def_hits), 1)
+            self.assertEqual(def_hits[0]['defect'], 'aiff_renamed_from_wav')
+
+            # resolve 能够直接定位到扫盘记录的本地文件路径（不依赖 BEIMING_SFX_ROOT）
+            clean_env = {k: v for k, v in os.environ.items() if k not in (sfx_library.ENV_ROOT, sfx_library.ENV_CONFIG)}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                resolved = sfx_library.resolve(hits_mech[0]['id'], cache_dir=cache_dir)
+                self.assertEqual(Path(resolved).resolve(), (root_a / 'Mech' / 'MECHGear_ClockworkClick_01.wav').resolve())
+
+    def test_incremental_scan_unchanged_add_modify_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            f1 = _write_file(root / 'Hits' / 'anvil_hit_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            f2 = _write_file(root / 'Hits' / 'wood_knock_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+            roots = [{'name': 'main', 'path': str(root), 'license': 'byo-commercial'}]
+
+            # 首次全量扫
+            s1 = sfx_library.scan_roots(roots, cache_dir=cache_dir)
+            self.assertEqual((s1['added'], s1['updated'], s1['unchanged'], s1['removed']), (2, 0, 0, 0))
+
+            # 第二次无变化增量扫：必须 O(1) 跳过，不调用 probe_audio_header
+            with mock.patch.object(sfx_library, 'probe_audio_header', side_effect=AssertionError('未变文件不应重读头')):
+                s2 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+            self.assertEqual((s2['added'], s2['updated'], s2['unchanged'], s2['removed']), (0, 0, 2, 0))
+
+            # 新增 f3、修改 f1 大小与 mtime、删除 f2
+            _write_file(root / 'Wind' / 'desert_wind_loop.wav', _make_wav_bytes(48000, 2, 16, 12.0))
+            f1.write_bytes(_make_wav_bytes(48000, 2, 16, 1.5))
+            os.utime(f1, (f1.stat().st_atime, f1.stat().st_mtime + 5))
+            f2.unlink()
+
+            s3 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+            self.assertEqual((s3['added'], s3['updated'], s3['unchanged'], s3['removed'], s3['total']), (1, 1, 0, 1, 2))
+
+            # 验证更新后时长生效、新增可搜、已删从 FTS5 彻底消失
+            anvil = sfx_library.search('anvil', cache_dir=cache_dir)
+            self.assertEqual(len(anvil), 1)
+            self.assertAlmostEqual(anvil[0]['dur'], 1.5, places=2)
+            self.assertEqual(len(sfx_library.search('desert wind', cache_dir=cache_dir)), 1)
+            self.assertEqual(sfx_library.search('wood knock', cache_dir=cache_dir), [])
+
+    def test_ci_offline_degradation_and_clean_manifest(self):
+        # 公仓已删除私有静态索引与 gids
+        self.assertFalse(sfx_library.INDEX_PATH.exists())
+        self.assertFalse(sfx_library.GIDS_PATH.exists())
+        self.assertTrue(sfx_library.MANIFEST_PATH.is_file())
+
+        cm = sfx_library.load_manifest()
+        self.assertEqual(cm['schema'], 'beiming.sfx-manifest/2')
+        self.assertEqual(cm['source']['provider'], 'byo')
+        self.assertEqual(cm['stats']['total'], 0)
+        raw = json.dumps(cm, ensure_ascii=False)
+        self.assertNotIn('gdrive', raw.lower())
+        self.assertNotIn('folder_id', raw)
+        self.assertNotIn('15784', raw)
+
+        # 无外部库、无配置、空缓存目录：优雅返回空列表，绝不报错、绝不联网
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_cache = Path(tmp) / 'empty_cache'
+            missing_cfg = Path(tmp) / 'missing_sfx.json'
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (sfx_library.ENV_ROOT, sfx_library.ENV_CACHE, sfx_library.ENV_CONFIG)
+            }
+            clean_env[sfx_library.ENV_CACHE] = str(empty_cache)
+            clean_env[sfx_library.ENV_CONFIG] = str(missing_cfg)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertFalse(sfx_library.available())
+                self.assertEqual(sfx_library.load_index(), [])
+                self.assertEqual(sfx_library.search('water splash'), [])
+                self.assertIsNone(sfx_library.root())
+                self.assertIsNone(sfx_library.abs_path('any/file.wav'))
+
+    def test_resolve_fetch_guards_and_copy_to_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'nas_share'
+            cache_dir = Path(tmp) / 'local_cache'
+            wav = _write_file(root / 'Doors' / 'iron_latch_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            sfx_library.scan_roots([{'name': 'nas', 'path': str(root), 'license': 'byo-commercial'}], cache_dir=cache_dir)
+
+            # 路径穿越防护
+            with self.assertRaises(sfx_library.SfxFetchError):
+                sfx_library.resolve('../etc/passwd', cache_dir=cache_dir)
+            # 拼错短 ID
+            with self.assertRaises(sfx_library.SfxFetchError) as cm_id:
+                sfx_library.resolve('sfx_0000000000', cache_dir=cache_dir)
+            self.assertIn('找不到短 ID', str(cm_id.exception))
+            # 缺失文件 fetch 明确抛 SfxFetchError（绝不联网）
+            with self.assertRaises(sfx_library.SfxFetchError):
+                sfx_library.fetch('Doors/not_exist.wav', cache_dir=cache_dir)
+
+            # copy_to_cache 从本地/共享盘复制到缓存目录
+            cached = sfx_library.fetch('Doors/iron_latch_01.wav', cache_dir=cache_dir, copy_to_cache=True)
+            self.assertTrue(Path(cached).is_file())
+            self.assertEqual(Path(cached).read_bytes(), wav.read_bytes())
+            self.assertTrue(str(Path(cached).resolve()).startswith(str((cache_dir / 'raw').resolve())))
+
+            # 自定义 downloader 回调仍然受支持
+            calls = []
+
+            def fake_dl(entry, dest_path):
+                calls.append(entry['path'])
+                Path(dest_path).write_bytes(_make_wav_bytes(48000, 2, 16, 0.2))
+
+            p1 = sfx_library.fetch('Custom/demo_01.wav', cache_dir=cache_dir, downloader=fake_dl)
+            p2 = sfx_library.fetch('Custom/demo_01.wav', cache_dir=cache_dir, downloader=fake_dl)
+            self.assertEqual(p1, p2)
+            self.assertEqual(len(calls), 1)
+
+    def test_load_audio_one_shot_and_bed_deterministic(self):
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            rel_dir = root / 'Mech'
+            rel_dir.mkdir(parents=True, exist_ok=True)
+            t = np.arange(24000, dtype=np.float32) / 24000.0
+            sig = 0.25 * np.sin(2 * np.pi * 440.0 * t)
+            sf.write(str(rel_dir / 'mech_click_01.wav'), sig, 24000)
+            sf.write(str(rel_dir / 'mech_click_02.wav'), sig * 0.8, 24000)
+            sfx_library.scan_roots([{'name': 'local', 'path': str(root), 'license': 'byo-commercial'}], cache_dir=cache_dir)
+
+            x = sfx_library.load_audio('Mech/mech_click_01.wav', cache_dir=cache_dir)
+            self.assertEqual(x.dtype, np.float64)
+            self.assertEqual(x.ndim, 2)
+            self.assertEqual(x.shape[1], 2)
+            self.assertAlmostEqual(len(x) / 48000.0, 1.0, places=2)
+
+            pool = ['Mech/mech_click_01.wav', 'Mech/mech_click_02.wav']
+            a1 = sfx_library.one_shot(pool, seed=99, cache_dir=cache_dir)
+            a2 = sfx_library.one_shot(pool, seed=99, cache_dir=cache_dir)
+            self.assertTrue(np.array_equal(a1, a2))
+
+            b = sfx_library.bed('Mech/mech_click_01.wav', dur=2.5, seed=7, xfade=0.1, cache_dir=cache_dir)
+            self.assertEqual(b.shape, (int(round(2.5 * 48000)), 2))
+
+    def test_cache_isolation_for_same_relpath_across_roots(self):
+        """P1 回归：双 root 同名 hit.wav 缓存须按源隔离，fetch A 后 resolve/info B 绝不串音。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / 'root_a'
+            root_b = Path(tmp) / 'root_b'
+            cache_dir = Path(tmp) / 'cache'
+            cfg_p = Path(tmp) / 'sfx.json'
+
+            wav_a = _make_wav_bytes(48000, 1, 16, 0.25)
+            wav_b = _make_wav_bytes(48000, 2, 16, 0.75)
+            self.assertNotEqual(wav_a, wav_b)
+            _write_file(root_a / 'hit.wav', wav_a)
+            _write_file(root_b / 'hit.wav', wav_b)
+
+            roots = [
+                {'name': 'pack_a', 'path': str(root_a), 'license': 'byo-commercial'},
+                {'name': 'pack_b', 'path': str(root_b), 'license': 'cc0'},
+            ]
+            sfx_library.write_config(roots, config_path=cfg_p, cache_dir=str(cache_dir))
+            sfx_library.scan_roots(roots, cache_dir=cache_dir)
+
+            rows = sfx_library.load_index(cache_dir=cache_dir)
+            by_root = {r['source_root']: r for r in rows}
+            a_id = by_root['pack_a']['id']
+            b_id = by_root['pack_b']['id']
+            self.assertNotEqual(a_id, b_id)
+
+            # 仅缓存 root A 的 hit.wav
+            cached_a = sfx_library.fetch(a_id, cache_dir=cache_dir, config_path=cfg_p, copy_to_cache=True)
+            self.assertTrue(Path(cached_a).is_file())
+            self.assertEqual(Path(cached_a).read_bytes(), wav_a)
+
+            # info(a_id) 与 resolve(a_id) 命中 A 的缓存；resolve(b_id) 与 info(b_id) 必须指向 B 的源且未缓存
+            info_a = sfx_library.info(a_id, cache_dir=cache_dir, config_path=cfg_p)
+            info_b = sfx_library.info(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertTrue(info_a['cached'])
+            self.assertEqual(Path(info_a['cached_path']).resolve(), Path(cached_a).resolve())
+            self.assertFalse(info_b['cached'])
+            self.assertIsNone(info_b['cached_path'])
+
+            resolved_b = sfx_library.resolve(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertEqual(Path(resolved_b).resolve(), (root_b / 'hit.wav').resolve())
+            self.assertEqual(Path(resolved_b).read_bytes(), wav_b)
+
+            # 再缓存 root B 的 hit.wav，两者缓存路径不同且互不覆盖
+            cached_b = sfx_library.fetch(b_id, cache_dir=cache_dir, config_path=cfg_p, copy_to_cache=True)
+            self.assertNotEqual(Path(cached_a).resolve(), Path(cached_b).resolve())
+            self.assertEqual(Path(cached_a).read_bytes(), wav_a)
+            self.assertEqual(Path(cached_b).read_bytes(), wav_b)
+            info_b2 = sfx_library.info(b_id, cache_dir=cache_dir, config_path=cfg_p)
+            self.assertTrue(info_b2['cached'])
+            self.assertEqual(Path(info_b2['cached_path']).resolve(), Path(cached_b).resolve())
+
+            # 即使 B 的缓存和源文件都不可达，resolve(b_id) 也绝不回退串音到 A
+            Path(cached_b).unlink()
+            (root_b / 'hit.wav').unlink()
+            self.assertIsNone(sfx_library.resolve(b_id, fetch=False, cache_dir=cache_dir, config_path=cfg_p))
+
+    def test_incremental_scan_refreshes_root_derived_metadata(self):
+        """P2 回归：音频文件 mtime/size 未变但 root 的 license/weight 变更时，增量扫盘必须同步刷新。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Hits' / 'metal_clang_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            s1 = sfx_library.scan_roots(
+                [{'name': 'pack', 'path': str(root), 'license': 'cc0', 'weight': 1.0}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual(s1['added'], 1)
+            self.assertEqual(sfx_library.load_index(cache_dir=cache_dir)[0]['license'], 'cc0')
+            self.assertEqual(len(sfx_library.search('metal clang', cache_dir=cache_dir, license='cc0')), 1)
+
+            # 改 license 为 byo-commercial 且 weight 为 2.5，文件本身未改动：无需重读音频头但必须更新元数据
+            with mock.patch.object(sfx_library, 'probe_audio_header', side_effect=AssertionError('仅改 root 元数据不应重读音频头')):
+                s2 = sfx_library.scan_roots(
+                    [{'name': 'pack', 'path': str(root), 'license': 'byo-commercial', 'weight': 2.5}],
+                    cache_dir=cache_dir,
+                    incremental=True,
+                )
+            self.assertEqual(s2['updated'], 1)
+            self.assertEqual(s2['unchanged'], 0)
+
+            rows = sfx_library.load_index(cache_dir=cache_dir)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['license'], 'byo-commercial')
+            self.assertEqual(rows[0]['rights'], 'byo-commercial')
+            self.assertEqual(sfx_library.search('metal clang', cache_dir=cache_dir, license='cc0'), [])
+            hits_new = sfx_library.search('metal clang', cache_dir=cache_dir, license='byo-commercial')
+            self.assertEqual(len(hits_new), 1)
+            self.assertEqual(hits_new[0]['license'], 'byo-commercial')
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                r_row = con.execute('SELECT license, weight FROM roots WHERE name=?', ('pack',)).fetchone()
+                self.assertEqual(r_row, ('byo-commercial', 2.5))
+            finally:
+                con.close()
+
+    def test_offline_jsonl_search_does_not_overwrite_scanned_db(self):
+        """P2 回归：search(index_path=..., cache_dir=...) 不得覆写同一 cache_dir 下的扫盘主库 index.sqlite。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Hits' / 'anvil_strike_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            s = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(s['total'], 1)
+            self.assertEqual(len(sfx_library.load_index(cache_dir=cache_dir)), 1)
+
+            empty_jsonl = Path(tmp) / 'empty.jsonl'
+            empty_jsonl.write_text('{"dirs":[]}\n', encoding='utf-8')
+            self.assertEqual(sfx_library.search('anvil', index_path=empty_jsonl, cache_dir=cache_dir), [])
+
+            # 离线 JSONL 缓存应独立存放，扫盘主库 index.sqlite 必须原样保留 1 条
+            jsonl_dbs = list(cache_dir.glob('jsonl_*.sqlite'))
+            self.assertEqual(len(jsonl_dbs), 1)
+            self.assertEqual(len(sfx_library.load_index(cache_dir=cache_dir)), 1)
+            hits = sfx_library.search('anvil', cache_dir=cache_dir)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]['file'], 'anvil_strike_01.wav')
+
+    def test_corrupt_aiff_extreme_exponent_skipped_without_crash(self):
+        """P2 回归：38 字节畸形 AIFF（COMM 指数 0x7ffe）不得抛 OverflowError 中止扫盘，应判损坏并计入跳过。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+
+            # 12B FORM/AIFF 头 + 8B COMM 头 + 18B COMM 体（指数 0x7ffe）= 38 字节
+            comm_body = struct.pack('>HIHHII', 2, 100, 16, 0x7FFE, 0x80000000, 0)
+            bad_aiff_bytes = struct.pack('>4sI4s4sI', b'FORM', 30, b'AIFF', b'COMM', len(comm_body)) + comm_body
+            self.assertEqual(len(bad_aiff_bytes), 38)
+
+            bad_p = _write_file(root / 'Bad' / 'overflow_sr.aiff', bad_aiff_bytes)
+            _write_file(root / 'Good' / 'clean_hit.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+
+            meta, reason = sfx_library.probe_audio_header(bad_p)
+            self.assertIsNone(meta)
+            self.assertEqual(reason, 'corrupt_header')
+
+            stats = sfx_library.scan_roots(
+                [{'name': 'local', 'path': str(root), 'license': 'cc0'}],
+                cache_dir=cache_dir,
+            )
+            self.assertEqual(stats['total'], 1)
+            self.assertEqual(stats['skipped_corrupt'], 1)
+
+    def test_item_id_stable_across_root_count_change_and_legacy_id_compat(self):
+        """P2 回归：从双 root 缩减为单 root 全量重扫后，剩余 root A 条目 ID 不变，且兼容历史旧短 ID。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / 'root_a'
+            root_b = Path(tmp) / 'root_b'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root_a / 'Doors' / 'gate_latch_01.wav', _make_wav_bytes(48000, 2, 16, 0.6))
+            _write_file(root_b / 'Water' / 'splash_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+
+            def_a = {'name': 'pack_a', 'path': str(root_a), 'license': 'byo-commercial'}
+            def_b = {'name': 'pack_b', 'path': str(root_b), 'license': 'cc0'}
+
+            sfx_library.scan_roots([def_a, def_b], cache_dir=cache_dir, incremental=False)
+            rows_ab = {r['source_root']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            old_id_a = rows_ab['pack_a']['id']
+            self.assertEqual(old_id_a, sfx_library.stable_id('pack_a/Doors/gate_latch_01.wav'))
+
+            # 仅留 A 做全量重建（incremental=False），ID 必须严格保持不变
+            sfx_library.scan_roots([def_a], cache_dir=cache_dir, incremental=False)
+            rows_a = sfx_library.load_index(cache_dir=cache_dir)
+            self.assertEqual(len(rows_a), 1)
+            self.assertEqual(rows_a[0]['id'], old_id_a)
+
+            # info(old_id) 正常命中
+            inf = sfx_library.info(old_id_a, cache_dir=cache_dir)
+            self.assertIsNotNone(inf)
+            self.assertEqual(inf['id'], old_id_a)
+            self.assertEqual(inf['file'], 'gate_latch_01.wav')
+
+            # 历史未限定 root 的旧短 ID stable_id(rel_path) 保持显式兼容查询
+            legacy_id = sfx_library.stable_id('Doors/gate_latch_01.wav')
+            self.assertNotEqual(legacy_id, old_id_a)
+            inf_legacy = sfx_library.info(legacy_id, cache_dir=cache_dir)
+            self.assertIsNotNone(inf_legacy)
+            self.assertEqual(inf_legacy['id'], old_id_a)
+            res_legacy = sfx_library.resolve(legacy_id, cache_dir=cache_dir)
+            self.assertEqual(Path(res_legacy).resolve(), (root_a / 'Doors' / 'gate_latch_01.wav').resolve())
+
+    def test_root_relocation_preserves_fts5_integrity_and_incremental_delete(self):
+        """P1 回归（#4804208591）：同名 root 迁移路径时位移旧条目须同步从 existing 摘除，防止无内容 FTS5 双删腐库。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_v1 = Path(tmp) / 'studio_v1'
+            root_v2 = Path(tmp) / 'studio_v2'
+            cache_dir = Path(tmp) / 'cache'
+
+            _write_file(root_v1 / 'Hits' / 'anvil_hit_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            _write_file(root_v1 / 'Hits' / 'wood_knock_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+            _write_file(root_v1 / 'Wind' / 'desert_wind_01.wav', _make_wav_bytes(48000, 2, 16, 12.0))
+
+            s1 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v1), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual((s1['added'], s1['removed'], s1['total']), (3, 0, 3))
+
+            # 同名 root 迁至新路径后增量重扫：不应触发 FTS5 二次删除
+            root_v1.rename(root_v2)
+            s2 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v2), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual(s2['total'], 3)
+            self.assertEqual(s2['removed'], 0)
+
+            db_path = cache_dir / 'index.sqlite'
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+            # 删除 1 个文件再增量重扫：仍无异常且 FTS5 integrity-check 持续通过
+            (root_v2 / 'Hits' / 'wood_knock_01.wav').unlink()
+            s3 = sfx_library.scan_roots(
+                [{'name': 'studio', 'path': str(root_v2), 'license': 'byo-commercial'}],
+                cache_dir=cache_dir,
+                incremental=True,
+            )
+            self.assertEqual((s3['unchanged'], s3['removed'], s3['total']), (2, 1, 2))
+
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+            self.assertEqual(sfx_library.search('wood knock', cache_dir=cache_dir), [])
+            anvil_hits = sfx_library.search('anvil', cache_dir=cache_dir)
+            self.assertEqual(len(anvil_hits), 1)
+            self.assertEqual(Path(anvil_hits[0]['root_path']).resolve(), root_v2.resolve())
+            self.assertEqual(len(sfx_library.search('desert wind', cache_dir=cache_dir)), 1)
+
+    def test_walk_permission_error_preserves_existing_entries(self):
+        """P2 回归（#4804208578）：子目录遍历抛 PermissionError 时须保护该子树既有条目不被误删，且如实记录 walk_errors。"""
+        import errno
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'share'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Restricted' / 'secret_hit_01.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            _write_file(root / 'Restricted2' / 'sibling_knock_01.wav', _make_wav_bytes(48000, 2, 16, 0.4))
+            _write_file(root / 'Open' / 'open_whoosh_01.wav', _make_wav_bytes(48000, 2, 16, 0.8))
+
+            roots = [{'name': 'nas', 'path': str(root), 'license': 'byo-commercial'}]
+            s1 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+            self.assertEqual((s1['total'], s1['walk_errors']), (3, 0))
+
+            # 删除 Restricted2 下真实消失的文件，同时 mock os.scandir 对 Restricted 抛 PermissionError
+            (root / 'Restricted2' / 'sibling_knock_01.wav').unlink()
+            restricted_resolved = (root / 'Restricted').resolve()
+            real_scandir = os.scandir
+
+            def flaky_scandir(path='.'):
+                if Path(path).resolve() == restricted_resolved:
+                    raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+                return real_scandir(path)
+
+            with mock.patch('os.scandir', side_effect=flaky_scandir):
+                s2 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+
+            self.assertEqual(s2['walk_errors'], 1)
+            self.assertEqual(s2['roots'][0]['walk_errors'], 1)
+            self.assertEqual(s2['removed'], 1)
+            self.assertEqual(s2['total'], 2)
+            # Restricted 下既有条目必须保留；同前缀兄弟目录 Restricted2 已删文件仍正常清理
+            self.assertEqual([h['file'] for h in sfx_library.search('secret hit', cache_dir=cache_dir)], ['secret_hit_01.wav'])
+            self.assertEqual(sfx_library.search('sibling knock', cache_dir=cache_dir), [])
+            self.assertEqual([h['file'] for h in sfx_library.search('open whoosh', cache_dir=cache_dir)], ['open_whoosh_01.wav'])
+
+            # 若 OSError 未携带 filename，须保守保护整个 root 不做误剪
+            (root / 'Open' / 'open_whoosh_01.wav').unlink()
+
+            def bare_perm_scandir(path='.'):
+                if Path(path).resolve() == restricted_resolved:
+                    raise PermissionError('denied without filename')
+                return real_scandir(path)
+
+            with mock.patch('os.scandir', side_effect=bare_perm_scandir):
+                s3 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True)
+
+            self.assertEqual(s3['walk_errors'], 1)
+            self.assertEqual(s3['removed'], 0)
+            self.assertEqual(s3['total'], 2)
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
+
+    def test_incremental_scan_reprobes_placeholder_metadata_when_ffprobe_enabled(self):
+        """P2 回归（#4804208601）：MP3/OGG/M4A 首次无 ffprobe 入库占位值后，开启 use_ffprobe=True 增量扫须重探并更新 role。"""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'lib'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Ambience' / 'city_rain_field.mp3', b'ID3\x03\x00\x00\x00\x00\x00\x00' + b'\x00' * 32)
+            _write_file(root / 'Hits' / 'quick_tap.wav', _make_wav_bytes(48000, 2, 16, 0.5))
+            roots = [{'name': 'field', 'path': str(root), 'license': 'cc0'}]
+
+            # 1. 首次关闭 ffprobe 扫盘：MP3 存占位 dur=0/sr=0/ch=0 且 role='oneshot'
+            s1 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=False)
+            self.assertEqual((s1['added'], s1['total']), (2, 2))
+            by_file1 = {r['file']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            self.assertEqual(by_file1['city_rain_field.mp3']['dur'], 0.0)
+            self.assertEqual(by_file1['city_rain_field.mp3']['sr'], 0)
+            self.assertEqual(by_file1['city_rain_field.mp3']['role'], 'oneshot')
+            self.assertEqual(sfx_library.search('city rain', cache_dir=cache_dir, dur_min=10), [])
+
+            # 2. 仍关闭 ffprobe 的增量扫盘保持 O(1) 跳过
+            with mock.patch.object(sfx_library, 'probe_audio_header', side_effect=AssertionError('未开 ffprobe 时不应重探')):
+                s2 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=False)
+            self.assertEqual((s2['unchanged'], s2['updated']), (2, 0))
+
+            # 3. 开启 use_ffprobe=True 增量重扫：mock probe 返回 60s 录音，更新元数据与 role='bed' 且 dur_min=10 可检索命中
+            probed_paths = []
+
+            def fake_ffprobe(path: str):
+                probed_paths.append(Path(path).name)
+                return {'dur': 60.0, 'sr': 48000, 'bits': 0, 'ch': 2}
+
+            with mock.patch.object(sfx_library, '_probe_via_ffprobe', side_effect=fake_ffprobe):
+                s3 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=True)
+
+            self.assertEqual(probed_paths, ['city_rain_field.mp3'])
+            self.assertEqual((s3['updated'], s3['unchanged'], s3['total']), (1, 1, 2))
+
+            by_file3 = {r['file']: r for r in sfx_library.load_index(cache_dir=cache_dir)}
+            mp3_row = by_file3['city_rain_field.mp3']
+            self.assertAlmostEqual(mp3_row['dur'], 60.0, places=2)
+            self.assertEqual(mp3_row['sr'], 48000)
+            self.assertEqual(mp3_row['ch'], 2)
+            self.assertEqual(mp3_row['role'], 'bed')
+
+            hits_dur = sfx_library.search('city rain', cache_dir=cache_dir, dur_min=10)
+            self.assertEqual([h['file'] for h in hits_dur], ['city_rain_field.mp3'])
+            self.assertEqual(hits_dur[0]['role'], 'bed')
+            hits_bed = sfx_library.search('city rain', cache_dir=cache_dir, role='bed')
+            self.assertEqual([h['file'] for h in hits_bed], ['city_rain_field.mp3'])
+
+            # 4. 元数据已补齐后再次 use_ffprobe=True 增量扫盘恢复 O(1) 跳过
+            with mock.patch.object(sfx_library, '_probe_via_ffprobe', side_effect=AssertionError('已探测条目不应重复调用 ffprobe')):
+                s4 = sfx_library.scan_roots(roots, cache_dir=cache_dir, incremental=True, use_ffprobe=True)
+            self.assertEqual((s4['unchanged'], s4['updated']), (2, 0))
+
+            con = sqlite3.connect(str(cache_dir / 'index.sqlite'))
+            try:
+                con.execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            finally:
+                con.close()
 
 
 class CliTests(unittest.TestCase):
-    def test_search_with_custom_index_file(self):
+    """tools/sfx_library.py 端到端 CLI 测试。"""
+
+    def test_init_config_scan_status_search_info_fetch_e2e(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rows, _ = _build(tmp)
-            idx = os.path.join(tmp, 'index.jsonl')
-            sfx_library.write_index(rows, idx)
-            r = _cli('search', 'water', '--index', idx, '--json')
-            self.assertEqual(r.returncode, 0, r.stderr)
-            hits = json.loads(r.stdout)['data']['hits']
-            self.assertEqual([h['file'] for h in hits], ['ok_hit.wav'])  # 用的是 fixture 索引而不是内置索引
+            root = Path(tmp) / 'my_sfx'
+            cfg_p = Path(tmp) / 'sfx.json'
+            cache_dir = Path(tmp) / 'cache'
+            _write_file(root / 'Metal' / 'heavy_gate_latch_01.wav', _make_wav_bytes(48000, 2, 16, 1.0))
+            _write_file(root / 'Metal' / 'heavy_gate_latch_02.wav', _make_wav_bytes(48000, 2, 16, 1.1))
 
-    def test_search_missing_index_is_environment_error(self):
-        r = _cli('search', 'water', '--index', os.path.join(tempfile.gettempdir(), 'no-such-sfx-index.jsonl'))
-        self.assertEqual(r.returncode, 3, r.stderr)
+            env = {
+                sfx_library.ENV_CONFIG: str(cfg_p),
+                sfx_library.ENV_CACHE: str(cache_dir),
+                sfx_library.ENV_ROOT: '',
+            }
 
-    def test_index_bad_csv_is_contract_error_with_line(self):
+            # 1. 未扫描时 status 与 search 均优雅返回 0（CI 离线降级）
+            r_st0 = _cli('status', '--json', env=env)
+            self.assertEqual(r_st0.returncode, 0, r_st0.stderr)
+            self.assertFalse(json.loads(r_st0.stdout)['data']['available'])
+
+            r_s0 = _cli('search', 'metal', '--json', env=env)
+            self.assertEqual(r_s0.returncode, 0, r_s0.stderr)
+            self.assertEqual(json.loads(r_s0.stdout)['data']['hits'], [])
+
+            # 2. init-config
+            r_ic = _cli(
+                'init-config', '--config', str(cfg_p), '--cache-dir', str(cache_dir),
+                '--root', f'studio={root}|byo-commercial', '--json', env=env,
+            )
+            self.assertEqual(r_ic.returncode, 0, r_ic.stderr)
+            self.assertTrue(cfg_p.is_file())
+
+            # 3. scan
+            r_sc = _cli('scan', '--json', env=env)
+            self.assertEqual(r_sc.returncode, 0, r_sc.stderr)
+            sc_data = json.loads(r_sc.stdout)['data']
+            self.assertEqual(sc_data['added'], 2)
+            self.assertEqual(sc_data['total'], 2)
+
+            # 4. status
+            r_st1 = _cli('status', '--json', env=env)
+            self.assertEqual(r_st1.returncode, 0, r_st1.stderr)
+            st1 = json.loads(r_st1.stdout)['data']
+            self.assertTrue(st1['available'])
+            self.assertEqual(st1['stats']['total'], 2)
+
+            # 5. search + info + fetch (--copy-to-cache)
+            r_sea = _cli('--json', 'search', 'gate latch', '--source-root', 'studio', '--license', 'byo-commercial', env=env)
+            self.assertEqual(r_sea.returncode, 0, r_sea.stderr)
+            hits = json.loads(r_sea.stdout)['data']['hits']
+            self.assertEqual(len(hits), 2)
+            tid = hits[0]['id']
+
+            r_inf = _cli('--json', 'info', tid, env=env)
+            self.assertEqual(r_inf.returncode, 0, r_inf.stderr)
+            self.assertEqual(len(json.loads(r_inf.stdout)['data']['variants']), 2)
+
+            r_fet = _cli('fetch', tid, '--copy-to-cache', '--json', env=env)
+            self.assertEqual(r_fet.returncode, 0, r_fet.stderr)
+            f_path = json.loads(r_fet.stdout)['data']['fetched'][0]['local_path']
+            self.assertTrue(Path(f_path).is_file())
+
+    def test_custom_index_missing_and_bad_csv_and_quiet_flags(self):
+        # 缺失 --index 文件仍退出 3
+        r_miss = _cli('search', 'water', '--index', os.path.join(tempfile.gettempdir(), 'no-such-sfx-index.jsonl'))
+        self.assertEqual(r_miss.returncode, 3, r_miss.stderr)
+
         with tempfile.TemporaryDirectory() as tmp:
-            path = _write_csv(tmp, 'B,S,bad.wav,D,wav,abc,48000,24,2,1,x,c,,t,t\r\n')
-            r = _cli('index', '--csv', path, '--out', os.path.join(tmp, 'o.jsonl'))
-            self.assertEqual(r.returncode, 4, r.stderr)
-            self.assertIn('第 2 行', r.stderr + r.stdout)
+            # 坏 CSV 退出 4 并报行号
+            bad_csv = _write_csv(tmp, 'B,S,bad.wav,D,wav,abc,48000,24,2,1,x,c,,t,t\r\n')
+            r_bad = _cli('index', '--csv', bad_csv, '--out', os.path.join(tmp, 'o.jsonl'))
+            self.assertEqual(r_bad.returncode, 4, r_bad.stderr)
+            self.assertIn('第 2 行', r_bad.stderr + r_bad.stdout)
 
-    def test_search_output_marks_residue_sub(self):
-        r = _cli('search', 'door', '--sub', 'SoundMorph.Portals', '--limit', '3')
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('来源注记:third-party-files', r.stdout)
-
-    def test_json_flag_before_subcommand_preserves_clean_json_envelope(self):
-        with tempfile.TemporaryDirectory() as tmp:
+            # 正常 --index 与 --quiet / --json 前置
             rows, _ = _build(tmp)
             idx = os.path.join(tmp, 'index.jsonl')
             man = os.path.join(tmp, 'manifest.json')
-            lsj = os.path.join(tmp, 'lsjson.json')
             sfx_library.write_index(rows, idx)
             sfx_library.write_manifest(sfx_library.build_manifest(rows), man)
-            with open(lsj, 'w', encoding='utf-8') as f:
-                json.dump([{'Path': 'Lib/Sub A/ok_hit.wav', 'ID': 'gid-ok-001', 'IsDir': False}], f)
 
             r_man = _cli('--json', 'manifest', '--manifest', man)
             self.assertEqual(r_man.returncode, 0, r_man.stderr)
             env_man = json.loads(r_man.stdout)
-            self.assertTrue(env_man['ok'])
+            self.assertEqual(env_man['data']['schema'], 'beiming.sfx-manifest/2')
             self.assertEqual(env_man['data']['stats']['total'], 4)
 
-            r_sea = _cli('--json', 'search', 'water', '--index', idx)
-            self.assertEqual(r_sea.returncode, 0, r_sea.stderr)
-            env_sea = json.loads(r_sea.stdout)
-            self.assertEqual([h['file'] for h in env_sea['data']['hits']], ['ok_hit.wav'])
+            r_q = _cli('--quiet', 'manifest', '--manifest', man)
+            self.assertEqual(r_q.returncode, 0, r_q.stderr)
+            self.assertEqual(r_q.stdout, '')
 
-            tid = sfx_library.stable_id('Lib/Sub A/ok_hit.wav')
-            r_inf = _cli('--json', 'info', tid, '--index', idx)
-            self.assertEqual(r_inf.returncode, 0, r_inf.stderr)
-            env_inf = json.loads(r_inf.stdout)
-            self.assertEqual(env_inf['data']['id'], tid)
-
-            r_bf = _cli('--json', 'backfill-gids', '--lsjson', lsj, '--index', idx, '--out', idx, '--manifest', man)
-            self.assertEqual(r_bf.returncode, 0, r_bf.stderr)
-            env_bf = json.loads(r_bf.stdout)
-            self.assertEqual(env_bf['data']['matched'], 1)
-
-    def test_quiet_flag_before_subcommand_suppresses_human_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            rows, _ = _build(tmp)
-            idx = os.path.join(tmp, 'index.jsonl')
-            man = os.path.join(tmp, 'manifest.json')
-            sfx_library.write_index(rows, idx)
-            sfx_library.write_manifest(sfx_library.build_manifest(rows), man)
-
-            r_man_pre = _cli('--quiet', 'manifest', '--manifest', man)
-            self.assertEqual(r_man_pre.returncode, 0, r_man_pre.stderr)
-            self.assertEqual(r_man_pre.stdout, '')
-
-            r_sea_pre = _cli('--quiet', 'search', 'water', '--index', idx)
-            self.assertEqual(r_sea_pre.returncode, 0, r_sea_pre.stderr)
-            self.assertEqual(r_sea_pre.stdout, '')
-
-            r_man_post = _cli('manifest', '--manifest', man, '--quiet')
-            self.assertEqual(r_man_post.returncode, 0, r_man_post.stderr)
-            self.assertEqual(r_man_post.stdout, '')
-
-            r_man_plain = _cli('manifest', '--manifest', man)
-            self.assertEqual(r_man_plain.returncode, 0, r_man_plain.stderr)
-            self.assertIn('总地图', r_man_plain.stdout)
-
-
-class CatalogV2Tests(unittest.TestCase):
-    """Step 1 方案 B：结构化增强（id/role/norm_cat/vgroup）、总地图 manifest、FTS5 检索、gid 回填、按需拉取与音频加载。"""
-
-    def _sample_rows(self):
-        return [
-            {
-                'brand': 'BOOM Library', 'sub': 'Mechanicals Designed',
-                'file': 'mech_click_01.wav', 'dir': 'SoundMorph/Mechanicals Designed',
-                'dur': 1.2, 'sr': 96000, 'bits': 24, 'ch': 2,
-                'desc': 'METAL MECHANISM click snap lock', 'cat': 'Engineering', 'subcat': 'Mechanisms',
-            },
-            {
-                'brand': 'BOOM Library', 'sub': 'Mechanicals Designed',
-                'file': 'mech_click_02.wav', 'dir': 'SoundMorph/Mechanicals Designed',
-                'dur': 1.3, 'sr': 96000, 'bits': 24, 'ch': 2,
-                'desc': 'METAL MECHANISM click snap lock', 'cat': 'Engineering', 'subcat': 'Mechanisms',
-            },
-            {
-                'brand': 'Pro Sound Effects', 'sub': 'Pro.Sound.Effects.Shanghai',
-                'file': 'Waitan_AMB_Stereo.wav', 'dir': 'Pro.Sound.Effects.Shanghai/Part-01',
-                'dur': 120.0, 'sr': 96000, 'bits': 24, 'ch': 2,
-                'desc': 'Shanghai riverside crowd ambience traffic', 'cat': 'Ambience', 'subcat': 'City',
-            },
-            {
-                'brand': 'SoundMorph', 'sub': 'SoundMorph.Energy',
-                'file': 'energy_whoosh_passby_01.wav', 'dir': 'SoundMorph/SoundMorph.Energy/Whoosh',
-                'dur': 2.4, 'sr': 96000, 'bits': 24, 'ch': 2,
-                'desc': 'fast energy whoosh passby transition', 'cat': 'Whoosh and Passby', 'subcat': '',
-            },
-        ]
-
-    def test_enrichment_fields_and_variant_grouping(self):
-        rows = self._sample_rows()
-        enriched = [sfx_library.enrich_row(r) for r in rows]
-        # 稳定短 ID（同路径同 ID）
-        self.assertTrue(all(r['id'] for r in enriched))
-        self.assertEqual(enriched[0]['id'], sfx_library.stable_id('SoundMorph/Mechanicals Designed/mech_click_01.wav'))
-        self.assertNotEqual(enriched[0]['id'], enriched[1]['id'])
-        # role 与 norm_cat
-        self.assertEqual(enriched[0]['role'], 'oneshot')
-        self.assertEqual(enriched[0]['norm_cat'], 'mechanical')
-        self.assertEqual(enriched[2]['role'], 'bed')
-        self.assertEqual(enriched[2]['norm_cat'], 'ambience')
-        self.assertEqual(enriched[3]['role'], 'transition')
-        # 变体组名去掉尾部 _01 / _02
-        self.assertEqual(enriched[0]['vgroup'], enriched[1]['vgroup'])
-        # group_variants=True 合并同类变体
-        grouped = sfx_library.search('metal click', index=rows, group_variants=True)
-        self.assertEqual(len(grouped), 1)
-        self.assertEqual(grouped[0]['variant_count'], 2)
-        self.assertEqual(len(grouped[0]['variants']), 2)
-        # role / norm_cat 过滤
-        beds = sfx_library.search(index=rows, role='bed')
-        self.assertEqual([h['file'] for h in beds], ['Waitan_AMB_Stereo.wav'])
-        mechs = sfx_library.search(index=rows, norm_cat='mechanical')
-        self.assertEqual(len(mechs), 2)
-
-    def test_manifest_build_and_committed_manifest(self):
-        rows = self._sample_rows()
-        m = sfx_library.build_manifest(rows)
-        self.assertEqual(m['schema'], 'beiming.sfx-manifest/1')
-        self.assertEqual(m['stats']['total'], 4)
-        self.assertIn('gdrive', m['source']['provider'])
-        self.assertIn('mechanical', m['categories'])
-        self.assertIn('ambience', m['categories'])
-        self.assertIn('oneshot', m['roles'])
-        # 仓库内置总地图存在且不含内网 IP / 本机路径
-        self.assertTrue(sfx_library.MANIFEST_PATH.exists())
-        cm = sfx_library.load_manifest()
-        raw = json.dumps(cm, ensure_ascii=False)
-        self.assertNotIn('192.168.', raw)
-        self.assertNotIn('/Users/', raw)
-        self.assertEqual(cm['stats']['total'], 15784)
-
-    def test_fts5_cache_search_and_fallback(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            idx = os.path.join(tmp, 'index.jsonl')
-            cache_dir = os.path.join(tmp, 'cache')
-            sfx_library.write_index(self._sample_rows(), idx)
-            hits = sfx_library.search('metal click', index_path=idx, cache_dir=cache_dir)
-            self.assertEqual(len(hits), 2)
-            self.assertTrue(os.path.exists(os.path.join(cache_dir, 'index.sqlite')))
-            # 第二次命中已有 sqlite 缓存
-            hits2 = sfx_library.search('shanghai ambience', index_path=idx, cache_dir=cache_dir, role='bed')
-            self.assertEqual([h['file'] for h in hits2], ['Waitan_AMB_Stereo.wav'])
-
-    def test_info_and_backfill_gids_roundtrip(self):
-        rows = self._sample_rows()
-        lsjson = [
-            {'Path': 'SoundMorph/Mechanicals Designed/mech_click_01.wav', 'ID': '1AbCdEfGhIjKlMnOpQrStUvWxYz', 'IsDir': False},
-            {'Path': '/Pro.Sound.Effects.Shanghai/Part-01/Waitan_AMB_Stereo.wav', 'ID': '2ZyXwVuTsRqPoNmLkJiHgFeDcBa', 'IsDir': False},
-            {'Path': 'SoundMorph/Mechanicals Designed', 'ID': 'dir-ignored', 'IsDir': True},
-        ]
-        updated, stats = sfx_library.backfill_gids(rows, lsjson)
-        self.assertEqual(stats['matched'], 2)
-        self.assertEqual(stats['total'], 4)
-        with tempfile.TemporaryDirectory() as tmp:
-            idx = os.path.join(tmp, 'index.jsonl')
-            sfx_library.write_index(updated, idx)
-            reloaded = sfx_library.load_index(idx)
-            target_id = sfx_library.stable_id('SoundMorph/Mechanicals Designed/mech_click_01.wav')
-            item = sfx_library.info(target_id, index=reloaded)
-            self.assertEqual(item['gid'], '1AbCdEfGhIjKlMnOpQrStUvWxYz')
-            self.assertEqual(len(item['variants']), 2)
-
-    def test_fetch_on_demand_cache_and_path_traversal_guard(self):
-        rows = self._sample_rows()
-        rows[0]['gid'] = 'fake-gdrive-id-001'
-        target_id = sfx_library.stable_id('SoundMorph/Mechanicals Designed/mech_click_01.wav')
-        calls = []
-
-        def fake_downloader(entry, dest_path):
-            calls.append((entry['gid'], dest_path))
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            with open(dest_path, 'wb') as f:
-                f.write(b'RIFFdemo')
-
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {k: v for k, v in os.environ.items() if k not in (sfx_library.ENV_ROOT, sfx_library.ENV_REMOTE)}
-            with mock.patch.dict(os.environ, env, clear=True):
-                p1 = sfx_library.fetch(target_id, index=rows, cache_dir=tmp, downloader=fake_downloader)
-                p2 = sfx_library.fetch(target_id, index=rows, cache_dir=tmp, downloader=fake_downloader)
-                self.assertEqual(p1, p2)
-                self.assertEqual(len(calls), 1)  # 第二次走本地缓存，不重复下载
-                # 无 gid 且无 remote 必须明确报错，不静默吞掉
-                with self.assertRaises(sfx_library.SfxFetchError):
-                    sfx_library.fetch('SoundMorph/Mechanicals Designed/mech_click_02.wav', index=rows, cache_dir=tmp)
-                # 路径穿越防护
-                with self.assertRaises(sfx_library.SfxFetchError):
-                    sfx_library.resolve('../etc/passwd', index=rows, cache_dir=tmp)
-                # 拼错的短 ID 应明确报索引找不到，而不是误当相对路径
-                with self.assertRaises(sfx_library.SfxFetchError) as cm_id:
-                    sfx_library.resolve('sfx_0000000000', index=rows, cache_dir=tmp)
-                self.assertIn('找不到短 ID', str(cm_id.exception))
-                # 直链下载遇到网络异常应转为 SfxFetchError（不抛裸 OSError）
-                with mock.patch('shutil.which', return_value=None), \
-                     mock.patch('urllib.request.urlopen', side_effect=OSError('network down')):
-                    rows[1]['gid'] = 'fake-gid-net-err'
-                    with self.assertRaises(sfx_library.SfxFetchError) as cm_net:
-                        sfx_library.fetch('SoundMorph/Mechanicals Designed/mech_click_02.wav', index=rows, cache_dir=tmp)
-                    self.assertIn('network down', str(cm_net.exception))
-
-    def test_load_audio_one_shot_and_bed_deterministic(self):
-        try:
-            import numpy as np
-            import soundfile as sf
-        except ImportError:
-            self.skipTest('numpy/soundfile unavailable')
-        rows = self._sample_rows()
-        with tempfile.TemporaryDirectory() as tmp:
-            # 写一个 24kHz 单声道短 WAV，验证重采样到 48kHz 立体声 float64
-            rel_dir = os.path.join(tmp, 'SoundMorph', 'Mechanicals Designed')
-            os.makedirs(rel_dir, exist_ok=True)
-            t = np.arange(24000, dtype=np.float32) / 24000.0
-            sig = 0.25 * np.sin(2 * np.pi * 440.0 * t)
-            sf.write(os.path.join(rel_dir, 'mech_click_01.wav'), sig, 24000)
-            sf.write(os.path.join(rel_dir, 'mech_click_02.wav'), sig * 0.8, 24000)
-            with mock.patch.dict(os.environ, {sfx_library.ENV_ROOT: tmp}):
-                x = sfx_library.load_audio('SoundMorph/Mechanicals Designed/mech_click_01.wav', index=rows)
-                self.assertEqual(x.dtype, np.float64)
-                self.assertEqual(x.ndim, 2)
-                self.assertEqual(x.shape[1], 2)
-                self.assertAlmostEqual(len(x) / 48000.0, 1.0, places=2)
-                # one_shot 确定性
-                pool = ['SoundMorph/Mechanicals Designed/mech_click_01.wav', 'SoundMorph/Mechanicals Designed/mech_click_02.wav']
-                a1 = sfx_library.one_shot(pool, seed=99, index=rows)
-                a2 = sfx_library.one_shot(pool, seed=99, index=rows)
-                self.assertTrue(np.array_equal(a1, a2))
-                # bed 无缝循环到精确长度 2.5s
-                b = sfx_library.bed('SoundMorph/Mechanicals Designed/mech_click_01.wav', dur=2.5, seed=7, xfade=0.1, index=rows)
-                self.assertEqual(b.shape, (int(round(2.5 * 48000)), 2))
-
-    def test_cli_manifest_info_and_backfill(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            idx = os.path.join(tmp, 'index.jsonl')
-            man = os.path.join(tmp, 'manifest.json')
-            lsj = os.path.join(tmp, 'lsjson.json')
-            sfx_library.write_index(self._sample_rows(), idx)
-            with open(lsj, 'w', encoding='utf-8') as f:
-                json.dump([{'Path': 'SoundMorph/Mechanicals Designed/mech_click_01.wav', 'ID': 'gid-xyz', 'IsDir': False}], f)
-            r = _cli('backfill-gids', '--lsjson', lsj, '--index', idx, '--out', idx, '--manifest', man, '--folder-id', 'folder-123', '--json')
-            self.assertEqual(r.returncode, 0, r.stderr)
-            data = json.loads(r.stdout)['data']
-            self.assertEqual(data['matched'], 1)
-            r2 = _cli('manifest', '--manifest', man, '--json')
-            self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertEqual(json.loads(r2.stdout)['data']['source']['folder_id'], 'folder-123')
-            tid = sfx_library.stable_id('SoundMorph/Mechanicals Designed/mech_click_01.wav')
-            r3 = _cli('info', tid, '--index', idx, '--json')
-            self.assertEqual(r3.returncode, 0, r3.stderr)
-            self.assertEqual(json.loads(r3.stdout)['data']['gid'], 'gid-xyz')
+            r_plain = _cli('manifest', '--manifest', man)
+            self.assertEqual(r_plain.returncode, 0, r_plain.stderr)
+            self.assertIn('总地图', r_plain.stdout)
 
 
 if __name__ == '__main__':

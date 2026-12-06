@@ -339,6 +339,15 @@ const noFfmpeg = (bin, error) => new CliError('env.ffmpeg', `FFmpeg 没能启动
   hint: '装带 libx264 的 FFmpeg（npm run setup，或见 docs/ENVIRONMENT.md）；FFMPEG 环境变量可指定可执行文件',
   cause: error,
 });
+// FFmpeg 的 stderr 末行常是「Nothing was written into output file」这类结果，根因（如 CUDA_ERROR_OUT_OF_MEMORY）在前面：根因行在前、末行在后。
+const CAUSE_LINE = /\bCUDA_ERROR_\w+|\b(?:error|failed|cannot|invalid|unsupported|not found|no such)\b/i;
+const cutLine = (line, max = 300) => (line.length > max ? line.slice(0, max - 1) + '…' : line);
+export function ffmpegFailureLines(stderr) {
+  const lines = String(stderr ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const last = lines.at(-1);
+  const cause = lines.find(line => line !== last && CAUSE_LINE.test(line));
+  return [...new Set([cause, last].filter(Boolean))].map(line => cutLine(line));
+}
 
 const shardEncoding = new AsyncLocalStorage();
 
@@ -366,8 +375,8 @@ export function startEncoder(opts) {
     const r = await exited;
     removeOut();
     if (r.error) return noFfmpeg(bin, r.error);
-    const last = tail.trim().split('\n').at(-1);
-    return new CliError('failure.ffmpeg', `FFmpeg 编码 ${out} 时${describe(r)}${last ? `：${last}` : ''}`, {
+    const detail = ffmpegFailureLines(tail).join('；');
+    return new CliError('failure.ffmpeg', `FFmpeg 编码 ${out} 时${describe(r)}${detail ? `：${detail}` : ''}`, {
       hint: '运行 ffmpeg -version 确认可用（要带 libx264）；常见原因还有磁盘满、输出目录不可写',
     });
   };
