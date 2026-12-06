@@ -19,6 +19,7 @@
 //              任何曝光下都看不出来。门限（k、能量比、分位）一个都没有动；该判法变更（PR #356）与下述负对照倍率调整一并追溯登记在 beiming/verify/signoffs.json
 //     welch    只记不判（level5.recordOnly）：核心 16 个种子对参考包 16 个种子
 //   另判 color 的亮度（Rec.709）第 level5.percentiles 分位：核心 16 个种子的均值图对参考包收敛图，相对差 ≤ level5.percentileRel。
+//   参考的那一分位是 0 时（世界对相机不可见，背景全黑，低分位落在背景上）相对差没有意义：核心也是 0 算一致，否则判不过。
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
 //   负对照两条，各出 4 个种子：
 //     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
@@ -283,7 +284,9 @@ export function lumaPercentiles(core, ref) {
   const lum = (rgb) => { const n = rgb.length / 3, l = new Float64Array(n); for (let i = 0; i < n; i++) l[i] = luma(rgb, i); return l.sort(); };
   const c = lum(core), r = lum(ref);
   return LIMITS.percentiles.map((p) => {
-    const cv = percentile(c, p), rv = percentile(r, p), rel = rv > 0 ? (cv - rv) / rv : null;
+    const cv = percentile(c, p), rv = percentile(r, p);
+    // 参考这一分位是 0（背景对相机不可见时全黑）：两边都是 0 才一致，相对差记 0；核心不是 0 时没有相对差，判不过
+    const rel = rv > 0 ? (cv - rv) / rv : rv === 0 && cv === 0 ? 0 : null;
     return { p, core: cv, ref: rv, rel, pass: rel !== null && Math.abs(rel) <= LIMITS.percentileRel };
   });
 }

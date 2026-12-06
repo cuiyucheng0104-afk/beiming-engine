@@ -20,6 +20,7 @@ const BROWSER = [
 const NODE = [
   'tools/**/*.{js,mjs,cjs}', 'tests/**/*.{js,mjs,cjs}', '**/*.test.{js,mjs,cjs}', 'engine/render/**/*.mjs', 'engine/native/**/*.mjs', 'engine/offscreen/*.mjs',
   'examples/raea/tools/*.mjs', 'site/dev/**/*.mjs', '*.config.{js,mjs,cjs}', 'films/*/tools/*.mjs',
+  'beiming/**/*.mjs', // 北冥的服务端与工具代码：Node 自带的全局名（process、Buffer、fetch、AbortSignal）直接可用；在浏览器里跑的文件都是 .js，不在这里
 ];
 const DRIVES_BROWSER = [
   'engine/render/**/*.mjs', 'engine/native/bridge/*.mjs', 'tools/site-qa.mjs', 'tools/rtx/*.mjs', 'tools/offscreen/compare.mjs', 'tests/offscreen/glsl-reference.mjs', 'site/dev/**/*.mjs',

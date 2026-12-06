@@ -581,7 +581,7 @@ pub struct GpuLight {
     pub dir: [f32; 4],   // emission direction, w = cos(half angle) directional / radius point & spot / half height rect
     pub color: [f32; 4], // directional: lux rgb; point/spot: candela rgb; rect: luminance (nits) rgb; w = range
     pub ext: [f32; 4],   // spot: cos outer, 1/(cos inner - cos outer); rect: width axis x half width; w = cast shadow
-    pub x: [f32; 4],     // volumetric scattering scale, specular scale, rect: cos(barn door angle), -
+    pub x: [f32; 4],     // volumetric scattering scale, specular scale, rect: cos(barn door angle), 北冥：本地灯按功率挑的累积分布（lib.rs `lamp_pick_cdf` 写）
     /// 北冥：照 Cycles 的 KernelLight 存的几样（light.wgsl 的直接光读）。整数格，内核按 vec4<u32> 读（浮点格里放小整数的位会被
     /// 驱动当非规格化数冲成 0）：
     /// x　eval_fac 的位：color 里还没并进去的那部分（平行光 1 / 张角的面积，其余灯 1：点光的 1 / 4π 与面光的 1 / (π·面积) 已经在
