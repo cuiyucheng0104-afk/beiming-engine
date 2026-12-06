@@ -357,14 +357,13 @@ test('任务跑着时把任务目录里的名字换成别处文件的另一个�
   assert.equal(fs.statSync(vault).mtimeMs, before);
 });
 
-test('父进程先退出、留在工作进程组里的后台进程也一并结束', async t => {
+test('父进程先退出、留在工作进程组里的后台进程也一并结束', { skip: process.platform === 'win32' && 'Windows 上父进程一退出，它不带 detached 起的子进程就被系统一并结束，留不下这样的进程' }, async t => {
   const w = work(t);
   const j = await w.start('adopted');
   const state = await w.finish(j.jobId);
   assert.equal(state.status, 'done');
   w.track(state.result);
-  // Windows 上没有进程组，这样的进程找不到（见 worker.mjs 里的 shortcut）：记下现状，补上之后这里会提醒改。
-  assert.equal(alive(state.result.pid), process.platform === 'win32');
+  assert.equal(alive(state.result.pid), false);
 });
 
 test('收尾清子进程时再收到结束信号，也清完、记下终态才退出', { skip: process.platform === 'win32' && 'Windows 上没有接得住的结束信号' }, async t => {
@@ -390,4 +389,68 @@ test('任务文件被换成管道时查询立刻报错，不会卡住', { skip: 
   fs.rmSync(events);
   execFileSync('mkfifo', [events]);
   assert.throws(() => readJob(w.film, j.jobId), { code: 'usage.path-escape' });
+});
+
+test('任务跑着时把任务目录整个换成指向别处的链接，状态和检查点也不写到别处', { skip: process.platform === 'win32' && 'Windows 不让改名正被进程当作当前目录的目录' }, async t => {
+  const w = work(t);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'film-elsewhere-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  for (const name of ['checkpoint.json', 'state.json']) fs.writeFileSync(path.join(outside, name), '别处的内容');
+  const j = await w.start('stepped', { n: 2 });
+  await until(() => readJob(w.film, j.jobId).events === 1);
+  const moved = path.join(w.film, 'moved');
+  fs.renameSync(j.dir, moved);
+  fs.symlinkSync(outside, j.dir);
+  const stateOf = () => JSON.parse(fs.readFileSync(path.join(moved, 'state.json'), 'utf8'));
+  // 任务按它拿到的绝对路径等放行文件：这个路径现在通到别处
+  fs.writeFileSync(path.join(j.dir, 'go1'), '');
+  await until(() => JSON.parse(fs.readFileSync(path.join(moved, 'checkpoint.json'), 'utf8')).step === 2);
+  fs.writeFileSync(path.join(j.dir, 'go2'), '');
+  await until(() => stateOf().status !== 'running');
+  assert.equal(stateOf().status, 'done');
+  assert.deepEqual(stateOf().result, { count: 2 });
+  assert.deepEqual(fs.readdirSync(outside).sort(), ['checkpoint.json', 'go1', 'go2', 'state.json'], '别处没有多出文件');
+  for (const name of ['checkpoint.json', 'state.json']) assert.equal(fs.readFileSync(path.join(outside, name), 'utf8'), '别处的内容');
+  assert.throws(() => readJob(w.film, j.jobId), { code: 'usage.path-escape' }, '查询方不跟着链接走');
+});
+
+test('任务目录一开始就是指向别处的链接时，工作进程不开工也不往里写', { skip: process.platform === 'win32' && 'Windows 上建目录链接要特权' }, async t => {
+  const w = work(t);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'film-elsewhere-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const { dir } = plant(w.film, 'count', { n: 1 }, { status: 'queued' });
+  for (const name of fs.readdirSync(dir)) fs.renameSync(path.join(dir, name), path.join(outside, name));
+  fs.rmdirSync(dir);
+  fs.symlinkSync(outside, dir);
+  const before = fs.readFileSync(path.join(outside, 'state.json'), 'utf8'), cwd = process.cwd();
+  await assert.rejects(runWorker(dir), { code: 'usage.path-escape' });
+  assert.equal(process.cwd(), cwd, '当前目录还原');
+  assert.equal(fs.readFileSync(path.join(outside, 'state.json'), 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(outside).sort(), ['job.json', 'state.json']);
+});
+
+test('启动锁被换成管道时启动立刻报错，不会卡住', { skip: process.platform === 'win32' && 'Windows 的文件系统里没有管道文件', timeout: 20000 }, async t => {
+  const w = work(t);
+  fs.mkdirSync(jobsRoot(w.film), { recursive: true });
+  execFileSync('mkfifo', [path.join(jobsRoot(w.film), 'launch.lock')]);
+  await assert.rejects(w.start('count', { n: 1 }), { code: 'usage.path-escape' });
+  assert.deepEqual(listJobs(w.film), []);
+});
+
+test('别的机器还握着新鲜的锁时续跑直接报忙：不改状态、不删取消标记；锁过期了才接管', async t => {
+  const w = work(t);
+  const past = new Date(Date.now() - 60000);
+  const { jobId, dir } = plant(w.film, 'count', { n: 1 }, { status: 'running', pid: 4242, host: 'elsewhere', startedAt: past.toISOString() });
+  fs.writeFileSync(path.join(dir, 'heartbeat'), ''); fs.utimesSync(path.join(dir, 'heartbeat'), past, past);
+  fs.writeFileSync(path.join(dir, 'cancel.json'), '{}');
+  const lock = path.join(jobsRoot(w.film), 'active.lock');
+  fs.writeFileSync(lock, JSON.stringify({ pid: 4242, host: 'elsewhere', started: past.toISOString(), argv: [dir], nonce: 'n' }));
+  assert.equal(readJob(w.film, jobId).status, 'stale', '按这里的时钟心跳已经落后');
+  const before = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
+  await assert.rejects(w.resume(jobId), isBusy);
+  assert.equal(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'), before, '状态原样');
+  assert.ok(fs.existsSync(path.join(dir, 'cancel.json')), '取消标记还在');
+  const old = new Date(Date.now() - 6 * 60000); fs.utimesSync(lock, old, old);
+  await w.resume(jobId);
+  assert.equal((await w.finish(jobId)).status, 'done');
 });

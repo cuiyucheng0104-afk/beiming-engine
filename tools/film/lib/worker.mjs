@@ -3,6 +3,7 @@
 // 任务结束（成功、失败、取消都算）时，它起的子进程会被一并结束，之后才放锁：下一次尝试不会和上一次留下的进程同写一个文件。
 // 没能结束的进程号记在状态里（orphans），它们还在时不让续跑。任务要起进程，用 proc.exec，或者不带 detached 的 spawn：
 // 自己另立进程组、领头进程又先退出的子进程，这里找不到。
+// 工作期间当前目录是任务目录（任务文件只按相对名字读写，路径上的目录被换成链接也写不到作品之外）：任务里的相对路径、它起的子进程的默认目录都落在这里。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLock, alive } from '../../../engine/render/lib/lock.mjs';
 import { defineCommand, isMain, runCli } from '../../lib/cli.mjs';
-import { entry, openInside, processStart, readInside, readJob, resolveTaskModule, writeInside } from './jobs.mjs';
+import { entry, openInside, pinJobDir, processStart, readInside, resolveTaskModule, writeInside } from './jobs.mjs';
 import { killAll } from './proc.mjs';
 
 // 任务留下的进程：当前进程的子孙，加上它们的进程组、和自己领头的进程组里的其他成员（父进程已经退出、被系统收养的那些）。
@@ -56,11 +57,13 @@ export async function runWorker(jobDir) {
   jobDir = path.resolve(jobDir);
   const jobs = path.dirname(jobDir);
   const filmDir = path.dirname(path.dirname(jobs));
-  const read = name => JSON.parse(readInside(jobDir, name));
-  const write = (name, obj) => writeInside(jobDir, name, JSON.stringify(obj));
-  const job = read('job.json');
-  const state = read('state.json');
-  const cancel = path.join(jobDir, 'cancel.json');
+  // 任务文件一律按相对当前目录的名字读写（见 pinJobDir）；交给任务的 jobDir / filmDir 仍是绝对路径
+  const unpin = pinJobDir(jobDir);
+  const read = name => JSON.parse(readInside('.', name));
+  const write = (name, obj) => writeInside('.', name, JSON.stringify(obj));
+  let job, state;
+  try { job = read('job.json'); state = read('state.json'); } catch (e) { unpin(); throw e; }
+  const cancel = 'cancel.json';
   const controller = new AbortController();
   let release, beat, grace, interrupt, heartbeat, events, closed = false;
   const interrupted = new Promise(resolve => { interrupt = resolve; });
@@ -74,18 +77,21 @@ export async function runWorker(jobDir) {
   }
 
   try {
+    entry(jobs, 'active.lock'); // 同 launch.lock：管道会让加锁卡住
     release = acquireLock(path.join(jobs, 'active'), { argv: [jobDir] });
     // 收尾清子进程期间也要接得住信号：处理函数留到最后才摘。
     process.on('SIGTERM', stop);
     process.on('SIGINT', stop);
     // 心跳和事件各开一个句柄，之后只经句柄写：目录里的名字中途被换成链接，也写不到作品之外。
     const own = fs.constants.O_RDWR | fs.constants.O_CREAT;
-    heartbeat = openInside(jobDir, 'heartbeat', own);
-    events = openInside(jobDir, 'events.ndjson', own);
-    for (const name of ['cancel.json', 'checkpoint.json']) entry(jobDir, name);
+    heartbeat = openInside('.', 'heartbeat', own);
+    events = openInside('.', 'events.ndjson', own);
+    for (const name of ['cancel.json', 'checkpoint.json']) entry('.', name);
     // 上一次尝试被强杀时可能留下半行事件：截到最后一个完整换行，新事件才不会接在残行后面。
-    let size = fs.readFileSync(events).lastIndexOf(10) + 1;
+    const kept = fs.readFileSync(events);
+    let size = kept.lastIndexOf(10) + 1, seq = 0;
     fs.ftruncateSync(events, size);
+    for (let i = 0; i < size; i++) if (kept[i] === 10) seq++;
     const touch = () => { const now = new Date(); fs.futimesSync(heartbeat, now, now); };
     touch();
     Object.assign(state, { status: 'running', pid: process.pid, pidStart: processStart(process.pid), host: os.hostname(), orphans: [], startedAt: new Date().toISOString() });
@@ -95,7 +101,6 @@ export async function runWorker(jobDir) {
       cancelled();
     }, 500);
 
-    let seq = readJob(filmDir, job.jobId).events;
     const ctx = {
       args: job.args, jobDir, filmDir, attempt: state.attempt, signal: controller.signal, cancelled,
       emit(type, data = null) {
@@ -108,7 +113,7 @@ export async function runWorker(jobDir) {
         seq++;
       },
       checkpoint: {
-        get: () => fs.existsSync(entry(jobDir, 'checkpoint.json')) ? read('checkpoint.json') : null,
+        get: () => fs.existsSync(entry('.', 'checkpoint.json')) ? read('checkpoint.json') : null,
         set(obj) { if (!closed) write('checkpoint.json', obj); },
       },
     };
@@ -135,7 +140,7 @@ export async function runWorker(jobDir) {
     if (release) {
       const left = await sweepChildren();
       if (left === null || left.length) {
-        state.orphans = (left ?? []).map(pid => ({ pid, start: processStart(pid) }));
+        state.orphans = (left ?? []).filter(alive).map(pid => ({ pid, start: processStart(pid) }));
         if (state.status !== 'failed') Object.assign(state, { status: 'failed', error: { code: 'failure.job-orphans', message: '任务起的子进程没能全部结束' } });
       }
     }
@@ -146,6 +151,7 @@ export async function runWorker(jobDir) {
     write('state.json', state);
     process.off('SIGTERM', stop);
     process.off('SIGINT', stop);
+    unpin();
   }
   return state;
 }

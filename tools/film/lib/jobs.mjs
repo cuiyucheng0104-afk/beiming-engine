@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { acquireLock, alive, lockPath } from '../../../engine/render/lib/lock.mjs';
+import { STALE_MS, acquireLock, alive, lockPath } from '../../../engine/render/lib/lock.mjs';
 import { validateArgs } from '../../lib/schema.mjs';
 import { ROOT, rel } from './repo.mjs';
 import { EXIT, FilmError, usage } from './exit.mjs';
@@ -53,6 +53,19 @@ export function writeInside(parent, name, text) {
   fs.renameSync(tmp, path.join(parent, name));
 }
 
+// 工作进程把自己钉在任务目录里：进去之后按系统报的真实位置核对它正好在作品目录下三级（out/jobs/任务号），之后只用相对名字读写。
+// 路径上哪一级事后被换成链接，相对当前目录的读写也跟不过去。返回还原当前目录的函数。
+export function pinJobDir(dir) {
+  const back = process.cwd(), real = fs.realpathSync.native, up3 = p => path.dirname(path.dirname(path.dirname(p)));
+  const restore = () => { try { process.chdir(back); } catch { /* 原来的目录已经不在 */ } };
+  process.chdir(dir);
+  let inside = false;
+  try { inside = up3(real('.')) === real(up3(dir)); } catch { /* 查不了就当不在作品里 */ }
+  if (inside) return restore;
+  restore();
+  throw escape();
+}
+
 // 系统记的进程启动时刻（毫秒）。进程号会被再分给别的进程，「进程号 + 启动时刻」才认得出是不是同一个。查不到返回 null。
 export function processStart(pid) {
   // shortcut: Windows 上不查进程启动时间，失联但还活着的工作进程要人工确认后结束；要自动接管时改用 Get-Process 的 StartTime
@@ -95,6 +108,7 @@ function activeOwner(root) {
 async function withLaunchLock(root, launch) {
   fs.mkdirSync(root, { recursive: true });
   let release;
+  entry(root, 'launch.lock'); // 锁文件被换成管道会让加锁卡在读上：先认一遍
   try { release = acquireLock(path.join(root, 'launch')); } catch (e) {
     if (e.code === 'busy.output-locked') throw busy();
     throw e;
@@ -169,10 +183,12 @@ export async function resumeJob(filmDir, jobId) {
       return alive(o.pid) && !(Number.isFinite(o.start) && Number.isFinite(now) && !sameStart(now, o.start));
     }).map(o => o.pid);
     if (left.length) {
-      throw new FilmError(EXIT.BUSY, 'job-active', `上一次尝试留下的进程还在跑：${left.join('、')}`, '它们可能还在写这个任务的文件，结束它们之后再续跑');
+      throw new FilmError(EXIT.BUSY, 'job-active', `上一次尝试留下的进程可能还在跑：${left.join('、')}`,
+        '先确认这些进程号还是这个任务留下的（进程号可能已经被别的程序占用）；是就结束它们，再续跑');
     }
     const owner = activeOwner(root);
-    // 别的机器建的锁，这里的进程号对不上号：不碰进程，交给工作进程按锁的新旧决定能不能接管。
+    // 别的机器建的锁，这里的进程号对不上号：不碰进程。锁还新鲜就是那边还在跑——不改状态、不删取消标记；过期了才交给工作进程接管。
+    if (owner && owner.host !== os.hostname() && Date.now() - (fs.lstatSync(lockPath(path.join(root, 'active')), { throwIfNoEntry: false })?.mtimeMs ?? 0) < STALE_MS) throw busy();
     if (owner?.host === os.hostname() && alive(owner.pid)) {
       // 心跳失联的进程可能仍活着。确认它持有本任务的锁，退出后才能交接检查点。
       if (!current.stale || owner.pid === process.pid || owner.pid !== current.pid || owner.argv?.[0] !== dir) throw busy();
