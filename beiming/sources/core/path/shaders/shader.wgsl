@@ -1019,6 +1019,24 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
     return g.share * g.tint;
 }
 
+// 北冥：下面薄壁玻璃阴影用的 shader_eval_inputs，除了标记名逐字相同（pack.rs 的测试 `node_graphs_inline_once_and_thin_glass_graphs_also_into_shadows` 守着）。
+// 标记之间拼的分发（gpu.rs `Kernel::new`）只含光滑薄壁透射材质的节点图：只有它们走得到这里。阴影求值在内核里内联十来处，
+// 整张分发跟着复制十来份，驱动编译的时间与内存跟着翻几倍（二十张节点图的场景，Windows 上编到十几 GB 还没编完）。
+@if(n2_closures) fn shader_eval_inputs_thin(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> ShaderInputs {
+    let r = surface(o, d, h, width);
+    (*sd).legacy.surface = r.surface;
+    // @thin-shadow-graph-dispatch-begin
+    // @thin-shadow-graph-dispatch-end
+    // 图案节点（F_PATTERN 的内核）：贴图与材质函数之后、闭包之前，照材质记录的 pattern_first、pattern_count 依次求值
+    if (has(F_PATTERN) && !is_proc(h)) {
+        var a = tri_attr(h.tri);
+        if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
+        let m = material_at(bitcast<u32>(a.uv.w));
+        if (m.pattern_count > 0u) { return shader_eval_pattern(sd, r.inputs, m.pattern_first, m.pattern_count); }
+    }
+    return r.inputs;
+}
+
 // 北冥：统一 Cycles 透明与光滑薄壁玻璃阴影求值入口（仅在 n2_closures 变体编入，复用单份着色点与几何法线，零二次光线）。
 @if(n2_closures) fn shader_eval_shadow_cycles(h: Hit, o: vec3<f32>, d: vec3<f32>, out_ng: ptr<function, vec3<f32>>) -> vec3<f32> {
     if (is_proc(h)) { return vec3<f32>(0.0); }
@@ -1042,7 +1060,7 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
         }
         return vec3<f32>(0.0);
     }
-    let inp = shader_eval_inputs(&sd_s, o, d, h, 0.0);
+    let inp = shader_eval_inputs_thin(&sd_s, o, d, h, 0.0);
     if (inp.coat_weight > 0.0 || inp.diffuse_roughness > 0.0 || inp.alpha < 1.0) { return vec3<f32>(0.0); }
     if (!(inp.transmission_weight > 1e-5)) { return vec3<f32>(0.0); }
     let base_w = select(1.0, 1.0 - inp.metallic, inp.metallic > 1e-5);

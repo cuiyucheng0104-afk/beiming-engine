@@ -4002,6 +4002,84 @@ mod tests {
         }
     }
 
+    /// 北冥：节点图的代码在内核里只内联一份，光滑薄壁透射材质的图另外进阴影求值（shader.wgsl `shader_eval_inputs_thin`）。
+    /// 阴影求值在内核里内联十来处，别的材质的图走不到那里，拼进去却让整张分发复制十来份：二十张图的场景，驱动编译的时间与内存
+    /// 翻了几倍（Windows 上编到十几 GB 还没编完）。不用显卡：照拼好的内核（naga 读进来）的调用图数每张图被内联几份。
+    /// 顺带查那一份与 `shader_eval_inputs` 除了标记（注释）逐字相同。
+    #[test]
+    fn node_graphs_inline_once_and_thin_glass_graphs_also_into_shadows() {
+        use std::collections::HashMap;
+        let graph = |c: f64| crate::nodegraph::Graph::parse(&json!({
+            "nodes": [{ "id": "r", "type": "math", "operation": "multiply_add", "clamp": false, "inputs": { "a": 0.5, "b": 0.5, "c": c } }],
+            "outputs": { "roughness": { "node": "r", "output": "value" } }
+        }), "g").unwrap();
+        let mut p = pack(0, false);
+        p.materials[0].pattern.clear();
+        p.materials[0].graph = Some(graph(0.25));
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        // 再加两个带图的材质（函数体不同，各编一个 node_graph_<k>，k 按材质号排），后一个是光滑薄壁透射的
+        let m = sc.materials[sc.graphs[0].0 as usize];
+        for (c, flags) in [(0.375, 0), (0.5, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED)] {
+            sc.materials.push(scene::GpuMaterial { flags: m.flags | flags, ..m });
+            sc.graphs.push((sc.materials.len() as u32 - 1, crate::nodegraph::compile(&graph(c), "m", "g").unwrap()));
+        }
+        let k = crate::gpu::Kernel::new(&sc, [0; crate::GROUPS]);
+        assert_ne!(k.features & crate::gpu::F_TRANSMISSION, 0, "阴影求值只编进带透射的内核");
+        let src = crate::gpu::kernel_source(&crate::gpu::kernel_template(), &k);
+        for hwrt in [false, true] {
+            let wgsl = crate::gpu::kernel_wgsl(&src, &crate::gpu::KernelVariant::new(hwrt, crate::gpu::KernelSwitches::default(), k.features));
+            let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+            fn calls(b: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+                for s in b.iter() {
+                    match s {
+                        naga::Statement::Call { function, .. } => out.push(*function),
+                        naga::Statement::Block(b) => calls(b, out),
+                        naga::Statement::If { accept, reject, .. } => [accept, reject].into_iter().for_each(|b| calls(b, out)),
+                        naga::Statement::Switch { cases, .. } => cases.iter().for_each(|c| calls(&c.body, out)),
+                        naga::Statement::Loop { body, continuing, .. } => [body, continuing].into_iter().for_each(|b| calls(b, out)),
+                        _ => {}
+                    }
+                }
+            }
+            let callees = |f: &naga::Function| {
+                let mut v = vec![];
+                calls(&f.body, &mut v);
+                v
+            };
+            let by_name: HashMap<&str, naga::Handle<naga::Function>> = module.functions.iter().filter_map(|(h, f)| Some((f.name.as_deref()?, h))).collect();
+            // 从 `f` 内联到 `to` 的份数：调用路径的条数（这门语言没有递归）
+            fn copies(m: &naga::Module, f: naga::Handle<naga::Function>, to: naga::Handle<naga::Function>, memo: &mut HashMap<naga::Handle<naga::Function>, usize>) -> usize {
+                if let Some(&n) = memo.get(&f) {
+                    return n;
+                }
+                let mut v = vec![];
+                calls(&m.functions[f].body, &mut v);
+                let n = v.into_iter().map(|c| usize::from(c == to) + copies(m, c, to, memo)).sum();
+                memo.insert(f, n);
+                n
+            }
+            for ep in &module.entry_points {
+                let in_entry = |to: &str| callees(&ep.function).into_iter().map(|c| usize::from(c == by_name[to]) + copies(&module, c, by_name[to], &mut HashMap::new())).sum::<usize>();
+                let shadows = in_entry("shader_eval_shadow_cycles");
+                assert!(shadows > 1, "入口 {} 里阴影求值只内联了 {shadows} 份，这条测试量不出复制", ep.name);
+                for (name, want) in [("node_graph_0", 1), ("node_graph_1", 1), ("node_graph_2", 1 + shadows)] {
+                    assert_eq!(in_entry(name), want, "入口 {} 里 {name} 内联的份数（硬件求交 {hwrt}）：阴影求值只许调得到薄壁材质的图", ep.name);
+                }
+            }
+        }
+        let shader = crate::gpu::without_comments(include_str!("../shaders/shader.wgsl"));
+        let text = |name: &str| {
+            let at = shader.find(&format!("fn {name}(")).unwrap() + 3 + name.len();
+            let mut depth = 0;
+            let end = at + shader[at..].char_indices().find(|&(_, c)| {
+                depth += i32::from(c == '{') - i32::from(c == '}');
+                c == '}' && depth == 0
+            }).unwrap().0;
+            shader[at..=end].lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(text("shader_eval_inputs_thin"), text("shader_eval_inputs"), "阴影求值用的那一份要与 shader_eval_inputs 逐字相同");
+    }
+
     #[test]
     fn exported_bump_width_reaches_both_height_offsets_and_normal_reconstruction() {
         let mut graph = crate::nodegraph::tests::grainy();

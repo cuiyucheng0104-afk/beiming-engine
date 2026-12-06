@@ -1496,18 +1496,30 @@ pub fn kernel_code(graphs: &[(u32, String)]) -> (String, String) {
     if graphs.is_empty() {
         return (String::new(), String::new());
     }
-    let groups = group_graphs(graphs);
-    let (mut functions, mut cases) = (KERNEL_HELPERS.to_string(), String::new());
-    for (k, (slots, body)) in groups.iter().enumerate() {
+    let mut functions = KERNEL_HELPERS.to_string();
+    for (k, (_, body)) in group_graphs(graphs).iter().enumerate() {
         let indented: String = body.lines().map(|l| format!("    {l}\n")).collect();
         functions.push_str(&format!("fn node_graph_{k}(sd: ptr<function, ShadingPoint>, base: ShaderInputs, width: f32) -> ShaderInputs {{\n    var o = base;\n{indented}    return o;\n}}\n"));
-        let list = slots.iter().map(|s| format!("{s}u")).collect::<Vec<_>>().join(", ");
-        cases.push_str(&format!("            case {list}: {{ return node_graph_{k}(sd, r.inputs, width); }}\n"));
     }
-    let dispatch = format!(
+    (functions, graph_dispatch(graphs, |_| true))
+}
+
+/// 北冥：`kernel_code` 的那段分发，只留 `keep` 收下的材质号（函数编号与 `kernel_code` 的一样）；一个都没留下时是空的。
+/// 薄壁玻璃的阴影求值（shader.wgsl `shader_eval_inputs_thin`）拼的是只留光滑薄壁透射材质的一份：别的材质走不到那里。
+pub fn graph_dispatch(graphs: &[(u32, String)], keep: impl Fn(u32) -> bool) -> String {
+    let mut cases = String::new();
+    for (k, (slots, _)) in group_graphs(graphs).iter().enumerate() {
+        let list = slots.iter().filter(|s| keep(**s)).map(|s| format!("{s}u")).collect::<Vec<_>>().join(", ");
+        if !list.is_empty() {
+            cases.push_str(&format!("            case {list}: {{ return node_graph_{k}(sd, r.inputs, width); }}\n"));
+        }
+    }
+    if cases.is_empty() {
+        return String::new();
+    }
+    format!(
         "    if (!is_proc(h)) {{\n        var graph_attr = tri_attr(h.tri);\n        if (has(F_INST) && h.inst != NO_INST) {{ graph_attr = inst_attr(instance_at(h.inst), graph_attr); }}\n        switch (bitcast<u32>(graph_attr.uv.w)) {{\n{cases}            default: {{}}\n        }}\n    }}\n"
-    );
-    (functions, dispatch)
+    )
 }
 
 /// 按需拼入 `shader.wgsl` 的闭包追加器与薄壁阴影辅助函数：仅当场景的多闭包组合图或精简阴影图实际调用时才编入内核，
