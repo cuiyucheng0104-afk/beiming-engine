@@ -1,0 +1,361 @@
+// 北冥 · 第 7 级（level7.mjs）的量具：直方图分位、窗口标准差与掩码、闪烁的判定与负对照、参考与场景包的对应、段首窗口的冻结副本、
+// 渲染之前的核对（种子、段对不上登记）、正式结论齐不齐。端到端（BEIMING_CHASSIS_E2E=1）：程序生成的会动的板与不动的板，参考由核心自己出，
+// 整套跑一遍——比值是 1、两种负对照判得出、两遍逐位相同、段首窗口用到了前一行、不齐的一轮只当诊断。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { test } from 'node:test';
+import { writeExr } from '../../../verify/exr/exr.mjs';
+import {
+  FORMAL, GATE, LogHist, MASK, MOVED_SHIFT, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
+  renderRequest, runLevel7, segmentFrames, segmentProblems, windowStats,
+} from './level7.mjs';
+import { MATCH } from './level3.mjs';
+import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-level7-'));
+process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
+
+/** 确定的伪随机（mulberry32）与标准正态 */
+function rng(seed) {
+  let a = seed >>> 0;
+  const u = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return { u, n: () => Math.sqrt(-2 * Math.log(u() + 1e-12)) * Math.cos(2 * Math.PI * u()) };
+}
+
+test('对数直方图的分位与排序求的差在 2% 以内，0 单独计', () => {
+  const r = rng(1), h = new LogHist(), values = [];
+  for (let i = 0; i < 20000; i++) { const v = Math.exp(3 * r.n()) * 1e-3; values.push(v); h.add(v); }
+  for (let i = 0; i < 500; i++) { values.push(0); h.add(0); }
+  values.sort((a, b) => a - b);
+  for (const q of [0.5, 0.95]) {
+    const exact = values[Math.floor(q * values.length)], got = h.quantile(q);
+    assert.ok(Math.abs(got / exact - 1) < 0.02, `q=${q}：直方图 ${got}，排序 ${exact}`);
+  }
+  const z = new LogHist();
+  for (let i = 0; i < 10; i++) z.add(0);
+  assert.equal(z.quantile(0.5), 0);
+  assert.equal(new LogHist().quantile(0.5), null);
+});
+
+// 一条斜着走的纹理：第 t 帧的亮度是 f(x − vx·t, y − vy·t)，motion 是 (vx, vy)，再加每帧独立的噪声
+const W = 48, H = 32, V = [0.6, -0.35];
+// 起伏放缓（每像素约 0.2 弧度）：双线性取样的误差比噪声小得多，读数主要是噪声
+const texture = (x, y) => 1 + 0.5 * Math.sin(0.2 * x + 0.1 * y) + 0.25 * Math.cos(0.15 * y - 0.07 * x);
+function frameAt(t, sigma, r, { v = V, id = () => 1, depth = () => 2, alpha = () => 1 } = {}) {
+  const n = W * H, out = { y: new Float32Array(n), alpha: new Float32Array(n), id: new Uint32Array(n), depth: new Float32Array(n), motion: new Float32Array(2 * n) };
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      out.y[i] = texture(x - v[0] * t, y - v[1] * t) + sigma * r.n();
+      out.alpha[i] = alpha(x, y, t); out.id[i] = id(x, y, t); out.depth[i] = depth(x, y, t);
+      out.motion[2 * i] = v[0]; out.motion[2 * i + 1] = v[1];
+    }
+  }
+  return out;
+}
+/**
+ * 两边各一串帧（掩码层取核心一侧的），算窗口逐像素时间标准差，返回 flickerVerdict 加有效窗口数。zero 为真时照第 7 级的位移置零负对照：
+ * 只看总位移 ≥ MOVED_SHIFT 的窗口，核心一侧照常沿位移取一份（base）、原地取一份，参考一侧沿位移取；bump 是 [帧, 倍数] 时核心那一帧
+ * 的亮度乘上去
+ */
+function verdict(coreSigma, refSigma, { frames = 8, window = 5, zero = false, bump = null, layers = {} } = {}) {
+  const rc = rng(11), rr = rng(22), seq = [];
+  for (let t = 0; t < frames; t++) {
+    const c = frameAt(t, coreSigma, rc, layers), r = frameAt(t, refSigma, rr, layers);
+    seq.push({ ...c, coreY: bump && bump[0] === t ? c.y.map((v) => v * bump[1]) : c.y, refY: r.y });
+  }
+  const ch = new LogHist(), rh = new LogHist(), at = (j) => seq[j];
+  if (zero) {
+    const ah = new LogHist(), moved = { minShift: MOVED_SHIFT, sides: [{ key: 'coreY', hist: ah }, { key: 'coreY', hist: ch, fixed: true }, { key: 'refY', hist: rh }] };
+    const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: new LogHist() }, { key: 'refY', hist: new LogHist() }], moved });
+    return { base: flickerVerdict(ah, rh), ...flickerVerdict(ch, rh), validWindows: s.moved, all: s.valid };
+  }
+  const s = windowStats(at, frames, { w: W, h: H, window, sides: [{ key: 'coreY', hist: ch }, { key: 'refY', hist: rh }] });
+  return { ...flickerVerdict(ch, rh), validWindows: s.valid };
+}
+
+test('窗口标准差：不动的序列、每帧独立噪声 σ，样本标准差（除以 W − 1）的中位数照卡方分布是 0.916σ（5 帧）、0.993σ（48 帧）', () => {
+  for (const [window, want] of [[5, Math.sqrt(3.3567 / 4)], [48, Math.sqrt(46.3346 / 47)]]) {
+    const v = verdict(0.02, 0.02, { frames: window === 5 ? 24 : 48, window, layers: { v: [0, 0] } });
+    assert.ok(Math.abs(v.core.median / (0.02 * want) - 1) < 0.02, `${window} 帧：中位数 ${v.core.median}，卡方分布给 ${0.02 * want}`);
+  }
+});
+
+test('闪烁：两边噪声一样时比值约 1、门过；核心噪声大一倍时门不过；负对照（核心一侧位移置零、静止段一帧亮 5%）判得出', () => {
+  const same = verdict(0.02, 0.02);
+  assert.ok(same.pass && Math.abs(same.medianRatio - 1) < 0.1 && Math.abs(same.p95Ratio - 1) < 0.1, JSON.stringify(same));
+  const noisy = verdict(0.04, 0.02);
+  assert.ok(!noisy.pass && noisy.medianRatio > 1.6 && noisy.p95Ratio > 1.6, JSON.stringify(noisy));
+  // 位移 (0.6, −0.35)，推 4 步总位移 2.8 像素：窗口都算动态的
+  const zero = verdict(0.02, 0.02, { zero: true });
+  assert.ok(negativeCaught(zero) && zero.medianRatio > 1.5 && zero.validWindows === zero.all, `位移置零后中位数比 ${zero.medianRatio}，动态窗口 ${zero.validWindows}/${zero.all}`);
+  // 一帧挪 0.2 像素、推 4 步总位移 0.8 像素：没有动态的窗口，负对照判不出（这样的段量不了位移置零）
+  const slow = verdict(0.02, 0.02, { zero: true, layers: { v: [0.2, 0] } });
+  assert.ok(slow.all > 0 && slow.validWindows === 0 && !negativeCaught(slow), JSON.stringify(slow));
+  // 位移置零之前同一批窗口照常对齐要过门；照常就不过（核心本来就闪）时不算判出
+  assert.ok(zero.base.pass, JSON.stringify(zero.base));
+  const noisyZero = verdict(0.06, 0.02, { zero: true });
+  assert.ok(!noisyZero.base.pass && !negativeCaught(noisyZero), JSON.stringify(noisyZero.base));
+  // 静止段：整段当一个窗口，中间那一帧亮 5%；照常的那一读数就是正式读数
+  const still = { frames: 16, window: 16, layers: { v: [0, 0] } };
+  const plain = verdict(0.002, 0.002, still);
+  assert.ok(plain.pass);
+  const bumped = verdict(0.002, 0.002, { ...still, bump: [8, PERTURB_GAIN] });
+  assert.ok(negativeCaught({ ...bumped, base: plain }), JSON.stringify(bumped));
+  // 没有噪声、motion 对的时候只剩双线性取样的误差，比噪声小得多
+  const exact = verdict(0, 0);
+  assert.ok(exact.core.median < 0.2 * same.core.median, `没有噪声时的中位数 ${exact.core.median}，有噪声时 ${same.core.median}`);
+});
+
+test('负对照没有有效窗口、比值不是有限数、照常就不过门时不算判得出', () => {
+  const caught = { base: { pass: true }, validWindows: 10, medianRatio: 2, p95Ratio: 1 };
+  assert.equal(negativeCaught(caught), true);
+  assert.equal(negativeCaught({ ...caught, validWindows: 0 }), false);
+  assert.equal(negativeCaught({ ...caught, medianRatio: Infinity }), false);
+  assert.equal(negativeCaught({ ...caught, p95Ratio: null }), false);
+  assert.equal(negativeCaught({ ...caught, medianRatio: GATE.median, p95Ratio: GATE.p95 }), false);
+  assert.equal(negativeCaught({ ...caught, base: { pass: false } }), false);
+  assert.equal(negativeCaught({ ...caught, base: undefined }), false);
+  // 核心一侧一个有效窗口都没有：直方图是空的，比值是 null
+  assert.equal(negativeCaught({ ...flickerVerdict(new LogHist(), new LogHist()), base: { pass: true }, validWindows: 0 }), false);
+  assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, window: 1, sides: [] }), /至少 2 帧/);
+  assert.throws(() => windowStats(() => ({}), 3, { w: 1, h: 1, sides: [], moved: { minShift: 2, sides: [{ key: 'refY', hist: new LogHist() }] } }), /键名要在 sides 里/);
+});
+
+test('掩码：出画、编号对不上、深度跳变超过 5%、透明度低于 0.99 的窗口不算', () => {
+  const all = verdict(0.02, 0.02).validWindows;
+  // 出画：位移 (0.6, −0.35)，推 4 步到 (x + 2.4, y − 1.4)，每一步双线性的四个邻点要都在画里：x ≤ W − 4、y ≥ 2；8 帧有 4 个锚
+  assert.equal(all, (W - 3) * (H - 2) * 4);
+  // 只有一个锚的 5 帧：左半画面在第 1 帧起换了编号（被别的物体挡住），推进左半的窗口都剔掉
+  const one = verdict(0.02, 0.02, { frames: 5 }).validWindows;
+  const idSplit = verdict(0.02, 0.02, { frames: 5, layers: { id: (x, _y, t) => (t > 0 && x < W / 2 ? 2 : 1) } }).validWindows;
+  assert.ok(idSplit > 0.35 * one && idSplit < 0.6 * one, `编号换了的窗口没剔掉：${idSplit}/${one}`);
+  // 深度每帧变 10%：全部剔掉；每帧变 1%：照常算
+  assert.equal(verdict(0.02, 0.02, { layers: { depth: (_x, _y, t) => 2 * 1.1 ** t } }).validWindows, 0);
+  assert.equal(verdict(0.02, 0.02, { layers: { depth: (_x, _y, t) => 2 * 1.01 ** t } }).validWindows, all);
+  // 透明度 0.98：全部剔掉
+  assert.equal(verdict(0.02, 0.02, { layers: { alpha: () => MASK.alpha - 0.01 } }).validWindows, 0);
+});
+
+test('上下翻两次回到原样', () => {
+  const a = Float32Array.from({ length: 4 * 3 * 3 }, (_, i) => i);
+  const f = flipRows(a, 4, 3, 3);
+  assert.deepEqual([...f.subarray(0, 12)], [...a.subarray(24, 36)]);
+  assert.deepEqual([...flipRows(f, 4, 3, 3)], [...a]);
+});
+
+const REF = {
+  source: { k: 0, frame: 720 }, resolution: [64, 36], samples: 32, seeds: [16, 17], pixelFilter: 'box', clamp: { direct: 0, indirect: 0 }, filterGlossy: 0,
+  bounces: { max: 6, diffuse: 2, glossy: 4, transmission: 2, transparent: 4 }, motionBlur: true, shutterAngleDeg: 180,
+};
+
+test('参考的设置换成核心的请求：种子取 seed00 用的那个，开运动模糊时快门以帧为中心、照给的时刻数，反弹照第 3 级的对法', () => {
+  const r = renderRequest({ ref: REF }, '/p', 1, 64);
+  assert.deepEqual(r, {
+    op: 'render-pack', pack: '/p', frame: 1, width: 64, height: 36, spp: 32, seed: 16, denoise: false, pixelFilter: 'box', filterWidth: 1,
+    clampDirect: 0, clampIndirect: 0, filterGlossy: 0, override: { native: MATCH(REF) }, shutterAngle: 180, shutterSamples: 64, shutterPosition: 'center',
+  });
+  const still = renderRequest({ ref: { ...REF, motionBlur: false } }, '/p', 0, 64);
+  assert.equal('shutterAngle' in still, false);
+  // 对齐用的辅助层：同一帧不开快门、每像素一个样本，别的照旧
+  const { shutterAngle: _a, shutterSamples: _s, shutterPosition: _p, ...rest } = r;
+  assert.deepEqual(alignRequest(r), { ...rest, spp: 1 });
+  assert.throws(() => renderRequest({ ref: { ...REF, pixelFilter: 'gaussian' } }, '/p', 0, 64), /盒式/);
+});
+
+test('参考的帧号经场景包的 sourceFrames 找到行：前面多导了一帧时段首在第 1 行；场景包里没有那一帧或没记 sourceFrames 时报错', () => {
+  const pack = { id: 'pack:x@1', ext: { 'blender.sourceFrames': [719, 720, 721] } };
+  assert.equal(packRow(pack, 720), 1);
+  assert.throws(() => packRow(pack, 800), /没有源场景第 800 帧/);
+  assert.throws(() => packRow({ id: 'pack:y@1' }, 720), /sourceFrames/);
+});
+
+test('参考根目录里一段的帧按 k 排，ref.json 缺 k 或帧号时报错', () => {
+  const root = path.join(TMP, 'refs');
+  for (const [d, k, frame] of [['f0721', 1, 721], ['f0720', 0, 720]]) {
+    fs.mkdirSync(path.join(root, 'seq', 'A', d), { recursive: true });
+    fs.writeFileSync(path.join(root, 'seq', 'A', d, 'ref.json'), JSON.stringify({ ...REF, source: { k, frame } }));
+  }
+  assert.deepEqual(segmentFrames(root, 'A').map((f) => [f.k, f.frame]), [[0, 720], [1, 721]]);
+  fs.mkdirSync(path.join(root, 'seq', 'B', 'f0001'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'seq', 'B', 'f0001', 'ref.json'), JSON.stringify({ source: {} }));
+  assert.throws(() => segmentFrames(root, 'B'), /source\.k/);
+  assert.throws(() => segmentFrames(root, 'C'), (e) => Boolean(e.missing));
+  // 种子要是 32 位无符号整数：缺了、空的、负的、超出、写成字符串都在读参考时就报错，不拿缺省种子顶
+  for (const [i, seeds] of [undefined, [], [-1], [2 ** 32], ['7'], [1.5]].entries()) {
+    const dir = path.join(root, 'seq', `S${i}`, 'f0000');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ref.json'), JSON.stringify({ ...REF, seeds, source: { k: 0, frame: 720 } }));
+    assert.throws(() => segmentFrames(root, `S${i}`), /有效的种子/, JSON.stringify(seeds));
+  }
+  const ok = path.join(root, 'seq', 'S-ok', 'f0000');
+  fs.mkdirSync(ok, { recursive: true });
+  fs.writeFileSync(path.join(ok, 'ref.json'), JSON.stringify({ ...REF, seeds: [2 ** 32 - 1], source: { k: 0, frame: 720 } }));
+  assert.equal(segmentFrames(root, 'S-ok')[0].ref.seeds[0], 2 ** 32 - 1);
+});
+
+test('渲染之前核对段对不上登记：源帧范围与快门角照 FORMAL.segments，放错段、快门角不对、不是登记的段都只当诊断', () => {
+  const run = (source, { blur = true, angle = 180, frames = 48 } = {}) => Array.from({ length: frames }, (_, k) => ({ k, frame: source + (blur ? k : 0), ref: { motionBlur: blur, shutterAngleDeg: angle } }));
+  assert.deepEqual(formalSegmentProblems('A', run(FORMAL.segments.A.source)), []);
+  assert.deepEqual(formalSegmentProblems('B', run(FORMAL.segments.B.source)), []);
+  assert.deepEqual(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false })), []);
+  // 缓推段的参考放进爆炸段：源帧对不上
+  assert.match(formalSegmentProblems('B', run(FORMAL.segments.A.source)).join(), /48 帧源帧对不上登记的/);
+  // 缓推段用了 90 度快门的参考
+  assert.match(formalSegmentProblems('A', run(FORMAL.segments.A.source, { angle: 90 })).join(), /48 帧快门角不是登记的 180 度/);
+  // 静止段开了快门；静止段某一帧换了源帧
+  assert.match(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false }).map((f) => (f.k === 9 ? { ...f, ref: { motionBlur: true, shutterAngleDeg: 180 } } : f))).join(), /1 帧快门角不是登记的 0 度（第一处是第 9 帧）/);
+  assert.match(formalSegmentProblems('D', run(FORMAL.segments.D.source, { blur: false }).map((f) => (f.k === 3 ? { ...f, frame: 721 } : f))).join(), /1 帧源帧对不上/);
+  assert.match(formalSegmentProblems('M', run(100)).join(), /不是登记的段/);
+});
+
+test('一段齐不齐：帧号从 0 起连续不重复、抽检帧都在、各帧分辨率一样；运动段源帧逐帧加 1，静止段同一个源帧、种子各不相同', () => {
+  const seg = (ks, res = () => [64, 36]) => ks.map((k) => ({ k, frame: 720 + k, ref: { resolution: res(k), motionBlur: true, seeds: [0] } }));
+  assert.deepEqual(segmentProblems(seg(Array.from({ length: 48 }, (_, k) => k))), []);
+  assert.match(segmentProblems(seg([0, 1, 3, ...Array.from({ length: 45 }, (_, k) => k + 4)])).join(), /连续/);
+  assert.match(segmentProblems(seg([0, 0, ...Array.from({ length: 46 }, (_, k) => k + 2)])).join(), /连续/);
+  assert.match(segmentProblems(seg(Array.from({ length: 30 }, (_, k) => k))).join(), new RegExp(`第 ${PROBE.at(-1)} 帧不在`));
+  assert.match(segmentProblems(seg(Array.from({ length: 48 }, (_, k) => k), (k) => (k === 5 ? [36, 64] : [64, 36]))).join(), /分辨率不一样/);
+  const ks = Array.from({ length: 48 }, (_, k) => k);
+  assert.match(segmentProblems(seg(ks).map((f) => (f.k === 30 ? { ...f, frame: f.frame + 1 } : f))).join(), /源帧号要逐帧加 1/);
+  assert.match(segmentProblems(seg(ks).map((f) => (f.k === 30 ? { ...f, ref: { ...f.ref, motionBlur: false } } : f))).join(), /有的帧开快门/);
+  const still = ks.map((k) => ({ k, frame: 720, ref: { resolution: [64, 36], motionBlur: false, seeds: [16 * k, 16 * k + 1] } }));
+  assert.deepEqual(segmentProblems(still), []);
+  assert.match(segmentProblems(still.map((f) => (f.k === 9 ? { ...f, frame: 721 } : f))).join(), /同一个源帧/);
+  assert.match(segmentProblems(still.map((f) => (f.k === 9 ? { ...f, ref: { ...f.ref, seeds: [0, 1] } } : f))).join(), /种子要都不同/);
+});
+
+test('正式结论要齐：三段各 48 帧、确定性比够；少一段、帧数不够、确定性没比够都只当诊断', () => {
+  const segs = Object.keys(FORMAL.segments).map((seg) => ({ seg, frames: FORMAL.frames, problems: [], formalIssues: [] }));
+  const det = Object.entries(FORMAL.determinism).map(([seg, frames]) => ({ seg, frames }));
+  assert.deepEqual(formalGaps(segs, det), []);
+  assert.match(formalGaps(segs.slice(1), det).join(), new RegExp(`没判 ${segs[0].seg} 段`));
+  assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, frames: 47 })), det).join(), /47 帧/);
+  assert.match(formalGaps(segs, det.map((d) => ({ ...d, frames: d.frames - 1 }))).join(), /确定性/);
+  assert.match(formalGaps(segs, []).join(), /确定性/);
+  // 段里帧不齐（比如重复了一帧、缺一帧）也只当诊断；渲染之前核对出段对不上登记（放错段、快门角不对）也是
+  assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, problems: ['第 47 个参考帧的 k 是 46'] })), det).join(), /不齐/);
+  assert.match(formalGaps(segs.map((s, i) => (i ? s : { ...s, formalIssues: ['48 帧快门角不是登记的 180 度'] })), det).join(), /对不上登记/);
+  assert.deepEqual(FORMAL, {
+    segments: { A: { source: 720, shutterAngle: 180 }, B: { source: 192, shutterAngle: 180 }, D: { source: 720, shutterAngle: 0 } }, frames: 48, determinism: { D: 48, A: 8 },
+  });
+});
+
+test('--determinism 的写法：段名或「段名:帧数」', () => {
+  assert.deepEqual(parseDeterminism('D, A:8'), [{ seg: 'D', count: null }, { seg: 'A', count: 8 }]);
+  assert.deepEqual(parseDeterminism(undefined), []);
+  assert.throws(() => parseDeterminism('A:0'), /正整数/);
+});
+
+test('段首窗口的冻结副本：三张逐帧表的第一行换成第二行，两行本来一样时记下', () => {
+  const dir = path.join(TMP, 'lead-src');
+  writePack(dir, movingPack({ count: 3, board: (k) => translate(0.1 * k, 0, 0), camera: () => translate(0, 0, 3) }));
+  const frozen = frozenLead(dir, path.join(TMP, 'lead-dst'));
+  assert.equal(frozen.same, false);
+  const rows = (d) => { const b = fs.readFileSync(path.join(d, 'frames/instances.f32')); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
+  const a = rows(dir), b = rows(frozen.dir), row = a.length / 3;
+  assert.deepEqual([...b.subarray(0, row)], [...a.subarray(row, 2 * row)]);
+  assert.deepEqual([...b.subarray(row)], [...a.subarray(row)]);
+  const still = path.join(TMP, 'lead-still');
+  writePack(still, movingPack({ count: 3, board: () => IDENTITY, camera: () => translate(0, 0, 3) }));
+  assert.equal(frozenLead(still, path.join(TMP, 'lead-still-dst')).same, true);
+  // 逐帧表是指向别处的符号链接：副本里改的是抄过来的普通文件，原文件不动
+  const linked = path.join(TMP, 'lead-linked'), outside = path.join(TMP, 'lead-linked-instances.f32');
+  writePack(linked, movingPack({ count: 3, board: (k) => translate(0.1 * k, 0, 0), camera: () => translate(0, 0, 3) }));
+  fs.renameSync(path.join(linked, 'frames/instances.f32'), outside);
+  fs.symlinkSync(outside, path.join(linked, 'frames/instances.f32'));
+  const before = fs.readFileSync(outside);
+  const copy = frozenLead(linked, path.join(TMP, 'lead-linked-dst'));
+  assert.deepEqual(fs.readFileSync(outside), before);
+  assert.equal(fs.lstatSync(path.join(copy.dir, 'frames/instances.f32')).isSymbolicLink(), false);
+  assert.deepEqual([...rows(copy.dir).subarray(0, row)], [...a.subarray(row, 2 * row)]);
+  // 逐帧表所在的目录整个链到别处：不改，报错
+  const dirLinked = path.join(TMP, 'lead-dirlinked'), outsideDir = path.join(TMP, 'lead-dirlinked-frames');
+  writePack(dirLinked, movingPack({ count: 3, board: (k) => translate(0.1 * k, 0, 0), camera: () => translate(0, 0, 3) }));
+  fs.renameSync(path.join(dirLinked, 'frames'), outsideDir);
+  fs.symlinkSync(outsideDir, path.join(dirLinked, 'frames'));
+  const kept = fs.readFileSync(path.join(outsideDir, 'instances.f32'));
+  assert.throws(() => frozenLead(dirLinked, path.join(TMP, 'lead-dirlinked-dst')), /不在副本目录里/);
+  assert.deepEqual(fs.readFileSync(path.join(outsideDir, 'instances.f32')), kept);
+});
+
+// 端到端：会动的板（开快门，场景包前后各多一帧）与不动的板（不开快门，冻结一帧、每帧换种子）；参考由核心自己出（seed00 用参考的
+// 第一个种子），所以闪烁比值应正好是 1
+const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
+test('端到端：程序生成的会动的板与不动的板，参考由核心自己出：比值是 1、两种负对照判得出、两遍逐位相同、段首窗口用到了前一行、不齐只当诊断', { skip: !E2E && '设 BEIMING_CHASSIS_E2E=1 才跑（要显卡与编进 OIDN 的构建）', timeout: 1_800_000 }, async () => {
+  const { buildRenderer, PRESETS } = await import('./build.mjs');
+  const { spawnSync } = await import('node:child_process');
+  const bin = buildRenderer().bin, root = path.join(TMP, 'e2e-refs'), packs = path.join(TMP, 'e2e-packs');
+  const [w, h] = [128, 72];
+  // 板做成 6 条朝向左右交替的竖条（每条约 8 像素宽）：亮度跟着板走，motion 置零时对不上。整块平板时板上亮度一样，再加上每帧同一个
+  // 种子、噪声钉在屏幕上，motion 置零反而对得更齐，量不出负对照
+  const striped = (spec) => {
+    const half = 0.6, positions = [], normals = [], indices = [];
+    for (let i = 0; i < 6; i++) {
+      const x0 = -half + (2 * half * i) / 6, x1 = x0 + (2 * half) / 6, b = positions.length / 3;
+      positions.push(x0, -half, 0, x1, -half, 0, x1, half, 0, x0, half, 0);
+      for (let j = 0; j < 4; j++) normals.push(i % 2 ? 0.6 : -0.6, 0, 0.8);
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    spec.meshes[0] = { ...spec.meshes[0], positions, normals, indices };
+    spec.manifest.geometry.meshes[0].tris = indices.length / 3;
+    return spec;
+  };
+  /** 一段：场景包的行（源帧号）、段内每帧的源帧号与种子；参考的 seed00、seed01 由核心照这一帧的设置出 */
+  const segment = (name, { board, sourceFrames, frames, motionBlur }) => {
+    const spec = striped(movingPack({ count: sourceFrames.length, board, camera: () => translate(0, 0, 3) }));
+    spec.manifest.ext = { 'blender.sourceFrames': sourceFrames };
+    writePack(path.join(packs, name), spec);
+    frames.forEach(({ frame, seeds }, k) => {
+      const ref = { ...REF, source: { k, frame }, resolution: [w, h], samples: 16, seeds, motionBlur };
+      const dir = path.join(root, 'seq', name, `f${k}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'ref.json'), JSON.stringify(ref));
+      for (const [i, seed] of seeds.entries()) {
+        const out = path.join(TMP, `e2e-${name}-${k}-${i}`);
+        const req = renderRequest({ ref: { ...ref, seeds: [seed] } }, path.join(packs, name), sourceFrames.indexOf(frame), 8);
+        const r = spawnSync(bin, ['render-pack', req.pack, '--frame', String(req.frame), '-o', path.join(out, 'o.png'), '--passes', out, '--spp', String(req.spp), '--width', String(w), '--height', String(h),
+          '--no-denoise', '--presets', PRESETS, '--pixel-filter', 'box', '--filter-width', '1', '--clamp-direct', '0', '--clamp-indirect', '0', '--filter-glossy', '0',
+          '--override', JSON.stringify(req.override), ...(motionBlur ? ['--shutter-angle', '180', '--shutter-samples', '8', '--shutter-position', 'center'] : [])],
+        { encoding: 'utf8', env: { ...process.env, THREERT_SEED: String(seed) } });
+        assert.equal(r.status, 0, r.stderr);
+        const f32 = (n) => { const b = fs.readFileSync(path.join(out, n)); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
+        const color = f32('color.f32'), albedo = f32('denoiseAlbedo.f32'), normal = f32('denoiseNormal.f32'), channels = {};
+        for (const [c, j] of [['R', 0], ['G', 1], ['B', 2], ['A', 3]]) channels[`color.${c}`] = Float32Array.from({ length: w * h }, (_, p) => color[4 * p + j]);
+        for (const [c, j] of [['R', 0], ['G', 1], ['B', 2]]) channels[`denoiseAlbedo.${c}`] = Float32Array.from({ length: w * h }, (_, p) => albedo[3 * p + j]);
+        for (const [c, j] of [['X', 0], ['Y', 1], ['Z', 2]]) channels[`denoiseNormal.${c}`] = Float32Array.from({ length: w * h }, (_, p) => normal[3 * p + j]);
+        fs.writeFileSync(path.join(dir, `seed0${i}.exr`), writeExr({ width: w, height: h, channels }));
+      }
+      // 收敛图只给对齐的地板用（只记不判）：这里拿 seed01 那张顶上
+      fs.copyFileSync(path.join(dir, 'seed01.exr'), path.join(dir, 'converged.exr'));
+    });
+  };
+  // 会动的：源帧 99..106，段内 100..105 六帧（比窗口多一帧），前后各多一帧；板匀速平移，每帧约 2 像素；每帧同一个种子
+  segment('M', {
+    board: (k) => translate(-0.3 + 0.06 * k, 0, 0), sourceFrames: Array.from({ length: 8 }, (_, k) => 99 + k), motionBlur: true,
+    frames: Array.from({ length: 6 }, (_, k) => ({ frame: 100 + k, seeds: [0, 1] })),
+  });
+  // 不动的：场景包只有一行（源帧 500），段内 4 帧都是它，第 k 帧的种子是 16k、16k + 1
+  segment('S', { board: () => IDENTITY, sourceFrames: [500], motionBlur: false, frames: Array.from({ length: 4 }, (_, k) => ({ frame: 500, seeds: [16 * k, 16 * k + 1] })) });
+  const report = await runLevel7({ root, packs, segments: ['M', 'S'], determinism: [{ seg: 'M', count: 2 }, { seg: 'S', count: null }], steps: 8 });
+  const [m, still] = report.segments;
+  for (const s of [m, still]) {
+    assert.equal(s.flicker.medianRatio, 1, JSON.stringify(s.flicker));
+    assert.equal(s.flicker.p95Ratio, 1);
+    assert.ok(s.flicker.validWindows > 0);
+    assert.ok(s.negative.caught, JSON.stringify(s.negative));
+    assert.ok(s.probes.length === 1 && s.probes[0].pass, JSON.stringify(s.probes));
+  }
+  assert.deepEqual([m.flicker.window, still.flicker.window], [WINDOW, 4]);
+  assert.deepEqual([m.negative.kind, still.negative.kind, still.negative.frame], ['zero-motion', 'brightness', 2]);
+  assert.ok(m.lead.pass && m.lead.firstRowRejected && !m.lead.previousRowSame && m.lead.differs, JSON.stringify(m.lead));
+  assert.equal(still.lead, null);
+  assert.deepEqual(report.determinism.map((d) => [d.seg, d.same, d.frames]), [['M', 2, 2], ['S', 4, 4]]);
+  // 段名、帧数都不是正式的那一套：只当诊断
+  assert.ok(m.problems.some((p) => /抽检帧/.test(p)));
+  assert.equal(report.formal, false);
+  assert.equal(report.ok, false);
+});
