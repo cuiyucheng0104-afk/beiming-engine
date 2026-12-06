@@ -15,7 +15,9 @@
 //   make(opts)：默认参数里的任意键，另加 uniforms / defines / objectId / outlineVertex；
 //     顶点钩子 vertexPars / vertexMainStart / vertexBegin（改 transformed）/ vertexNormal（改 objectNormal）；
 //     片元钩子 fragmentPars / fragmentBase（斑块前写固有色）/ fragmentAlbedo（改 diffuseColor、toonInk、toonOverlay）/ fragmentNormal；
-//     rest（噪声坐标取 aRest，CPU 形变网格用）/ translucent（彩色通道半透明，ID 通道自动不透明）/ noId（不进 ID 通道）
+//     rest（噪声坐标取 aRest，CPU 形变网格用）/ translucent（彩色通道半透明，ID 通道自动不透明）/ noId（不进 ID 通道）；
+//     贴图（不给遮蔽贴图时着色器与 uniform 表逐字节不变）：normalMap（切线空间法线贴图：分档、边缘光、补光、旧法线通道都按扰动后的法线，同 fragmentNormal）/
+//       aoMap、ormMap（遮蔽，读 R 通道；ormMap 是遮蔽 / 粗糙 / 金属合图，两个都给用 aoMap）+ aoIntensity（0..1，遮蔽把亮面压进阴影档的力度；0 = 给了贴图也不压）
 //   两套 ID 通道都守这两条约定：旧的 uToonPass = 1 通道由着色器自己处理；engine/look 的 ID 图（ids.js）——
 //     noId 的材质 make 时带上 material.userData.noId = true：ids.js 只让用它画的这一个网格（多材质时这一组）不描边、不挡线，
 //     和 TOON_NO_ID 一样只管材质自己；bind 不替它改物体 userData 的描边开关（那些会被子物体继承）；
@@ -72,6 +74,7 @@ export const TOON_BASE = {
   outlineW: 1, instanceId: true,               // 法线长度 = 描边权重；instanceId=false 时整批实例同一个 ID（只画外轮廓）
   side: THREE.FrontSide, fog: true,
   rest: false, translucent: false, noId: false,
+  normalMap: null, aoMap: null, ormMap: null, aoIntensity: 0,   // 贴图（网格要有 uv）；遮蔽只压第一道分档（含投影的 hl）
 };
 
 const OWN_VERTEX = rest => ({
@@ -98,8 +101,12 @@ varying vec3 vToonObj;
 flat varying float vToonInst;
 ${join(L, 'pars')}${k.pars || ''}${LUM_GLSL}${NOISE_GLSL}${SS_GLSL}${join(L, 'glsl')}${k.glsl || ''}`;
 
-// 卡通光照合成（替换 meshtoon 里 outgoingLight 那一行）
-const shadeGlsl = (k, s) => {
+// 遮蔽贴图：只在给了 aoMap / ormMap 的材质里注入（不给时着色器与 uniform 表逐字节不变）；ambientOcclusion 由 three 的 aomap_fragment 声明
+const AO_PARS = '#ifdef USE_AOMAP\nuniform float uAoShadeBias;\n#endif\n';
+const AO_SHADE = '  #ifdef USE_AOMAP\n    hlS *= mix( 1.0, ambientOcclusion, uAoShadeBias );\n  #endif\n';
+
+// 卡通光照合成（替换 meshtoon 里 outgoingLight 那一行）；ao = 带遮蔽压暗的那一版
+const shadeGlsl = (k, s, ao) => {
   const NR = s.rimNormal ? 'NR' : 'N', C = k.rimCore, aa = glf(k.bandAA), sky = k.skyStepUniform ? 'uSkyStep' : '0.3';
   const rb = C ? 'rimBase' : '1.0 - ndv', rn = C ? ' + rn' : '';
   return /* glsl */`
@@ -124,7 +131,7 @@ vec3 outgoingLight;
   // 三色分档（半兰伯特 + 两道羽化；羽化取 max(给定值, ${aa} 像素)）
   float hl = 0.5 * dot( N, L ) + 0.5 + en;
   float hlS = hl * mix( 1.0 - uShadowDepth, 1.0, att );
-  float f1 = max( uFeather1, fwidth( hlS ) * ${aa} );
+${ao ? AO_SHADE : ''}  float f1 = max( uFeather1, fwidth( hlS ) * ${aa} );
   float m1 = clamp( ( uStep1 - hlS ) / f1 + 0.5, 0.0, 1.0 );
   m1 = max( m1, uCastShade * ( 1.0 - att ) );
   float f2 = max( uFeather2, fwidth( hl ) * ${aa} );
@@ -193,7 +200,7 @@ export function toonKind(spec = {}) {
   const shared = k.shared || makeToonShared();
   const next = counter(k.firstId);
   const defaults = Object.assign({}, TOON_BASE, ...L.map(l => l.defaults || {}), k.defaults || {});
-  const PARS = parsGlsl(k, L), SHADE = shadeGlsl(k, k.shade), PASS = passGlsl(k.shade);
+  const PARS = parsGlsl(k, L), SHADE = shadeGlsl(k, k.shade), SHADE_AO = shadeGlsl(k, k.shade, true), PASS = passGlsl(k.shade);
   // 反照率阶段：钩子可写变量 → fragmentBase → toonBase → 表面层 → fragmentAlbedo → 后置表面层
   const albedo = o => /* glsl */`
 float toonInk = 0.0;            // 钩子可写：0..1，往墨线色混（光照之后）
@@ -208,7 +215,9 @@ ${join(L, 'surface')}${o.fragmentAlbedo || ''}${join(L, 'post')}`;
     const t2 = o.shade2 ? tintFrom(o.color, o.shade2) : vec3Of(o.shade2Tint);
     const mat = new THREE.MeshToonMaterial({ color: colorOf(o.color), side: o.side, fog: o.fog,
       transparent: !!(o.transparent || o.translucent), opacity: o.opacity ?? 1, map: o.map || null,
+      normalMap: o.normalMap || null, aoMap: o.aoMap || o.ormMap || null,
       depthWrite: o.depthWrite ?? true, vertexColors: !!o.vertexColors });
+    const ao = !!mat.aoMap;
     const u = {
       uLitTint: { value: vec3Of(o.litTint) }, uShade1Tint: { value: t1 }, uShade2Tint: { value: t2 },
       uStep1: { value: o.step1 }, uFeather1: { value: Math.max(k.featherMin, o.feather1) }, uStep2: { value: o.step2 }, uFeather2: { value: Math.max(k.featherMin, o.feather2) },
@@ -225,23 +234,24 @@ ${join(L, 'surface')}${o.fragmentAlbedo || ''}${join(L, 'post')}`;
       uSkyTint: { value: vec3Of(o.skyTint) }, uSkyAmt: { value: o.skyAmt }, ...(k.skyStepUniform ? { uSkyStep: { value: o.skyStep } } : {}),
       uInkColor: { value: colorOf(o.inkColor) }, uObjectId: { value: o.objectId ?? next() },
       uOutlineW: { value: o.outlineW }, uInstIdOn: { value: o.instanceId ? 1 : 0 },
+      ...(ao ? { uAoShadeBias: { value: o.aoIntensity } } : {}),
       ...Object.assign({}, ...L.map(l => l.uniforms ? l.uniforms(o) : {})),
       ...(k.uniforms ? k.uniforms(o) : {}),
       ...shared, ...(o.uniforms || {}),
     };
     const defines = { ...(o.defines || {}), ...(o.noId ? { TOON_NO_ID: 1 } : {}) };
-    const key = programKey(k.name, [o.rest, o.vertexPars, o.vertexMainStart, o.vertexBegin, o.vertexNormal, o.fragmentPars, o.fragmentBase, o.fragmentAlbedo, o.fragmentNormal, JSON.stringify(defines)]);
+    const key = programKey(k.name, [o.rest, o.vertexPars, o.vertexMainStart, o.vertexBegin, o.vertexNormal, o.fragmentPars, o.fragmentBase, o.fragmentAlbedo, o.fragmentNormal, JSON.stringify(defines), ...(ao ? ['ao'] : [])]);
     mat.onBeforeCompile = sh => {
       Object.assign(sh.uniforms, u);
       Object.assign(sh.defines || (sh.defines = {}), defines);
       sh.vertexShader = patchVertex(sh.vertexShader, o, OWN_VERTEX(o.rest), who);
       // 片元：参数 → 量化投影 → 反照率（斑块 + 钩子）→ 法线钩子 → 卡通合成 → 输出模式
       let f = sh.fragmentShader;
-      f = inject(f, '#include <common>', PARS + (o.fragmentPars || ''), 'after', who);
+      f = inject(f, '#include <common>', PARS + (ao ? AO_PARS : '') + (o.fragmentPars || ''), 'after', who);
       f = quantizeShadow(f, 'uShadowLo', 'uShadowHi', who);
       f = inject(f, '#include <color_fragment>', albedo(o), 'after', who);
       f = inject(f, '#include <normal_fragment_maps>', o.fragmentNormal || '', 'after', who);
-      f = inject(f, LIGHT_ANCHOR, SHADE, 'replace', who);
+      f = inject(f, LIGHT_ANCHOR, ao ? SHADE_AO : SHADE, 'replace', who);
       f = inject(f, '#include <dithering_fragment>', PASS, 'after', who);
       sh.fragmentShader = f;
     };

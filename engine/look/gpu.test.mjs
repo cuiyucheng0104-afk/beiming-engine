@@ -658,3 +658,44 @@ gpuTest('R66 暗场体积光与景深：光只加在没被挡的雾上、遮挡�
   assert.ok(r.jump[1] < r.jump[0] * 0.6, `焦平面在近处时，远处的墙顶边缘要变软（跳变 ${r.jump[0].toFixed(1)} → ${r.jump[1].toFixed(1)}）`);
   assert.ok(r.jump[2] > r.jump[0] * 0.85, `焦平面挪到竖条上时边缘恢复清晰（${r.jump[2].toFixed(1)} / ${r.jump[0].toFixed(1)}）`);
 });
+
+gpuTest('卡通材质的遮蔽 / 法线贴图：遮蔽把亮面压进阴影档（只读 R 通道，力度 0 不压），法线贴图改分档；不给或给中性贴图时画面不变', async () => {
+  const r = await run('toon-ao-normal', `
+import * as THREE from 'three';
+import { toonKind } from '/engine/shade/toon.js';
+const W = 64, H = 64, renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true }); renderer.setPixelRatio(1); renderer.setSize(W, H);
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, .1, 20); cam.position.set(0, 0, 5); cam.updateMatrixWorld();
+const gl = renderer.getContext(), kind = toonKind({ name: 'gpuAo' });
+// 两个纹素的横条：左半、右半各一个值（最近邻取样，读点离中缝远）
+const tex = (l, r) => { const t = new THREE.DataTexture(new Uint8Array([...l, 255, ...r, 255]), 2, 1, THREE.RGBAFormat); t.magFilter = t.minFilter = THREE.NearestFilter; t.needsUpdate = true; return t; };
+const K = [0, 0, 0], Wh = [255, 255, 255], UP = [128, 128, 255];
+function shot(o) {
+  const scene = new THREE.Scene(), sun = new THREE.DirectionalLight(0xffffff, 1); sun.position.set(0, 0, 5); scene.add(sun);
+  const m = kind.make({ color: '#ff8040', edgeNoise: 0, rimAmt: 0, ...o }), mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), m);
+  kind.bind(mesh, m, { castShadow: false, receiveShadow: false }); scene.add(mesh);
+  renderer.render(scene, cam);
+  const at = x => { const a = new Uint8Array(4); gl.readPixels(x, H / 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, a); return [a[0], a[1], a[2]]; };
+  return [at(16), at(48)];
+}
+window.RESULT = {
+  base: shot({}),
+  white: shot({ aoMap: tex(Wh, Wh), aoIntensity: 1 }),
+  half: shot({ aoMap: tex(K, Wh), aoIntensity: 1 }),
+  off: shot({ aoMap: tex(K, K), aoIntensity: 0 }),
+  orm: shot({ ormMap: tex([0, 255, 255], [255, 0, 0]), aoIntensity: 1 }),
+  flat: shot({ normalMap: tex(UP, UP) }),
+  tilt: shot({ normalMap: tex(UP, [255, 128, 128]) }),
+  both: shot({ normalMap: tex(UP, UP), aoMap: tex(K, Wh), aoIntensity: 1 }),
+};`, { w: 64, h: 64 });
+  assert.deepEqual(r.logs.filter(l => /WebGLProgram|Shader Error|ERROR:/.test(l)), [], '带贴图的几种组合都编得过');
+  const [lit] = r.base, [shade] = r.half, near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 1);
+  assert.deepEqual(r.base[1], lit, '整面一个颜色（正对主光的亮面）');
+  assert.ok(lit.every((v, i) => v - shade[i] >= 5), `遮蔽全黑的一半落进阴影档：${lit} → ${shade}`);
+  assert.deepEqual(r.half[1], lit, '遮蔽全白的一半不变');
+  assert.deepEqual(r.white, r.base, '遮蔽贴图全白：与不给贴图逐像素相同');
+  assert.deepEqual(r.off, r.base, 'aoIntensity = 0：给了全黑的遮蔽也不压');
+  assert.deepEqual(r.orm, [shade, lit], 'ormMap 只读 R 通道：R = 0 压暗，R = 255 时 G、B 是 0 也不压');
+  assert.ok(near(r.flat[0], lit) && near(r.flat[1], lit), `中性法线贴图不改画面：${r.flat}`);
+  assert.ok(near(r.tilt[0], lit) && near(r.tilt[1], shade), `法线贴图把法线压到侧面的一半掉进阴影档：${r.tilt}`);
+  assert.ok(near(r.both[0], shade) && near(r.both[1], lit), `两种贴图一起给：${r.both}`);
+});
