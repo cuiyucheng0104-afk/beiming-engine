@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { lstat, mkdtemp, mkdir, readFile, readdir, writeFile, rm, stat, symlink } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, writeFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { buildLod, processOne, runBatch } from '../../engine/native/bridge/batch.mjs';
 import { QUANT_EXT, parseGlb, readAccessor } from '../../engine/native/bridge/quantize.mjs';
@@ -450,7 +450,8 @@ test('批量命令遇到已有临时文件时报出路径、不动它', async t 
   const dir = await temp(t), x = join(dir,'x.glb'), out = join(dir,'out'), part = join(out,'x.glb.part');
   await writeFile(x,sphereGlb(1)); await mkdir(out); await writeFile(part,'上次留下');
   const env = cli([x,'--out-dir',out,'--json'],1);
-  assert.ok(env.data.results[0].error.includes(part) && /删/.test(env.data.results[0].error),env.data.results[0].error);
+  // 命令报的是解析后的真实路径：Windows 上临时目录的短路径名会被展开。
+  assert.ok(env.data.results[0].error.includes(await realpath(part)) && /删/.test(env.data.results[0].error),env.data.results[0].error);
   assert.equal(await readFile(part,'utf8'),'上次留下');
 });
 
