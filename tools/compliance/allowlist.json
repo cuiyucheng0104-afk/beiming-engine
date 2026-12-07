@@ -275,6 +275,15 @@
       "reason": "RAG 知识库里一条被收录项目的许可元数据字段（nurb 项目）：这是「描述第三方项目用了什么许可」的数据，不是许可正文、也不是从上游运行时搬来的源码",
       "owner": "forma",
       "added": "2026-12-07"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/paint/ground-tile.js",
+      "match": "chalkboard/demo/js/r2d.js",
+      "kind": "false-positive",
+      "reason": "盒式模糊的滑动窗口累加（从半径之前起步，进窗的加、出窗的减）是公开的通用写法，任何实现都是这个形状；只有六行、占本文件 3%，上游那行还带除以窗口宽度，本文件的铺贴、取样与混合都不同（集成时人工判定）",
+      "owner": "paint",
+      "added": "2026-12-07"
     }
   ]
 }
