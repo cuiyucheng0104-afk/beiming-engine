@@ -461,7 +461,8 @@ async function instantiateSource(rawSource) {
     } catch (err) {
       throw new Error(
         `Forma WASM could not be auto-loaded in this runtime (${err instanceof Error ? err.message : String(err)}). ` +
-          `Pass a pre-compiled WebAssembly.Module (e.g. \`import wasm from "beiming-forma-3d/wasm"; await loadForma(wasm)\`), Uint8Array, Response, or URL.`
+          `Pass a pre-compiled WebAssembly.Module (e.g. \`import wasm from "beiming-forma-3d/wasm"; await loadForma(wasm)\`), Uint8Array, Response, or URL.`,
+        { cause: err }
       );
     }
   }

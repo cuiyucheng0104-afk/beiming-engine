@@ -50,10 +50,10 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
           continue;
         }
         if (err && err.killed) {
-          throw new Error(`Blender .blend export timed out after ${Math.round(timeoutMs / 1000)}s (${bin})`);
+          throw new Error(`Blender .blend export timed out after ${Math.round(timeoutMs / 1000)}s (${bin})`, { cause: err });
         }
         const detail = (err?.stderr || err?.stdout || err?.message || String(err)).trim();
-        throw new Error(`Blender .blend export failed (${bin}): ${detail}`);
+        throw new Error(`Blender .blend export failed (${bin}): ${detail}`, { cause: err });
       }
     }
     throw new Error(

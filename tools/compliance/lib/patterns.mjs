@@ -78,7 +78,7 @@ const isHomePlaceholder = name => HOME_PLACEHOLDER.has(name.toLowerCase()) || /^
 const WIN_SYSTEM = /^(windows|program files|programdata)(?![\w-])/i;
 const REGEX_ESC = /^[sdwbSDWBntrfv0]([+*?{}()[\]|^$\\.,:;'"`)\s]|$)/;
 const PATH_RULES = [
-  { re: /\/Users\/([A-Za-z0-9._$<>{}%*-][^/\s"'`()\[\]|\\]*)\//g, check: m => !isHomePlaceholder(m[1]), what: m => `macOS 用户目录（/Users/${m[1].slice(0, 2)}…）` },
+  { re: /\/Users\/([A-Za-z0-9._$<>{}%*-][^/\s"'`()[\]|\\]*)\//g, check: m => !isHomePlaceholder(m[1]), what: m => `macOS 用户目录（/Users/${m[1].slice(0, 2)}…）` },
   { re: /(?<![\w.])\/home\/([a-z_][a-z0-9_.-]*)\//g, check: m => !isHomePlaceholder(m[1]), what: () => 'Linux 用户目录（/home/…）' },
   { re: /\/(?:private\/)?tmp\/claude-[\w.-]*/g, what: () => 'Claude 会话临时目录（/tmp/' + 'claude-…）' },
   { re: /\/private\/var\/folders\/[\w+]{2}\//g, what: () => 'macOS 用户临时目录（/private/var/folders/…）' },
@@ -200,7 +200,7 @@ export function signedUrlInfo(url) {
   }
   // 有效期数值越界时 Date 无效，按「有效期未知」报告
   if (expires && !Number.isFinite(expires.getTime())) expires = null;
-  let host = '';
+  let host;
   try { host = new URL(url).host; } catch { host = url.slice(0, q).replace(/^https?:\/\//, '').split('/')[0]; }
   return { host, params: azure ? [...signed, 'sig'] : signed, queryStart: q, expires };
 }
