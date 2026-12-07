@@ -1,6 +1,6 @@
 # B 路线的外置网格整备工具（cond）使用边界
 
-读者｜用 `engine/native/cond-cli.mjs`、在 `film.json` 里写 `native.models[].condition` 的人与 agent，以及写对外材料的人　状态｜实验（2026-12-07）　依据｜决定 D03、D04 的同一口径；issue #517 第 5 节
+读者｜用 `engine/native/cond-cli.mjs`、在 `film.json` 里写 `native.models[].condition`、跑 `npm run eval:stress -- --cond-pipe` 的人与 agent，以及写对外材料的人　状态｜实验（2026-12-07）　依据｜决定 D03、D04 的同一口径；issue #517 第 5 节
 
 **一句话**：`cond` 调用的是一个第三方的命令行网格整备工具，许可是它自带的「beiming-hull Source Available License」，**不是 MIT，也不是 Apache**。我们只把它当外部命令行工具，在自己的机器上调用；仓库里不放它的任何源码、二进制与 `.wasm`。
 
@@ -16,7 +16,7 @@
 
 ## 允许（我们正在做的）
 
-- 在自己的机器与工作站上调用它整备自己的模型：`npm run b:cond -- run <输入> --out <输出.glb> --pipe '<管线代码>'`，或在 `film.json` 的外部模型条目上写 `condition`，由 `npm run b:prepare` 在拷进 `media/` 之前调用。
+- 在自己的机器与工作站上调用它整备自己的模型：`npm run b:cond -- run <输入> --out <输出.glb> --pipe '<管线代码>'`，或在 `film.json` 的外部模型条目上写 `condition`，由 `npm run b:prepare` 在拷进 `media/` 之前调用；也可以用 `npm run eval:stress -- --count <个数> --cond-pipe '<管线代码>'` 让同一批生成的网格各过一遍工具，和纯 JS 整备链对照（只在本机跑、结果只记错误码）。
 - 交付成片：交付物是用整备后的模型渲染出来的影片文件；所用模型各自保留原来的条款。
 - 读公开的算法论文后自己实现同类功能，按 MIT 发布（不看它的源码）。
 

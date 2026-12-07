@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
+import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught, lightNegativeCaughtAll } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -272,7 +272,7 @@ test('分灯组的负对照：场景包目录、里面的文件是软链接时�
   assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest);
 });
 
-test('分灯组的负对照：一层要从过变成不过才算判出，没乘之前同一批种子就不过的不算', () => {
+test('分灯组的负对照：一层要从过变成不过才算判出，没乘之前同一批种子就不过的不算，没乘乘了都全黑的灯组不计入', () => {
   const layerBefore = (seeds, floor = 'pass') => ({ energySeeds: seeds, floor: { status: floor } });
   const steady = layerBefore(Array(16).fill(1.0002));
   assert.deepEqual(lightNegativeCaught(steady, { ok: false }), { before: { energy: 1.0002, floor: 'pass', ok: true }, caught: true });
@@ -284,9 +284,15 @@ test('分灯组的负对照：一层要从过变成不过才算判出，没乘�
   assert.equal(lightNegativeCaught(layerBefore(Array(16).fill(1), 'fail'), { ok: false }).caught, false, '没乘之前 HDR-FLIP 就不过：不算');
   assert.equal(lightNegativeCaught(layerBefore(null), { ok: false }).caught, false, '参考全黑的层没有能量比：不算');
   assert.equal(lightNegativeCaught(undefined, { ok: false }).caught, false, '正式那一轮没有这一层：不算');
-  // 整条负对照：每一个灯组都判出才算
-  const all = [lightNegativeCaught(steady, { ok: false }), lightNegativeCaught(noisy, { ok: false })];
-  assert.equal(all.every((x) => x.caught), false);
+  // 整条负对照：计入的灯组每一个都判出才算；没乘、乘了都全黑的灯组（照不到这一帧）不计入。floor 是乘了之后这一层的状态
+  const layer = (x, floor) => ({ ...x, floor });
+  const lit = layer(lightNegativeCaught(steady, { ok: false }), 'fail');
+  const dark = layer(lightNegativeCaught(layerBefore(null, 'black'), { ok: true }), 'black');
+  assert.equal(lightNegativeCaughtAll([lit, layer(lightNegativeCaught(noisy, { ok: false }), 'fail')]), false, '有一个灯组没乘之前就不过');
+  assert.equal(lightNegativeCaughtAll([lit, layer(lightNegativeCaught(steady, { ok: true }), 'pass')]), false, '有一个亮的灯组没判出');
+  assert.equal(lightNegativeCaughtAll([lit, dark]), true, '全黑的灯组乘了还是全黑：不计入');
+  assert.equal(lightNegativeCaughtAll([dark]), false, '灯组全是全黑：没有计入的层');
+  assert.equal(lightNegativeCaughtAll([lit, layer(lightNegativeCaught(layerBefore(null, 'black'), { ok: false }), 'fail')]), false, '没乘全黑、乘了不黑：计入，算没判出');
 });
 
 test('纯环境光场景的灯功率负对照不适用，世界层仍参与判定', (t) => {

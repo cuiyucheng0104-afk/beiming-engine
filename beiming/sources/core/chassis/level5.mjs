@@ -24,7 +24,8 @@
 //   负对照两条，各出 4 个种子：
 //     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
 //     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE，每一个分灯组层都必须从过变成不过：同一批种子（正式那一轮生产参考的前
-//     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。
+//     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。参考和核心这一层没乘、
+//     乘了都全黑的（这盏灯照不到这一帧，乘了还是全黑）不计入；计入的层一层都没有时不算判出。
 //   自适应采样（--compare-adaptive）：同一（场景包, 帧）每一套另开自适应采样（render-pack --adaptive-threshold ADAPTIVE.threshold，
 //   最少样本数取参考包采样数的四分之三，见 ADAPTIVE）再出 16 个种子判一遍。开了的那一轮判这几项：每一层的能量比、color 的 HDR-FLIP
 //   对地板、亮度分位；子层（光路通道、分灯组）的 HDR-FLIP 照算、写进报告，这一层的 floor.recordOnly 为真，只记不判；不算 Welch。
@@ -311,6 +312,14 @@ export function lightNegativeCaught(before, after, count = NEGATIVE_SEEDS.length
   const ok = energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1] && before.floor.status === 'pass';
   return { before: { energy, floor: before?.floor.status ?? null, ok }, caught: ok && !after.ok };
 }
+/** 这一层没乘、乘了都全黑（参考和核心都是）：这盏灯照不到这一帧，功率乘多少都还是全黑 */
+const lampDark = (c) => c.before?.floor === 'black' && c.floor === 'black';
+/** 分灯组负对照整条算不算判出：channels 是逐层的判定（brief 加 before、caught）。全黑的层不计入，其余每一层都要判出；
+ *  计入的层一层都没有，不算判出 */
+export function lightNegativeCaughtAll(channels) {
+  const counted = channels.filter((c) => !lampDark(c));
+  return counted.length > 0 && counted.every((c) => c.caught);
+}
 /** 正式那一轮这一层前 count 个种子的能量比（逐种子能量比的均值）；收敛图这一层整帧和为 0、没有逐种子能量比时为 null */
 const firstSeedsEnergy = (c, count) => { const part = c?.energySeeds?.slice(0, count) ?? []; return part.length === count ? part.reduce((a, x) => a + x, 0) / count : null; };
 
@@ -449,7 +458,8 @@ export function lampPowerNegative(root, bin, g, base, log) {
   const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
     .filter((c) => lampSet.has(c.name))
     .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
-  return { ...control, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) };
+  const channels = lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught }));
+  return { ...control, caught: lightNegativeCaughtAll(channels), channels };
 }
 
 /** 自适应采样的对照（--compare-adaptive）：rows 是正式那一轮（不开）。每一套开了再判一遍，只判每一层的能量比、color 的 HDR-FLIP、亮度分位
@@ -547,7 +557,7 @@ export const command = defineCommand({
     }
     for (const x of report.negatives) {
       if (x.notApplicable) ctx.out(`负对照 ${x.pack} ${x.name} 不适用（场景没有灯具）`);
-      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok && !lampDark(c)) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok && !lampDark(c)).map((c) => c.name).join('、')}` : ''}${x.channels.some(lampDark) ? `；没乘、乘了都全黑、不计入的层：${x.channels.filter(lampDark).map((c) => c.name).join('、')}` : ''}）`);
     }
     const item = { energy: (n) => `${n} 能量比`, flip: (n) => `${n} HDR-FLIP`, percentiles: (p) => `亮度 P${p}` };
     for (const x of report.adaptive?.rows ?? []) {
