@@ -190,6 +190,20 @@
     "scallop"
    ]
   },
+  "engine/form/repair.js": {
+   "stability": "experimental",
+   "exports": [
+    "alignPrincipal",
+    "fillHoles",
+    "fixNormals",
+    "flattenBase",
+    "pruneComponents",
+    "repairNonManifold",
+    "simplifyPlanar",
+    "topologyStats",
+    "weld"
+   ]
+  },
   "engine/form/retopo.js": {
    "stability": "experimental",
    "exports": [
@@ -426,6 +440,15 @@
    "stability": "stable",
    "exports": [
     "wireOutlines"
+   ]
+  },
+  "engine/stage/pin-notes.js": {
+   "stability": "experimental",
+   "exports": [
+    "anchorNotes",
+    "blendNoteRegion",
+    "placeLabel",
+    "visibleNotes"
    ]
   },
   "engine/stage/plates.js": {

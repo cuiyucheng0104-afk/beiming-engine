@@ -1,11 +1,14 @@
 // 北冥引擎 · 在处理器上按低模 UV 烘焙高模表面，坐标右手、Y 向上，贴图首行对应最大 v。
-//   bakePbrMaps(low, high?, {resolution, creaseDeg, cage, sdfRes, aoRadius, materials}?)
+//   bakePbrMaps(low, high?, {resolution, creaseDeg, cage, sdfRes, aoRadius, materials, aoMode}?)
 //     → {width, height, normalRgb, ormRgb, albedoRgb, mask, bakedTexels, dilatedTexels, meanAo,
 //        meanNormalDeltaDeg, mesh, normals, tangents}。导出时配套使用返回的低模、法线与切线。
+//     aoMode 取 'sdf13'（默认）或 'hybrid-bent'；后者的遮蔽改由 engine/form/bent-ao.js 计算，并多返回 bentRgba：
+//     RGB 是高模物体空间的弯曲法线，A 是遮蔽，没烘到也没扩到的像素为 128,128,128,0（解码后无方向）。
 //   dilateGutter(maps, mask, width, height, passes?) → 新填像素数；原地扩展各字节图与掩码。
 //   encodePngRgb(rgb, width, height) → Buffer；将行优先的八位 RGB 编成不隔行的 PNG。
 import { deflateSync } from 'node:zlib';
 import { makeMesh, meshBounds, buildBvh, raycast, closestPoint, buildSdfGrid3D, evalSdfAo13Tap } from '../../form/bvh.js';
+import { buildBentAoScene, evalBentAo, encodeBentNormalMap } from '../../form/bent-ao.js';
 
 const up = [0, 1, 0];
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
@@ -241,7 +244,7 @@ function srgb(x) {
 }
 
 export function bakePbrMaps(low, high = null, {
-  resolution = 512, creaseDeg = 42, cage = 0.08, sdfRes = 48, aoRadius, materials = [],
+  resolution = 512, creaseDeg = 42, cage = 0.08, sdfRes = 48, aoRadius, materials = [], aoMode = 'sdf13',
 } = {}) {
   const same = high === null || high === low;
   low = makeMesh(low);
@@ -251,13 +254,15 @@ export function bakePbrMaps(low, high = null, {
   if (!(Number.isFinite(creaseDeg) && creaseDeg > 0 && creaseDeg <= 180)) throw new RangeError('creaseDeg 超出范围');
   if (!(Number.isFinite(cage) && cage > 0 && cage <= 1)) throw new RangeError('cage 超出范围');
   checkMaterials(materials);
+  if (aoMode !== 'sdf13' && aoMode !== 'hybrid-bent') throw new RangeError("aoMode 只能是 'sdf13' 或 'hybrid-bent'");
+  const hybrid = aoMode === 'hybrid-bent';
   const cutoff = Math.cos(creaseDeg*Math.PI/180), frames = cornerFrames(low, cutoff);
   const bases = faceTangents(low, frames.areas);
   const { mesh, normals, firstCorner } = splitLow(low, frames.corners, bases);
   const tangents = buildTangents(mesh, firstCorner, frames.corners, bases);
   const highFrames = same ? null : cornerFrames(high, cutoff), bvh = same ? null : buildBvh(high);
   const d = cage*meshBounds(low).diag;
-  const sdf = buildSdfGrid3D(high, { res: sdfRes });
+  const sdf = hybrid ? null : buildSdfGrid3D(high, { res: sdfRes }), scene = hybrid ? buildBentAoScene(high, { res: sdfRes }) : null;
   const count = resolution*resolution, mask = new Uint8Array(count);
   const normalRgb = rgbImage(count, 128, 128, 255), ormRgb = rgbImage(count, 255, 204, 0);
   const albedoRgb = high.colors || materials.some(m => m.color !== undefined) ? rgbImage(count, 189, 199, 214) : null;
@@ -292,8 +297,9 @@ export function bakePbrMaps(low, high = null, {
     pixels[bakedTexels++] = pixel;
   });
   if (!bakedTexels) throw new RangeError('低模 UV 没有覆盖任何像素中心');
-  const ao = evalSdfAo13Tap(sdf, points.subarray(0, 3*bakedTexels), directions.subarray(0, 3*bakedTexels),
-    aoRadius === undefined ? undefined : { radius: aoRadius });
+  const at = points.subarray(0, 3*bakedTexels), along = directions.subarray(0, 3*bakedTexels);
+  const reach = aoRadius === undefined ? undefined : { radius: aoRadius };
+  const lit = hybrid ? evalBentAo(scene, at, along, reach) : null, ao = hybrid ? lit.ao : evalSdfAo13Tap(sdf, at, along, reach);
   let sumAo = 0;
   for (let i = 0; i < bakedTexels; i++) {
     const value = ao[i];
@@ -302,9 +308,24 @@ export function bakePbrMaps(low, high = null, {
     sumAo += value;
   }
   const maps = albedoRgb ? [normalRgb, ormRgb, albedoRgb] : [normalRgb, ormRgb];
+  let bentRgb = null;
+  if (hybrid) {
+    const packed = encodeBentNormalMap(lit.bent, ao);
+    bentRgb = rgbImage(count, 128, 128, 128);
+    for (let i = 0; i < bakedTexels; i++) bentRgb.set(packed.subarray(4*i, 4*i+3), 3*pixels[i]);
+    maps.push(bentRgb);
+  }
   const dilatedTexels = dilateGutter(maps, mask, resolution, resolution, 8);
-  return { width: resolution, height: resolution, normalRgb, ormRgb, albedoRgb, mask, bakedTexels,
+  const result = { width: resolution, height: resolution, normalRgb, ormRgb, albedoRgb, mask, bakedTexels,
     dilatedTexels, meanAo: sumAo/bakedTexels, meanNormalDeltaDeg: sumAngle/bakedTexels, mesh, normals, tangents };
+  if (!hybrid) return result;
+  // 方向随其他图一起外扩；A 取同一像素的遮蔽，外扩出来的像素也因此与 ORM 一致。
+  const bentRgba = new Uint8Array(4*count);
+  for (let p = 0; p < count; p++) {
+    bentRgba.set(bentRgb.subarray(3*p, 3*p+3), 4*p);
+    bentRgba[4*p+3] = mask[p] ? ormRgb[3*p] : 0;
+  }
+  return { ...result, bentRgba };
 }
 
 export function dilateGutter(maps, mask, width, height, passes = 8) {
