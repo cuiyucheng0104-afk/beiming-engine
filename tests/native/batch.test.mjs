@@ -482,6 +482,28 @@ test('资产桥在筛选前按完整清单核对模型、级别、报告和预�
   await assert.rejects(prepare(dir,{only:['models']}),{exitCode:4,code:'contract.asset-name'});
 });
 
+test('资产桥按实际落盘的路径查重，暂存后缀不能当产物名，正式位置有同名目录时先拒绝', async t => {
+  const dir = await temp(t), outDir = join(dir,'absent'), module = 'engine/x.js';
+  for (const models of [
+    [{to:'ship.glb',module,lods:[0.5],report:'./ship.lod1.glb'}],
+    [{to:'ship.glb',module,report:'sub/../ship.glb'}],
+    [{to:'a.glb',module,report:'b.lod1.glb.part'},{to:'b.glb',module,lods:[0.5]}],
+    [{to:'a.glb',module,preview:'shot.PART'}],
+  ]) {
+    await assert.rejects(exportModels(models,{baseDir:root,outDir,log:()=>{}}),{exitCode:4,code:'contract.asset-name'},JSON.stringify(models));
+    await assert.rejects(stat(outDir),{code:'ENOENT'});
+  }
+  await writeFile(join(dir,'film.json'),JSON.stringify({route:'b',fps:24,size:[64,64],dur:1,native:{models:[
+    {to:'ship.lod1.glb/',from:'missing.glb'},{to:'ship.glb',module:'gen.js',lods:[0.5]}]}}));
+  await assert.rejects(prepare(dir,{only:['models']}),{exitCode:4,code:'contract.asset-name'});
+  const media = join(dir,'out');
+  await mkdir(join(media,'ship.lod1.glb'),{recursive:true});
+  await writeFile(join(media,'ship.glb'),'旧模型');
+  await assert.rejects(exportModels([{to:'ship.glb',module,lods:[0.5]}],{baseDir:root,outDir:media,log:()=>{}}),{exitCode:1,code:'failure.target-is-dir'});
+  assert.equal(await readFile(join(media,'ship.glb'),'utf8'),'旧模型');
+  assert.deepEqual((await readdir(media)).sort(),['ship.glb','ship.lod1.glb']);
+});
+
 const recipe = join(root,'tests','native','fixtures','report-lods-recipe.mjs');
 test('资产桥只独占新建临时文件，不覆盖也不删除已有的临时文件', {
   skip: !browserOk && '没有可用的无头浏览器（npm run setup）', timeout: 300000,

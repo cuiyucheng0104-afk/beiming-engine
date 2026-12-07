@@ -35,9 +35,9 @@
 //        复杂生物（GPU 形变要换成骨骼、反照率烘焙）写配方：模块导出 build(ctx, asset) 与可选 verify(ctx, bytes, all)
 //   { "to": "x.glb", "from": "path/to/x.glb" }   外部模型：由 prepare.mjs 复制并检查，这里跳过
 import { createServer } from 'node:http';
-import { readFile, writeFile, mkdir, open, rename, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, open, rename, rm, lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve, relative, extname, sep, basename } from 'node:path';
+import { dirname, resolve, relative, extname, sep, basename, posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CliError, EXIT, bind, exitWith, fail, log, onCleanup, offCleanup } from '../cli.mjs';
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
@@ -52,14 +52,17 @@ const inRepo = p => { const r = relative(ROOT, p); if (r.startsWith('..') || res
 export const isGenerated = m => Boolean(m.module || m.recipe);
 const reportName = a => a.report || String(a.to).replace(/\.glb$/i, '-report.json');
 
-// 作品全部条目的产物（模型、各级简化、报告、预览）两两不重名；只差大小写也算重（大小写不敏感的文件系统上是同一个文件）
+// 作品全部条目的产物（模型、各级简化、报告、预览）两两不重名。按实际落盘的路径比：./x、x/、a/../x 和 x 是同一个文件，
+// 只差大小写也算重（大小写不敏感的文件系统上是同一个文件）。.part 结尾留给导出时的暂存文件，产物不许用。
 export function checkProductNames(models) {
   const names = new Set();
   for (const m of models) {
     const extra = isGenerated(m) ? [...(Array.isArray(m.lods) ? m.lods.map((_, i) => lodName(m.to, i+1)) : []), reportName(m), ...(m.preview ? [m.preview] : [])] : [];
     for (const n of [m.to, ...extra]) {
-      if (names.has(String(n).toLowerCase())) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + n, '改 to、report、preview，或去掉 lods');
-      names.add(String(n).toLowerCase());
+      const key = posix.normalize(String(n).replaceAll('\\', '/')).replace(/\/+$/, '').toLowerCase();
+      if (key.endsWith('.part')) throw fail(EXIT.CONTRACT, 'asset-name', '产物名不能以 .part 结尾：' + n, '这个后缀是导出时暂存文件用的，换个名字');
+      if (names.has(key)) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + n, '改 to、report、preview，或去掉 lods');
+      names.add(key);
     }
   }
 }
@@ -81,6 +84,12 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
   const levels = assets.flatMap(a => (a.lods ?? []).map((ratio,i) => ({ asset: a, ratio, to: lodName(a.to, i+1) })));
   checkProductNames(assets);
   await mkdir(outDir, { recursive: true });
+  // 正式位置上有同名目录时，改名要到换掉一部分文件之后才失败；动任何文件前先看一遍
+  for (const n of [...assets.flatMap(a => [a.to, reportName(a)]), ...levels.map(l => l.to)]) {
+    if ((await lstat(resolve(outDir, n)).catch(() => null))?.isDirectory()) {
+      throw fail(EXIT.FAIL, 'target-is-dir', `输出位置已有同名目录：${resolve(outDir, n)}`, '把这个目录挪走，或改产物名后重跑；已有的文件没有被改动');
+    }
+  }
   const writes = new Set(assets.map(a => a.to));
   const served = new Map();                 // 浏览器实际请求过的仓库文件 → sha256（报告的依赖记录）
   const part = n => resolve(outDir, `${n}.part`);
