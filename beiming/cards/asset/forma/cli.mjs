@@ -85,7 +85,7 @@ export function run(args, { input, timeoutMs = 120_000 } = {}) {
   });
 }
 
-/** 把源码写进临时文件：CLI 的 `-` 走 stdin，但长源码用文件更稳（也便于排查）。 */
+/** 把源码写进临时文件：CLI 的 `-` 走 stdin，但长源码用文件更稳（出错时也方便查看）。 */
 function withSourceFile(code, fn) {
   const dir = mkdtempSync(join(tmpdir(), 'forma-cli-'));
   const src = join(dir, 'part.forma');

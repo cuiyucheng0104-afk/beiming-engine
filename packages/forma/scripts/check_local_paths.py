@@ -22,7 +22,7 @@ PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "macOS home path",
         re.compile(
-            r"(?<![A-Za-z0-9_.-])/Users/"
+            r"(?<![A-Za-z0-9_.-])/U[s]ers/"  # [s]：本文件不出现字面的家目录前缀，免得被别的文本扫描误报；匹配行为不变
             r"(?!(?:user|username|yourname|your-user|example|Shared|runner)(?:/|$))"
             r"[A-Za-z0-9][A-Za-z0-9._-]*/"
         ),
