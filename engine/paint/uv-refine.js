@@ -6,7 +6,8 @@
 //   refineAtlas(rgba, guide, { importance, sun, strength, gate, amount }?)
 //       → { rgba, filled, bridged, unreached, bridges, parts, sharpened, importantShare }，三步共用邻接图。
 //   rgba 是显示编码的直通 RGBA，guide 含 width、height、pos、nrm、label，部件号 0 为空隙。
-//   const r = consolidateAtlasViews(views, guide); const refined = refineAtlas(r.rgba, guide, { importance }); consolidationWriteback({ ...r, rgba: refined.rgba }, guide, present)
+//   const r = consolidateAtlasViews(views, guide); const refined = refineAtlas(r.rgba, guide, { importance }); // refined.rgba 当一张新贴图用
+//   补出来的格子一律不透明。要写回一张已有的旧图时，本次没被任何视角看到的格子不要盖掉旧图里已有的像素，由调用方自己保留。
 //   engine/form/surface-weights.js 的每面 importance 约在 0.398 到 1.485 之间，直接投到贴图会全部通过默认门槛 0.35。调用方可先乘可见度或玩家路径权重。
 import { estimatePlaneTolerance } from './jbu.js';
 import { atlasAdjacency } from './consolidate.js';
