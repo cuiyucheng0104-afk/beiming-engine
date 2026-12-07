@@ -60,6 +60,26 @@
     "pitchYawWave"
    ]
   },
+  "engine/form/bvh.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildAdjacency",
+    "buildBvh",
+    "closestPoint",
+    "closestPtOnTri",
+    "countSelfIntersections",
+    "fromGeometry",
+    "hashMesh",
+    "makeMesh",
+    "mergeMeshes",
+    "meshBounds",
+    "meshStats",
+    "occluded",
+    "raycast",
+    "selfIntersectingTris",
+    "toGeometry"
+   ]
+  },
   "engine/form/curves.js": {
    "stability": "stable",
    "exports": [
@@ -82,6 +102,20 @@
     "poseEyes"
    ]
   },
+  "engine/form/hull.js": {
+   "stability": "experimental",
+   "exports": [
+    "candidateAxes",
+    "computeConvexHull",
+    "decomposeConvexHulls",
+    "decomposeConvexHullsPerPart",
+    "hullPairIntersects",
+    "hullPlanes",
+    "hullRayIntersect",
+    "hullSignedDistancePoint",
+    "splitTrisByPlane"
+   ]
+  },
   "engine/form/loft.js": {
    "stability": "stable",
    "exports": [
@@ -93,6 +127,16 @@
     "ringsAt",
     "sideAngle",
     "unwrap"
+   ]
+  },
+  "engine/form/physics.js": {
+   "stability": "experimental",
+   "exports": [
+    "MATERIAL_DENSITIES",
+    "computeBodyInertia",
+    "computePhysicsReport",
+    "inferDensityFromMaterial",
+    "stabilizePositions"
    ]
   },
   "engine/form/plants.js": {
@@ -124,6 +168,12 @@
     "scallop"
    ]
   },
+  "engine/form/retopo.js": {
+   "stability": "experimental",
+   "exports": [
+    "localRemesh"
+   ]
+  },
   "engine/form/rock.js": {
    "stability": "stable",
    "exports": [
@@ -151,6 +201,18 @@
     "edt2d",
     "sdfFromImage",
     "shapeInside"
+   ]
+  },
+  "engine/form/surface-weights.js": {
+   "stability": "experimental",
+   "exports": [
+    "SURFACE_CLASS_NAMES",
+    "classifyFaces",
+    "computeCurvature",
+    "computeOpenness",
+    "computeStaticLight",
+    "computeSurfaceWeights",
+    "weightOverlayColors"
    ]
   },
   "engine/shade/noise.glsl.js": {
@@ -284,6 +346,14 @@
     "integratePath"
    ]
   },
+  "engine/stage/nav-graph.js": {
+   "stability": "experimental",
+   "exports": [
+    "bakeNavGraph",
+    "createWalker",
+    "simulateWalkGaze"
+   ]
+  },
   "engine/stage/outline.js": {
    "stability": "stable",
    "exports": [
@@ -331,6 +401,13 @@
    "exports": [
     "DEBUG_VIEWS",
     "createDebugView"
+   ]
+  },
+  "engine/look/diag-gbuf.js": {
+   "stability": "experimental",
+   "exports": [
+    "createDiagGbuf",
+    "readMrtAttachment"
    ]
   },
   "engine/look/fog.js": {

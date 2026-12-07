@@ -575,7 +575,7 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 ## 评估过、没采用：MaterialX + OpenPBR 生成材质（issue #291）
 
-量了什么：用 MaterialX 1.39.5 的 Python 包，把一个最小的 OpenPBR 材质（清漆 `coat_weight` 1 + 粗糙度贴图）交给它自带的 WGSL 生成器与 Slang 生成器出码，再用与本目录同版本的 naga 30.0.1（`naga-cli`）校验。材质与出码脚本在没有合入 main 的分支 `exp/materialx-slang-eval` 的 `experiments/materialx-eval/`，复现命令写在 `gen.py` 开头。
+量了什么：用 MaterialX 1.39.5 的 Python 包，把一个最小的 OpenPBR 材质（清漆 `coat_weight` 1 + 粗糙度贴图）交给它自带的 WGSL 生成器与 Slang 生成器出码，再用评估当时使用的 naga 30.0.1（`naga-cli`）校验。材质与出码脚本在没有合入 main 的分支 `exp/materialx-slang-eval` 的 `experiments/materialx-eval/`，复现命令写在 `gen.py` 开头。
 
 - 【实测】「WGSL 生成器」（`WgslShaderGenerator`）出的不是 WGSL，是带 `#version 450` 与 `#define` 的 Vulkan GLSL，要再经 GLSL 到 WGSL 的转译才能用。naga 的 WGSL 前端在第 1 行报 `expected global item … found "#"`；改走 naga 的 GLSL 前端，顶点阶段通过并能转出 WGSL，片元阶段（2220 行）在第 71 行 `#define geometry_thin_walled bool(geometry_thin_walled)` 解析失败。
 - 【实测】生成的是光栅用的表面着色器：每个闭包函数收一个 `ClosureData`（灯方向 `L`、视线 `V`、模式：反射 / 透射 / 间接 / 发光），写回 `BSDF { response; throughput; }`，即「给定一盏灯的方向算出一份颜色」，间接光读预滤波的环境贴图；分层（`mx_layer_bsdf`）用方向反照率把下层按 `throughput` 压暗。没有「按随机数采一个方向」的函数，也不返回概率密度。Slang 生成器出的形状相同（同一个 `BSDF` 结构、同样读环境贴图）。

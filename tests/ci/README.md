@@ -60,7 +60,7 @@
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：filter、unit-matrix（Node 22 四片并行）、unit（汇总 unit-matrix，检查名 unit (Node 22)）、unit-node24、check、render（tests-beiming-a、tests-beiming-b、tests-audio、tests-beiming-api、tests-beiming-bench、tests-engine、tests-render-env、tests-rest、smoke 九路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 五路并行：core + 四片测试）、windows-paths（汇总 windows-paths-matrix）。直接由 `pull_request` 触发（且 `inputs.from_call` 为空、`CI_FULL_ONLY` 不为 `true`）时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD` 计算路径过滤与分片计划输出：
+工作流在 `.github/workflows/ci.yml`：filter、unit-matrix（Node 22 四片并行）、unit（汇总 unit-matrix，检查名 unit (Node 22)）、unit-node24、check、render（tests-beiming-a、tests-beiming-b、tests-audio、tests-beiming-api、tests-beiming-bench、tests-engine、tests-render-env、tests-rest、smoke 九路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 五路并行：core + 四片测试）、windows-paths（汇总 windows-paths-matrix）、blender（独立检查，装锁定的 Blender 实跑 `beiming/sources/blender/` 的测试）。直接由 `pull_request` 触发（且 `inputs.from_call` 为空、`CI_FULL_ONLY` 不为 `true`）时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD` 计算路径过滤与分片计划输出：
 
 - `docs_or_site_only` / `run_render`：仅当全部变更路径均落入纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）时输出 `run_render=false`，跳过 `unit-node24`、`render` 与 `env-smoke-matrix`；
 - `run_windows`：仅当全部变更路径均落入非跨平台纯文档、许可与合规元数据（`REUSE.toml`、`LICENSE`、`LICENSES/*.{txt,md}`、`cases/licenses/*.{txt,md}`、`THIRD-PARTY.md`、`README.en.md`）、案例说明（`cases/README.md`、`cases/NOTICES.md`、`cases/INDEX.md`）、导演规范与样式元数据（`routes/directing/**` 非代码文档与元数据）、`docs/**`（非代码文档/元数据/图片）、`changelog.d/*.md`、PR/Issue 模板或作品站静态前端资源（`site/**` 排除 `site/dev/**` 与代码/脚本/测试扩展名）时输出 `run_windows=false`，跳过 `windows-paths-matrix`；在任何白名单判定之前先逐段拦截 Windows / Git for Windows 保留设备名（`CON`/`CONIN$`/`CONOUT$`/`PRN`/`AUX`/`NUL`/`COM0..9`/`COM¹²³`/`LPT0..9`/`LPT¹²³`）、非法路径字符（`<>:"|?*` 与控制字符）及段末空格/点，同时用 `--tree-ref HEAD` 读取目标树检查受变更影响路径与各级父目录是否存在大小写不敏感文件/目录冲突（无法读取树清单时亦 fail-closed，均同时强制 `run_render=true` 与 `run_windows=true`），并按文件名优先拦截任意目录下的构建/依赖/换行配置（`package*.json`/`npm-shrinkwrap.json`/`pnpm-lock.ya?ml`/`yarn.lock`/`tsconfig*.json`/`jsconfig*.json`/`Cargo.*`/`pyproject.toml`/`requirements*.txt`/`CMakePresets.json`/`CMakeUserPresets.json`/`CMakeLists.txt`/`Dockerfile*`/`.gitattributes`）；其余任何跨平台代码、脚本（`*.ps1`/`*.cmd`/`*.bat`/`*.py`/`*.rs`/`*.mjs`/`*.js`/`*.cjs`/`*.ts`）、工作流、测试以及 `routes/`（`directing` 除外）或 `films/` 入口变更与空差异一律 fail-closed 输出 `run_windows=true`。
@@ -173,6 +173,18 @@ node tests/ci/windows-paths.mjs
 ```
 
 PowerShell 调 `npm.ps1` 时会吞掉单独的 `--`，参数传不到脚本里，所以要传参数时直接用 `node` 调入口。`windows-paths.mjs` 在 macOS 和 Linux 上也能跑，别名用符号链接代替目录联接。
+
+### blender（托管 Linux 上实跑 Blender 测试）
+
+独立检查，不进四个汇总门，也不按路径分流；每个 PR 与推 main 都跑，`release.yml` 经 `workflow_call` 复用时不跑（任务的 `if` 判 `inputs.from_call` 为空，与 filter 同一口径），免得给早于本任务的旧标签发布时检出的代码里没有取包脚本、挡住建草稿 Release。`node tools/env/fetch-blender.mjs --dir ~/.cache/beiming-blender` 从官方目录下载 `tools/env/spec.json` 登记的 linux-x64 包，先核对包的 SHA-256、解包后再核对主程序的 SHA-256，任一不符就删掉这次的文件并非零退出；目录里已有且主程序哈希相符时直接复用（CI 按包哈希缓存解包结果）。暂存目录用 `mkdtemp` 建在目标的上级、每次独占；只往不存在的路径或空目录里装，`--dir` 指到非空目录时（哪怕是以前装的旧版本）以退出码 2 拒绝；脚本任何时候都不删目标目录里的东西，换版本要换一个新目录。打印出的主程序路径写进 `BEIMING_BLENDER`，Blender 的用户配置隔离到 `$RUNNER_TEMP/blender-user`（`BLENDER_USER_RESOURCES`）。接着跑 `node tools/env/doctor.mjs --quick`，只认 `blender.runtime` 为 `pass`；最后实跑 `node --test 'beiming/sources/blender/*.test.mjs'`，TAP 报告由 `node tests/ci/blender-skips.mjs` 读回：没写原因的跳过（如 `{ skip: !BLENDER }`）、原因不在脚本里 `ALLOWED` 名单上的跳过（「本机没有 Blender」、版本不对、没有 Python 等都不在名单上）、报告读不到或零用例，都判失败。名单只放与 Blender 无关、在托管 Linux 上必然跳过的原因：核心渲染程序没编好或起不来、第 17 级标准答案目录没配、只在 Windows 上测、S19 场景脚本不在仓库里。另装了无头运行要的 X11 客户端库与 GL/EGL 加载器，以及与 render 同一份 FFmpeg（`s14.test.mjs` 要用）。任务汇总写冷、热缓存下取包与测试各自的耗时。本机复现（Linux x64）：
+
+```sh
+export BEIMING_BLENDER="$(node tools/env/fetch-blender.mjs --dir ~/.cache/beiming-blender)"
+node tools/env/doctor.mjs --quick
+node --test 'beiming/sources/blender/*.test.mjs'
+```
+
+要编好的核心渲染程序的几项实渲对照（`core-parity.test.mjs` 等）在这个任务里照旧以「没有编好的核心渲染程序」一类原因跳过，在名单上放行。
 
 ### conformance-5090（帧源一致性，RTX 5090 自托管运行器，限 10 分钟）
 
