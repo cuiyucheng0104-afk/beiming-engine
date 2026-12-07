@@ -173,6 +173,18 @@
     "shapeInside"
    ]
   },
+  "engine/form/surface-weights.js": {
+   "stability": "experimental",
+   "exports": [
+    "SURFACE_CLASS_NAMES",
+    "classifyFaces",
+    "computeCurvature",
+    "computeOpenness",
+    "computeStaticLight",
+    "computeSurfaceWeights",
+    "weightOverlayColors"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
@@ -302,6 +314,14 @@
     "bezierPoints",
     "headingQuat",
     "integratePath"
+   ]
+  },
+  "engine/stage/nav-graph.js": {
+   "stability": "experimental",
+   "exports": [
+    "bakeNavGraph",
+    "createWalker",
+    "simulateWalkGaze"
    ]
   },
   "engine/stage/outline.js": {
