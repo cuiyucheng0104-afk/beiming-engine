@@ -949,7 +949,7 @@
       "name": "BNE_COND_BIN",
       "group": "B 路线（北冥原生 · BNE）",
       "purpose": "外置网格整备工具 cond（实验）的可执行文件的完整路径；工具不随仓库分发，版本按 engine/native/cond-cli.lock.json 核对",
-      "default": "不设（只有用 npm run b:cond 或在 film.json 的外部模型上写 condition 时需要）",
+      "default": "不设（只有用 npm run b:cond、在 film.json 的外部模型上写 condition，或 npm run eval:stress -- --cond-pipe 时需要）",
       "readBy": [
         "engine/native/cond-cli.mjs"
       ]
