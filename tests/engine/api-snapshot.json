@@ -215,6 +215,12 @@
     "shapeInside"
    ]
   },
+  "engine/form/subdiv.js": {
+   "stability": "experimental",
+   "exports": [
+    "subdivideLoop"
+   ]
+  },
   "engine/form/surface-weights.js": {
    "stability": "experimental",
    "exports": [
