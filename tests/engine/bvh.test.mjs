@@ -508,9 +508,9 @@ test('三盒、地面和双面悬板上的开阔度对照 64 条射线，重复�
   const before = hashMesh(mesh), bvh = buildBvh(mesh), radius = 0.4;
   const { points, normals } = surfaceSamples(mesh, 400, boxes);
   const savedPoints = points.slice(), savedNormals = normals.slice();
-  const start = performance.now(), sdf = buildSdfGrid3D(mesh, { res: 48 }), built = performance.now();
-  const ao = evalSdfAo13Tap(sdf, points, normals, { radius }), sampled = performance.now();
-  const rays = rayOpenness(bvh, points, normals, radius), traced = performance.now();
+  const sdf = buildSdfGrid3D(mesh, { res: 48 });
+  const ao = evalSdfAo13Tap(sdf, points, normals, { radius });
+  const rays = rayOpenness(bvh, points, normals, radius);
   const mean = values => values.reduce((sum, x) => sum + x, 0) / values.length;
   const avg = mean(ao), ref = mean(rays);
   let absError = 0, covariance = 0, variance = 0, refVariance = 0;
@@ -522,8 +522,7 @@ test('三盒、地面和双面悬板上的开阔度对照 64 条射线，重复�
     refVariance += (rays[i] - ref) ** 2;
   }
   const mae = absError / rays.length, correlation = covariance / Math.sqrt(variance * refVariance);
-  t.diagnostic(`样本 ${rays.length}，MAE ${mae.toFixed(6)}，相关系数 ${correlation.toFixed(6)}，` +
-    `建场 ${(built - start).toFixed(2)} ms，13 点 ${(sampled - built).toFixed(2)} ms，64 射线 ${(traced - sampled).toFixed(2)} ms`);
+  t.diagnostic(`样本 ${rays.length}，MAE ${mae.toFixed(6)}，相关系数 ${correlation.toFixed(6)}`);
   assert.ok(mae < 0.05 && correlation >= 0.90);
   assert.equal(sdf.signed, true);
   eachGridPoint(sdf, (p, d) => { if (p[1] < 0) assert.ok(d > 0); });
