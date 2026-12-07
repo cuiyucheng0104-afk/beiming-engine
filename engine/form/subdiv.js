@@ -8,9 +8,10 @@
 //   residual 是最终采用的控制点的最大极限位置误差（米）：开着补偿时是没补上的部分，不补偿时是细分本身让曲面
 //   离开原顶点的距离（折痕尽头的点按光滑权重近似）。capped 是末轮限位点数。
 //   reverted 是为避免翻面而清零补偿位移的拓扑点数：细分到最后一层后，逐面和它在输入里的祖先面比朝向，
-//   反了就撤掉那个祖先面三个顶点的补偿重做，最多四轮，再不行全部撤掉；各轮里取反向面最少的一轮，
-//   一样少取撤得少的，所以撤了也不见好时补偿原样保留。
-//   flipped 是最终结果里仍与祖先面反向的面数；细分本身就翻面（不补偿也翻）时不为零。
+//   反了就撤掉那个祖先面三个顶点的补偿重做，最多四轮；局部撤不动或四轮没撤干净就全部撤掉再试一次。
+//   各轮里取反向面最少的一轮，一样少取先出现的，所以撤了也不见好时补偿原样保留。最多做六遍完整细分。
+//   flipped 是最终结果里法向与祖先面法向点积不大于零的面数，零面积的面和垂直的面也算在内；
+//   细分本身就翻面（不补偿也翻）时不为零。
 //   每层细分后按坐标重新认同一个点：两处本不相连的面细分后恰好落到同一坐标，会被当成相连。
 import { buildAdjacency, makeMesh } from './bvh.js';
 
@@ -344,7 +345,8 @@ export function subdivideLoop(mesh, { levels = 1, compensate = true, creaseCos =
       changed++;
     };
     if (round < 4) for (const f of bad.faces) for (let h = 3*f; h < 3*f+3; h++) reset(rep[mesh.tris[h]]);
-    else for (let v = 0; v < rep.length; v++) if (rep[v] === v) reset(v);
+    // 那几个角已经没有补偿可撤，或者四轮还没撤干净：全撤一次，好不好由上面的比较定。
+    if (!changed) for (let v = 0; v < rep.length; v++) if (rep[v] === v) reset(v);
     if (!changed) break;
     reverted += changed;
   }

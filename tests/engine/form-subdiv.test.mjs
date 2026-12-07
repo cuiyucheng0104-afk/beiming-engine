@@ -612,3 +612,21 @@ test('翻面检查看到最后一层；撤了补偿也救不了的如实报 flip
   assert.equal(kept.reverted, 0);
   assert.ok(kept.residual < 1e-3);
 });
+
+test('局部撤不动时试一次全撤；撤了没变少就保留补偿', () => {
+  // 反向的那个面三个角都已经没有补偿可撤，问题出在别处的补偿：全撤之后不再翻面。
+  const flat = [[0,0],[0,-0.5],[0,1],[1.5,1.5],[1,0],[0,2.2],[0.5,1.8],[2.5,2.6]];
+  const sheet = makeMesh({ verts: flat.flatMap(([x,y]) => [x,y,0]), tris: [0,1,3, 0,3,2, 1,4,3, 2,3,6, 2,6,5, 3,4,7, 3,7,6] });
+  const all = checked(sheet, { levels: 3 });
+  assert.deepEqual([all.flipped, all.reverted], [0,4]);
+  // 细分本身就翻面的两片三角形旁边放一个球：全撤救不了那个面，球的补偿要原样留着。
+  const kite = makeMesh({ verts: [0,0,0, 1,0,0, -2,1,0, -2,-5,0], tris: [0,1,2, 1,0,3] });
+  const ball = ico(1), alone = subdivideLoop(ball, { levels: 2 });
+  const both = makeMesh({ verts: [...kite.verts, ...ball.verts.map((x,k) => k%3 ? x : x+10)],
+    tris: [...kite.tris, ...ball.tris.map(v => v+4)] });
+  const kept = checked(both, { levels: 2 });
+  assert.deepEqual([kept.flipped, kept.reverted], [subdivideLoop(kite, { levels: 2 }).flipped, 0]);
+  assert.ok(kept.flipped > 0);
+  assert.equal(kept.residual, alone.residual);
+  assert.ok(alone.residual < 1e-4);
+});
