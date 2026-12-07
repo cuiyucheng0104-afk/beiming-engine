@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PerspectiveCamera, Vector3 } from 'three';
+import { Group, PerspectiveCamera, Vector3 } from 'three';
+import { mulberry } from '../../engine/core/math.js';
 import { makeMesh, mergeMeshes, buildBvh, hashMesh } from '../../engine/form/bvh.js';
 import { aimCamera } from '../../engine/stage/camera.js';
 import { shotTable } from '../../engine/stage/film.js';
@@ -229,7 +230,7 @@ test('已有颜色能启动并行首波，空选择、弱借色和平手机位�
   const r = orderAutoregressiveViews(lists, poses, chosen, { painted, parallel: 3 });
   assert.deepEqual(r.waves, [[0,1,2]]);
   assert.deepEqual([...r.context], [0,1,1]);
-  assert.deepEqual([...r.parent], [-1,0,0]);
+  assert.deepEqual([...r.parent], [-1,-1,-1]);
   assert.deepEqual([...r.affinity], [1,1,1]);
   const sparse = new Uint8Array(22);
   sparse[20] = 1; sparse[21] = 1;
@@ -470,6 +471,12 @@ test('点名零件由近景视线照到，匹配忽略大小写与首尾空白',
   }
   t.diagnostic(JSON.stringify({ ...planStats(p), miss }));
   assert.ok(miss <= 0.3, '近景视线到零件中心距离 '+miss);
+  // 这一格距下每面一格，四张图的预算可区分点名与未点名的部件覆盖。
+  const wheelCells = focus => {
+    const plan = planObjectViews(mesh,{ focus,cellSize: 0.25,viewCap: 4 });
+    return new Set(plan.cells.flatMap(list => [...list.cells]).filter(c => mesh.triPart[c/2] === 1)).size;
+  };
+  assert.deepEqual([wheelCells([]),wheelCells([' Wheel '])],[22,40]);
 });
 
 test('开口方管沿轴取景并按完整内壁面积验收', t => {
@@ -585,4 +592,138 @@ test('缺省格距随探测像素变化，无脚点回退后使用物件半径�
   assert.equal(planAdaptiveScene(wall,opts).cellSize,expected);
   assert.equal(planAdaptiveScene(floor,opts).cellSize,3*opts.standGap/opts.probeSize);
   for (const mesh of [wall,floor]) assert.equal(planAdaptiveScene(mesh,{ ...opts,cellSize: 0.1 }).cellSize,0.1);
+});
+
+test('斜射线按相机轴向深度裁剪近墙和远墙', () => {
+  const v = view(undefined,undefined,{ near: 1,far: 2 });
+  const empty = [0.9,1.8].map(d => probeViewsCpu(grid([-2,-2,-d],[4,0,0],[0,4,0]),[v],{ probeSize: 2 })[0].empty);
+  assert.deepEqual(empty,[1,0]);
+});
+
+test('裁面单独变化的镜头帧均被保留', () => {
+  const cam = new PerspectiveCamera(60,1,0.1,2);
+  const table = shotTable([{ in: 0,shot: shot(cam,(_t,f) => {
+    cam.near = f === 2 ? 0.25 : 0.1; cam.far = f === 0 ? 2 : 10;
+  }) }],{ fps: 1,dur: 3 });
+  assert.deepEqual(sampleShotViews(table).map(v => [v.shot.frame,v.near,v.far]),[[0,0.1,2],[1,0.1,10],[2,0.25,10]]);
+});
+
+test('父节点驱动的镜头逐帧读取最新世界坐标', () => {
+  const cam = new PerspectiveCamera(), rig = new Group();
+  rig.add(cam); cam.position.set(1,2,3);
+  const table = shotTable([{ in: 0,shot: shot(cam,(_t,f) => { rig.position.x = 3*f; }) }],{ fps: 1,dur: 2 });
+  assert.deepEqual(sampleShotViews(table).map(v => [...v.position]),[[1,2,3],[4,2,3]]);
+});
+
+test('所有借色父视角都已在更早的波次完成', () => {
+  const lists = cellLists([range(0,20),range(20,20),range(40,20)]), poses = lists.map(() => view());
+  for (const fill of ['部分','全部']) for (const parallel of [1,2,3]) {
+    const painted = new Uint8Array(60);
+    if (fill === '部分') painted.fill(1,20,22);
+    else painted.fill(1);
+    const r = orderAutoregressiveViews(lists,poses,[0,1,2],{ painted,parallel });
+    const waveOf = new Map(r.waves.flatMap((wave,k) => wave.map(i => [r.order[i],k])));
+    for (const [i,parent] of r.parent.entries()) assert.ok(parent === -1 || waveOf.get(parent) < waveOf.get(r.order[i]));
+  }
+});
+
+function fixedScene(mesh, feet, cls, importance = new Float64Array(cls.length).fill(1)) {
+  const n = mesh.tris.length/3;
+  return { nav: { feet: Float64Array.from(feet),count: feet.length/3,triCount: n },
+    gaze: { importance: new Float32Array(n) },weights: { cls,importance,density: new Float32Array(n).fill(1) } };
+}
+
+test('两片分离屋顶中落选的一片仍可由后续视角补齐', () => {
+  const mesh = mergeMeshes([-20,12].map(x => grid([x,3,-4],[0,0,8],[8,0,0],8,8)));
+  const scene = fixedScene(mesh,[-16,0,7,16,0,7],new Uint8Array(256).fill(3));
+  scene.gaze.importance.fill(1);
+  function coverage(roofPass,orbitPass,atlasSide) {
+    const p = planAdaptiveScene(mesh,{ ...scene,cellSize: 1,atlasSide,roofPass,orbitPass,viewCap: 8 });
+    assert.equal(p.views.filter(v => v.kind === 'rooftop').length,roofPass);
+    const seen = [...new Set(p.cells.flatMap(list => [...list.cells]))];
+    return [0,1].map(part => seen.filter(c => mesh.triPart[c>>1] === part).length);
+  }
+  // 平视用默认贴图；航拍对照使每个命中都达到目标密度，单独检验格子归属。
+  for (const [orbitPass,atlasSide] of [[0,4096],[4,1]]) {
+    const before = coverage(0,orbitPass,atlasSide), after = coverage(1,orbitPass,atlasSide);
+    assert.ok(before.every(n => n > 0));
+    assert.ok(after.every((n,i) => n >= before[i]), `两片屋顶的可见格数 ${before} → ${after}`);
+  }
+});
+
+test('先按原始增益过滤，再用可画性决定顺序', () => {
+  // 在三个平视机位各自的像素中心放等面积小片，只让这一机位的采样射线命中。
+  const tau = mulberry(8)()*0.4142135624, cos = (1-tau*tau)/(1+tau*tau), sin = 2*tau/(1+tau*tau);
+  const verts = [], tris = [], parts = [], weights = [];
+  for (const [x,z,count,share] of [[0,-1,4,0.9871],[-1,0,2,0.0029],[0,1,4,0.01]]) {
+    const dir = new Vector3(x*cos+z*sin,0.1051042353,z*cos-x*sin).normalize();
+    const right = dir.clone().cross(new Vector3(0,1,0)).normalize(), up = right.clone().cross(dir);
+    for (let i = 0; i < count; i++) {
+      const p = new Vector3(0,1.65,0).addScaledVector(dir,2)
+        .addScaledVector(right,i%2 ? 1 : -1).addScaledVector(up,i<2 ? 1 : -1);
+      for (const [a,b] of [[-0.01,-0.01],[0.01,-0.01],[0,0.01]]) {
+        tris.push(verts.length/3);
+        verts.push(...p.clone().addScaledVector(right,a).addScaledVector(up,b).toArray());
+      }
+      // 中间两块属于不同部件，可画性为 1；四像素的单一大面块可画性为 0.09。
+      parts.push(count === 2 ? i+1 : 0); weights.push(share/count);
+    }
+  }
+  const mesh = makeMesh({ verts,tris,triPart: parts }), scene = fixedScene(mesh,[0,0,0],new Uint8Array(parts.length),weights);
+  const p = planAdaptiveScene(mesh,{ ...scene,probeSize: 2,viewCap: 3,cellSize: 1,atlasSide: 1,imageSize: 65536,goal: 1 });
+  assert.equal(p.views.length,2);
+  close(p.predicted[0],0.9871,1e-10);
+  close(p.coverage,0.9971,1e-10);
+});
+
+test('微米三角形保留正面法线和清晰度', () => {
+  const mesh = makeMesh({ verts: [0,0,0,1e-6,0,0,0,1e-6,0],tris: [0,1,2] });
+  const [list] = probeViewsCpu(mesh,[view([2e-7,2e-7,1])],{ probeSize: 1 });
+  assert.deepEqual([...list.clarity],[1]);
+});
+
+test('极大站距先缩放再求有限格距', () => {
+  const mesh = floorMesh(6,12);
+  const p = planAdaptiveScene(mesh,{ standGap: Number.MAX_VALUE,probeSize: 7 });
+  assert.equal(p.cellSize,(3/7)*Number.MAX_VALUE);
+});
+
+test('两个规划器拒绝无效的显式或派生格距', () => {
+  const mesh = floorMesh(6,12), err = { name: 'RangeError',message: 'cellSize 须为有限正数' };
+  for (const planner of [planObjectViews,planAdaptiveScene]) for (const cellSize of [0,-1,NaN,Infinity,null]) {
+    assert.throws(() => planner(mesh,{ cellSize }),err);
+  }
+  assert.throws(() => planAdaptiveScene(mesh,{ standGap: Number.MAX_VALUE,probeSize: 1 }),err);
+  const wide = makeMesh({ verts: [...triangle().verts,-Number.MAX_VALUE,0,0,Number.MAX_VALUE,0,0],tris: [0,1,2] });
+  assert.throws(() => planObjectViews(wide),err);
+});
+
+test('无脚点回退与直接物件规划遵守相同目标', () => {
+  const wall = grid([0,0,0],[0,4,0],[2,0,0]);
+  const direct = planObjectViews(wall,{ goal: 0.01 }), fallback = planAdaptiveScene(wall,{ goal: 0.01 });
+  assert.equal(direct.views.length,1);
+  assert.equal(fallback.views.length,direct.views.length);
+  assert.deepEqual(fallback,direct);
+});
+
+test('探测和两个规划器均拒绝同面数的异网格加速树', () => {
+  const mesh = triangle(), bvh = buildBvh(triangle(10));
+  const err = { name: 'RangeError',message: 'bvh 不是由这张网格建成的' };
+  assert.throws(() => probeViewsCpu(mesh,[view()],{ bvh }),err);
+  for (const planner of [planObjectViews,planAdaptiveScene]) assert.throws(() => planner(mesh,{ bvh }),err);
+});
+
+test('四千个站点与朴素扫描逐位相同，屋顶探测数按预算封顶', () => {
+  const feet = [], expected = [], gap = 3;
+  for (let i = 0; i < 4000; i++) {
+    const x = i%40-20, z = Math.floor(i/40)%25-12, y = [0,1.99,2,4.01][Math.floor(i/1000)];
+    feet.push(x,y,z);
+    if (!expected.some(([px,py,pz]) => (px-x)*(px-x)+(pz-z)*(pz-z) < gap*gap && Math.abs(py-y)<2)) expected.push([x,y,z]);
+  }
+  const mesh = floorMesh(120,20), scene = fixedScene(mesh,feet,new Uint8Array(mesh.tris.length/3).fill(3));
+  const opts = { ...scene,standGap: gap,probeSize: 1,viewCap: 1,cellSize: 4 };
+  const p = planAdaptiveScene(mesh,{ ...opts,roofPass: 1 });
+  assert.deepEqual(p.points,Float64Array.from(expected.flatMap(([x,y,z]) => [x,y+1.65,z])));
+  // 此场景的缺口权重低于补拍门槛，基线只有每个站点的八个平视机位。
+  assert.equal(p.candidates-8*expected.length,16);
 });

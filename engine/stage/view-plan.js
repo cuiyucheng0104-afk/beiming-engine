@@ -76,7 +76,7 @@ function shotView(camera, id, frame) {
 }
 
 function sameFraming(a, b) {
-  return a.tanHalf === b.tanHalf && a.aspect === b.aspect &&
+  return a.tanHalf === b.tanHalf && a.aspect === b.aspect && a.near === b.near && a.far === b.far &&
     a.position.every((x, i) => Object.is(x, b.position[i])) && a.dir.every((x, i) => Object.is(x, b.dir[i]));
 }
 
@@ -109,7 +109,8 @@ export function sampleShotViews(table, { samplesPerShot = 3 } = {}) {
       const t = f / fps, { entry, ctx } = table.at(t, f, f);
       entry.shot.update(t, f, ctx);
       const camera = entry.shot.camera;
-      camera?.updateMatrixWorld?.(true);
+      if (camera?.updateWorldMatrix) camera.updateWorldMatrix(true,false);
+      else camera?.updateMatrixWorld?.(true);
       const v = shotView(camera, entry.id, f);
       if (lastView && sameFraming(lastView, v)) continue;
       v.id = views.length;
@@ -121,7 +122,7 @@ export function sampleShotViews(table, { samplesPerShot = 3 } = {}) {
 }
 
 function surfaceCells({ verts, tris }, cellSize, probeFootprint) {
-  if (cellSize !== undefined) positive(cellSize, 'cellSize');
+  if (probeFootprint === undefined && cellSize !== undefined) positive(cellSize, 'cellSize');
   const n = tris.length / 3, cellStart = new Uint32Array(n + 1), side = new Uint8Array(n);
   const area = new Float64Array(n), normal = new Float64Array(tris.length);
   let sum = 0;
@@ -132,12 +133,13 @@ function surfaceCells({ verts, tris }, cellSize, probeFootprint) {
     const x = by*cz-bz*cy, y = bz*cx-bx*cz, z = bx*cy-by*cx, d = length3(x, y, z);
     area[t] = d / 2;
     sum += area[t];
-    if (area[t] >= 1e-12) {
+    if (d > 0 && Number.isFinite(d)) {
       normal[at] = x/d; normal[at+1] = y/d; normal[at+2] = z/d;
     }
   }
   // 规划器按典型机位的探测像素留出细分余量；单独探测空网格沿用一米格。
-  cellSize ??= Math.max(0.02, Math.sqrt(sum / 65536), probeFootprint ?? (sum === 0 ? 1 : 0));
+  if (cellSize === undefined) cellSize = Math.max(0.02, Math.sqrt(sum / 65536), probeFootprint ?? (sum === 0 ? 1 : 0));
+  if (probeFootprint !== undefined && !(Number.isFinite(cellSize) && cellSize > 0)) throw new RangeError('cellSize 须为有限正数');
   for (let t = 0; t < n; t++) {
     const k = clamp(Math.ceil(Math.sqrt(area[t]) / cellSize), 1, 64);
     side[t] = k;
@@ -237,6 +239,9 @@ function probeView(mesh, bvh, surface, view, width, buckets, only) {
       const dx = dir[0]+x*rx+y*ux, dy = dir[1]+y*uy, dz = dir[2]+x*rz+y*uz;
       const d = length3(dx, dy, dz);
       ray[0] = dx/d; ray[1] = dy/d; ray[2] = dz/d;
+      const axial = ray[0]*dir[0] + ray[1]*dir[1] + ray[2]*dir[2];
+      if (!(axial > 0)) continue;
+      clip.tMin = near/axial; clip.tMax = far/axial;
       const hit = raycast(bvh, position, ray, clip);
       if (!hit) continue;
       hits++;
@@ -260,15 +265,19 @@ function probeView(mesh, bvh, surface, view, width, buckets, only) {
   return Object.assign(result, patchStats(width, height, faces, depth, sign, normal, mesh.triPart));
 }
 
+function meshBvh(mesh, bvh) {
+  if (bvh === undefined) return buildBvh(mesh);
+  if (bvh.mesh !== mesh) throw new RangeError('bvh 不是由这张网格建成的');
+  if (bvh.triOrder.length !== mesh.tris.length/3) throw new RangeError('bvh 面数必须与 mesh 一致');
+  return bvh;
+}
+
 export function probeViewsCpu(mesh, views, { bvh, cellSize, probeSize = 48, buckets = false } = {}) {
   if (!Array.isArray(views)) throw new TypeError('views 必须是视角数组');
   integer(probeSize, 'probeSize', 1, 512);
-  if (bvh !== undefined) {
-    if (!bvh?.triOrder) throw new TypeError('bvh 必须包含三角面次序 triOrder');
-    if (bvh.triOrder.length !== mesh.tris.length/3) throw new RangeError('bvh 面数必须与 mesh 一致');
-  }
+  if (bvh !== undefined && !bvh?.triOrder) throw new TypeError('bvh 必须包含三角面次序 triOrder');
   const surface = surfaceCells(mesh, cellSize);
-  bvh ??= buildBvh(mesh);
+  bvh = meshBvh(mesh,bvh);
   return Array.from(views, view => probeView(mesh, bvh, surface, view, probeSize, buckets));
 }
 
@@ -401,17 +410,25 @@ function rankViews(lists, views, chosen, hero, painted, minShare, idealShare, sc
   return { order, parent, context, affinity, weak: Uint32Array.from(weak) };
 }
 
-function parallelWaves(lists, order, painted, minShare, parallel) {
+function parallelWaves(lists, { order, parent, affinity }, painted, minShare, parallel) {
   const waves = [], done = new Set(), seen = cell => done.has(cell) || painted?.[cell] === 1;
+  const completed = new Set([-1]), prepainted = new Set();
+  const hasPaint = painted?.includes(1);
+  if (hasPaint) for (const id of order) {
+    const cells = lists[id].cells;
+    if (cells.length && cells.every(c => painted[c] === 1)) prepainted.add(id);
+  }
   let pending = Array.from(order.keys());
-  if (pending.length && !painted?.includes(1)) {
+  if (pending.length && !hasPaint) {
     waves.push([pending.shift()]);
+    completed.add(order[0]);
     for (const cell of lists[order[0]].cells) done.add(cell);
   }
   while (pending.length) {
     const wave = [], reserved = new Set();
     for (const threshold of [minShare, 0.35*minShare, 0]) {
       for (const i of pending) {
+        if (!completed.has(parent[i]) && !prepainted.has(parent[i])) continue;
         const cells = lists[order[i]].cells;
         if (fraction(cells, seen) < threshold || fraction(cells, cell => reserved.has(cell)) > 0.02) continue;
         wave.push(i);
@@ -422,7 +439,12 @@ function parallelWaves(lists, order, painted, minShare, parallel) {
     }
     // 门槛为零且本波尚无视角时，待画列表的第一张必然可加入。
     waves.push(wave);
-    for (const i of wave) for (const cell of lists[order[i]].cells) done.add(cell);
+    // 本波借用开工前就已画满的颜色时，无须依赖同波或后波中的那个候选。
+    for (const i of wave) if (!completed.has(parent[i])) { parent[i] = -1; affinity[i] = 1; }
+    for (const i of wave) {
+      completed.add(order[i]);
+      for (const cell of lists[order[i]].cells) done.add(cell);
+    }
     const scheduled = new Set(wave);
     pending = pending.filter(i => !scheduled.has(i));
   }
@@ -456,7 +478,8 @@ export function orderAutoregressiveViews(lists, views, chosen, { painted, minSha
   const hero = selectHero(lists, ids, hits);
   const swaps = bridgeViews(lists, views, ids, hero, hits, painted, minShare, scale);
   const ranked = rankViews(lists, views, ids, hero, painted, minShare, idealShare, scale);
-  return { chosen: ids, ...ranked, waves: parallelWaves(lists, ranked.order, painted, minShare, parallel), hero, swaps };
+  const waves = parallelWaves(lists, ranked, painted, minShare, parallel);
+  return { chosen: ids, ...ranked, waves, hero, swaps };
 }
 
 export function computeBudgetAdvice({ marginal, coverage, medianRatio }) {
@@ -492,8 +515,8 @@ function planning(mesh, { bvh, probeSize = 48, imageSize = 1024, atlasSide = 409
   countOption(parallel, 'parallel', 1);
   countOption(probeSize, 'probeSize', 1, 512);
   for (const [name, v] of [['imageSize', imageSize], ['atlasSide', atlasSide], ['pages', pages]]) countOption(v, name, 1);
-  if (bvh !== undefined && bvh?.triOrder?.length !== mesh.tris.length/3) throw new RangeError('bvh 面数必须与 mesh 一致');
-  bvh ??= buildBvh(mesh);
+  if (bvh !== undefined && !bvh?.triOrder) throw new RangeError('bvh 面数必须与 mesh 一致');
+  bvh = meshBvh(mesh,bvh);
   return { mesh, bvh, bounds: bvh.bounds, probeSize, imageSize, atlasSide, pages, viewCap, parallel, goal, probed: [] };
 }
 
@@ -588,10 +611,11 @@ function select(plan, group, { viewCap, goal, skip, have = new Float32Array(plan
         if (have[c] > 0.05) seen++;
         if (r[i] > have[c]) g += value[i]-earned[c];
       }
+      if (g < minMarginal) continue;
       const score = g*(paint ? paintability(view.dir, list, seen/cells.length) : 1);
       if (score > high) { best = k; high = score; bestGain = g; }
     }
-    if (best < 0 || bestGain < minMarginal) break;
+    if (best < 0) break;
     const { cells } = group[best].list, { r, value } = offers[best];
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
@@ -865,7 +889,7 @@ export function planObjectViews(mesh, opts = {}) {
   const terms = focus.map(s => s.trim().toLowerCase()).filter(Boolean);
   const named = mesh.triPart && mesh.partNames ? mesh.partNames.map(name => terms.some(s => name.toLowerCase().includes(s))) : [];
   const radius = Math.max(0.1,length3(...plan.bounds.size)/2);
-  plan.surface = surfaceCells(mesh,opts.cellSize,4*radius/plan.probeSize);
+  plan.surface = surfaceCells(mesh,opts.cellSize,(4/plan.probeSize)*radius);
   const open = computeOpenness(mesh,{ bvh: plan.bvh, radius: Math.max(0.25,0.8*radius) });
   const curve = computeCurvature(mesh,{ scale: 1.5/clamp(radius,0.25,2) }).value;
   const weight = Float64Array.from(open,(o,t) => (0.45+0.55*o)*(1+0.55*curve[t])*(named[mesh.triPart?.[t]] ? 2 : 1));
@@ -889,11 +913,43 @@ export function planObjectViews(mesh, opts = {}) {
   return finishPlan(plan,'object',main,sel,rank,first,[],[],1);
 }
 
+// 站点按水平圆盘和高度差去重，屋顶点按球去重；两种邻域都只与相邻的整数格相交。
+function spacedPoints(gap, floorGap) {
+  const buckets = new Map(), vertical = floorGap ?? gap, squared = gap*gap;
+  return (x,y,z) => {
+    const ix = Math.floor(x/gap), iy = Math.floor(y/vertical), iz = Math.floor(z/gap);
+    for (let dx = -1; dx <= 1; dx++) {
+      const column = buckets.get(ix+dx);
+      if (!column) continue;
+      for (let dz = -1; dz <= 1; dz++) {
+        const levels = column.get(iz+dz);
+        if (!levels) continue;
+        for (let dy = -1; dy <= 1; dy++) {
+          const points = levels.get(iy+dy);
+          if (!points) continue;
+          for (const p of points) {
+            const a = p[0]-x, b = p[1]-y, c = p[2]-z;
+            if (floorGap === undefined ? a*a+b*b+c*c < squared : a*a+c*c < squared && Math.abs(b) < floorGap) return false;
+          }
+        }
+      }
+    }
+    if (!buckets.has(ix)) buckets.set(ix,new Map());
+    const column = buckets.get(ix);
+    if (!column.has(iz)) column.set(iz,new Map());
+    const levels = column.get(iz);
+    if (!levels.has(iy)) levels.set(iy,[]);
+    levels.get(iy).push([x,y,z]);
+    return true;
+  };
+}
+
 function standingPoints(nav, gap) {
   const points = [], floors = [];
+  const accept = spacedPoints(gap,2);
   for (let i = 0; i < nav.count; i++) {
     const x = nav.feet[3*i], y = nav.feet[3*i+1], z = nav.feet[3*i+2];
-    if (points.some((p,j) => (p[0]-x)*(p[0]-x)+(p[2]-z)*(p[2]-z) < gap*gap && Math.abs(floors[j]-y) < 2)) continue;
+    if (!accept(x,y,z)) continue;
     points.push([x,y+1.65,z]); floors.push(y);
   }
   return { points, floors };
@@ -920,8 +976,8 @@ function groundBatch(plan, points, floors) {
 
 const CARDINAL = [[0,-1],[-1,0],[0,1],[1,0]];
 const rotateXZ = ([x,z], c,s) => [x*c+z*s,z*c-x*s];
-function roofBatch(plan, cls, rnd) {
-  const { mesh,surface } = plan, points = [], views = [], gap = 8.25;
+function roofBatch(plan, cls, rnd, roofPass) {
+  const { mesh,surface } = plan, views = [], gap = 8.25, accept = spacedPoints(gap);
   const roof = t => cls[t] === 3 && surface.normal[3*t+1] > 0.25;
   for (let t = 0; t < cls.length; t++) {
     if (!roof(t)) continue;
@@ -930,8 +986,7 @@ function roofBatch(plan, cls, rnd) {
       let u = rnd(), v = rnd();
       if (u+v > 1) { u = 1-u; v = 1-v; }
       const p = triPoint(mesh,t,u,v);
-      if (points.some(other => { const delta = sub3(other,p); return dot3(delta,delta) < gap*gap; })) continue;
-      points.push(p);
+      if (!accept(...p)) continue;
       const n = surface.normal.subarray(3*t,3*t+3), l = length3(n[0],0,n[2]);
       let headings = CARDINAL;
       if (l >= 0.2) {
@@ -948,7 +1003,10 @@ function roofBatch(plan, cls, rnd) {
       }
     }
   }
-  return probeBatch(plan,views,roof);
+  // 每张预算预留四个取点、每点四个方向。超额时按生成次序等分，取每段中间的机位。
+  const cap = 16*roofPass;
+  const candidates = views.length <= cap ? views : Array.from({ length: cap },(_,i) => views[Math.floor((i+0.5)*views.length/cap)]);
+  return probeBatch(plan,candidates,roof);
 }
 
 function eyeViews(points, rnd) {
@@ -1036,17 +1094,18 @@ export function planAdaptiveScene(mesh, opts = {}) {
   if (!nav.count) {
     const { probeSize, imageSize, atlasSide, pages, parallel } = plan;
     return planObjectViews(mesh,{ bvh, probeSize,imageSize,atlasSide,pages,viewCap,parallel,
+      ...(opts.goal === undefined ? {} : { goal: opts.goal }),
       ...(opts.cellSize === undefined ? {} : { cellSize: opts.cellSize }) });
   }
-  plan.surface = surfaceCells(mesh,opts.cellSize,3*standGap/plan.probeSize);
+  plan.surface = surfaceCells(mesh,opts.cellSize,(3/plan.probeSize)*standGap);
   const g = (gaze ?? simulateWalkGaze(mesh,{ bvh,nav })).importance, w = weights ?? computeSurfaceWeights(mesh,{ bvh });
   setTargets(plan,Float64Array.from(w.importance,(v,t) => v*(g[t] > 0 ? 0.15+1.65*g[t] : 0.04)),w.density);
   const { points,floors } = standingPoints(nav,standGap);
   const ground = groundPass ? groundBatch(plan,points,floors) : [];
   const floorSel = select(plan,ground,{ viewCap: groundPass, goal: 0.98, paint: true }).chosen.map(i => ground[i]);
-  const roofs = roofPass ? roofBatch(plan,w.cls,mulberry(seed+2)) : [];
+  const roofs = roofPass ? roofBatch(plan,w.cls,mulberry(seed+2),roofPass) : [];
   const roofSel = select(plan,roofs,{ viewCap: roofPass, goal: 0.98 }).chosen.map(i => roofs[i]);
-  const skip = cellMask(plan,[...floorSel,...roofs]);
+  const skip = cellMask(plan,[...floorSel,...roofSel]);
   const main = probeBatch(plan,eyeViews(points,mulberry(seed+1)));
   const seen = new Set(main.map(({ view: v }) => lookKey(v.position,v.dir,v.tanHalf)));
   let rounds = 1;
@@ -1062,7 +1121,7 @@ export function planAdaptiveScene(mesh, opts = {}) {
   if (orbitPass) {
     const air = probeBatch(plan,orbitViews(plan.bounds,orbitPass));
     const have = priorResolution(plan,[...floorSel,...Array.from(rank.order,i => main[i])]);
-    const airSel = select(plan,air,{ viewCap: 2*orbitPass,goal,have,skip: cellMask(plan,roofs) });
+    const airSel = select(plan,air,{ viewCap: 2*orbitPass,goal,have,skip: cellMask(plan,roofSel) });
     after.push(...airSel.chosen.map(i => air[i]));
   }
   return finishPlan(plan,'scene',main,sel,rank,floorSel,after,points,rounds);
