@@ -5020,7 +5020,7 @@ mod tests {
 
     /// 平行光的张角 `lights[].angle`（弧度）：写了的进内核的灯记录，量照 Cycles 的 `SunLight::copy_to_kernel`
     /// （one_minus_cosangle = 2·sin²(半角 / 2)，eval_fac = 1 / (π·sin²(半角))，张角大于 0 才做多重重要性采样）；没写的与加这个
-    /// 字段之前逐位相同（Blender 新建灯的 0.526°）；张角 0 是没有面积的平行光；别的灯不得带，负的、超过 π 的不收。
+    /// 字段之前逐位相同（Blender 新建灯的 0.526°）；张角 0 与小于 1e-6 弧度的是没有面积的平行光；别的灯不得带，负的、超过 π 的不收。
     #[test]
     fn a_sun_takes_its_angle_from_the_pack() {
         let sun_of = |angle: Option<f64>| {
@@ -5045,6 +5045,17 @@ mod tests {
         assert_ne!(two.cy, absent.cy);
         let zero = sun_of(Some(0.0));
         assert_eq!((f32::from_bits(zero.cy[0]), f32::from_bits(zero.cy[1]), zero.cy[3] & scene::SHADER_USE_MIS), (1.0, 0.0, 0));
+        // 极小的正张角按 0：单精度下圆锥的概率密度在平衡启发式里平方会溢出（1e-10），再小 eval_fac 溢出、标志却还开着（1e-20）
+        for tiny in [1e-10, 1e-20, 9e-7] {
+            assert_eq!(sun_of(Some(tiny)).cy, zero.cy, "{tiny}");
+        }
+        // 张角 π：半角不越出半球，各个量有限，做多重重要性采样
+        let full = sun_of(Some(std::f64::consts::PI));
+        let (eval_fac, omc) = (f32::from_bits(full.cy[0]), f32::from_bits(full.cy[1]));
+        assert!(eval_fac.is_finite() && (eval_fac as f64 * std::f64::consts::PI - 1.0).abs() < 1e-6, "{eval_fac}");
+        assert!(omc.is_finite() && omc > 0.0 && omc <= 1.0, "{omc}");
+        assert_ne!(full.cy[3] & scene::SHADER_USE_MIS, 0);
+        assert_ne!(sun_of(Some(2e-6)).cy[3] & scene::SHADER_USE_MIS, 0, "门槛以上照常");
         let e = err_of(|v| v["lights"][0]["angle"] = json!(0.1));
         assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "lights[0].angle"));
         for bad in [-0.1, 3.2] {
