@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBvh, hashMesh, makeMesh, mergeMeshes } from '../../engine/form/bvh.js';
+import { buildBvh, hashMesh, makeMesh, mergeMeshes, occluded } from '../../engine/form/bvh.js';
 import {
   SURFACE_CLASS_NAMES, computeOpenness, computeCurvature, computeStaticLight,
   classifyFaces, computeSurfaceWeights, weightOverlayColors,
@@ -83,6 +83,32 @@ function center(mesh, t, axis) {
   return (at(3*t) + at(3*t+1) + at(3*t+2)) / 3;
 }
 
+// 独立积分：三角形上等面积取 8×8 个点，内侧半球投影到单位圆盘后取 16 环、每环 32 个方向。
+function innerWallReference(mesh, bvh, t, nx, nz) {
+  const [a,b,c] = mesh.tris.subarray(3*t, 3*t+3).map(v => 3*v);
+  const directions = [], range = { tMin: Number.MIN_VALUE, tMax: 1.12 };
+  for (let ring = 0; ring < 16; ring++) {
+    const s = (ring + 0.5) / 16;
+    for (let sector = 0; sector < 32; sector++) {
+      const phi = 2*Math.PI*(sector + 0.5)/32;
+      const side = Math.sqrt(s)*Math.cos(phi), front = Math.sqrt(1-s);
+      directions.push([front*nx - side*nz, Math.sqrt(s)*Math.sin(phi), front*nz + side*nx]);
+    }
+  }
+  let open = 0;
+  for (let row = 0; row < 8; row++) {
+    const r = Math.sqrt((row + 0.5) / 8);
+    for (let col = 0; col < 8; col++) {
+      const v = r*(col + 0.5)/8, u = r-v;
+      const origin = [0,1,2].map(axis => (1-r)*mesh.verts[a+axis] + u*mesh.verts[b+axis] + v*mesh.verts[c+axis]);
+      origin[0] += 0.002*nx;
+      origin[2] += 0.002*nz;
+      for (const dir of directions) if (!occluded(bvh, origin, dir, range)) open++;
+    }
+  }
+  return open / (64*directions.length);
+}
+
 test('四条近程射线区分露天地面、两墙窄缝与内角，并与六十四条逐面对照', () => {
   const ground = floor(-20,0,-20,40,40,160);
   const open = computeOpenness(ground);
@@ -102,6 +128,31 @@ test('四条近程射线区分露天地面、两墙窄缝与内角，并与六�
   }
   assert.ok(slit > 0 && corner > 0);
   assert.ok(error / low.length < 0.05);
+});
+
+test('窄缝两面内壁与内角两侧逐面符合独立射线积分', () => {
+  const ground = floor(-20,0,-20,40,40);
+  const walls = [-0.15,0.15].map(x => grid([x,0,-22], [0,2,0], [0,0,44]));
+  // 距棱一个探测半径以内是内角；其余墙段仍参与遮挡。
+  const radius = 1.12;
+  const mesh = mergeMeshes([ground, walls[0], reverse(walls[1]),
+    grid([6,0,0], [0,2,0], [0,0,radius]), grid([6,0,0], [radius,0,0], [0,2,0]),
+    grid([6,0,radius], [0,2,0], [0,0,4-radius]), grid([6+radius,0,0], [4-radius,0,0], [0,2,0])]);
+  const bvh = buildBvh(mesh), low = computeOpenness(mesh, { bvh });
+  const innerNormals = [[1,0], [-1,0], [1,0], [0,1]];
+  const slitWalls = [], cornerWalls = [];
+  for (let t = 0; t < low.length; t++) {
+    const part = mesh.triPart[t];
+    if (part < 1 || part > 4) continue;
+    const reference = innerWallReference(mesh, bvh, t, ...innerNormals[part-1]);
+    assert.ok(Math.abs(low[t] - reference) < 0.1, `墙 ${part} 面 ${t}：实测 ${low[t]}，参考 ${reference}`);
+    (part <= 2 ? slitWalls : cornerWalls).push(low[t]);
+  }
+  assert.equal(slitWalls.length, 4);
+  assert.equal(cornerWalls.length, 4);
+  assert.ok(Math.max(...slitWalls) + 0.1 < Math.min(...cornerWalls));
+  const open = computeOpenness(ground);
+  assert.ok(Math.max(...cornerWalls) + 0.1 < Math.min(...open));
 });
 
 test('开口圆柱的曲率随半径和绕向变化，平面无曲率，直角保持硬棱', () => {
@@ -160,6 +211,17 @@ test('天空、顶板阴影与太阳方位改变逐面静态受光', () => {
   assert.ok(sideSun(0).every(x => x === 0));
   sideSun(90).forEach(x => near(x, 1, 1e-6));
   for (const field of [sunny, covered, front, back]) assert.ok(field.every(x => x >= 0 && x <= 1));
+});
+
+test('高度角非正时关闭直射并保留原来的天空参考亮度', () => {
+  const up = floor(0,0,0,1,1), down = reverse(up);
+  const sunOnly = (mesh, el) => computeStaticLight(mesh, { sunElevationDeg: el, sunAzimuthDeg: 90, skyIntensity: 0 });
+  assert.deepEqual(sunOnly(down, -30), Float32Array.of(0, 0));
+  const wall = grid([0,0,0], [0,1,0], [0,0,1]);
+  assert.deepEqual(sunOnly(wall, 0), Float32Array.of(0, 0));
+  assert.ok(sunOnly(up, 50).every(x => x > 0));
+  const sky = computeStaticLight(down, { sunElevationDeg: -30, sunIntensity: 2, skyIntensity: 1 });
+  sky.forEach(x => near(x, 0.65 / (2*0.25 + 1), 1e-6));
 });
 
 test('部分遮盖的大三角形按解析平面交点核对每条射线的序号、起点与反弹距离', () => {
@@ -256,6 +318,17 @@ test('地面高度按低处朝上面积分箱，平手取低，支持指定高�
   assert.equal(classifyFaces(wall).groundY, -0.6);
 });
 
+test('未被面引用的顶点不改变地面高度、面类别和权重', () => {
+  const plain = floor(0,0,0,1,1);
+  const extra = makeMesh({ verts: [...plain.verts, 0,-100,0], tris: plain.tris });
+  const result = classifyFaces(extra);
+  assert.equal(result.groundY, 0);
+  assert.deepEqual(result.cls, Uint8Array.of(0, 0));
+  assert.deepEqual(result, classifyFaces(plain));
+  assert.deepEqual(computeSurfaceWeights(extra), computeSurfaceWeights(plain));
+  assert.equal(classifyFaces(makeMesh({ verts: [0,-100,0], tris: [] })).groundY, 0);
+});
+
 function triangles(areas) {
   const verts = [], tris = [];
   areas.forEach((area,t) => {
@@ -271,6 +344,14 @@ function channels(n) {
   return { openness: field(0.5), curvature: { value: field(0), raw: field(0), smooth: field(0) },
     light: field(0.1), classes: { cls: new Uint8Array(n).fill(1), groundY: 2, shares: new Float64Array(6) } };
 }
+
+test('预计算类别号必须是零至五的整数', () => {
+  const mesh = triangles([1,1]), facts = channels(2);
+  for (const cls of [Uint8Array.of(0,6), [0,-1], [0,1.5], [0,NaN], [0,'1']]) {
+    assert.throws(() => computeSurfaceWeights(mesh, { ...facts, classes: { ...facts.classes, cls } }),
+      { name: 'RangeError', message: 'classes.cls 的类别号须在 0 到 5 之间' });
+  }
+});
 
 test('合成只用提供的事实，开阔、受光、凸曲率单独上升时重要度严格增加', () => {
   const mesh = triangles([1,1,1,1,1,1,1]), facts = channels(7);

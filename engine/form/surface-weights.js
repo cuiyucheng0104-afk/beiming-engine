@@ -1,17 +1,18 @@
 // 北冥引擎 · 按几何估算逐面重要度与贴图密度。RawMesh 使用米、Y 朝上，返回值沿用输入面序。
-//   面向人能走进去的场景：高度门槛按米写死，相距不到一毫米的顶点当成同一点（更细的网格先放大）。
+//   面向人能走进去的场景，高度门槛按米设定。顶点按毫米分格，位置逐位相同的重复顶点一定合并。
+//   相距不到一毫米但跨格的顶点不保证合并，凸曲率可能随整体平移而变化。
 //   地面高度是全场一个数，坡地、多层地下室估不准时由调用方传 groundY。
 //   SURFACE_CLASS_NAMES：冻结的类别号到英文名称表。
 //   computeOpenness(mesh, {bvh, rays, radius}?) → Float32Array，近处余弦半球的可见份额。
 //   computeCurvature(mesh, {scale}?) → {value, raw, smooth}，归一化凸曲率、每米凸转角与圆滑份额。
 //   computeStaticLight(mesh, {bvh, sunAzimuthDeg, sunElevationDeg, sunIntensity, skyIntensity, bounce}?)
-//       → Float32Array，直晒、天空与近处反弹合成的归一化亮度。
+//       → Float32Array，直晒、天空与近处反弹合成的归一化亮度。太阳高度角 ≤ 0° 时直射为零，天空、反弹和参考亮度照常计算。
 //   classifyFaces(mesh, {bvh, curvature, groundY}?) → {cls, groundY, shares}，类别号、地面高度和六类面积占比。
 //   computeSurfaceWeights(mesh, {bvh, groundY, triChart, openness, curvature, light, classes}?)
 //       → {openness, curvature, light, cls, groundY, importance, density}，曲率取 value，密度作用于边长。
 //   weightOverlayColors(weights, kind) → Float32Array，每面三个 RGB 分量；kind 为标量字段名或 class。
 import { clamp, DEG, lerp, seg } from '../core/math.js';
-import { buildAdjacency, buildBvh, meshBounds, occluded, raycast } from './bvh.js';
+import { buildAdjacency, buildBvh, occluded, raycast } from './bvh.js';
 
 export const SURFACE_CLASS_NAMES = Object.freeze(['floor', 'wall', 'ceiling', 'roof', 'organic', 'hard']);
 const [FLOOR, WALL, CEILING, ROOF, ORGANIC, HARD] = [0, 1, 2, 3, 4, 5];
@@ -112,7 +113,7 @@ export function computeStaticLight(mesh, { bvh, sunAzimuthDeg = 45, sunElevation
   return hemisphereMean(mesh, { areaStep: 1, maxPoints: 8, rays: 4, lift: 0.005, degenerate: 0.5, reference },
     (origin, nx, ny, nz) => {
       const nL = nx*sun[0] + ny*sun[1] + nz*sun[2];
-      return nL > 0.01 && !occluded(bvh, origin, sun, range) ? sunIntensity * nL : 0;
+      return sunElevationDeg > 0 && nL > 0.01 && !occluded(bvh, origin, sun, range) ? sunIntensity * nL : 0;
     }, (origin, dir) => {
       const hit = raycast(bvh, origin, dir, range);
       return skyIntensity * (hit ? 0.22 * (bounce + 0.25) * Math.min(1, hit.t / 4)
@@ -204,15 +205,22 @@ function partClass(name) {
   if (has(ROOF_WORDS) || /屋顶|屋面/.test(name)) return ROOF;
 }
 
-function estimateGround({ area, center, normal }, { min, max }) {
-  const limit = min[1] + 0.6 * (max[1] - min[1]), bins = new Map();
+function estimateGround({ area, center, normal }, { tris, verts }) {
+  if (!tris.length) return 0;
+  let minY = Infinity, maxY = -Infinity;
+  for (const vertex of tris) {
+    const y = verts[3*vertex + 1];
+    minY = Math.min(minY, y);
+    maxY = Math.max(maxY, y);
+  }
+  const limit = minY + 0.6 * (maxY - minY), bins = new Map();
   for (let t = 0; t < area.length; t++) {
     const y = center[3*t+1];
     if (y > limit || normal[3*t+1] < 0.75) continue;
     const bin = Math.round(y / 0.5) * 0.5;
     bins.set(bin, (bins.get(bin) ?? 0) + area[t]);
   }
-  let ground = min[1], best = 0;
+  let ground = minY, best = 0;
   for (const [bin, sum] of bins) {
     if (sum > best || (sum === best && bin < ground)) { best = sum; ground = bin; }
   }
@@ -261,7 +269,7 @@ export function classifyFaces(mesh, { bvh, curvature, groundY } = {}) {
   const welded = weldedCorners(mesh);
   curvature ??= curvatureOf(mesh, faces, welded, 1.5);
   bvh ??= buildBvh(mesh);
-  groundY ??= estimateGround(faces, meshBounds(mesh));
+  groundY ??= estimateGround(faces, mesh);
   const { parent, size, count, curve, rounded, curvedArea } = components(welded, mesh.triPart, area, curvature);
   const total = area.reduce((sum, a) => sum + a, 0), small = Math.min(20, 0.08 * total);
   const names = mesh.partNames?.map(partClass), cls = new Uint8Array(n), shares = new Float64Array(6);
@@ -318,6 +326,9 @@ export function computeSurfaceWeights(mesh, { bvh, groundY, triChart, openness, 
   if (classes !== undefined) {
     checkLength(classes?.cls, n, 'classes.cls');
     checkLength(classes?.shares, 6, 'classes.shares');
+    for (const id of classes.cls) {
+      if (!Number.isInteger(id) || id < FLOOR || id > HARD) throw new RangeError('classes.cls 的类别号须在 0 到 5 之间');
+    }
   }
   if (triChart !== undefined) checkLength(triChart, n, 'triChart');
   if (!openness || !light || !classes) bvh ??= buildBvh(mesh);

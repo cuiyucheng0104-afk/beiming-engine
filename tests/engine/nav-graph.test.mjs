@@ -250,6 +250,27 @@ test('双层楼板由踏步连通，楼下仍有可达节点', () => {
   sameBlock(nav, under, above);
 });
 
+test('采样列穿过厚楼板的上下表面，五层楼保留底层', t => {
+  const slabs = Array.from({ length: 5 }, (_,i) => box(-10,3*i-0.2,-10, 10,3*i,10));
+  const bottom = [4,5].map(n => nodeIds(bakeNavGraph(mergeMeshes(slabs.slice(0,n))),
+    (x,y) => Math.abs(y) < 1e-9).length);
+  t.diagnostic(`四层、五层的底层节点数 ${bottom}`);
+  assert.ok(bottom[0] > 0 && bottom[1] >= bottom[0]/2);
+});
+
+test('屋顶下方经过八个以上背面仍能找到正面楼层', t => {
+  const sheets = Array.from({ length: 9 }, (_,i) => {
+    const sheet = floor(0,10,-10,10, () => 2+i*0.2,1,1);
+    sheet.tris.reverse();
+    return sheet;
+  });
+  const mesh = mergeMeshes([floor(), ...sheets, floor(0,10,-10,10, () => 4,1,1)]);
+  const nav = bakeNavGraph(mesh), roof = nodeIds(nav, (x,y) => Math.abs(y-4) < 1e-9);
+  t.diagnostic(`九张反向面片上方的孤立屋顶节点数 ${roof.length}`);
+  assert.equal(roof.length, 0);
+  assert.ok(nodeIds(nav, (x,y) => x > 0 && Math.abs(y) < 1e-9).length > 0);
+});
+
 test('剔除浮岛，邻接有序、双向等价，地标按距离选取', () => {
   const nav = bakeNavGraph(mergeMeshes([floor(), box(-1.5,4.8,-1.5, 1.5,5,1.5)]));
   assert.ok(nav.count >= 50);
@@ -384,7 +405,8 @@ test('逐面通量、面积分位数、可见占比与图表密度，内藏物�
   const { flux, importance, hits, minDist, density, seenShare, highShare } = simulateWalkGaze(mesh, { bvh, nav });
   const areas = flux.map((_,t) => faceArea(mesh,t));
   let wallSum = 0, wallArea = 0, total = 0, seen = 0, high = 0;
-  const chart = Uint32Array.from(areas, (_,t) => t%3+4294967293), weighted = [0,0,0], sums = [0,0,0];
+  const group = t => mesh.triPart[t] === 6 ? 3 : t%3;
+  const chart = Uint32Array.from(areas, (_,t) => 0xffffffff-group(t)), energy = [0,0,0,0], sums = [0,0,0,0];
   for (let t = 0; t < areas.length; t++) {
     const a = areas[t], part = mesh.triPart[t];
     total += a;
@@ -403,8 +425,8 @@ test('逐面通量、面积分位数、可见占比与图表密度，内藏物�
       assert.equal(importance[t], 0);
       assert.equal(density[t], 0.5);
     }
-    sums[t%3] += a;
-    weighted[t%3] += a*density[t];
+    sums[group(t)] += a;
+    energy[group(t)] += flux[t]*Math.max(a,0.04);
   }
   assert.ok(wallSum/wallArea > 0.3);
   assert.ok(Math.abs(seenShare-seen/total) < 1e-12 && Math.abs(highShare-high/total) < 1e-12);
@@ -415,12 +437,64 @@ test('逐面通量、面积分位数、可见占比与图表密度，内藏物�
     const s = flux[t]/Math.max(ref,1e-12);
     assert.equal(importance[t], Math.fround(Math.min(1,1.1*s/(s+0.1))));
   }
-  const smoothed = simulateWalkGaze(mesh, { bvh, nav, triChart: chart });
+  const grouped = simulateWalkGaze(mesh, { bvh, nav, triChart: chart });
+  assert.deepEqual(grouped.flux, flux);
+  assert.deepEqual(grouped.hits, hits);
+  assert.deepEqual(grouped.minDist, minDist);
+  const perArea = energy.map((e,i) => e/Math.max(sums[i],0.04));
+  const visibleGroups = [0,1,2,3].filter(i => energy[i] > 0).sort((a,b) => perArea[a]-perArea[b] || a-b);
+  const visibleArea = visibleGroups.reduce((n,i) => n+sums[i],0);
+  let accumulated = 0;
+  const groupRef = perArea[visibleGroups.find(i => (accumulated += sums[i]) >= 0.85*visibleArea)];
+  const expected = perArea.map(f => Math.fround(Math.min(1,1.1*f/(f+0.1*groupRef))));
   for (let t = 0; t < areas.length; t++) {
-    assert.equal(smoothed.density[t], smoothed.density[t%3]);
-    assert.ok(Math.abs(smoothed.density[t]-weighted[t%3]/sums[t%3]) < 1e-6);
+    const i = group(t);
+    assert.equal(grouped.importance[t], expected[i]);
+    assert.equal(grouped.density[t], energy[i] ? Math.fround(0.7+0.55*expected[i]) : 0.5);
   }
+  assert.ok(Math.abs(grouped.seenShare-visibleArea/total) < 1e-12);
+  const highArea = sums.reduce((n,a,i) => n+(expected[i] >= 0.55 ? a : 0),0);
+  assert.ok(Math.abs(grouped.highShare-highArea/total) < 1e-12);
   assert.equal(hashMesh(mesh), hash);
+});
+
+test('墙片由两面细分为十万面后仍得到相近的密度', t => {
+  const values = [[1,1],[500,100]].map(([nx,ny]) => {
+    const wall = floor(-10,10,0,4, () => 0,nx,ny);
+    for (let i = 0; i < wall.verts.length; i += 3) {
+      wall.verts[i+1] = wall.verts[i+2];
+      wall.verts[i+2] = -4;
+    }
+    const mesh = mergeMeshes([floor(-10,10,-4,10),wall]), triChart = Uint32Array.from(mesh.triPart);
+    const nav = { triCount: triChart.length, count: 1, feet: Float64Array.of(0,0,0), landmarks: Uint32Array.of(0),
+      component: Uint32Array.of(0), adjStart: Uint32Array.of(0,0), adjTo: new Uint32Array(), adjCost: new Float64Array() };
+    const result = simulateWalkGaze(mesh, { nav, triChart, walkers: 1, steps: 0, seed: 13 });
+    const first = triChart.indexOf(1), density = result.density[first];
+    assert.ok(result.hits.subarray(first).some(n => n > 0));
+    assert.ok(result.density.subarray(first).every(d => d === density));
+    return density;
+  });
+  t.diagnostic(`两面、十万面墙片密度 ${values}`);
+  assert.ok(values.every(d => d > 0.7) && Math.abs(values[0]-values[1]) <= 0.05);
+});
+
+test('建图与仿真均校验完整无符号 32 位种子范围', t => {
+  const empty = makeMesh({ verts: [], tris: [] }), errors = [];
+  for (const fn of [bakeNavGraph,simulateWalkGaze]) {
+    for (const seed of [NaN,0.9,4294967296,-1]) {
+      try { fn(empty,{ seed }); }
+      catch (err) { errors.push(err); }
+    }
+    for (const seed of [0,4294967295]) assert.doesNotThrow(() => fn(empty,{ seed }));
+  }
+  t.diagnostic(`两个入口拒绝的无效种子调用 ${errors.length}/8`);
+  assert.equal(errors.length, 8);
+  for (const err of errors) {
+    assert.ok(err instanceof RangeError);
+    assert.equal(err.message, 'seed 必须是 0 到 4294967295 的整数');
+  }
+  const mesh = floor();
+  identical(simulateWalkGaze(mesh,{ seed: 4294967295 }).nav, bakeNavGraph(mesh));
 });
 
 // 同一面序，两种重新编号都保留每面三个顶点的坐标及绕序。
@@ -524,7 +598,10 @@ test('薄障碍挡住图边：矮墙、细横杆、悬梁', () => {
 });
 
 test('身体半径约束图上窄缝和交互行走', () => {
-  assert.equal(crossings(bakeNavGraph(doorway(0.3))).length, 0);
+  const nav = bakeNavGraph(doorway(0.3));
+  assert.ok(nodeIds(nav, (x,y,z) => z < -0.1).length > 0);
+  assert.ok(nodeIds(nav, (x,y,z) => z > 0.1).length > 0);
+  assert.equal(crossings(nav).length, 0);
   for (const width of [0.5,0.8]) {
     const walker = createWalker(doorway(width), { start: [0,0,2] });
     for (let i = 0; i < 240; i++) walker.step({ forward: 1 },1/60);

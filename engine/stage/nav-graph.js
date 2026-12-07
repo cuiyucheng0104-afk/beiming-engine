@@ -5,18 +5,31 @@
 //   连边用半径 0.16 米的窄柱，站点和行走器用半径 0.32 米的身体，均用叠球覆盖台阶以上的身高。
 //   整块露天且至少半数节点脚下另有楼层时判为孤立屋顶；仅在有其他类型的块时剔除。
 //   simulateWalkGaze(mesh, {bvh, nav, walkers, steps, seed, reach, triChart}?) → 图、路线、访问次数、姿态数、逐面通量与密度、面积占比。
+//   省略 nav 会按 bakeNavGraph 的默认参数建图，仿真的 seed 只控制路线和视线。密网格应传 triChart，否则只有射线命中的面能获得密度信号。
 //   createWalker(mesh, {bvh, nav, start, yaw, pitch}?) → feet、yaw、pitch 与 look、step、eye、gaze，位置单位米，角度单位弧度。
+// 连边以 0.16 米为最大落脚步距，较窄的地缝和仅比 0.55 米台阶高几毫米的薄墙都可能被跨过。
+// 无向边只做单向验证，下行时从上一脚的头顶高度探地，可能先碰到低侧的顶板。
+// 默认 spacing 随场景增大，长场景中的窄桥等通道需要调小 spacing 才易采到节点。
+// 为保留观众可达区域，孤立屋顶先按上述规则剔除，通不到主区的独立小平台还可能被连通块大小门槛剔除。
+// 坡度取法线竖直分量的绝对值。单面房间绕序朝外时，腰部至少三向近距离命中背面会使室内地面点落选。
+// 行走器遇阻只分试 X、Z 位移，贴斜墙时可能停住，不沿墙的切向投影移动。
 import { clamp, mulberry } from '../core/math.js';
 import { buildBvh, closestPoint, occluded, raycast } from '../form/bvh.js';
 
 const EYE = 1.65, WAIST = 0.95, BODY = 1.80, RADIUS = 0.32, STEP = 0.55, PROBE = RADIUS/2;
 const EDGE_RADIUS = RADIUS/2;
+const MAX_COLUMN_HITS = 256;
 const REACH = 55, UP = [0, 1, 0], DOWN = [0, -1, 0];
 const D = Math.SQRT1_2;
 const COMPASS = [[0, 0, -1], [-D, 0, -D], [-1, 0, 0], [-D, 0, D],
   [0, 0, 1], [D, 0, D], [1, 0, 0], [D, 0, -D]];
 const S8 = [-0.7, -0.5, -0.3, -0.1, 0.1, 0.3, 0.5, 0.7];
 const length = (x, y, z) => Math.sqrt(x*x + y*y + z*z);
+
+function seededRandom(seed) {
+  if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) throw new RangeError('seed 必须是 0 到 4294967295 的整数');
+  return mulberry(seed);
+}
 
 function unit(x, y, z) {
   const d = length(x, y, z);
@@ -93,7 +106,7 @@ function standingRoom(bvh, x, y, z) {
 function hasFloorBelow(scene, x, y, z) {
   let top = y-0.15;
   const bottom = top-30;
-  for (let layer = 0; layer < 8 && top >= bottom; layer++) {
+  for (let layer = 0; layer < MAX_COLUMN_HITS && top >= bottom; layer++) {
     const hit = raycast(scene.bvh, [x, top, z], DOWN, { tMax: top-bottom });
     if (!hit) break;
     // 向下射线命中正面时法线朝上，坡度复用降精度前的逐面判定。
@@ -110,7 +123,7 @@ function candidates(scene, spacing, rnd) {
     for (let iz = 0; iz < nz; iz++) {
       const x = min[0]+ix*g+(0.25+0.5*rnd())*g, z = min[2]+iz*g+(0.25+0.5*rnd())*g;
       let top = max[1]+0.5;
-      for (let layer = 0; layer < 8; layer++) {
+      for (let layer = 0; layer < MAX_COLUMN_HITS; layer++) {
         const hit = groundProbe(scene, x, top, z, Infinity);
         if (!hit) break;
         if (hit.standable) {
@@ -179,8 +192,8 @@ function bake(scene, { spacing, seed = 1, maxLandmarks = 10 } = {}) {
   spacing ??= Math.max(1.35, length(bounds.size[0], 0, bounds.size[2])/50);
   if (!Number.isFinite(spacing) || spacing < 0.5) throw new RangeError('spacing 须为至少 0.5 米的有限数');
   if (!Number.isSafeInteger(maxLandmarks) || maxLandmarks < 0) throw new RangeError('maxLandmarks 必须为非负整数');
-  const grid = spatialGrid(bounds, spacing);
-  for (const p of triCount ? candidates(scene, spacing, mulberry(seed)) : []) {
+  const grid = spatialGrid(bounds, spacing), rnd = seededRandom(seed);
+  for (const p of triCount ? candidates(scene, spacing, rnd) : []) {
     let crowded = false;
     for (const i of grid.near(p, spacing)) {
       if (horizontalSq(p, points[i]) < spacing*spacing && Math.abs(p.y-points[i].y) < STEP) {
@@ -355,7 +368,7 @@ function gazeFan(bvh, eye, g, reach, sample) {
   }
 }
 
-function collectGaze(scene, feet, walks, reach, rnd) {
+function collectGaze(scene, feet, walks, reach, rnd, energy) {
   const { area, normals } = scene;
   const hits = new Uint32Array(area.length), flux = new Float64Array(area.length);
   const minDist = new Float32Array(area.length).fill(Infinity);
@@ -366,7 +379,9 @@ function collectGaze(scene, feet, walks, reach, rnd) {
     if (c < 0.12) return;
     hits[t]++;
     minDist[t] = Math.min(minDist[t], hit.t);
-    flux[t] += weight*c*Math.sqrt(c)/(Math.max(hit.t, 0.75)*Math.max(area[t], 0.04));
+    const projected = weight*c*Math.sqrt(c), distance = Math.max(hit.t, 0.75);
+    flux[t] += projected/(distance*Math.max(area[t], 0.04));
+    if (energy) energy[t] += projected/distance;
   }
   const { start, nodes } = walks;
   for (let row = 0; row+1 < start.length; row++) {
@@ -386,7 +401,7 @@ function collectGaze(scene, feet, walks, reach, rnd) {
   return { hits, flux, minDist, poses: 4*nodes.length };
 }
 
-function weights(area, flux, triChart) {
+function weights(area, flux) {
   const importance = new Float32Array(area.length), density = new Float32Array(area.length).fill(0.5);
   const seen = [];
   let total = 0, visible = 0, high = 0;
@@ -407,21 +422,24 @@ function weights(area, flux, triChart) {
     density[t] = 0.7+0.55*importance[t];
     if (importance[t] >= 0.55) high += area[t];
   }
-  if (triChart) {
-    const charts = new Map();
-    for (let t = 0; t < area.length; t++) {
-      const id = triChart[t];
-      if (!charts.has(id)) charts.set(id, { sum: 0, area: 0 });
-      const chart = charts.get(id);
-      chart.sum += area[t]*density[t];
-      chart.area += area[t];
-    }
-    for (let t = 0; t < area.length; t++) {
-      const chart = charts.get(triChart[t]);
-      if (chart.area > 0) density[t] = chart.sum/chart.area;
-    }
-  }
   return { importance, density, seenShare: total ? visible/total : 0, highShare: total ? high/total : 0 };
+}
+
+function chartWeights(area, energy, triChart) {
+  const ids = new Map();
+  const group = triChart.map(id => {
+    if (!ids.has(id)) ids.set(id, ids.size);
+    return ids.get(id);
+  });
+  const chartArea = new Float64Array(ids.size), chartFlux = new Float64Array(ids.size);
+  for (let t = 0; t < group.length; t++) {
+    chartArea[group[t]] += area[t];
+    chartFlux[group[t]] += energy[t];
+  }
+  for (let i = 0; i < ids.size; i++) chartFlux[i] /= Math.max(chartArea[i], 0.04);
+  const charts = weights(chartArea, chartFlux);
+  return { ...charts, importance: Float32Array.from(group, i => charts.importance[i]),
+    density: Float32Array.from(group, i => charts.density[i]) };
 }
 
 export function simulateWalkGaze(mesh, { bvh, nav, walkers = 8, steps = 28, seed = 23, reach = REACH, triChart } = {}) {
@@ -429,11 +447,13 @@ export function simulateWalkGaze(mesh, { bvh, nav, walkers = 8, steps = 28, seed
   if (triChart && (!(triChart instanceof Uint32Array) || triChart.length !== mesh.tris.length/3)) {
     throw new RangeError('triChart 须为每面一个无符号整数');
   }
-  const scene = geometry(mesh, bvh, nav), rnd = mulberry(seed);
+  const rnd = seededRandom(seed), scene = geometry(mesh, bvh, nav);
   nav ??= bake(scene);
   const routes = walkRoutes(nav, walkers, steps, rnd);
-  const gaze = collectGaze(scene, nav.feet, routes.walks, reach, rnd);
-  return { nav, ...routes, ...gaze, ...weights(scene.area, gaze.flux, triChart) };
+  const energy = triChart ? new Float64Array(scene.area.length) : null;
+  const gaze = collectGaze(scene, nav.feet, routes.walks, reach, rnd, energy);
+  const result = triChart ? chartWeights(scene.area, energy, triChart) : weights(scene.area, gaze.flux);
+  return { nav, ...routes, ...gaze, ...result };
 }
 
 export function createWalker(mesh, { bvh, nav, start, yaw = 0, pitch = 0 } = {}) {
