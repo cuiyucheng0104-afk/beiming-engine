@@ -591,6 +591,17 @@
     "zoomAt"
    ]
   },
+  "engine/paint/atlas-project.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildAtlasGuide",
+    "createAtlasProjector",
+    "projectView",
+    "readMrtAttachment",
+    "readScreenGeometry",
+    "viewCamera"
+   ]
+  },
   "engine/paint/brushwork.js": {
    "stability": "experimental",
    "exports": [
