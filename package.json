@@ -69,6 +69,8 @@
     "eval:summary": "node tools/eval/score.mjs summary",
     "eval:selftest": "node tools/eval/score.mjs --self-test",
     "eval:bench-kernels": "node tools/eval/bench-kernels.mjs",
+    "eval:stress": "node tools/eval/stress.mjs",
+    "eval:ablation": "node tools/eval/ablation.mjs",
     "test:eval": "node --test \"tests/eval/*.test.mjs\"",
     "film": "node tools/film/cli.mjs",
     "beiming:build": "node tools/film/beiming.mjs",
