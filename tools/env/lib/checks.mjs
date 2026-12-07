@@ -14,7 +14,6 @@ import { parseLock, pinsFor } from './lockfile.mjs';
 import { probeFfmpeg, missingComponents, ffmpegBins } from './ffmpeg.mjs';
 import { headlessShell, resolveAngle, probeGpu, classifyRenderer, nvidiaSmi } from './browser.mjs';
 import { findSh, shFix } from './sh.mjs';
-import { resolveRuntime } from '../../../engine/native/runtime.mjs';
 
 export const loadSpec = root => JSON.parse(fs.readFileSync(path.join(root, 'tools/env/spec.json'), 'utf8'));
 export const pf = (map, platform = process.platform) => (map ? map[platform] || map.linux || null : null);
@@ -491,6 +490,8 @@ export async function checkRaea(root, spec, { env = process.env, required = true
     });
   }
   try {
+    const rtModFile = path.join(root, 'engine/native/runtime.mjs');
+    const { resolveRuntime } = await import(pathToFileURL(rtModFile).href);
     const rt = await resolveRuntime({ env, cwd: root, root, lock, sourceTree });
     if (rt.version !== want) {
       return mk('raea.runtime', 'B 路线原生运行时', {
