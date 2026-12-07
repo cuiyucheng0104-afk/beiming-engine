@@ -60,6 +60,28 @@ test('卡通材质族：各种组合在 r170 的 MeshToonMaterial 源码上都�
   assert.match(compile(kinds.tint.make({}), 'toon').fragmentShader, /uniform float uSkyStep;/, 'skyStepUniform 族的天光阈值');
 });
 
+test('卡通材质的遮蔽 / 法线贴图：压暗只进给了遮蔽贴图的材质、锁在 USE_AOMAP 里、紧跟 float hlS；不给时着色器与 uniform 表不变', () => {
+  const kind = toonKind({ name: 'a5' }), plain = kind.make({}), sh = compile(plain, 'toon').fragmentShader;
+  assert.doesNotMatch(sh, /USE_AOMAP|uAoShadeBias|ambientOcclusion/, '不给遮蔽贴图：着色器里没有这几样（冻结的 r170 着色器摘要靠这个不变）');
+  assert.equal(plain.aoMap, null); assert.equal(plain.normalMap, null); assert.ok(!('uAoShadeBias' in plain.userData.toon), 'uniform 表也不多一项');
+  const ao = new THREE.Texture(), orm = new THREE.Texture(), nm = new THREE.Texture();
+  assert.equal(compile(kind.make({ normalMap: nm, aoIntensity: 1 }), 'toon').fragmentShader, sh, '只给法线贴图：注入出来的原文不变（分支靠 three 的 USE_NORMALMAP）');
+  const m = kind.make({ aoMap: ao, ormMap: orm, normalMap: nm, aoIntensity: .7 }), shAo = compile(m, 'toon').fragmentShader;
+  assert.equal(m.aoMap, ao, '两个都给用 aoMap'); assert.equal(m.normalMap, nm); assert.equal(m.userData.toon.uAoShadeBias.value, .7);
+  assert.equal(kind.make({ ormMap: orm }).aoMap, orm, '只给 ormMap：遮蔽读它的 R 通道');
+  const guarded = /#ifdef USE_AOMAP\n[^#]*#endif\n/g;
+  assert.equal(shAo.match(guarded).length, 2, '一段声明、一段压暗');
+  assert.doesNotMatch(shAo.replace(guarded, ''), /uAoShadeBias|ambientOcclusion/, '两样都只出现在守卫里');
+  assert.equal(shAo.replace(/ *#ifdef USE_AOMAP\n[^#]*#endif\n/g, ''), sh, '去掉这两段就是不给贴图时的原文');
+  assert.ok(shAo.includes('#ifdef USE_AOMAP\nuniform float uAoShadeBias;\n#endif\n'), '力度的声明');
+  assert.ok(shAo.includes('  float hlS = hl * mix( 1.0 - uShadowDepth, 1.0, att );\n  #ifdef USE_AOMAP\n    hlS *= mix( 1.0, ambientOcclusion, uAoShadeBias );\n  #endif\n  float f1 = '),
+    '压暗紧跟 float hlS、在第一道分档之前（只压含投影的 hl，第二道分档用的原始 hl 不动）');
+  assert.ok(shAo.indexOf('#include <aomap_fragment>') > 0 && shAo.indexOf('#include <aomap_fragment>') < shAo.indexOf('float hlS'), 'three 在 aomap_fragment 里声明 ambientOcclusion，要排在用它之前');
+  assert.notEqual(m.customProgramCacheKey(), plain.customProgramCacheKey(), '两版着色器的程序缓存键不同');
+  const hooked = toonKind({ name: 'a5hook', glsl: 'float a5Gain() { return 1.0; }' }).make({ aoMap: ao, aoIntensity: 1, fragmentPars: 'float a5Par;' });
+  assert.doesNotMatch(compile(hooked, 'toon').fragmentShader, /\S[ \t]*#(ifdef USE_AOMAP|endif)/, '钩子末尾没有换行时，遮蔽的两处守卫也各占一行的开头');
+});
+
 test('弯曲钩子：四种形式 × 四种模式在 r170 的卡通与深度材质上都能注入', () => {
   for (const [name, form] of Object.entries({ pitchWave, pitchYawWave, pitchYawLinearWave, frameWave })) {
     const f = form('fish'), U = {};   // 只看注入，不编译：uniform 的值用不到

@@ -65,9 +65,11 @@
    "exports": [
     "buildAdjacency",
     "buildBvh",
+    "buildSdfGrid3D",
     "closestPoint",
     "closestPtOnTri",
     "countSelfIntersections",
+    "evalSdfAo13Tap",
     "fromGeometry",
     "hashMesh",
     "makeMesh",
@@ -76,6 +78,7 @@
     "meshStats",
     "occluded",
     "raycast",
+    "sampleSdf3D",
     "selfIntersectingTris",
     "toGeometry"
    ]
@@ -100,6 +103,15 @@
     "mountEyes",
     "pickEye",
     "poseEyes"
+   ]
+  },
+  "engine/form/fair.js": {
+   "stability": "experimental",
+   "exports": [
+    "auditGeometry",
+    "computeDihedralHygiene",
+    "computeVertexMeanCurvature",
+    "fairPositions"
    ]
   },
   "engine/form/hull.js": {
@@ -185,7 +197,9 @@
   "engine/form/retopo.js": {
    "stability": "experimental",
    "exports": [
-    "localRemesh"
+    "crossField",
+    "localRemesh",
+    "quadRetopo"
    ]
   },
   "engine/form/rock.js": {
@@ -217,6 +231,12 @@
     "shapeInside"
    ]
   },
+  "engine/form/subdiv.js": {
+   "stability": "experimental",
+   "exports": [
+    "subdivideLoop"
+   ]
+  },
   "engine/form/surface-weights.js": {
    "stability": "experimental",
    "exports": [
@@ -227,6 +247,16 @@
     "computeStaticLight",
     "computeSurfaceWeights",
     "weightOverlayColors"
+   ]
+  },
+  "engine/form/uv.js": {
+   "stability": "experimental",
+   "exports": [
+    "atlasMetrics",
+    "buildAtlas",
+    "packCharts",
+    "segmentCharts",
+    "unwrapCharts"
    ]
   },
   "engine/form/voxel.js": {
@@ -402,6 +432,17 @@
     "trackCanvasActor"
    ]
   },
+  "engine/stage/view-plan.js": {
+   "stability": "experimental",
+   "exports": [
+    "computeBudgetAdvice",
+    "orderAutoregressiveViews",
+    "planAdaptiveScene",
+    "planObjectViews",
+    "probeViewsCpu",
+    "sampleShotViews"
+   ]
+  },
   "engine/look/bloom.js": {
    "stability": "stable",
    "exports": [
@@ -556,6 +597,29 @@
     "shadowOnly"
    ]
   },
+  "engine/paint/consolidate.js": {
+   "stability": "experimental",
+   "exports": [
+    "alignViewByFlow",
+    "atlasAdjacency",
+    "blendFeathered",
+    "carveSilhouetteBleed",
+    "chamferDistance",
+    "chooseViewPerTexel",
+    "clearOutside",
+    "consolidateAtlasViews",
+    "consolidationWriteback",
+    "dilateMask",
+    "matchBoundaryColor",
+    "measureSeams",
+    "occlusionContinuity",
+    "paintRegion",
+    "preAlignView",
+    "rimContinuity",
+    "screenedPoissonBlend",
+    "unchangedMask"
+   ]
+  },
   "engine/paint/curve.js": {
    "stability": "stable",
    "exports": [
@@ -569,6 +633,15 @@
    "stability": "stable",
    "exports": [
     "createInk"
+   ]
+  },
+  "engine/paint/jbu.js": {
+   "stability": "experimental",
+   "exports": [
+    "JBU_ATLAS_GLSL",
+    "estimatePlaneTolerance",
+    "jointBilateralUpsampleRgba",
+    "jointBilateralUpsampleScalar"
    ]
   },
   "engine/paint/light.js": {

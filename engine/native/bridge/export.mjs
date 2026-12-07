@@ -23,6 +23,7 @@
 //     "prefix": "ferry",                    未命名网格 / 材质的名字前缀（默认取对象名或文件名）
 //     "names": { "lights": "ferry-light-" },  返回值里 { 键: Object3D } 字段的命名规则
 //     "meta": { "forward": "+X", "up": "+Y" },  写进根节点 extras 的说明
+//     "preservePbrMaps": true,              连同源材质的法线 / 遮蔽 / 粗糙度 / 金属度贴图一起导出（默认不带；贴图可用 bake-maps.mjs 烘出；不支持压缩贴图）
 //     "clip": { "name": "Idle", "pose": "pose", "duration": 4, "fps": 30, "loop": true },
 //                                           逐帧调用返回值（或模块）上的 pose(t) 采样子节点 TRS 与 morph 权重
 //     "validate": { "animated": true, "clip": "Idle", … },  见 validate.mjs

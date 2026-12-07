@@ -37,6 +37,7 @@ import { pythonEnv, resolvePython } from '../../tools/env/lib/python.mjs';
 import { readFilmSpec, hashAsset } from './film.mjs';
 import { exportModels, isGenerated } from './bridge/export.mjs';
 import { validateGLB } from './bridge/validate.mjs';
+import { runCond } from './cond-cli.mjs';
 import { makeSequence } from './sequence.mjs';
 import { applyEdge } from './edge.mjs';
 
@@ -80,9 +81,19 @@ export async function prepare(dir, { only = null, preview = false, timeout = nul
   if (want('models')) {
     for (const m of (N.models || []).filter(m => !isGenerated(m))) {
       if (!m.from) throw fail(EXIT.CONTRACT, 'model-entry', `models 条目要有 from（外部模型）或 module / recipe（代码生成）：${JSON.stringify(m)}`);
+      if (m.condition !== undefined && !/\.glb$/i.test(m.to)) throw fail(EXIT.CONTRACT, 'model-entry', `外部模型 ${m.to} 的 condition 需要 .glb 目标文件`);
       const to = resolve(media, name(m.to)), from = need(resolve(dir, m.from), '模型');
       await mkdir(dirname(to), { recursive: true });
       await recordInput(from);
+      if (m.condition !== undefined) {
+        const { pipe, strict, allowQuantized, timeout: condTimeout } = m.condition;
+        const { glb, cond } = await runCond({ input: from, out: to, pipe, strict: strict ?? true, allowQuantized: allowQuantized ?? false,
+          validate: m.validate || {}, timeoutMs: 1000 * (condTimeout ?? 600) });
+        tools.cond = cond.version;
+        log(`外部模型 ${m.to}：已整备（${pipe}），${glb.sceneTriangles} 三角面`);
+        made.push(m.to);
+        continue;
+      }
       await copyFile(from, `${to}.part`);
       if (/\.glb$/i.test(m.to)) {
         let v;
