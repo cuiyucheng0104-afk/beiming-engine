@@ -6,6 +6,7 @@
 //     数到超过 limit 对就停；包围盒相交的候选对超过 budget（默认 PIERCING_PAIR_BUDGET）、或扫描轴上的比较次数超过 scanBudget
 //     （默认 PIERCING_SCAN_BUDGET）时抛出「自交检查没做完」。
 //   checkHull({ name, positions, indices, maxVerts }) → { verts, faces, volume }，形状不合规时抛出原因。
+//     凸性容差是自身对角线的百万分之一，再加上位置按 32 位浮点存带来的取整量（见函数内说明）。
 //   positions 为 Float64Array，每顶点三个分量；indices 与 triInstance 为 Uint32Array，每面三个顶点号。
 //
 // 顶点按索引号区分：位置重合但索引不同的顶点不会合并，所以贴图接缝和硬边拆出的顶点也算边界，
@@ -297,12 +298,20 @@ export function checkHull({ positions, indices, maxVerts = 256 }) {
   // 凸性按包围盒对角线归一后的坐标判断，容差与凸包的绝对大小无关。
   const scale = length(sub(hi, lo)), unit = new Float64Array(positions.length);
   for (const v of used) for (let k = 0; k < 3; k++) unit[3 * v + k] = (positions[3 * v + k] - origin[k]) / scale;
+  // 位置在文件里按 32 位浮点存，每个顶点最多被取整挪动 e（每个分量半个末位）。面的平面跟着它的三个顶点偏转，
+  // 至多约 4e/h（h 为面最短的高），离面上一点 r 远的顶点因此会显得在面外 2e + 4e·r/h；这部分不算凹。
+  // 细长的面平面本来就定不准，只管得住近处的顶点；真正的凹陷远大于这个量，照样判得出。
+  // shortcut: 存储精度按世界坐标的量级估，凸包节点带大平移或位置按整数量化存时会估偏；出现误判时改成由调用方按访问器传精度。
+  let reach = 0;
+  for (const v of used) for (let k = 0; k < 3; k++) reach = Math.max(reach, Math.abs(positions[3 * v + k]));
+  const e = Math.sqrt(3) * 2 ** -24 * reach / scale;
   for (let f = 0; f < faces; f++) {
     const plane = triangle(unit, indices, 3 * f);
     if (plane.normalLength < 1e-14) continue;
+    const h = plane.normalLength / Math.max(length(plane.ab), length(plane.ac), length(sub(plane.c, plane.b)));
     for (const v of used) {
-      const d = dot(sub(point(unit, v), plane.a), plane.normal) / plane.normalLength;
-      if (d > 1e-6) throw new Error(`不凸（顶点 ${v} 在面 ${f} 外 ${d * scale} 米）`);
+      const p = sub(point(unit, v), plane.a), d = dot(p, plane.normal) / plane.normalLength;
+      if (d > 1e-6 + e * (2 + 4 * length(p) / h)) throw new Error(`不凸（顶点 ${v} 在面 ${f} 外 ${d * scale} 米）`);
     }
   }
   return { verts, faces, volume: sixVolume / 6 };

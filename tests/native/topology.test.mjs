@@ -193,3 +193,35 @@ test('凸包须是一个连通外壳，凸性按自身尺度判断', () => {
   const dented = cubePoints.map((p, i) => (i === 6 ? p.map(x => x - 0.1) : p).map(x => x * 1e-8));
   assert.throws(() => checkHull({ ...mesh(dented, cubeCorners), name: 'UCX_tiny_01' }), /^Error: 不凸（顶点 \d+ 在面 \d+ 外 .* 米）$/);
 });
+
+test('凸包的位置按 32 位浮点存：被取整带出平面的顶点不算凹，真凹陷照样判得出', () => {
+  // 斜放的二十四边棱柱（半径 30 米、高 20 米），盖子从一个顶点扇形剖分；dent 把顶盖上的一个顶点沿轴往里压。
+  const prism = (offset, dent = 0) => {
+    const n = 24, points = [], corners = [];
+    for (const y of [0, 20]) for (let i = 0; i < n; i++) {
+      const a = 2 * Math.PI * i / n;
+      points.push([30 * Math.cos(a), y - (i === 0 && y ? dent : 0), 30 * Math.sin(a)]);
+    }
+    // 绕 x 转 0.6、再绕 z 转 0.4 弧度：盖子不和坐标轴对齐，取整才会把共面的顶点带出平面。
+    const cx = Math.cos(0.6), sx = Math.sin(0.6), cz = Math.cos(0.4), sz = Math.sin(0.4);
+    for (const p of points) {
+      const x = p[0], y = cx * p[1] - sx * p[2], z = sx * p[1] + cx * p[2];
+      p[0] = cz * x - sz * y + offset[0]; p[1] = sz * x + cz * y + offset[1]; p[2] = z + offset[2];
+    }
+    for (let i = 1; i < n - 1; i++) corners.push(0, i, i + 1, n, n + i + 1, n + i);
+    for (let i = 0; i < n; i++) { const j = (i + 1) % n; corners.push(i, n + i, n + j, i, n + j, j); }
+    return mesh(points, corners);
+  };
+  const stored = data => ({ ...data, positions: Float64Array.from(Float32Array.from(data.positions)), name: 'UCX_prism_01' });
+  const volume = 24 / 2 * 30 * 30 * Math.sin(2 * Math.PI / 24) * 20;
+  for (const offset of [[0, 0, 0], [120, 40, -90], [1200, 400, -900]]) {
+    const shape = checkHull(stored(prism(offset)));
+    assert.equal(shape.verts, 48);
+    assert.equal(shape.faces, 92);
+    assert.ok(Math.abs(shape.volume / volume - 1) < 1e-5, `偏移 ${offset}：体积 ${shape.volume}`);
+  }
+  // 压进去半毫米（对角线的十万分之一不到）就判得出；取整量在这个位置约 0.015 毫米。
+  for (const dent of [0.0005, 0.05]) {
+    assert.throws(() => checkHull(stored(prism([120, 40, -90], dent))), /^Error: 不凸（顶点 \d+ 在面 \d+ 外 .* 米）$/);
+  }
+});
