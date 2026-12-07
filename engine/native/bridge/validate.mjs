@@ -9,8 +9,10 @@
 //   validateGLB(path, expect) → 结构摘要 { bytes, megabytes, sceneTriangles, vertices, nodes, materials, embeddedTextures,
 //                                           skinnedMeshes, morphMeshes, jointCount, extensionsUsed, animations, meshBreakdown, accessorsChecked,
 //                                           topology, selfIntersections?, hulls? }
-//   topology 统计世界坐标三角面的顶点度、小边界环、零面积面和三角形质量。
-//   selfIntersections 按节点实例拆分相互穿刺的三角形对数，仅在指定上限时输出。
+//   topology 统计世界坐标三角面的顶点度、小边界环、零面积面和三角形质量。顶点按索引号区分，位置重合但索引不同的
+//     顶点不合并，贴图接缝和硬边拆出的顶点也算边界；同一份网格被多个节点引用时，只依赖索引的部分只算一次。
+//   selfIntersections 按节点实例拆分相互穿刺的三角形对数，仅在指定上限时输出。位置先叠加默认形变权重
+//     （节点 weights 优先，其次网格 weights）；数到超过上限即停；包围盒相交的候选对超过预算时报没做完、按不合格处理。
 //   hulls 列出通过检查的碰撞凸包名称、顶点数、面数和体积，仅在要求检查时输出。
 //   validateGLBBuffer(buf, expect)  同上，输入是字节（测试用）
 //   expect = {
@@ -25,14 +27,16 @@
 //     pbr = true             材质必须是普通 PBR（非 unlit）
 //     allowExtensions = []   允许的必需扩展名（字符串数组）
 //     maxSelfIntersections   穿刺三角形对数上限（非负有限数）
-//     checkHulls             true 或 { maxVerts }，检查 UCX_ 碰撞凸包（默认上限 256 个顶点）
+//     checkHulls             true 或 { maxVerts }，检查 UCX_ 碰撞凸包（默认上限 256 个顶点）：同一位置的顶点须已焊接，
+//                            只有一个连通外壳；UCX_<名>_NN 的 <名> 须是文件里某个可见网格节点或模型组的名字，
+//                            凸包位置只和这个节点及其子节点的范围比
 //   }
 //   命令行：node engine/native/bridge/validate.mjs <x.glb> [--expect '{"animated":true,"clip":"Swim"}'] [--json]
 //   退出码：0 通过 · 2 用法（缺参数、文件不存在、--expect 不是 JSON）· 4 结构检查不通过
 import { readFile } from 'node:fs/promises';
 import { EXIT, bind, exitWith, fail, log } from '../cli.mjs';
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
-import { topologyMetrics, countPiercingPairs, checkHull } from './topology.mjs';
+import { topologyOfParts, edgeStats, countPiercingPairs, checkHull } from './topology.mjs';
 
 class GLBError extends Error {}
 const check = (ok, message) => { if (!ok) throw new GLBError(message); };
@@ -81,15 +85,17 @@ function sceneInstances(gltf, checkHulls) {
     for (const id of nodes.keys()) if (!children.has(id) && !activeRoots.has(id)) roots.push(id);
   }
   const seen = new Set();
-  const stack = roots.reverse().map(id => ({ id, active: !scene, visible: true }));
+  const stack = roots.reverse().map(id => ({ id, active: !scene, visible: true, names: [] }));
   while (stack.length) {
-    const { id, parent, active, visible } = stack.pop(), node = nodes[id];
+    const { id, parent, active, visible, names: above } = stack.pop(), node = nodes[id];
     check(node && !seen.has(id), `场景节点 ${id} 不存在或被重复引用`);
     seen.add(id);
     const local = localMatrix(node), world = parent ? multiply(parent, local) : local;
     const inScene = active || activeRoots.has(id);
     const shown = visible && node.extensions?.KHR_node_visibility?.visible !== false;
-    const instance = { node, world, mesh: gltf.meshes?.[node.mesh], visible: shown };
+    // 凸包按名字找所属模型，模型组的范围包含其全部子节点，所以每个实例记下自己和所有祖先的名字。
+    const names = node.name === undefined ? above : [...above, node.name];
+    const instance = { node, world, mesh: gltf.meshes?.[node.mesh], visible: shown, names };
     if (node.name?.startsWith('UCX_')) {
       if (checkHulls) hulls.push(instance);
     } else if (node.mesh !== undefined) {
@@ -97,7 +103,7 @@ function sceneInstances(gltf, checkHulls) {
       else if (shown) otherVisible.push(instance);
     }
     const children = node.children ?? [];
-    for (let i = children.length - 1; i >= 0; i--) stack.push({ id: children[i], parent: world, active: inScene, visible: shown });
+    for (let i = children.length - 1; i >= 0; i--) stack.push({ id: children[i], parent: world, active: inScene, visible: shown, names });
   }
   check(!wholeFile || seen.size === nodes.length, '场景树含环');
   return { meshes, hulls, otherVisible };
@@ -112,7 +118,22 @@ function includeVertices(box, positions, indices) {
   return box;
 }
 
-function flatten(instances, values, trackInstances, visibleBoxes) {
+// 默认形变：位置加上各形变目标的 POSITION 乘以默认权重（节点 weights 优先，其次网格 weights）。
+function morphed(node, mesh, p, values) {
+  const src = values(p.attributes.POSITION), weights = node.weights ?? mesh.weights ?? [];
+  check(Array.isArray(weights) && weights.every(Number.isFinite), `节点 ${node.name ?? ''} 的形变权重不合法`);
+  const active = (p.targets ?? []).flatMap((t, i) => (weights[i] && t.POSITION !== undefined ? [[weights[i], t.POSITION]] : []));
+  if (!active.length) return src;
+  const out = Float64Array.from(src);
+  for (const [w, ai] of active) {
+    const d = values(ai);
+    check(d.length === out.length, `节点 ${node.name ?? ''} 的形变目标 POSITION 不是 VEC3`);
+    for (let i = 0; i < out.length; i++) out[i] += w * d[i];
+  }
+  return out;
+}
+
+function flatten(instances, values, { trackInstances = false, visibleBoxes, morph = false } = {}) {
   let coords = 0, corners = 0;
   for (const { mesh } of instances) for (const p of mesh.primitives) {
     const size = values(p.attributes.POSITION).length;
@@ -122,10 +143,10 @@ function flatten(instances, values, trackInstances, visibleBoxes) {
   const positions = new Float64Array(coords), indices = new Uint32Array(corners);
   const triInstance = trackInstances ? new Uint32Array(corners / 3) : undefined;
   let offset = 0, corner = 0;
-  for (const [instance, { node, mesh, world: m, visible }] of instances.entries()) {
+  for (const [instance, { node, mesh, world: m, visible, names }] of instances.entries()) {
     const start = corner;
     for (const p of mesh.primitives) {
-      const src = values(p.attributes.POSITION), base = offset / 3;
+      const src = morph ? morphed(node, mesh, p, values) : values(p.attributes.POSITION), base = offset / 3;
       for (let i = 0; i < src.length; i += 3) {
         const x = src[i], y = src[i + 1], z = src[i + 2];
         for (let k = 0; k < 3; k++) positions[offset++] = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
@@ -137,12 +158,35 @@ function flatten(instances, values, trackInstances, visibleBoxes) {
       }
     }
     triInstance?.fill(instance, start / 3, corner / 3);
-    if (visibleBoxes && visible && start < corner) {
-      const box = visibleBoxes.get(node.name) ?? emptyBox();
-      visibleBoxes.set(node.name, includeVertices(box, positions, indices.subarray(start, corner)));
+    if (visibleBoxes && visible && start < corner) for (const name of names) {
+      const box = visibleBoxes.get(name) ?? emptyBox();
+      visibleBoxes.set(name, includeVertices(box, positions, indices.subarray(start, corner)));
     }
   }
   return { positions, indices, triInstance };
+}
+
+// 逐图元统计拓扑：世界坐标按图元临时变换，只依赖索引的边统计按索引访问器缓存，共享网格的多个实例复用。
+function sceneTopology(instances, values) {
+  const shared = new Map();
+  let scratch = new Float64Array(0);
+  function* parts() {
+    for (const { mesh, world: m } of instances) for (const p of mesh.primitives) {
+      const src = values(p.attributes.POSITION);
+      if (scratch.length < src.length) scratch = new Float64Array(src.length);
+      for (let i = 0; i < src.length; i += 3) {
+        const x = src[i], y = src[i + 1], z = src[i + 2];
+        for (let k = 0; k < 3; k++) scratch[i + k] = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
+      }
+      const key = p.indices ?? `unindexed ${src.length}`;
+      if (!shared.has(key)) {
+        const indices = p.indices === undefined ? new Uint32Array(src.length / 3).map((_, v) => v) : values(p.indices);
+        shared.set(key, { indices, edges: edgeStats(indices) });
+      }
+      yield { positions: scratch, ...shared.get(key) };
+    }
+  }
+  return topologyOfParts(parts());
 }
 
 function validateHulls(instances, values, maxVerts, visibleBoxes, gltf) {
@@ -162,11 +206,6 @@ function validateHulls(instances, values, maxVerts, visibleBoxes, gltf) {
     const serial = String(i).padStart(2, '0');
     check(group.has(serial), `UCX_${owner}：序号缺 ${serial}`);
   }
-  const all = emptyBox();
-  for (const box of visibleBoxes.values()) for (let k = 0; k < 3; k++) {
-    all[k] = Math.min(all[k], box[k]);
-    all[k + 3] = Math.max(all[k + 3], box[k + 3]);
-  }
   return instances.map((instance, i) => {
     const { node, mesh } = instance, { name } = node, owner = owners[i];
     check(mesh?.primitives.length === 1, `${name}：凸包必须是单个三角图元`);
@@ -179,7 +218,9 @@ function validateHulls(instances, values, maxVerts, visibleBoxes, gltf) {
     let shape;
     try { shape = checkHull({ name, positions, indices, maxVerts }); }
     catch (e) { throw new GLBError(`${name}：${e.message}`); }
-    const box = includeVertices(emptyBox(), positions, indices), target = visibleBoxes.get(owner) ?? all;
+    const target = visibleBoxes.get(owner);
+    check(target, `${name}：找不到所属模型 ${owner}（文件里没有这个名字的可见网格节点或模型组）`);
+    const box = includeVertices(emptyBox(), positions, indices);
     const tol = Math.max(1e-6 * Math.hypot(box[3] - box[0], box[4] - box[1], box[5] - box[2]), 1e-9);
     for (let k = 0; k < 3; k++) check(box[k] - tol <= target[k + 3] && box[k + 3] + tol >= target[k], `${name}：和 ${owner} 不挨着（单位或变换错了？）`);
     return { name, ...shape };
@@ -340,14 +381,17 @@ export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = fals
   }
   const { meshes, hulls, otherVisible } = sceneInstances(gltf, checkHulls);
   const visibleBoxes = checkHulls ? new Map() : undefined;
-  const geometry = flatten(meshes, values, maxSelfIntersections !== undefined, visibleBoxes);
-  const summary = { bytes: file.length, megabytes: file.length / 1e6, sceneTriangles, vertices, nodes: gltf.nodes?.length || 0, materials: gltf.materials?.length || 0, embeddedTextures: gltf.images?.length || 0, skinnedMeshes, morphMeshes, jointCount: gltf.skins?.[0]?.joints.length || 0, extensionsUsed: gltf.extensionsUsed || [], animations, meshBreakdown, accessorsChecked: accessors.length, topology: topologyMetrics(geometry) };
+  // 凸包定位只需要可见范围，自交才需要整份世界坐标，两者都没要求时不展开整个场景。
+  if (visibleBoxes) flatten(meshes, values, { visibleBoxes });
+  const summary = { bytes: file.length, megabytes: file.length / 1e6, sceneTriangles, vertices, nodes: gltf.nodes?.length || 0, materials: gltf.materials?.length || 0, embeddedTextures: gltf.images?.length || 0, skinnedMeshes, morphMeshes, jointCount: gltf.skins?.[0]?.joints.length || 0, extensionsUsed: gltf.extensionsUsed || [], animations, meshBreakdown, accessorsChecked: accessors.length, topology: sceneTopology(meshes, values) };
   if (maxSelfIntersections !== undefined) {
-    summary.selfIntersections = countPiercingPairs(geometry);
+    const geometry = flatten(meshes, values, { trackInstances: true, morph: true });
+    try { summary.selfIntersections = countPiercingPairs({ ...geometry, limit: maxSelfIntersections }); }
+    catch (e) { throw /^自交检查没做完/.test(e.message) ? new GLBError(e.message) : e; }
     check(summary.selfIntersections.total <= maxSelfIntersections, `自交 ${summary.selfIntersections.total} 对，超过上限 ${maxSelfIntersections}`);
   }
   if (checkHulls) {
-    for (const instance of otherVisible) flatten([instance], values, false, visibleBoxes);
+    for (const instance of otherVisible) flatten([instance], values, { visibleBoxes });
     summary.hulls = validateHulls(hulls, values, checkHulls.maxVerts, visibleBoxes, gltf);
   }
   return summary;
@@ -357,7 +401,7 @@ export const command = defineCommand({
   name: 'native:validate',
   summary: 'GLB 二进制结构检查（不依赖浏览器和 three）',
   usage: ["node engine/native/bridge/validate.mjs <x.glb> [--expect '<JSON>'] [--json]"],
-  description: '--expect 支持 animated、clip、duration、loop、nodes、skinnedMin、skinnedNodes、notAnimated、pbr、maxBytes、allowExtensions、maxSelfIntersections、checkHulls。摘要含 topology 四项拓扑指标。指定自交上限时输出 selfIntersections 对数。要求检查凸包时输出 hulls 形状摘要。',
+  description: '--expect 支持 animated、clip、duration、loop、nodes、skinnedMin、skinnedNodes、notAnimated、pbr、maxBytes、allowExtensions、maxSelfIntersections、checkHulls。摘要含 topology 四项拓扑指标（按索引统计，位置重合但索引不同的顶点不合并）。指定自交上限时按默认形变后的位置输出 selfIntersections 对数，超过上限即停并报不合格，候选对超出扫描预算时报自交检查没做完、同样不合格。要求检查凸包时输出 hulls 形状摘要：凸包须已焊接同位置顶点、只有一个外壳，UCX_<名>_NN 的 <名> 须对应文件里的可见网格节点或模型组。',
   positionals: [{ name: 'glb', label: '<x.glb>', describe: '要检查的 GLB 文件' }],
   options: { expect: { type: 'string', arg: '<JSON>', describe: '结构期望（JSON），例 \'{"animated":true,"clip":"Swim"}\'' } },
   exitCodes: { 0: '通过', 2: '用法错误（缺参数、文件不存在、--expect 不是 JSON）', 4: '结构检查不通过' },

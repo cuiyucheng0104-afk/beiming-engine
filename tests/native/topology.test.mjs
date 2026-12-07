@@ -1,7 +1,7 @@
 // 世界坐标下的拓扑指标、穿刺面数对和凸包形状。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { topologyMetrics, countPiercingPairs, checkHull } from '../../engine/native/bridge/topology.mjs';
+import { topologyMetrics, countPiercingPairs, checkHull, PIERCING_PAIR_BUDGET } from '../../engine/native/bridge/topology.mjs';
 
 function mesh(points, corners) {
   return { positions: new Float64Array(points.flat()), indices: new Uint32Array(corners) };
@@ -129,20 +129,64 @@ test('凸包先检查封闭有向边和被引用顶点数，再检查体积', ()
   const data = mesh([...tetra, [500,500,500]], outward);
   const shape = (indices = data.indices, maxVerts = 4) => checkHull({ ...data, indices, name: 'UCX_solid_01', maxVerts });
   assert.deepEqual(shape(), { verts: 4, faces: 4, volume: 8/3 });
-  assert.throws(() => shape(data.indices.slice(3)), { message: '不封闭（3 条边不是一正一反）' });
+  assert.throws(() => shape(data.indices.slice(3)), { message: '不封闭（3 条边不是一正一反；同一位置的顶点要先焊接成同一个顶点号）' });
   assert.throws(() => shape(new Uint32Array([0,1,2, 2,1,0])), { message: '顶点 3 个，超出 4~4' });
   assert.throws(() => shape(data.indices.slice().reverse()), { message: '法线朝内或体积为零' });
 });
 
-test('穿刺的边参数、重心边距、行列式与法向长度门槛分别生效', () => {
+test('穿刺的顶点贴面比例、重心边距、共面距离与法向长度门槛分别生效', () => {
   // 两条候选边的投影都在底面内部，底面的边无法反向穿刺。
   const probe = (x, below, above, width) => pair([[x,0.5,-below], [x,0.5,above], [x,0.5 + width,above]]).total;
   assert.equal(probe(0.5, 0.5e-6, 1, 0.25), 0);
   assert.equal(probe(0.5, 2e-6, 1, 0.25), 1);
-  assert.equal(probe(2e-6, 1, 1, 0.25), 0);
+  assert.equal(probe(1e-6, 1, 1, 0.25), 0);
   assert.equal(probe(4e-6, 1, 1, 0.25), 1);
-  assert.equal(probe(0.5, 1e-13, 1e-13, 0.25), 0);
-  assert.equal(probe(0.5, 2e-13, 2e-13, 0.25), 1);
-  assert.equal(probe(0.5, 1, 1, 1e-15), 0);
-  assert.equal(probe(0.5, 1, 1, 1e-14), 1);
+  // 离底面不到两面较大包围盒对角线的百亿分之一，按共面处理。
+  assert.equal(probe(0.5, 1e-10, 1e-10, 0.25), 0);
+  assert.equal(probe(0.5, 1e-9, 1e-9, 0.25), 1);
+  // 法向长度（两倍面积）低于 1e-14 的面按退化面跳过。
+  const tiny = h => pair([[0.5,0.5,-h], [0.5,0.5,h], [0.5,0.5 + h,h]]).total;
+  assert.equal(tiny(5e-8), 0);
+  assert.equal(tiny(1e-7), 1);
+});
+
+test('交线两端分别落在两面的边上、中段穿过两面内部，仍算一对穿插', () => {
+  // 竖直面与底面交于 y=0.5 上 x∈[0,1.5]：两端在底面的两条边上，也在竖直面的两条边上。
+  assert.deepEqual(pair([[0.75,0.5,-1], [-0.75,0.5,1], [2.25,0.5,1]]), { total: 1, within: 0, cross: 1 });
+});
+
+test('竖直面立在底面的边上、或从底面的边穿过，交线全在底面边界上，不算穿插', () => {
+  const none = { total: 0, within: 0, cross: 0 };
+  assert.deepEqual(pair([[0.5,0,0], [1.5,0,0], [1,0,1]]), none);
+  assert.deepEqual(pair([[0.5,0,-1], [1.5,0,-1], [1,0,1]]), none);
+});
+
+test('数到超过上限即停，候选对预算用完时报没做完', () => {
+  const shifted = through.map(([x,y,z]) => [x + 0.5, y, z]);
+  const data = { ...mesh([...base, ...through, ...shifted], [0,1,2, 3,4,5, 6,7,8]), triInstance: new Uint32Array(3) };
+  assert.equal(countPiercingPairs(data).total, 2);
+  assert.equal(countPiercingPairs({ ...data, limit: 0 }).total, 1);
+  assert.equal(countPiercingPairs({ ...data, limit: 1 }).total, 2);
+  assert.ok(Number.isInteger(PIERCING_PAIR_BUDGET) && PIERCING_PAIR_BUDGET > 0);
+  assert.throws(() => countPiercingPairs({ ...data, budget: 1 }), { message: '自交检查没做完：已扫 1 对候选，预算 1 对' });
+});
+
+test('预算只数包围盒相交的候选：规整的大平面不会因为扫描量大被判没做完', () => {
+  const n = 30, points = [], corners = [];
+  for (let y = 0; y <= n; y++) for (let x = 0; x <= n; x++) points.push([x, y, 0]);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const a = y * (n + 1) + x, b = a + 1, c = a + n + 1, d = c + 1;
+    corners.push(a, b, d, a, d, c);
+  }
+  const data = { ...mesh(points, corners), triInstance: new Uint32Array(corners.length / 3) };
+  assert.deepEqual(countPiercingPairs({ ...data, budget: 50_000 }), { total: 0, within: 0, cross: 0 });
+});
+
+test('凸包须是一个连通外壳，凸性按自身尺度判断', () => {
+  const twin = mesh([...tetra, ...tetra], [...outward, ...outward.map(i => i + 4)]);
+  assert.throws(() => checkHull({ ...twin, name: 'UCX_twin_01' }), { message: '有 2 个互不相连的外壳，一个凸包只能有一个' });
+  const cubePoints = [[-1,-1,-1], [1,-1,-1], [1,1,-1], [-1,1,-1], [-1,-1,1], [1,-1,1], [1,1,1], [-1,1,1]];
+  const cubeCorners = [0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4, 1,2,6, 1,6,5, 2,3,7, 2,7,6, 3,0,4, 3,4,7];
+  const dented = cubePoints.map((p, i) => (i === 6 ? p.map(x => x - 0.1) : p).map(x => x * 1e-8));
+  assert.throws(() => checkHull({ ...mesh(dented, cubeCorners), name: 'UCX_tiny_01' }), /^Error: 不凸（顶点 \d+ 在面 \d+ 外 .* 米）$/);
 });

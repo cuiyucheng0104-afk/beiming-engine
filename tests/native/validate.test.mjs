@@ -105,7 +105,7 @@ test('命令行：不存在的文件 exit 2；不合格 exit 4；合格 exit 0 �
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-function geometryGLB(meshes, nodes, sceneFields = { scene: 0, scenes: [{ nodes: nodes.map((_, i) => i) }] }) {
+function geometryGLB(meshes, nodes, sceneFields = { scene: 0, scenes: [{ nodes: nodes.map((_, i) => i) }] }, meshFields = []) {
   const parts = [], bufferViews = [], accessors = [];
   let byteLength = 0;
   function accessor(data, spec) {
@@ -116,12 +116,13 @@ function geometryGLB(meshes, nodes, sceneFields = { scene: 0, scenes: [{ nodes: 
     accessors.push({ bufferView, ...spec });
     return bufferView;
   }
-  const jsonMeshes = meshes.map(primitives => ({ primitives: primitives.map(({ points, corners }) => {
+  const jsonMeshes = meshes.map((primitives, mi) => ({ ...meshFields[mi], primitives: primitives.map(({ points, corners, targets }) => {
     const axes = [0,1,2].map(k => points.map(p => p[k]));
     const POSITION = accessor(floats(points.flat()), { type: 'VEC3', componentType: 5126, count: points.length,
       min: axes.map(a => Math.min(...a)), max: axes.map(a => Math.max(...a)) });
     const p = { attributes: { POSITION } };
     if (corners) p.indices = accessor(Buffer.from(new Uint32Array(corners).buffer), { type: 'SCALAR', componentType: 5125, count: corners.length });
+    if (targets) p.targets = targets.map(deltas => ({ POSITION: accessor(floats(deltas.flat()), { type: 'VEC3', componentType: 5126, count: deltas.length }) }));
     return p;
   }) }));
   return glb({ asset: { version: '2.0' }, nodes, meshes: jsonMeshes, accessors, bufferViews, buffers: [{ byteLength }], ...sceneFields }, Buffer.concat(parts));
@@ -226,7 +227,8 @@ test('凸包序号从 01 开始，名称、缺号、重号及缺凸包分别报�
   assert.throws(() => hulls('UCX_box_02'), { message: 'UCX_box：序号缺 01' });
   assert.throws(() => hulls('UCX_box_01','UCX_box_03'), { message: 'UCX_box：序号缺 02' });
   assert.throws(() => hulls('UCX_box_01','UCX_box_01'), { message: 'UCX_box：序号重复 01' });
-  assert.equal(hulls('UCX_whole_part_01').hulls.length, 1);
+  const wholePart = hullGLB({ nodes: [{ name: 'whole_part', mesh: 0 }, { ...collider, name: 'UCX_whole_part_01' }] });
+  assert.equal(validateGLBBuffer(wholePart, { checkHulls: true }).hulls.length, 1);
 });
 
 test('向内推顶点、反向绕面与错误平移分别触发凸性、朝向与位置门槛', () => {
@@ -276,4 +278,70 @@ test('非默认场景的凸包按所属可见节点定位，不改变默认场�
   const plain = validateGLBBuffer(file), checked = validateGLBBuffer(file, { checkHulls: true });
   assert.deepEqual(checked.hulls, [{ name: 'UCX_far_01', verts: 8, faces: 12, volume: 8 }]);
   assert.deepEqual(checked.topology, plain.topology);
+});
+
+test('自交检查按默认形变权重变形后再判，节点权重优先于网格权重，拓扑仍用未变形位置', () => {
+  const through = crossingMesh[1].points;
+  const lifted = { points: through.map(([x,y,z]) => [x, y, z + 5]), corners: [0,1,2], targets: [through.map(() => [0,0,-5])] };
+  const file = (moverFields, meshWeights) => geometryGLB([[crossingMesh[0]], [lifted]], [{ mesh: 0 }, { mesh: 1, ...moverFields }],
+    undefined, [{}, meshWeights ? { weights: meshWeights } : {}]);
+  const count = (...args) => validateGLBBuffer(file(...args), { maxSelfIntersections: 1 });
+  assert.equal(count({}).selfIntersections.total, 0);
+  assert.equal(count({ weights: [1] }).selfIntersections.total, 1);
+  assert.equal(count({}, [1]).selfIntersections.total, 1);
+  assert.equal(count({ weights: [0] }, [1]).selfIntersections.total, 0);
+  assert.deepEqual(count({ weights: [1] }).topology, count({}).topology);
+  assert.throws(() => validateGLBBuffer(file({ weights: [1] }), { maxSelfIntersections: 0 }), { message: '自交 1 对，超过上限 0' });
+});
+
+test('凸包的所属模型名必须对应文件里的节点，位置只和该节点及其子节点比', () => {
+  const validate = (nodes, scene) => validateGLBBuffer(geometryGLB([[cube], [cube]], nodes,
+    { scene: 0, scenes: [{ nodes: scene ?? nodes.map((_, i) => i) }], extensionsUsed: ['KHR_node_visibility'] }), { checkHulls: true });
+  const other = { name: 'other', mesh: 0, translation: [100,0,0] };
+  assert.throws(() => validate([boxNode, other, { ...collider, name: 'UCX_typo_01', translation: [50,0,0] }]),
+    { message: 'UCX_typo_01：找不到所属模型 typo（文件里没有这个名字的可见网格节点或模型组）' });
+  const group = { name: 'car', children: [1] }, body = { name: 'body', mesh: 0 };
+  assert.equal(validate([group, body, { ...collider, name: 'UCX_car_01' }, other], [0, 2, 3]).hulls.length, 1);
+  assert.throws(() => validate([group, body, { ...collider, name: 'UCX_car_01', translation: [100,0,0] }, other], [0, 2, 3]),
+    { message: 'UCX_car_01：和 car 不挨着（单位或变换错了？）' });
+});
+
+function legacySamples() {
+  const unindexed = geometryGLB([[{ points: cube.corners.map(i => cube.points[i]) }]], [boxNode]);
+  const ext = 'KHR_mesh_quantization';
+  const qbin = Buffer.from(new Int16Array([-32768, 0, 0, 0, 32767, 0, 0, 0, 0, 32767, 0, 0]).buffer);
+  const quantized = glb({ asset: { version: '2.0' }, extensionsUsed: [ext], extensionsRequired: [ext],
+    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }], meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [{ bufferView: 0, componentType: 5122, normalized: true, count: 3, type: 'VEC3', min: [-32768, 0, 0], max: [32767, 32767, 0] }],
+    bufferViews: [{ buffer: 0, byteLength: qbin.length, byteStride: 8 }], buffers: [{ byteLength: qbin.length }] }, qbin);
+  const sbin = Buffer.concat([floats([0,0,0, 1,0,0, 0,1,0]), Buffer.from([0,0,0,0, 0,0,0,0, 0,0,0,0]), floats([1,0,0,0, 1,0,0,0, 1,0,0,0]), floats(I4)]);
+  const skinned = glb({ asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0, 1] }],
+    nodes: [{ name: 'skin', mesh: 0, skin: 0 }, { name: 'joint' }], skins: [{ joints: [1], inverseBindMatrices: 3 }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }] }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' }, { bufferView: 1, componentType: 5121, count: 3, type: 'VEC4' },
+      { bufferView: 2, componentType: 5126, count: 3, type: 'VEC4' }, { bufferView: 3, componentType: 5126, count: 1, type: 'MAT4' }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }, { buffer: 0, byteOffset: 36, byteLength: 12 },
+      { buffer: 0, byteOffset: 48, byteLength: 48 }, { buffer: 0, byteOffset: 96, byteLength: 64 }], buffers: [{ byteLength: sbin.length }] }, sbin);
+  const morph = geometryGLB([[{ ...crossingMesh[0], targets: [[[0,0,1], [0,0,1], [0,0,1]]] }]], [{ name: 'morph', mesh: 0, weights: [0.5] }], undefined, [{ weights: [1] }]);
+  return { unindexed, quantized, skinned, morph };
+}
+
+test('不传新选项时，无索引、量化、蒙皮、形变样例的原有摘要字段整份不变', () => {
+  const legacy = ['bytes', 'megabytes', 'sceneTriangles', 'vertices', 'nodes', 'materials', 'embeddedTextures', 'skinnedMeshes',
+    'morphMeshes', 'jointCount', 'extensionsUsed', 'animations', 'meshBreakdown', 'accessorsChecked'];
+  const samples = legacySamples();
+  const actual = Object.fromEntries(Object.entries(samples).map(([name, file]) => {
+    const summary = validateGLBBuffer(file, name === 'quantized' ? { allowExtensions: ['KHR_mesh_quantization'] } : {});
+    assert.deepEqual(Object.keys(summary), [...legacy, 'topology']);
+    return [name, Object.fromEntries(legacy.map(key => [key, summary[key]]))];
+  }));
+  const plain = { nodes: 1, materials: 0, embeddedTextures: 0, skinnedMeshes: 0, morphMeshes: 0, jointCount: 0, extensionsUsed: [], animations: [] };
+  assert.deepEqual(actual, {
+    unindexed: { ...plain, bytes: 816, megabytes: 0.000816, sceneTriangles: 12, vertices: 36, meshBreakdown: [{ name: 'box', triangles: 12 }], accessorsChecked: 1 },
+    quantized: { ...plain, bytes: 508, megabytes: 0.000508, sceneTriangles: 1, vertices: 3, extensionsUsed: ['KHR_mesh_quantization'],
+      meshBreakdown: [{ name: undefined, triangles: 1 }], accessorsChecked: 1 },
+    skinned: { ...plain, bytes: 936, megabytes: 0.000936, sceneTriangles: 1, vertices: 3, nodes: 2, skinnedMeshes: 1, jointCount: 1,
+      meshBreakdown: [{ name: 'skin', triangles: 1 }], accessorsChecked: 4 },
+    morph: { ...plain, bytes: 748, megabytes: 0.000748, sceneTriangles: 1, vertices: 3, morphMeshes: 1, meshBreakdown: [{ name: 'morph', triangles: 1 }], accessorsChecked: 3 },
+  });
 });
