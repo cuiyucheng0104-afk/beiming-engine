@@ -572,6 +572,17 @@
     "zoomAt"
    ]
   },
+  "engine/paint/atlas-project.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildAtlasGuide",
+    "createAtlasProjector",
+    "projectView",
+    "readMrtAttachment",
+    "readScreenGeometry",
+    "viewCamera"
+   ]
+  },
   "engine/paint/brushwork.js": {
    "stability": "experimental",
    "exports": [
@@ -586,6 +597,29 @@
     "canvasFor",
     "clearLayer",
     "shadowOnly"
+   ]
+  },
+  "engine/paint/consolidate.js": {
+   "stability": "experimental",
+   "exports": [
+    "alignViewByFlow",
+    "atlasAdjacency",
+    "blendFeathered",
+    "carveSilhouetteBleed",
+    "chamferDistance",
+    "chooseViewPerTexel",
+    "clearOutside",
+    "consolidateAtlasViews",
+    "consolidationWriteback",
+    "dilateMask",
+    "matchBoundaryColor",
+    "measureSeams",
+    "occlusionContinuity",
+    "paintRegion",
+    "preAlignView",
+    "rimContinuity",
+    "screenedPoissonBlend",
+    "unchangedMask"
    ]
   },
   "engine/paint/curve.js": {
@@ -641,6 +675,16 @@
    "exports": [
     "strandOutline",
     "strandSpine"
+   ]
+  },
+  "engine/paint/uv-refine.js": {
+   "stability": "experimental",
+   "exports": [
+    "fillUnseenTexels",
+    "refineAtlas",
+    "removeBakedShading",
+    "seamGraph",
+    "sharpenImportant"
    ]
   },
   "engine/paint/wash.js": {
