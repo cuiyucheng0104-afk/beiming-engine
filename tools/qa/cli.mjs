@@ -445,7 +445,9 @@ async function main(argv) {
   let outDir = opts.out ? path.resolve(opts.out) : null;
   if (sub === 'report') outDir = outDir || defaultOutDir(input);
   const outNames = sub === 'report' ? ['report.json', 'report.md', 'contact.jpg'] : outDir ? [`${sub}.json`] : [];
+  // 点了名的记录即使所属的组被跳过、没真读，也不许被输出盖掉
   const inputs = [...reads, [ctx.filmFile, '作品描述'], [input, '成片'], [opts.profilesFile, '档位表'],
+    ...['geometry', 'projection', 'texts', 'plates', 'telemetry', 'events'].map(k => [opts[k], `--${k} 给的文件`]),
     ...(opts.waivers || []).map(f => [f, '豁免文件']), ...(opts.images || []).map(f => [f, '输入图片'])];
   for (const [read, what] of inputs) {
     const hit = read && outNames.map(n => path.join(outDir, n)).find(f => sameFile(f, read));

@@ -128,6 +128,7 @@ test('记录里判定要用的数缺失、不是数或不合理时按用法错�
     [d => { d.gate.views = []; }, /至少要有一个视角/],
     [d => { d.gate.views[1] = null; }, /gate\.views\[1\]\.view/],
     [d => { d.gate.views[0].view = 'a'; }, /gate\.views\[0\]\.view/],
+    [d => { d.gate.views[1].view = 0; }, /视角编号有重复/],
     [d => { d.gate.views[0] = { view: 0, observed: 0, carved: 500 }; }, /gate\.views\[0\] 的 observed \/ carved/],
     [d => { d.gate.views[0].carved = -1; }, /gate\.views\[0\] 的 observed \/ carved/],
     [d => { delete d.gate.views[1].carved; }, /gate\.views\[1\] 的 observed \/ carved/],
@@ -188,6 +189,21 @@ test('命令行：输出文件就是读进来的投射质检记录时按用法�
   assert.equal(d.code, 2, d.stderr);
   assert.match(d.env.error.message, /会覆盖档位表/);
   assert.equal(fs.readFileSync(path.join(prof, 'projection.json'), 'utf8'), table);
+
+  // 点了名、但所属的组被跳过没真读的记录也守着
+  const skipDir = path.join(dir, `run${n++}`), sk = path.join(skipDir, 'sk');
+  fs.mkdirSync(path.join(skipDir, 'work'), { recursive: true });
+  fs.mkdirSync(sk);
+  fs.writeFileSync(path.join(skipDir, 'master.mp4'), 'not a real video');
+  const cube = { verts: [], tris: [0,2,1, 1,2,3, 4,5,6, 5,7,6, 0,1,4, 1,5,4, 2,6,3, 3,6,7, 0,4,2, 2,4,6, 1,3,5, 3,7,5] };
+  for (let i = 0; i < 8; i++) cube.verts.push(i & 1 ? 0.5 : -0.5, i & 2 ? 0.5 : -0.5, i & 4 ? 0.5 : -0.5);
+  writeJson(path.join(skipDir, 'work/geometry.json'), { format: GEOMETRY_FORMAT, props: [{ name: 'rock', mesh: cube }] });
+  const picked = writeJson(path.join(sk, 'report.json'), R1());
+  const e = qa(['report', path.join(skipDir, 'master.mp4'), '--skip', 'delivery,visual,texts,plates,projection,sync,sweep', '--no-sheet', '--projection', picked, '--out', sk]);
+  assert.equal(e.code, 2, e.stderr);
+  assert.match(e.env.error.message, /会覆盖--projection 给的文件/);
+  assert.equal(fs.readFileSync(picked, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(sk), ['report.json']);
 
   // 换个目录就照常写报告，记录不动
   const out = path.join(runDir, 'qa');

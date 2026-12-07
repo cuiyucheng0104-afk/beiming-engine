@@ -46,6 +46,7 @@ export function runProjectionFromJson({ projectionFile, profile, root = process.
     need(v && count(v.view), `gate.views[${i}].view`);
     need(count(v.observed) && count(v.carved) && v.carved <= v.observed, `gate.views[${i}] 的 observed / carved`);
   });
+  need(new Set(gate.views.map(v => v.view)).size === gate.views.length, 'gate.views（视角编号有重复）');
   need(share(critic.metrics.coverage), 'critic.metrics.coverage');
   need(num(critic.metrics.seamContrast) && critic.metrics.seamContrast >= 0, 'critic.metrics.seamContrast');
   need(count(critic.metrics.seamEdges), 'critic.metrics.seamEdges');
