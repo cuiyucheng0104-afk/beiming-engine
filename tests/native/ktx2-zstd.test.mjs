@@ -588,7 +588,6 @@ test('GLB：分块与内嵌边界', () => {
   fails(g, 'GLB 里的 JSON 解析失败');
   const embedded = '只支持全部数据内嵌在 BIN 块里的 GLB';
   fails(makeGlb({ images: [{}] }), embedded);
-  fails(glbOf(pngs, json => { json.buffers[0].uri = ''; }), embedded);
   fails(glbOf(pngs, json => { json.bufferViews[1].buffer = 1; }), embedded);
   fails(glbOf(pngs, json => { json.bufferViews[2].byteLength += 100000; }), 'GLB 的 bufferView 越界');
 });
@@ -638,4 +637,80 @@ test('GLB：12×12（4 的倍数但不是 2 的幂）照常转，缩小链是 12
   assert.equal(image.bytes, ktx.length);
   // 每级按 4×4 块向上取整：3×3、2×2、1×1、1×1 块，每块 16 字节。
   assert.deepEqual(readLevels(ktx).map(l => l.uncompressedByteLength), [144, 64, 16, 16]);
+});
+
+test('GLB：带 tRNS 的真彩和灰度 PNG 按透明图留原样', () => {
+  // tRNS 紧跟在 IHDR 后面（签名 8 字节加 IHDR 分块 25 字节）。
+  const withTrns = (png, bytes) => Buffer.concat([png.subarray(0, 33), pngChunk('tRNS', bytes), png.subarray(33)]);
+  const rgb = withTrns(pngFromRows(4, 4, 2, new Uint8Array(13 * 4)), [0, 0, 0, 0, 0, 0]);
+  const gray = withTrns(pngFromRows(4, 4, 0, new Uint8Array(5 * 4)), [0, 0]);
+  for (const png of [rgb, gray]) {
+    const input = glbOf([png]), result = rewriteGlbWithKtx2(input);
+    assert.deepEqual(result.images[0], { image: 0, action: 'kept', kind: 'color', width: 4, height: 4, reason: '透明度不全是 255' });
+    assert.deepEqual(result.glb, new Uint8Array(input));
+    assert.throws(() => rewriteGlbWithKtx2(input, { strictAlpha: 'error' }),
+      { name: 'RangeError', message: '第 0 张图的透明度不全是 255，UASTC 只写不透明图' });
+  }
+});
+
+test('GLB：bufferView 带扩展、多个 buffer、第 0 个 buffer 带 uri 时整份不改写', () => {
+  const meshopt = glbOf([pngs[0], Uint8Array.of(0xa0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)], json => {
+    // 压缩段只由扩展引用，不在任何普通视图里。
+    const packed = json.bufferViews.pop();
+    json.images.pop();
+    json.textures.pop();
+    json.bufferViews[1].extensions = { EXT_meshopt_compression: { buffer: 0, byteOffset: packed.byteOffset,
+      byteLength: packed.byteLength, byteStride: 8, count: 3, mode: 'ATTRIBUTES' } };
+    json.extensionsUsed = ['EXT_meshopt_compression'];
+  });
+  const cases = [
+    [meshopt, 'bufferView 带扩展（如网格压缩），整份文件不改写'],
+    [glbOf([pngs[0]], json => { json.buffers.push({ byteLength: 4, uri: 'extra.bin' }); }), 'GLB 有不止一个 buffer，整份文件不改写'],
+    [glbOf([pngs[0]], json => { json.buffers[0].uri = ''; }), '第 0 个 buffer 带 uri，整份文件不改写'],
+  ];
+  for (const [input, reason] of cases) {
+    const result = rewriteGlbWithKtx2(input);
+    assert.deepEqual(result.glb, new Uint8Array(input));
+    assert.deepEqual(result.images, [{ image: 0, action: 'kept', reason }]);
+  }
+});
+
+test('GLB：BIN 后面的其他分块原样保留', () => {
+  const base = glbOf([pngs[0]]);
+  const extra = Buffer.alloc(12);
+  extra.writeUInt32LE(4, 0);
+  extra.writeUInt32LE(0x54584521, 4);
+  extra.set([1, 2, 3, 4], 8);
+  const input = Buffer.concat([base, extra]);
+  input.writeUInt32LE(input.length, 8);
+  const result = rewriteGlbWithKtx2(input), out = Buffer.from(result.glb);
+  assert.equal(result.images[0].action, 'ktx2');
+  assert.equal(out.readUInt32LE(8), out.length);
+  const binAt = 20 + out.readUInt32LE(12), binEnd = binAt + 8 + out.readUInt32LE(binAt);
+  assert.equal(out.readUInt32LE(binAt + 4), 0x004e4942);
+  assert.equal(binEnd + extra.length, out.length);
+  assert.deepEqual(out.subarray(binEnd), extra);
+  const json = JSON.parse(out.toString('utf8', 20, binAt));
+  assert.equal(json.images[0].mimeType, 'image/ktx2');
+  const { byteOffset, byteLength } = json.bufferViews[2];
+  assert.deepEqual(out.subarray(binAt + 8 + byteOffset, binAt + 8 + byteOffset + byteLength), Buffer.from(brickKtx));
+});
+
+test('GLB：已有 KHR_texture_basisu 的贴图与它的回退图不动', () => {
+  const input = glbOf([pngs[0], brickKtx], json => {
+    json.images[1].mimeType = 'image/ktx2';
+    json.textures[0].extensions = { [ext]: { source: 1 } };
+    json.textures.push({ source: 0 });
+    json.materials[0].emissiveTexture = { index: 2 };
+    json.extensionsUsed = [ext];
+  });
+  const result = rewriteGlbWithKtx2(input);
+  assert.deepEqual(result.images[0], { image: 0, action: 'kept', reason: '已被带 KHR_texture_basisu 的贴图当回退图' });
+  assert.equal(result.images[1].action, 'kept');
+  assert.deepEqual(result.glb, new Uint8Array(input));
+  const { json, parts } = inspectGlb(result.glb);
+  assert.deepEqual(json.textures[0], { sampler: 0, source: 0, extensions: { [ext]: { source: 1 } } });
+  assert.deepEqual(json.textures[2], { source: 0 });
+  assert.equal(json.images[0].mimeType, 'image/png');
+  assert.deepEqual(parts[3], Buffer.from(brickKtx));
 });

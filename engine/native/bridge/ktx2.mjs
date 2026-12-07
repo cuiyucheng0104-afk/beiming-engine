@@ -2,6 +2,9 @@
 //   buildMipChain(rgba, width, height, kind) → [{ data, width, height }, …]；从原图到 1×1，首级引用输入。
 //   encodeKtx2Uastc(rgba, width, height, { kind = 'color' }?) → Uint8Array；含完整缩小链的 KTX2 文件。
 //   rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' }?) → { glb, images }；新文件字节与逐图处理记录。
+//     images 每项是 { image, action: 'ktx2' | 'kept', kind?, width?, height?, bytes?, reason? }，留原样时 reason 写原因。
+//     拿不准的一律留原样：带 tRNS 的 PNG 当透明图；bufferView 带扩展、buffer 不止一个或第 0 个 buffer 带 uri 时整份不改写；
+//     已带 KHR_texture_basisu 的贴图不动，它的回退图也不转；BIN 后面的分块按原顺序原字节接回。
 //   rgba 是自上而下的 RGBA 字节，宽高以像素计。kind 取 color、normal 或 data，strictAlpha 也可取 error。
 import { inflateSync } from 'node:zlib';
 import { zstdCompress } from './zstd.mjs';
@@ -282,7 +285,7 @@ function nearestNeighbor(left, up, corner) {
 function decodePng(bytes) {
   if (!pngMagic.every((v, i) => bytes[i] === v)) throw new RangeError('图片数据不是 PNG');
   const view = dataView(bytes), idat = [];
-  let width, height, depth, type, interlace;
+  let width, height, depth, type, interlace, transparent = false;
   for (let pos = 8; pos < bytes.length;) {
     if (pos + 12 > bytes.length) throw new RangeError('PNG 分块越界');
     const size = view.getUint32(pos), tag = view.getUint32(pos + 4);
@@ -297,6 +300,7 @@ function decodePng(bytes) {
       type = bytes[start + 9];
       interlace = bytes[start + 12];
     } else if (tag === 0x49444154) idat.push(bytes.subarray(start, start + size)); // IDAT
+    else if (tag === 0x74524e53) transparent = true; // tRNS：不解具体数值，有就按透明图处理
     else if (tag === 0x49454e44) break; // IEND
   }
   if (width === undefined) throw new RangeError('PNG 缺 IHDR');
@@ -338,7 +342,7 @@ function decodePng(bytes) {
       rgba[dst + 3] = type === 4 || type === 6 ? rows[i + channels - 1] : 255;
     }
   }
-  return { rgba, width, height };
+  return { rgba, width, height, transparent };
 }
 
 const glbMagic = 0x46546c67, jsonTag = 0x4e4f534a, binTag = 0x004e4942;
@@ -364,7 +368,8 @@ function unpackGlb(glb) {
   if (read(end + 4) !== binTag) throw new RangeError('GLB 第二个分块不是 BIN');
   const binEnd = end + 8 + read(end);
   if (binEnd > glb.length) throw new RangeError('GLB 分块越界');
-  return { gltf, bin: glb.subarray(end + 8, binEnd) };
+  // BIN 后面的分块原样记下，重新打包时接回去。
+  return { gltf, bin: glb.subarray(end + 8, binEnd), tail: glb.subarray(binEnd) };
 }
 
 function imageKinds(gltf) {
@@ -392,7 +397,7 @@ function viewBytes(bin, view) {
   return bin.subarray(offset, offset + length);
 }
 
-function packGlb(gltf, bin, replacements) {
+function packGlb(gltf, bin, tail, replacements) {
   let binLength = 0;
   const parts = gltf.bufferViews.map((view, i) => {
     const bytes = replacements.get(i) ?? viewBytes(bin, view);
@@ -404,7 +409,7 @@ function packGlb(gltf, bin, replacements) {
   gltf.buffers[0].byteLength = binLength;
   const json = new TextEncoder().encode(JSON.stringify(gltf));
   const jsonLength = align4(json.length), binHeader = 20 + jsonLength;
-  const out = new Uint8Array(binHeader + 8 + binLength);
+  const out = new Uint8Array(binHeader + 8 + binLength + tail.length);
   const view = dataView(out);
   [glbMagic, 2, out.length, jsonLength, jsonTag].forEach((v, i) => view.setUint32(i * 4, v, true));
   out.set(json, 20);
@@ -412,35 +417,43 @@ function packGlb(gltf, bin, replacements) {
   view.setUint32(binHeader, binLength, true);
   view.setUint32(binHeader + 4, binTag, true);
   parts.forEach((bytes, i) => out.set(bytes, binHeader + 8 + gltf.bufferViews[i].byteOffset));
+  out.set(tail, binHeader + 8 + binLength);
   return out;
 }
 
 export function rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' } = {}) {
   if (!ArrayBuffer.isView(glb) || !(glb instanceof Uint8Array)) throw new TypeError('需要 GLB 字节数组（Uint8Array）');
   if (strictAlpha !== 'fallback-png' && strictAlpha !== 'error') throw new RangeError('strictAlpha 只能是 fallback-png 或 error');
-  const { gltf, bin } = unpackGlb(glb);
+  const { gltf, bin, tail } = unpackGlb(glb);
   if (!gltf.images?.length) return { glb: new Uint8Array(glb), images: [] };
   const views = gltf.bufferViews ?? [];
+  // 重排 BIN 只搬普通视图覆盖的字节，扩展单独引用的数据或别的 buffer 会丢，这类文件整份留原样。
+  const keepAll = views.some(v => v.extensions) ? 'bufferView 带扩展（如网格压缩），整份文件不改写'
+    : gltf.buffers?.length > 1 ? 'GLB 有不止一个 buffer，整份文件不改写'
+      : gltf.buffers?.[0] && Object.hasOwn(gltf.buffers[0], 'uri') ? '第 0 个 buffer 带 uri，整份文件不改写' : '';
+  if (keepAll) return { glb: new Uint8Array(glb), images: gltf.images.map((_, image) => ({ image, action: 'kept', reason: keepAll })) };
   if (!bin || gltf.buffers?.some(b => Object.hasOwn(b, 'uri')) || views.some(v => v.buffer !== 0)) {
     throw new RangeError(embeddedOnly);
   }
   const kinds = imageKinds(gltf), viewUsers = new Map(), replacements = new Map();
+  const fallbacks = new Set((gltf.textures ?? []).filter(t => t.extensions?.[extension]).map(t => t.source));
   for (const { bufferView } of gltf.images) viewUsers.set(bufferView, (viewUsers.get(bufferView) ?? 0) + 1);
   const images = gltf.images.map((image, i) => {
     const entry = { image: i, action: 'kept' };
     const uses = [...kinds[i]], index = image.bufferView;
+    if (fallbacks.has(i)) return { ...entry, reason: '已被带 KHR_texture_basisu 的贴图当回退图' };
     if (!uses.length) return { ...entry, reason: '没被材质的标准贴图槽位引用' };
     if (uses.length > 1) return { ...entry, reason: '同一张图兼作' + uses.map(k => kindNames[k]).join('、') };
     const kind = entry.kind = uses[0];
     if (index === undefined) return { ...entry, reason: '不是内嵌在 BIN 里的图' };
     if (viewUsers.get(index) > 1) return { ...entry, reason: '和别的图共用同一段数据' };
     if (image.mimeType !== 'image/png') return { ...entry, reason: `不是 PNG（${image.mimeType ?? '未写类型'}）` };
-    const { rgba, width, height, reason } = decodePng(viewBytes(bin, views[index]));
+    const { rgba, width, height, transparent, reason } = decodePng(viewBytes(bin, views[index]));
     if (reason) return { ...entry, reason };
     entry.width = width;
     entry.height = height;
     if ((width & 3) || (height & 3)) return { ...entry, reason: '宽高不是 4 的倍数' };
-    if (!isOpaque(rgba)) {
+    if (transparent || !isOpaque(rgba)) {
       if (strictAlpha === 'error') throw new RangeError(`第 ${i} 张图的透明度不全是 255，UASTC 只写不透明图`);
       return { ...entry, reason: '透明度不全是 255' };
     }
@@ -452,7 +465,7 @@ export function rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' } = {}) {
   if (!replacements.size) return { glb: new Uint8Array(glb), images };
   if (!gltf.buffers?.[0]) throw new RangeError(embeddedOnly);
   for (const texture of gltf.textures) {
-    if (images[texture.source]?.action !== 'ktx2') continue;
+    if (texture.extensions?.[extension] || images[texture.source]?.action !== 'ktx2') continue;
     texture.extensions = { ...texture.extensions, [extension]: { source: texture.source } };
     delete texture.source;
   }
@@ -460,5 +473,5 @@ export function rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' } = {}) {
     const list = gltf[key] ??= [];
     if (!list.includes(extension)) list.push(extension);
   }
-  return { glb: packGlb(gltf, bin, replacements), images };
+  return { glb: packGlb(gltf, bin, tail, replacements), images };
 }
