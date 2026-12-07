@@ -12,7 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildRenderer, findBlender, PRESETS } from '../core/chassis/build.mjs';
+import { findBlender, PRESETS } from '../core/chassis/build.mjs';
+import { findRenderer } from '../core/source.mjs';
 import { verifyScenePackDir } from './export-pack.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -232,11 +233,12 @@ test('导出器：开了快门子帧状态时另写 frames.shutter，子帧行�
 
 test('核心读导出的包：第 0 帧以帧为中心的快门窗口由子帧行盖住，渲得出；没有子帧行的包同一帧被拒', { skip: SKIP_BLENDER, timeout: 300_000 }, (t) => {
   assert.ok(out, '上一个测试没导出场景包');
+  // 只取编好的程序、不现编：同一轮 node --test 里 world-env 也在编，两个文件同时跑 cargo 会撞上 rustup 装工具链
   let bin;
   try {
-    bin = buildRenderer().bin;
+    bin = findRenderer();
   } catch (err) {
-    if (err?.missing) return t.skip(err.message);
+    if (err?.code === 'env.missing-tool') return t.skip(`没有编好的核心渲染程序：${err.message}`);
     throw err;
   }
   const probe = spawnSync(bin, ['info'], { encoding: 'utf8' });
