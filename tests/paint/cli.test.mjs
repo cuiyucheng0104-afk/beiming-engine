@@ -1,4 +1,4 @@
-// 绘制命令（进程内用 runCli 跑，读 --json 信封）：选项与环境变量的校验、只检查、探活、已完成与同目录占用。
+// 绘制命令（进程内用 runCli 跑，读 --json 信封）：选项与环境变量的校验、坏模型、只检查、探活、已完成、共享显卡只问本机与同目录占用。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,6 +29,33 @@ function cleanEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+// 一个只数请求的本机服务：断言「没人来问」用
+async function beacon(t) {
+  let hits = 0;
+  const server = http.createServer((req, res) => { hits++; res.end('{}'); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return { port: server.address().port, get hits() { return hits; } };
+}
+
+async function closedPort() {
+  const server = http.createServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+// 浏览器路径和渲染槽位目录是从进程环境读的（不走传给命令的环境）：测试里临时改、测完还原
+function setProcessEnv(t, name, value) {
+  const saved = process.env[name];
+  process.env[name] = value;
+  t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
+}
+
+// 让浏览器一定起不来：只测到起浏览器之前的步骤
+const noBrowser = (t, dir) => setProcessEnv(t, 'BEIMING_CHROME', path.join(dir, 'no-such-browser'));
+
 async function paint(argv, extra) {
   const out = sink(), err = sink();
   const code = await runCli(command, [...argv, '--json'], { stdout: out.stream, stderr: err.stream, env: cleanEnv(extra), signals: false, setExitCode: false });
@@ -58,6 +85,29 @@ test('没给模型或模型不存在：退出码 2', async t => {
   const r = await paint([path.join(dir, 'missing.glb'), '--backend', 'procedural']);
   assert.equal(r.code, 2);
   assert.equal(r.envelope.error.code, 'usage.paint-mesh');
+});
+
+test('模型不是 glTF 二进制或里面没有网格：退出码 4，只检查时也报，不留任何文件', async t => {
+  const { dir } = files(t);
+  const junk = path.join(dir, 'junk.glb'), empty = path.join(dir, 'empty.glb'), out = path.join(dir, 'run');
+  fs.writeFileSync(junk, '这不是模型');
+  const json = Buffer.from(JSON.stringify({ asset: { version: '2.0' }, meshes: [] }).padEnd(48));
+  const head = Buffer.alloc(20);
+  head.write('glTF', 0, 'latin1');
+  head.writeUInt32LE(2, 4);
+  head.writeUInt32LE(20 + json.length, 8);
+  head.writeUInt32LE(json.length, 12);
+  head.write('JSON', 16, 'latin1');
+  fs.writeFileSync(empty, Buffer.concat([head, json]));
+  for (const [file, want] of [[junk, /不是合法的 glTF 2 二进制文件/], [empty, /没有网格/]]) {
+    for (const extra of [[], ['--dry-run']]) {
+      const r = await paint([file, '--backend', 'procedural', '--out', out, ...extra]);
+      assert.equal(r.code, 4, file);
+      assert.equal(r.envelope.error.code, 'contract.paint-mesh');
+      assert.match(r.envelope.error.message, want);
+    }
+  }
+  assert.equal(fs.existsSync(out), false);
 });
 
 test('不认识的后端：选项和环境变量都退出 2，消息写明环境变量名', async t => {
@@ -124,10 +174,7 @@ test('会话标识不含服务地址，换种子就换会话', async t => {
 
 test('本机出图服务没开：退出码 3，探活在开会话之前', async t => {
   const { dir, model, flow } = files(t);
-  const server = http.createServer((req, res) => res.end('{}'));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  await new Promise(resolve => server.close(resolve));
+  const port = await closedPort();
   const out = path.join(dir, 'run');
   const r = await paint([model, '--backend', 'comfyui', '--local-url', `http://127.0.0.1:${port}`, '--workflow', flow, '--out', out]);
   assert.equal(r.code, 3);
@@ -146,14 +193,51 @@ test('已完成的不起浏览器：直接交回已有产物', async t => {
   } finally {
     session.release();
   }
-  const saved = process.env.BEIMING_CHROME;
-  process.env.BEIMING_CHROME = path.join(dir, 'no-such-browser');
-  t.after(() => { if (saved === undefined) delete process.env.BEIMING_CHROME; else process.env.BEIMING_CHROME = saved; });
+  noBrowser(t, dir);
   const r = await paint([model, '--backend', 'procedural', '--out', out, '--views', '8', '--view-size', '64', '--atlas-size', '64', '--seed', '1']);
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.envelope.data.painted, 0);
-  assert.equal(r.envelope.outputs.length, 2);
-  assert.deepEqual(r.envelope.outputs.map(o => o.kind), ['texture', 'provenance']);
+  assert.equal(r.envelope.outputs.length, 3);
+  assert.deepEqual(r.envelope.outputs.map(o => o.kind), ['texture', 'provenance', 'qa']);
+});
+
+test('用本机出图服务画完的再跑：服务关着也直接交回；产物被动过要接着画时才去探活', async t => {
+  const { dir, model, flow } = files(t);
+  const out = path.join(dir, 'done');
+  const inputs = { ...defaults, backend: 'comfyui', workflow: sha256(fs.readFileSync(flow, 'utf8')), seed: 1, views: 8, viewSize: 64, atlasSize: 64 };
+  const session = openSession(out, { inputs, mesh: { file: 'cube.glb', bytes: glb.length }, createdAt: '2026-12-07T00:00:00.000Z' });
+  try {
+    const mesh = cubeMesh();
+    // 出图用程序化的替身，只把后端名换成本机出图服务：这条测的是命令怎么对待「已做完」，不是出图
+    const provider = { ...createProvider({ backend: 'procedural' }), backend: 'comfyui', aigc: true };
+    await runPaint({ mesh, renderScreen: cpuScreens(mesh), provider, session, workflow: WORKFLOW });
+  } finally {
+    session.release();
+  }
+  noBrowser(t, dir);
+  const argv = [model, '--backend', 'comfyui', '--workflow', flow, '--local-url', `http://127.0.0.1:${await closedPort()}`,
+    '--out', out, '--views', '8', '--view-size', '64', '--atlas-size', '64', '--seed', '1'];
+  const done = await paint(argv);
+  assert.equal(done.code, 0, done.stderr);
+  assert.equal(done.envelope.data.painted, 0);
+  assert.equal(done.envelope.outputs.length, 3);
+  fs.appendFileSync(path.join(out, 'atlas.png'), 'x');
+  const broken = await paint(argv);
+  assert.equal(broken.code, 3);
+  assert.equal(broken.envelope.error.code, 'env.paint-local-down');
+});
+
+test('查共享显卡只问本机：没走本机出图服务时，COMFY_URL 不是回环地址字面量就不用它', async t => {
+  const { dir, model } = files(t);
+  const asked = await beacon(t);
+  noBrowser(t, dir);
+  setProcessEnv(t, 'BEIMING_SLOT_DIR', path.join(dir, 'slots'));   // 这台机器正有别的渲染占着槽位时也不受影响
+  // localhost 是主机名，不算回环地址字面量：旧写法会照着它去问
+  const r = await paint([model, '--backend', 'procedural', '--views', '8', '--view-size', '64', '--atlas-size', '64', '--out', path.join(dir, 'run')],
+    { COMFY_URL: `http://localhost:${asked.port}` });
+  assert.notEqual(r.code, 0);
+  assert.ok(r.envelope.warnings.some(w => w.code === 'paint.comfy-url-ignored'), JSON.stringify(r.envelope.warnings));
+  assert.equal(asked.hits, 0);
 });
 
 test('同目录有人在跑：退出码 5', async t => {
