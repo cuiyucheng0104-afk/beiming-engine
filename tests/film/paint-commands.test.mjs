@@ -139,6 +139,9 @@ test('05 端到端：会话已做完时 paint-act 在后台跑完、记下成败
   jobId = r.env.data.jobId;
   assert.ok(jobId);
   assert.equal(r.env.data.calls, 0);
+  // 出图上限和台账名由 paint-act 明确交给后台任务
+  const started = JSON.parse(fs.readFileSync(path.join(w.dir, 'out', 'jobs', jobId, 'job.json'), 'utf8'));
+  assert.deepEqual(started.args, { plan: planId, approval: null, calls: 0, ledger: null });
   const job = await waitJob(w.dir, jobId, { timeoutMs: 120000 });
   assert.equal(job.status, 'done', JSON.stringify(job.error));
   assert.equal(job.result.painted, 0);
@@ -283,9 +286,19 @@ test('09 后台任务的结算：按实际发出的出图请求数记；被取�
   assert.equal(ledgerOf('spend-2026-12-07-3.json').status, 'reserved');
   assert.equal(JSON.parse(fs.readFileSync(record, 'utf8')).calls, 6);
 
-  // 五、任务结束后会话记录读不出来：不知道发了几次请求，按上限记
+  // 五、结算不封顶：发出的请求比上限多（绘制命令没守住上限）也照实记
+  const d = reserve('spend-2026-12-07-5.json');
+  await assert.rejects(paintTask(ctx(7, { ledger: d }), { cli: fakeCli(v.dir, { add: 6, code: 1 }) }), e => e.code === 'failure.fake');
+  assert.deepEqual([ledgerOf(d).spentUsd, ledgerOf(d).status], [0.24, 'failed']);
+
+  // 六、不花钱的执行（一张都不用出）不带台账名：同名审批单以前结算过的台账一字不动
+  const settled = fs.readFileSync(path.join(v.dir, 'approvals', 'used', b), 'utf8');
+  await assert.rejects(paintTask(ctx(8, { approval: b, ledger: null, calls: 0 }), { cli: fakeCli(v.dir, { add: 0, code: 1 }) }), e => e.code === 'failure.fake');
+  assert.equal(fs.readFileSync(path.join(v.dir, 'approvals', 'used', b), 'utf8'), settled);
+
+  // 七、任务结束后会话记录读不出来：不知道发了几次请求，按上限记
   const c = reserve('spend-2026-12-07-4.json');
-  await assert.rejects(paintTask(ctx(6, { ledger: c }), { cli: fakeCli(v.dir, { add: 1, code: 1, corrupt: true }) }));
+  await assert.rejects(paintTask(ctx(9, { ledger: c }), { cli: fakeCli(v.dir, { add: 1, code: 1, corrupt: true }) }));
   assert.deepEqual([ledgerOf(c).spentUsd, ledgerOf(c).status], [0.16, 'failed']);
 });
 
