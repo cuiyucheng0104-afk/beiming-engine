@@ -5,28 +5,31 @@
 // frames 每帧 8 个数：位置、单位四元数、等比缩放；没有 frames 的道具静止，网格坐标就是世界坐标。
 //
 //   readGeometry(file, { filmFrameCount }) → { file, ground, frameCount, props: [{ name, mesh, standing, material, contact, frames }] }
+//     记录省略 frameCount 时返回的 frameCount 沿用 filmFrameCount（都没有为 null）
 //   poseVerts(verts, frames, f) → 第 f 帧变到世界坐标的顶点（Float64Array）；frames 为 null 时原样返回
-// 记录不合规一律抛用法错误（exit 2），报错写清是哪个道具的哪个字段、应该是什么。
+// 记录不合规一律抛用法错误（exit 2，错误码 usage.bad-geometry，出片编排靠它与参数不匹配区分开），报错写清是哪个道具的哪个字段、应该是什么。
 import fs from 'node:fs';
 import { makeMesh } from '../../../engine/form/bvh.js';
 import { usageError } from './cli-kit.mjs';
 
 export const GEOMETRY_FORMAT = 'beiming.qa.geometry/1';
 const HINT = '照 docs/quality/QA-GATE.md 第 4.7 节的形状改几何记录';
-const bad = msg => usageError(`几何记录不合规：${msg}`, HINT);
+const bad = msg => usageError(`几何记录不合规：${msg}`, HINT, 'usage.bad-geometry');
+// 报错里回显收到的值：记录来自 JSON，非字符串一律按 JSON 写，避免对象的 toString 被改掉时拼报错本身抛错
+const show = v => (typeof v === 'string' ? v : JSON.stringify(v));
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 export function readGeometry(file, { filmFrameCount = null } = {}) {
   let doc;
   try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw bad(`${file} 读不出来或不是合法 JSON：${e.message}`); }
   if (!isObj(doc)) throw bad('顶层应该是一个对象');
-  if (doc.format !== GEOMETRY_FORMAT) throw bad(`format 应该是「${GEOMETRY_FORMAT}」，收到「${doc.format}」`);
-  const ground = doc.ground ?? 0;
+  if (doc.format !== GEOMETRY_FORMAT) throw bad(`format 应该是「${GEOMETRY_FORMAT}」，收到「${show(doc.format)}」`);
+  const ground = doc.ground === undefined ? 0 : doc.ground;
   if (typeof ground !== 'number' || !Number.isFinite(ground)) throw bad('ground（地面高度，米）应该是有限数');
   if (!Array.isArray(doc.props) || !doc.props.length) throw bad('props 应该是至少有一个道具的数组');
   const anyFrames = doc.props.some(p => isObj(p) && p.frames !== undefined);
-  let frameCount = doc.frameCount ?? null;
-  if (frameCount !== null && !(Number.isInteger(frameCount) && frameCount > 0)) throw bad(`frameCount 应该是正整数，收到「${doc.frameCount}」`);
+  const frameCount = doc.frameCount === undefined ? null : doc.frameCount;
+  if (doc.frameCount !== undefined && !(Number.isInteger(frameCount) && frameCount > 0)) throw bad(`frameCount 应该是正整数，收到「${show(doc.frameCount)}」`);
   if (anyFrames && frameCount === null) throw bad('有道具带 frames 时 frameCount 必填（正整数）');
   if (frameCount !== null && filmFrameCount !== null && frameCount !== filmFrameCount) throw bad(`frameCount 是 ${frameCount}，作品描述的帧数是 ${filmFrameCount}，两者应该相等`);
 
@@ -63,7 +66,7 @@ export function readGeometry(file, { filmFrameCount = null } = {}) {
     if (!names.has(n)) throw bad(`道具「${p.name}」的 contact 里有不存在的道具名「${n}」`);
     if (n === p.name) throw bad(`道具「${p.name}」的 contact 不应该写自己`);
   }
-  return { file, ground, frameCount, props };
+  return { file, ground, frameCount: frameCount ?? filmFrameCount, props };
 }
 
 // p' = s · R(q) · p + t

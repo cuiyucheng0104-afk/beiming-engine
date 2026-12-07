@@ -168,17 +168,16 @@ async function runGroups(sub, opts, input) {
   const groups = sub === 'report' ? ALL.filter(g => !(opts.skip || []).includes(g)) : [sub];
   const bad = (opts.skip || []).filter(g => !ALL.includes(g));
   if (bad.length) throw usageError(`--skip 只认 ${ALL.join(',')}，收到 ${bad.join(',')}`);
+  // 几何记录在任何一组开跑前读完：记录有错是作品交上来的东西有错，要在缺环境、容器坏之前就报出来
+  let geometry = null;
+  if (groups.some(g => GEOMETRY.includes(g))) {
+    const file = recordFile('geometry');
+    if (file) geometry = readGeometry(file, { filmFrameCount: ctx.film?.frameCount ?? null });
+  }
   const offlinePlates = sub === 'plates' && !opts.images.length && recordFile('plates');
   const noFfmpeg = sub === 'texts' || offlinePlates || groups.every(g => GEOMETRY.includes(g));
   const env = noFfmpeg ? { node: process.versions.node, platform: `${process.platform}-${process.arch}`, warnings: [] } : await envInfo();
   const warnings = [...ctx.warnings, ...env.warnings];
-  let geometry;
-  function loadGeometry() {
-    if (geometry !== undefined) return geometry;
-    const file = recordFile('geometry');
-    if (!file) return (geometry = null);
-    return (geometry = readGeometry(file, { filmFrameCount: ctx.film?.frameCount ?? null }));
-  }
   const checks = [], skipped = [], extra = {}, errors = [];
   let probe = null, facts = null, foi = [], verifier;
   function recordVerifier() {
@@ -286,7 +285,7 @@ async function runGroups(sub, opts, input) {
         const r = await runSync({ input, profile: ctx.profile, film: ctx.film, events, probe, timeoutMs: ctx.timeoutMs });
         checks.push(...r.checks);
       } else if (GEOMETRY.includes(g)) {
-        const geo = loadGeometry();
+        const geo = geometry;
         let why = geo ? null : '作品没有几何记录 work/geometry.json';
         if (geo && g === 'sweep' && geo.props.length < 2) why = '几何记录里不到两个道具，没有可以互相比的';
         if (why) {
@@ -316,7 +315,12 @@ async function runGroups(sub, opts, input) {
     profile: ctx.profile, checks, groups: groups.filter(g => !skipped.some(s => s.group === g)), skipped, warnings,
     env: { ffmpeg: env.ffmpeg ?? null, node: env.node, platform: env.platform }, extra: { ...extra, facts: facts || null, framesOfInterest: foi },
   });
-  return { report, errors, ctx, probe, foi };
+  return { report, errors, ctx, probe, foi, geometryFile: geometry?.file ?? null };
+}
+
+// 真实路径：文件还不存在时它不可能就是已读的几何记录，按解析后的路径比
+function realOrResolved(p) {
+  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
 }
 
 async function knownIssues(film) {
@@ -405,11 +409,20 @@ async function main(argv) {
 
   const input = spec.pos ? positionals[0] : null;
   if (input) checkInput(input);
-  const { report, errors, ctx, probe, foi } = await runGroups(sub, opts, input);
+  const { report, errors, ctx, probe, foi, geometryFile } = await runGroups(sub, opts, input);
+  if (sub === 'report' && !report.checks.length) {
+    throw usageError(`没有执行任何检查，不写报告：${report.skipped.map(x => `${x.group}（${x.reason}）`).join('、') || '全部检查组都被 --skip 跳过'}`, '少跳过几组，或给出几何记录（--geometry / 运行目录的 work/geometry.json）');
+  }
   const outputs = [];
   let outDir = opts.out ? path.resolve(opts.out) : null;
+  if (sub === 'report') outDir = outDir || defaultOutDir(input);
+  const outNames = sub === 'report' ? ['report.json', 'report.md', 'contact.jpg'] : outDir ? [`${sub}.json`] : [];
+  if (geometryFile) {
+    const geo = realOrResolved(geometryFile);
+    const hit = outNames.map(n => path.join(outDir, n)).find(f => realOrResolved(f) === geo);
+    if (hit) throw usageError(`输出文件 ${rel(hit)} 就是读取的几何记录，写报告会覆盖几何记录`, '把 --out 换到别的目录，或把几何记录换个文件名');
+  }
   if (sub === 'report') {
-    outDir = outDir || defaultOutDir(input);
     const files = [];
     let sheet = null;
     if (!opts.noSheet && probe?.video) {

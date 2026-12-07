@@ -88,6 +88,37 @@ test('悬空大件：两个不相连的盒子拼成一个道具 → contact-isla
   assert.equal(c.findings[0].detail.minGap, 0.5);
 });
 
+// 绕 z 轴（axis='z'）或 x 轴转 angle 后平移到 (cx, cy, cz)
+function turned(m, axis, angle, cx, cy, cz) {
+  const c = Math.cos(angle), s = Math.sin(angle), verts = [];
+  for (let i = 0; i < m.verts.length; i += 3) {
+    const [x, y, z] = m.verts.slice(i, i + 3);
+    if (axis === 'z') verts.push(c * x - s * y + cx, s * x + c * y + cy, z + cz);
+    else verts.push(x + cx, c * y - s * z + cy, s * y + c * z + cz);
+  }
+  return { verts, tris: m.tris };
+}
+
+test('正交叠放的两根木梁（长 4 米、截面 1 米见方，接触面贴合、各自独立顶点）：算接触，不是悬空', () => {
+  const c = run([{ name: 'beams', mesh: merge(box(0, 0.5, 0, 4, 1, 1), box(0, 1.5, 0, 1, 1, 4)) }])['layer-a.contact-islands'];
+  assert.equal(c.status, 'pass', JSON.stringify(c.findings));
+  assert.equal(c.evidence.props[0].macro, 0);
+  assert.equal(c.evidence.props[0].contactIslands, 1);
+});
+
+test('棱对棱接触（两个转了 45° 的方块，只在两条棱的中点相碰）：算接触', () => {
+  const h = Math.SQRT1_2;
+  const c = run([{ name: 'ridges', mesh: merge(turned(box(0, 0, 0, 1, 1, 1), 'z', Math.PI / 4, 0, 0, 0), turned(box(0, 0, 0, 1, 1, 1), 'x', Math.PI / 4, 0, 2 * h, 0)) }])['layer-a.contact-islands'];
+  assert.equal(c.status, 'pass', JSON.stringify(c.findings));
+});
+
+test('对照：上面那根木梁抬高 0.1 米，确实悬空 → contact-islands 仍不通过', () => {
+  const c = run([{ name: 'beams', mesh: merge(box(0, 0.5, 0, 4, 1, 1), box(0, 1.6, 0, 1, 1, 4)) }])['layer-a.contact-islands'];
+  assert.equal(c.status, 'fail');
+  assert.match(c.findings[0].message, /beams 有 1 个大件悬空/);
+  assert.equal(c.evidence.props[0].contactIslands, 2);
+});
+
 test('自相交：同一块网格里两片互相穿过 → self-intersection 不通过；分开的两块互相穿插只记证据', () => {
   const within = run([{ name: 'fan', mesh: crossedSheets() }])['layer-a.self-intersection'];
   assert.equal(within.status, 'fail');
@@ -161,10 +192,13 @@ test('记录不合规：逐条抛用法错误，报错写清哪个道具的哪�
     [{ format: GEOMETRY_FORMAT, frameCount: 1, props: [{ ...ok, frames: [0, 0, 0, 0, 0, 0, 1, 0] }] }, /第 0 帧缩放应该大于 0/],
     [{ format: GEOMETRY_FORMAT, props: [{ ...ok, standing: 'yes' }] }, /道具「a」的 standing 应该是 true 或 false/],
     [{ format: GEOMETRY_FORMAT, props: [{ ...ok, contact: ['ghost'] }] }, /道具「a」的 contact 里有不存在的道具名「ghost」/],
+    [{ format: GEOMETRY_FORMAT, ground: null, props: [ok] }, /ground.*有限数/],
+    [{ format: GEOMETRY_FORMAT, frameCount: null, props: [ok] }, /frameCount 应该是正整数，收到「null」/],
+    [{ format: { toString: null }, props: [ok] }, /format 应该是「beiming\.qa\.geometry\/1」，收到「\{"toString":null\}」/],
   ];
   for (const [doc, re] of cases) {
     const file = writeJson(path.join(dir, `bad${n++}.json`), doc);
-    assert.throws(() => readGeometry(file), e => e instanceof QaError && e.exitCode === EXIT.USAGE && e.code === 'usage.bad-value' && re.test(e.message), String(re));
+    assert.throws(() => readGeometry(file), e => e instanceof QaError && e.exitCode === EXIT.USAGE && e.code === 'usage.bad-geometry' && re.test(e.message), String(re));
   }
   const fc = writeJson(path.join(dir, `bad${n++}.json`), { format: GEOMETRY_FORMAT, frameCount: 12, props: [ok] });
   assert.throws(() => readGeometry(fc, { filmFrameCount: 48 }), /frameCount 是 12，作品描述的帧数是 48/);

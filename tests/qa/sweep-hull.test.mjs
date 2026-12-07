@@ -61,6 +61,13 @@ test('两个都静止的道具只判一次', () => {
   assert.deepEqual(c.findings[0].frames, [0, 12]);
 });
 
+test('静止记录省略 frameCount 时沿用作品帧数：两个全程重叠的静止道具报整段 [0, 48)', () => {
+  const file = writeJson(path.join(dir, `s${n++}.json`), docOf([{ name: 'a', mesh: unit() }, { name: 'b', mesh: box(0.5, 0, 0, 1, 1, 1) }]));
+  const c = runSweep({ geometry: readGeometry(file, { filmFrameCount: 48 }) }).checks[0];
+  assert.deepEqual(c.findings[0].frames, [0, 48]);
+  assert.equal(c.evidence.frameCount, 48);
+});
+
 test('64 个道具分散成格子、各自原地小幅移动：零发现，粗筛挡掉全部精确判定', () => {
   const F = 97, props = [];
   for (let i = 0; i < 64; i++) {
@@ -126,12 +133,35 @@ test('report：运行目录带 work/geometry.json 时两组都执行，悬空大
   assert.equal(bad.code, 2);
 });
 
-test('report：没有几何记录时两组记为未执行，不算失败', () => {
+test('report：其余组全跳过、又没有几何记录时一项都没查，是用法错误，不写报告；错误里写明各组没执行的理由', () => {
   const run = runDirWith(null);
   const r = qa(['report', path.join(run, 'master.mp4'), '--skip', OLD, '--no-sheet', '--out', path.join(run, 'qa')]);
-  assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(r.env.result.skipped, ['layer-a', 'sweep'].map(group => ({ group, reason: '作品没有几何记录 work/geometry.json' })));
-  assert.deepEqual(r.env.result.checks, []);
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.env.error.message, /没有执行任何检查.*layer-a（作品没有几何记录 work\/geometry\.json）.*sweep（作品没有几何记录 work\/geometry\.json）/);
+  assert.ok(!fs.existsSync(path.join(run, 'qa')), '不写出校验通不过的空报告');
+});
+
+test('输出文件就是几何记录本身时按用法错误退出，一个文件都不写（layer-a、sweep、report）', () => {
+  const doc = docOf([{ name: 'rock', mesh: unit() }, mover()], N);
+  for (const [sub, name] of [['layer-a', 'layer-a.json'], ['sweep', 'sweep.json']]) {
+    const work = path.join(dir, `same${n++}`);
+    fs.mkdirSync(work);
+    const file = writeJson(path.join(work, name), doc);
+    const before = fs.readFileSync(file, 'utf8');
+    const r = qa([sub, '--geometry', `./${name}`, '--out', '.'], { cwd: work });
+    assert.equal(r.code, 2, `${sub}：${r.stderr}`);
+    assert.match(r.env.error.message, /会覆盖几何记录/);
+    assert.equal(fs.readFileSync(file, 'utf8'), before, `${sub} 不能改动几何记录`);
+    assert.deepEqual(fs.readdirSync(work), [name]);
+  }
+  const run = runDirWith(null);
+  fs.mkdirSync(path.join(run, 'qa'));
+  const file = writeJson(path.join(run, 'qa', 'report.json'), doc);
+  const before = fs.readFileSync(file, 'utf8');
+  const r = qa(['report', path.join(run, 'master.mp4'), '--skip', OLD, '--no-sheet', '--geometry', file, '--out', path.join(run, 'qa')]);
+  assert.equal(r.code, 2, r.stderr);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(path.join(run, 'qa')), ['report.json']);
 });
 
 test('report：没有几何记录时，其余检查组的结果与跳过两组时完全一样', { skip: haveFfmpeg ? false : '没有 FFmpeg ≥ 7（D09），跳过' }, () => {

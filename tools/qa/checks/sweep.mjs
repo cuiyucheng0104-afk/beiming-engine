@@ -24,7 +24,7 @@ export function runSweep({ geometry }) {
     for (let i = 0; i < v.length; i++) ctr[i % 3] += v[i] / n;
     let radius = 0;
     for (let i = 0; i < v.length; i += 3) radius = Math.max(radius, Math.hypot(v[i] - ctr[0], v[i + 1] - ctr[1], v[i + 2] - ctr[2]));
-    return { p, hull, ctr: Float64Array.from(ctr), radius, posed: new Map() };
+    return { p, hull, ctr: Float64Array.from(ctr), radius };
   });
   for (const b of bodies.filter(x => !x.hull)) {
     finding(c, { key: `no-hull@${b.p.name}`, target: b.p.name,
@@ -35,24 +35,29 @@ export function runSweep({ geometry }) {
     if (!b.p.frames) return [b.ctr, b.radius];
     return [poseVerts(b.ctr, b.p.frames, f), b.radius * b.p.frames[8 * f + 7]];
   };
+  // 变换后的凸包只在当前帧内复用：留到整组结束，道具多、帧多时内存随 道具数 × 帧数 涨
+  let posed = new Map();
   const hullAt = (b, f) => {
     if (!b.p.frames) return b.hull;
-    if (!b.posed.has(f)) b.posed.set(f, { verts: poseVerts(b.hull.verts, b.p.frames, f), tris: b.hull.tris });
-    return b.posed.get(f);
+    if (!posed.has(b)) posed.set(b, { verts: poseVerts(b.hull.verts, b.p.frames, f), tris: b.hull.tris });
+    return posed.get(b);
   };
 
   const allowed = new Set();
   for (const p of props) for (const n of p.contact) allowed.add([p.name, n].sort().join('\u0000'));
-  let coarseTests = 0, exactTests = 0, pairs = 0;
-  const runs = [];
-  const ok = bodies.filter(b => b.hull);
+  const ok = bodies.filter(b => b.hull), todo = [];
   for (let i = 0; i < ok.length; i++) for (let j = i + 1; j < ok.length; j++) {
     const A = ok[i], B = ok[j];
-    if (allowed.has([A.p.name, B.p.name].sort().join('\u0000'))) continue;
-    pairs++;
-    const still = !A.p.frames && !B.p.frames;
-    let start = -1;
-    for (let f = 0; f < (still ? 1 : N); f++) {
+    if (!allowed.has([A.p.name, B.p.name].sort().join('\u0000'))) todo.push({ A, B, still: !A.p.frames && !B.p.frames, start: -1, idx: todo.length });
+  }
+  const pairs = todo.length;
+  let coarseTests = 0, exactTests = 0;
+  const runs = [];
+  for (let f = 0; f < N; f++) {
+    posed = new Map();
+    for (const t of todo) {
+      if (t.still && f > 0) continue;
+      const { A, B } = t;
       coarseTests++;
       const [ca, ra] = sphere(A, f), [cb, rb] = sphere(B, f);
       let hit = false;
@@ -60,12 +65,14 @@ export function runSweep({ geometry }) {
         exactTests++;
         hit = hullPairIntersects(hullAt(A, f), hullAt(B, f));
       }
-      if (hit && start < 0) start = f;
-      if (!hit && start >= 0) { runs.push([A.p.name, B.p.name, start, f]); start = -1; }
+      if (hit && t.start < 0) t.start = f;
+      if (!hit && t.start >= 0) { runs.push([t.idx, A.p.name, B.p.name, t.start, f]); t.start = -1; }
     }
-    if (start >= 0) runs.push([A.p.name, B.p.name, start, N]);
   }
-  for (const [a, b, s, e] of runs) {
+  for (const t of todo) if (t.start >= 0) runs.push([t.idx, t.A.p.name, t.B.p.name, t.start, N]);
+  // 发现按道具对、再按起始帧排，与逐对扫描的顺序一致
+  runs.sort((x, y) => x[0] - y[0] || x[3] - y[3]);
+  for (const [, a, b, s, e] of runs) {
     finding(c, { key: `${a}|${b}@${s}`, target: `${a} × ${b}`, frames: [s, e],
       message: `道具 ${a} 和 ${b} 的凸包在第 ${s}–${e - 1} 帧相交（共 ${e - s} 帧）`,
       hint: '按帧号看这两件东西是否真的穿进去了；本来就该接触的在几何记录里给其中一个写 contact' });
