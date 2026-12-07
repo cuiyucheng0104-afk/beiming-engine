@@ -60,6 +60,16 @@
     "pitchYawWave"
    ]
   },
+  "engine/form/bent-ao.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildBentAoScene",
+    "coneOcclusion",
+    "decodeBentNormalMap",
+    "encodeBentNormalMap",
+    "evalBentAo"
+   ]
+  },
   "engine/form/bvh.js": {
    "stability": "experimental",
    "exports": [
