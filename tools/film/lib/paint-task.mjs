@@ -64,7 +64,7 @@ export async function paintTask(ctx, { cli = PAINT_CLI } = {}) {
   ctx.emit('paint-start', { plan: plan.id, session: plan.session, calls: cap });
 
   const timeoutSec = Math.ceil(cap * plan.timeoutMs / 1000) + STARTUP_SEC;
-  let res = null, failure = null, envelope = null, started = false, beforeRun = null, before = new Set(), painted, spentUsd;
+  let res = null, failure = null, envelope = null, started = false, beforeRun = null, before = new Set(), spentUsd;
   try {
     beforeRun = readRun(out);
     before = new Set(Object.keys(beforeRun?.views ?? {}));
@@ -84,7 +84,6 @@ export async function paintTask(ctx, { cli = PAINT_CLI } = {}) {
     }
     spentUsd = fromMicro(made * unit);
     const after = Object.keys(run?.views ?? {});
-    painted = after.filter(id => !before.has(id)).length;
     const code = res ? res.code : failure?.exitCode ?? EXIT.RUN;
     const cancelled = ctx.signal.aborted || code === 130 || code === 143;
     if (ledger !== null) settleLedger(filmDir, ledger, { spentUsd, status: code === 0 ? 'done' : cancelled ? 'cancelled' : 'failed' });
@@ -108,8 +107,9 @@ export async function paintTask(ctx, { cli = PAINT_CLI } = {}) {
 
   checkPaintOutputs({ out, envelope, loadRaw: () => loadFilm(filmDir).raw });
   const { data } = envelope;
-  ctx.emit('paint-done', { session: data.session, painted, spentUsd });
+  // 画了几张照绘制命令报的：图被删后补画的视角在记录里前后都有，按记录的差数不出来
+  ctx.emit('paint-done', { session: data.session, painted: data.painted, spentUsd });
   // 产物路径相对作品目录（信封里的是相对仓库根，作品链进 films/ 时会是绝对路径）
   const outputs = data.outputs.map(o => ({ path: `${plan.out}/${o.path}`, sha256: o.sha256 }));
-  return { session: data.session, painted, reused: data.reused, coverage: data.coverage, outputs, aigc: data.aigc, spentUsd };
+  return { session: data.session, painted: data.painted, reused: data.reused, coverage: data.coverage, outputs, aigc: data.aigc, spentUsd };
 }
