@@ -342,3 +342,241 @@ test('零尺寸返回空结果，参数错误保留参数名和尺寸说明', ()
     assert.throws(() => fn({ ...guide, label: new Uint16Array(1) }), RangeError);
   }
 });
+
+const smooth = (x, y, c) => 0.45 + 0.1 * Math.sin(0.15 * x + 0.5 * c) + 0.05 * Math.cos(0.2 * y);
+const smooth1 = (x, y, c) => 0.45 + 0.1 * Math.sin(0.15 * x + 0.5 * c);
+
+test('块光流对齐整数和亚纹素偏移，零位移复用原图', () => {
+  const g = plane(128, 128), adj = paint.atlasAdjacency(g), anchor = view(g);
+  const base = Float64Array.from({ length: 3 * g.label.length }, (_, k) => anchor.rgba[4 * Math.floor(k / 3) + k % 3]);
+  const baseTrust = Float64Array.from(anchor.trust);
+  function error(rgba) {
+    let total = 0;
+    for (let y = 8; y < 120; y++) for (let x = 8; x < 120; x++) {
+      const p = y * g.width + x;
+      for (let c = 0; c < 3; c++) total += Math.abs(rgba[4 * p + c] - base[3 * p + c]);
+    }
+    return total / (112 * 112 * 3);
+  }
+  for (const [shift, before, after] of [[0, 0, 0], [1, 0.0880107800, 0.0014727456],
+    [1.5, 0.1263178937, 0.0255283678], [-2, 0.1580760888, 0.0677819091]]) {
+    const v = view(g, { shift }), out = checked(paint.alignViewByFlow, v, base, baseTrust, adj, g);
+    assert.equal(out.shifted, shift !== 0); assert.equal(out.blocks, shift === 0 ? 0 : 64);
+    if (shift === 0) assert.equal(out.rgba, v.rgba);
+    else assert.notEqual(out.rgba, v.rgba);
+    close(error(v.rgba), before, 1e-8); close(error(out.rgba), after, 1e-8);
+  }
+});
+
+test('逐纹素选视角用红黑迭代收敛，保留单一来源', () => {
+  const g = plane(64, 64), adj = paint.atlasAdjacency(g);
+  const a = view(g, { color: smooth1, trust: (x, y) => 1 + ((x * 7 + y * 13) % 5) / 100 });
+  const b = view(g, { color: smooth1, offset: 0.1, trust: (x, y) => 1.02 + ((x * 11 + y * 3) % 7) / 100 });
+  const initial = Int16Array.from(a.trust, (w, i) => b.trust[i] > w ? 1 : 0);
+  function boundaries(chosen) {
+    let edges = 0;
+    for (let i = 0; i < chosen.length; i++) {
+      if (adj.linkX[i] && chosen[i] !== chosen[i + 1]) edges++;
+      if (adj.linkY[i] && chosen[i] !== chosen[i + g.width]) edges++;
+    }
+    return edges;
+  }
+  const { chosen, rounds } = checked(paint.chooseViewPerTexel, [a, b], adj, g);
+  assert.ok(chosen instanceof Int16Array);
+  assert.equal(boundaries(initial), 2768); assert.equal(boundaries(chosen), 222);
+  assert.equal(chosen.filter(v => v === 1).length, 3924); assert.equal(rounds, 3);
+  assert.equal(row(chosen, 64, 0), '1111111100011111111111111111111111111111111111111111111111111111');
+  const only = paint.chooseViewPerTexel([view(g, { color: () => 0.2 })], adj, g);
+  assert.equal(only.rounds, 1); assert.ok(only.chosen.every(v => v === 0));
+});
+
+function overlapScene() {
+  const g = plane(128, 128, { split: 120, gutter: 4 });
+  const a = view(g, { x1: 80, color: smooth });
+  const b = view(g, { x0: 48, offset: 0.12, trust: 1.2, color: smooth });
+  return { g, a, b };
+}
+
+test('三层缝合降低接缝阶跃，度量沿用所选视角，同输入逐位可复现', t => {
+  const { g, a, b } = overlapScene(), r = checked(paint.consolidateAtlasViews, [a, b], g);
+  const { hard, labeled, final } = r.seams;
+  for (const seam of [hard, labeled, final]) assert.equal(seam.edges, 128);
+  close(hard.across, 0.1336256115, 1e-6); close(labeled.across, 0.1231239869, 1e-6); close(final.across, 0.0086447891, 1e-6);
+  assert.ok(final.across <= 0.5 * labeled.across);
+  assert.equal(r.flowViews, 0); assert.equal(r.rounds, 1); assert.equal(r.bleed.texels, 0);
+  for (const [source, counts] of [[r.winner, [512, 9728, 6144]], [r.chosen, [512, 5632, 10240]]]) {
+    assert.ok(source instanceof Int16Array);
+    assert.deepEqual([-1, 0, 1].map(v => source.filter(s => s === v).length), counts);
+    for (let p = 0; p < source.length; p++) {
+      const x = p % g.width;
+      assert.equal(source[p], x < 4 ? -1 : x < (source === r.winner ? 80 : 48) ? 0 : 1);
+    }
+  }
+  const samples = [[4, 0.5554858, 0.5881423, 0.5989790], [47, 0.6098691, 0.6358998, 0.6385695],
+    [48, 0.6253719, 0.6448219, 0.6400781], [80, 0.5426742, 0.5896993, 0.6383482],
+    [119, 0.5343102, 0.5705298, 0.6184777], [120, 0.5435429, 0.5843936, 0.6336293]];
+  for (const [x, ...rgb] of samples) {
+    const i = 4 * (64 * g.width + x);
+    for (let c = 0; c < 3; c++) close(r.rgba[i + c], rgb[c], 1e-6);
+    assert.equal(r.rgba[i + 3], 1);
+  }
+  for (let p = 0; p < g.label.length; p++) if (!g.label[p]) {
+    for (let c = 0; c < 4; c++) assert.equal(r.rgba[4 * p + c], 0);
+  }
+  assert.deepEqual(final, paint.measureSeams(r.rgba, r.chosen, r.adjacency, g.width, g.height));
+  const byWinner = paint.measureSeams(r.rgba, r.winner, r.adjacency, g.width, g.height).across;
+  close(byWinner, 0.0168689692, 1e-6); assert.notEqual(byWinner, final.across);
+  t.diagnostic(`硬替换、选视角、缝合阶跃 ${hard.across} / ${labeled.across} / ${final.across}，降幅 ${100 * (1 - final.across / labeled.across)}%`);
+});
+
+test('写回先区分接缝与内部，再补三圈边，透明度和带符号差值一同传播', t => {
+  const { g, a, b } = overlapScene(), r = paint.consolidateAtlasViews([a, b], g);
+  const present = image(g.width, g.height, (x, y, c) => !g.label[y * g.width + x] ? 0 : c === 3 ? 1 : 0.5);
+  const { color, offset } = checked(paint.consolidationWriteback, r, g, present);
+  const counts = [0, 0, 0];
+  for (let p = 0; p < g.label.length; p++) {
+    const x = p % g.width, alpha = color[4 * p + 3];
+    assert.equal(alpha, x === 0 ? 0 : x === 47 || x === 48 ? 1 : 0.5);
+    counts[2 * alpha]++;
+  }
+  assert.deepEqual(counts, [128, 16000, 256]);
+  t.diagnostic('写回透明度 0 / 0.5 / 1 的格数 ' + counts.join(' / '));
+  const first = 4 * 64 * g.width;
+  assert.deepEqual(offset.slice(first, first + 4), new Float32Array(4));
+  close(offset[first + 16], 0.0554858446, 1e-7); close(offset[first + 4], 0.0535723045, 1e-7);
+  assert.equal(offset[first + 19], 1); assert.equal(offset[first + 7], 1);
+  assert.ok(offset.some((v, i) => i % 4 < 3 && v < 0));
+  const full = paint.consolidationWriteback(r, g);
+  assert.equal(full.offset, null);
+  for (let x = 0; x <= 4; x++) assert.equal(full.color[first + 4 * x + 3], x === 0 ? 0 : 1);
+});
+
+test('单视角保留原有细节，空视角仍返回完整的零观测结果', () => {
+  const { g, a } = overlapScene(), only = paint.consolidateAtlasViews([a], g);
+  let maxError = 0;
+  for (let p = 0; p < g.label.length; p++) {
+    assert.equal(only.rgba[4 * p + 3], a.trust[p] > 0 ? 1 : 0);
+    for (let c = 0; c < 3; c++) maxError = Math.max(maxError, Math.abs(only.rgba[4 * p + c] - a.rgba[4 * p + c]));
+  }
+  assert.ok(maxError < 1e-6);
+  const empty = paint.consolidateAtlasViews([], g);
+  assert.ok(empty.rgba.every(v => v === 0)); assert.ok(empty.chosen.every(v => v === -1)); assert.ok(empty.winner.every(v => v === -1));
+  assert.equal(empty.rounds, 1); assert.equal(empty.flowViews, 0); assert.equal(empty.bleed.observations, 0);
+  for (const result of [only, empty]) for (const seam of Object.values(result.seams)) {
+    assert.deepEqual(seam, { across: 0, within: 0, contrast: 1, edges: 0 });
+  }
+});
+
+test('提高相邻部件的亮度，缝合结果止于部件分界', () => {
+  const { g, a, b } = overlapScene(), r = paint.consolidateAtlasViews([a, b], g);
+  const altered = b.rgba.slice();
+  for (let p = 0; p < g.label.length; p++) if (p % g.width >= 120) {
+    for (let c = 0; c < 3; c++) altered[4 * p + c] += 0.3;
+  }
+  const other = paint.consolidateAtlasViews([a, { ...b, rgba: altered }], g);
+  for (let y = 0; y < g.height; y++) {
+    assert.equal(r.adjacency.linkX[y * g.width + 119], 0);
+    for (let x = 0; x <= 119; x++) for (let c = 0; c < 4; c++) {
+      const i = 4 * (y * g.width + x) + c;
+      assert.ok(Math.abs(r.rgba[i] - other.rgba[i]) < 1e-6);
+    }
+  }
+});
+
+test('独立泊松求解按正向梯度装配，两点解析解与透明孔洞相符', () => {
+  const g = plane(3, 1), adj = paint.atlasAdjacency(g);
+  const target = Float64Array.of(0.2, 0.2, 0.2, 0.8, 0.8, 0.8, NaN, NaN, NaN);
+  const weights = Float64Array.of(1, 1, NaN);
+  const diffX = Float64Array.of(0.1, 0.1, 0.1, NaN, NaN, NaN, 0, 0, 0);
+  const out = checked(paint.screenedPoissonBlend, target, weights, diffX, new Float64Array(9), adj, g, 1);
+  for (let c = 0; c < 3; c++) {
+    close(out[c], 1.1 / 3, 1e-7); close(out[4 + c], 1.9 / 3, 1e-7);
+  }
+  assert.equal(out[3], 1); assert.equal(out[7], 1); assert.deepEqual(out.slice(8), new Float32Array(4));
+});
+
+test('贴图处理器检查视角和参考数组的类型与尺寸，零宽高返回空图', () => {
+  const g = plane(2, 2), adj = paint.atlasAdjacency(g), v = view(g), trust = new Float64Array(4);
+  const bad = (fn, name) => assert.throws(fn, { name: 'RangeError', message: name + ' 的数组类型或长度与尺寸不符' });
+  bad(() => paint.alignViewByFlow(v, new Float64Array(11), trust, adj, g), 'baseRgb');
+  bad(() => paint.alignViewByFlow(v, new Float64Array(12), v.trust, adj, g), 'baseTrust');
+  bad(() => paint.consolidateAtlasViews([v, { ...v, trust: new Float32Array(3) }], g), 'views[1].trust');
+  bad(() => paint.chooseViewPerTexel([{ ...v, rgba: new Float64Array(16) }], adj, g), 'views[0].rgba');
+  bad(() => paint.consolidateAtlasViews([{ ...v, interior: new Float32Array() }], g), 'views[0].interior');
+  for (const [w, h] of [[0, 3], [2, 0]]) {
+    const empty = plane(w, h), out = paint.consolidateAtlasViews([view(empty), view(empty)], empty);
+    assert.equal(out.rgba.length, 0); assert.equal(out.chosen.length, 0); assert.equal(out.flowViews, 0);
+    assert.equal(paint.consolidationWriteback(out, empty, new Float32Array()).offset.length, 0);
+  }
+});
+
+test('光流在有位移时仍保护部件边界、缺观测处及原透明度', () => {
+  const g = plane(64, 32, { split: 32 }), adj = paint.atlasAdjacency(g);
+  const ref = view(g), v = view(g, { shift: 1, trust: x => x >= 46 && x < 50 ? NaN : 1 });
+  const base = Float64Array.from({ length: 3 * g.label.length }, (_, i) => ref.rgba[4 * Math.floor(i / 3) + i % 3]);
+  for (let p = 0; p < g.label.length; p++) v.rgba[4 * p + 3] = (p % 4) / 4;
+  const out = paint.alignViewByFlow(v, base, Float64Array.from(ref.trust), adj, g);
+  assert.ok(out.shifted);
+  for (let p = 0; p < g.label.length; p++) {
+    const x = p % g.width;
+    assert.equal(out.rgba[4 * p + 3], v.rgba[4 * p + 3]);
+    if (x === 31 || (x >= 45 && x < 50)) {
+      for (let c = 0; c < 3; c++) assert.equal(out.rgba[4 * p + c], v.rgba[4 * p + c]);
+    }
+  }
+});
+
+test('第三个视角对齐到前两幅已配准图的加权平均', () => {
+  const g = plane(32, 32), n = g.label.length, adj = paint.atlasAdjacency(g);
+  const views = [view(g, { trust: 2 }), view(g, { shift: 1.5 }), view(g, { shift: -2 })];
+  const ref = new Float64Array(3 * n), w = new Float64Array(n).fill(2);
+  const colors = [views[0].rgba];
+  for (let i = 0; i < ref.length; i++) ref[i] = colors[0][4 * Math.floor(i / 3) + i % 3];
+  colors.push(paint.alignViewByFlow(views[1], ref, w, adj, g).rgba);
+  for (let i = 0; i < ref.length; i++) ref[i] = (2 * ref[i] + colors[1][4 * Math.floor(i / 3) + i % 3]) / 3;
+  colors.push(paint.alignViewByFlow(views[2], ref, w.fill(3), adj, g).rgba);
+
+  // 第一幅处处获选，数据权重为 3:1:1，梯度权重为 24:1:1。
+  const target = new Float64Array(3 * n), gradientImage = new Float64Array(3 * n);
+  const dx = new Float64Array(3 * n), dy = new Float64Array(3 * n);
+  for (let i = 0; i < target.length; i++) {
+    const k = 4 * Math.floor(i / 3) + i % 3;
+    target[i] = (3 * colors[0][k] + colors[1][k] + colors[2][k]) / 5;
+    gradientImage[i] = (24 * colors[0][k] + colors[1][k] + colors[2][k]) / 26;
+  }
+  for (let i = 0; i < target.length; i++) {
+    const p = Math.floor(i / 3);
+    if (adj.linkX[p]) dx[i] = gradientImage[i + 3] - gradientImage[i];
+    if (adj.linkY[p]) dy[i] = gradientImage[i + 3 * g.width] - gradientImage[i];
+  }
+  const expected = paint.screenedPoissonBlend(target, w.fill(5), dx, dy, adj, g);
+  const out = paint.consolidateAtlasViews(views, g);
+  assert.equal(out.flowViews, 2); assert.ok(out.chosen.every(v => v === 0));
+  for (let i = 0; i < expected.length; i++) close(out.rgba[i], expected[i], 1e-7);
+});
+
+test('硬替换滞回只影响对照，清除处写回整块颜色', () => {
+  const g = plane(3, 1);
+  const a = view(g, { color: x => x === 1 ? 0.9 : 0.2, core: x => x === 1 ? 0.3 : 1 });
+  const b = view(g, { color: () => 0.2, trust: 2 });
+  const r = paint.consolidateAtlasViews([a, b], g);
+  const other = paint.consolidateAtlasViews([a, b], g, { keepRatio: 0.6 });
+  assert.deepEqual(r.winner, Int16Array.of(0, 0, 0)); assert.deepEqual(other.winner, Int16Array.of(1, 1, 1));
+  assert.deepEqual(r.chosen, Int16Array.of(1, 1, 1)); assert.deepEqual(other.chosen, r.chosen);
+  assert.deepEqual(other.rgba, r.rgba); assert.deepEqual(r.rgba, b.rgba);
+  assert.deepEqual(r.bleed.mask, Uint8Array.of(0, 1, 0)); assert.equal(r.bleed.observations, 1);
+  const { color } = paint.consolidationWriteback(r, g, a.rgba);
+  assert.deepEqual(color.filter((_, i) => i % 4 === 3), Float32Array.of(0.5, 1, 0.5));
+});
+
+test('补边同时接到内部和接缝时取较小透明度', () => {
+  const g = plane(3, 1);
+  const result = { rgba: Float32Array.of(0.25, 0, 0, 1, 0, 0, 0, 0, 0.75, 0, 0, 1),
+    chosen: Int16Array.of(0, -1, 0), bleed: { mask: Uint8Array.of(1, 0, 0) } };
+  const present = Float32Array.of(0.5, 0, 0, 1, 0, 0, 0, 0, 0.5, 0, 0, 1);
+  const out = paint.consolidationWriteback(result, g, present);
+  assert.deepEqual(out.color.slice(4, 8), Float32Array.of(0.5, 0, 0, 0.5));
+  assert.equal(out.offset[0], -0.25); assert.equal(out.offset[8], 0.25);
+  present[11] = 0;
+  assert.equal(paint.consolidationWriteback(result, g, present).color[11], 1);
+});

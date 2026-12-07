@@ -13,6 +13,11 @@
 //   atlasAdjacency({ width, height, pos, nrm, label }) → { linkX, linkY, texels, reach }。
 //   measureSeams(rgba, chosen, adjacency, width, height) → { across, within, contrast, edges }。
 //   carveSilhouetteBleed(views, guide) → { views, mask, texels, observations }，只复制被清除的可信度图。
+//   alignViewByFlow(view, baseRgb, baseTrust, adjacency, guide) → { rgba, shifted, blocks }，按高频亮度对齐。
+//   chooseViewPerTexel(views, adjacency, guide) → { chosen, rounds }，为每个可见纹素选择颜色来源。
+//   screenedPoissonBlend(target, targetTrust, diffX, diffY, adjacency, guide, screen?) → 贴图 RGBA。
+//   consolidateAtlasViews(views, guide, { keepRatio }?) → { rgba, winner, chosen, adjacency, bleed, flowViews, rounds, seams }。
+//   consolidationWriteback(result, guide, present?) → { color, offset }，补边后的颜色图和可选的带符号差值图。
 //   画面和观测颜色均为显示编码的直通 RGBA；距离以米计，数组行主序，掩码非零为真。
 import { estimatePlaneTolerance } from './jbu.js';
 
@@ -676,4 +681,493 @@ export function carveSilhouetteBleed(views, guide) {
     texels += mask[p];
   }
   return { views: result, mask, texels, observations };
+}
+
+const atlasParams = Object.freeze({
+  highPassRadius: 2, blockSide: 16, minSamples: 12, minEnergy: 25, flowDamping: 120,
+  maxFlow: 3, minFlow: 0.08, diffusionPasses: 3, selfWeight: 2, diffusedWeight: 0.25, sampleMin: 0.04,
+  pairBase: 0.35, pairColor: 1.25, pairRange: 2 * Math.sqrt(3), missingFactor: 1.5, unaryWeight: 0.45,
+  maxRounds: 6, screen: 0.02, minAnchor: 0.25, maxAnchor: 4, omega: 1.78,
+  maxDepth: 2, minFineSide: 64, cycles: 2, fineSweeps: 12, coarseSweeps: 8, postSweeps: 14, bottomSweeps: 45,
+  keepRatio: 0.4, chosenData: 1.5, chosenGradient: 6, paddingPasses: 3, interiorAlpha: 0.5,
+  right: 1, left: 2, down: 4, up: 8, // 每格用四个比特记住相连的有效邻居。
+});
+
+function checkAtlasInputs(guide, adjacency) {
+  estimatePlaneTolerance(guide);
+  const n = guide.label.length;
+  check(adjacency.linkX, Uint8Array, n, 'linkX');
+  check(adjacency.linkY, Uint8Array, n, 'linkY');
+  let count = 0;
+  for (let p = 0; p < n; p++) if (guide.label[p]) count++;
+  check(adjacency.texels, Uint32Array, count, 'texels');
+  return n;
+}
+
+function checkObservation(view, n, name) {
+  check(view.rgba, Float32Array, 4 * n, name + '.rgba');
+  check(view.trust, Float32Array, n, name + '.trust');
+}
+
+function highPass(rgb, stride, trust, { width, height, label }) {
+  const lum = new Float64Array(label.length), row = new Float64Array(label.length);
+  const radius = atlasParams.highPassRadius;
+  for (let i = 0; i < lum.length; i++) {
+    if (!(trust[i] > 0)) continue;
+    const k = stride * i;
+    lum[i] = params.byte * (params.redLuma * rgb[k] + params.greenLuma * rgb[k + 1] + params.blueLuma * rgb[k + 2]);
+  }
+  for (let p = 0; p < lum.length; p++) {
+    if (!(trust[p] > 0)) continue;
+    const x = p % width, end = p + Math.min(radius, width - 1 - x);
+    let total = 0, count = 0;
+    for (let q = p - Math.min(x, radius); q <= end; q++) {
+      if (!(trust[q] > 0) || label[q] !== label[p]) continue;
+      total += lum[q]; count++;
+    }
+    row[p] = total / count;
+  }
+  for (let p = 0; p < lum.length; p++) {
+    if (!(trust[p] > 0)) continue;
+    const y = Math.floor(p / width), end = p + Math.min(radius, height - 1 - y) * width;
+    let total = 0, count = 0;
+    for (let q = p - Math.min(y, radius) * width; q <= end; q += width) {
+      if (!(trust[q] > 0) || label[q] !== label[p]) continue;
+      total += row[q]; count++;
+    }
+    lum[p] -= total / count;
+  }
+  return lum;
+}
+
+function blockFlow(hv, hr, trust, baseTrust, { linkX, linkY }, width, height) {
+  const side = atlasParams.blockSide, gx = Math.ceil(width / side), gy = Math.ceil(height / side);
+  const u = new Float64Array(gx * gy), v = new Float64Array(gx * gy), weight = new Float64Array(gx * gy);
+  let blocks = 0;
+  for (let by = 0; by < gy; by++) for (let bx = 0; bx < gx; bx++) {
+    const x0 = bx * side, y0 = by * side;
+    const x1 = Math.min(width - 1, x0 + side), y1 = Math.min(height - 1, y0 + side);
+    let a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0, count = 0;
+    for (let y = Math.max(1, y0); y < y1; y++) for (let x = Math.max(1, x0); x < x1; x++) {
+      const i = y * width + x;
+      if (!(trust[i] > 0) || !(baseTrust[i] > 0) || !linkX[i - 1] || !linkX[i] || !linkY[i - width] || !linkY[i]) continue;
+      const ix = (hv[i + 1] - hv[i - 1]) / 2, iy = (hv[i + width] - hv[i - width]) / 2;
+      const it = hv[i] - hr[i], w = Math.min(trust[i], baseTrust[i]);
+      a11 += w * ix * ix; a12 += w * ix * iy; a22 += w * iy * iy;
+      b1 += w * ix * it; b2 += w * iy * it;
+      count++;
+    }
+    if (count < atlasParams.minSamples || a11 + a22 < atlasParams.minEnergy) continue;
+    const p11 = a11 + atlasParams.flowDamping, p22 = a22 + atlasParams.flowDamping;
+    const det = p11 * p22 - a12 * a12;
+    if (det <= params.epsilon) continue;
+    const limit = atlasParams.maxFlow;
+    const du = clamp((-p22 * b1 + a12 * b2) / det, -limit, limit);
+    const dv = clamp((a12 * b1 - p11 * b2) / det, -limit, limit);
+    if (length2(du, dv) < atlasParams.minFlow) continue;
+    const b = by * gx + bx;
+    u[b] = du; v[b] = dv; weight[b] = a11 + a22;
+    blocks++;
+  }
+  return { u, v, weight, gx, gy, blocks };
+}
+
+function diffuseFlow({ u, v, weight, gx, gy }) {
+  for (let pass = 0; pass < atlasParams.diffusionPasses; pass++) {
+    const nextU = u.slice(), nextV = v.slice(), nextWeight = weight.slice();
+    for (let b = 0; b < u.length; b++) {
+      const x = b % gx, y = Math.floor(b / gx);
+      let su = atlasParams.selfWeight * u[b] * weight[b], sv = atlasParams.selfWeight * v[b] * weight[b];
+      let sw = atlasParams.selfWeight * weight[b];
+      for (let k = 0; k < 4; k++) {
+        const nx = x + params.tapX[k], ny = y + params.tapY[k];
+        if (nx < 0 || nx >= gx || ny < 0 || ny >= gy) continue;
+        const q = ny * gx + nx;
+        if (!(weight[q] > 0)) continue;
+        su += u[q] * weight[q]; sv += v[q] * weight[q]; sw += weight[q];
+      }
+      if (sw > 0) {
+        nextU[b] = su / sw; nextV[b] = sv / sw;
+        nextWeight[b] = Math.max(weight[b], atlasParams.diffusedWeight * sw);
+      }
+    }
+    u = nextU; v = nextV; weight = nextWeight;
+  }
+  return { u, v };
+}
+
+function alignObservation(view, baseRgb, baseTrust, adjacency, guide) {
+  const { width, height, label } = guide, { rgba, trust } = view;
+  const hr = highPass(baseRgb, 3, baseTrust, guide), hv = highPass(rgba, 4, trust, guide);
+  const grid = blockFlow(hv, hr, trust, baseTrust, adjacency, width, height);
+  if (!grid.blocks) return { rgba, shifted: false, blocks: 0 };
+  const { u, v } = diffuseFlow(grid), out = rgba.slice();
+  for (const p of adjacency.texels) {
+    if (!(trust[p] > 0)) continue;
+    const x = p % width, y = Math.floor(p / width);
+    const fx = (x + 0.5) / atlasParams.blockSide - 0.5, fy = (y + 0.5) / atlasParams.blockSide - 0.5;
+    const du = sample(u, grid.gx, grid.gy, fx, fy), dv = sample(v, grid.gx, grid.gy, fx, fy);
+    if (Math.abs(du) < atlasParams.sampleMin && Math.abs(dv) < atlasParams.sampleMin) continue;
+    const sx = clamp(x + du, 0, width - 1), sy = clamp(y + dv, 0, height - 1);
+    const x0 = Math.floor(sx), x1 = Math.min(width - 1, x0 + 1);
+    const y0 = Math.floor(sy), y1 = Math.min(height - 1, y0 + 1);
+    const a = y0 * width + x0, b = y0 * width + x1, c = y1 * width + x0, d = y1 * width + x1;
+    if (label[a] !== label[p] || label[b] !== label[p] || label[c] !== label[p] || label[d] !== label[p]) continue;
+    if (!(trust[a] > 0) || !(trust[b] > 0) || !(trust[c] > 0) || !(trust[d] > 0)) continue;
+    for (let k = 0; k < 3; k++) out[4 * p + k] = sample(rgba, width, height, sx, sy, 4, k);
+  }
+  return { rgba: out, shifted: true, blocks: grid.blocks };
+}
+
+export function alignViewByFlow(view, baseRgb, baseTrust, adjacency, guide) {
+  const n = checkAtlasInputs(guide, adjacency);
+  checkObservation(view, n, 'view');
+  check(view.interior, Float32Array, n, 'view.interior');
+  check(baseRgb, Float64Array, 3 * n, 'baseRgb');
+  check(baseTrust, Float64Array, n, 'baseTrust');
+  return alignObservation(view, baseRgb, baseTrust, adjacency, guide);
+}
+
+function rgbDistance(a, b, p) {
+  const i = 4 * p;
+  return length3(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2]);
+}
+
+function pairCost(views, p, q, u, v) {
+  if (u === v) return 0;
+  const a = views[u], b = views[v];
+  if (!(a.trust[q] > 0) || !(b.trust[p] > 0)) return atlasParams.missingFactor * atlasParams.pairBase;
+  return atlasParams.pairBase + atlasParams.pairColor
+    * (rgbDistance(a.rgba, b.rgba, p) + rgbDistance(a.rgba, b.rgba, q)) / atlasParams.pairRange;
+}
+
+function chooseLabels(views, { linkX, linkY, texels }, { width, height }) {
+  const chosen = new Int16Array(width * height).fill(-1), neighbors = new Uint32Array(4);
+  for (const p of texels) {
+    let best = 0;
+    for (let v = 0; v < views.length; v++) {
+      const w = views[v].trust[p];
+      if (!(w > best)) continue;
+      best = w; chosen[p] = v;
+    }
+  }
+  let rounds = 0;
+  while (rounds < atlasParams.maxRounds) {
+    rounds++;
+    let changed = 0;
+    for (let parity = 0; parity < 2; parity++) for (const p of texels) {
+      if (chosen[p] < 0) continue;
+      const x = p % width, y = Math.floor(p / width);
+      if (((x + y) & 1) !== parity) continue;
+      let count = 0;
+      if (linkX[p] && chosen[p + 1] >= 0) neighbors[count++] = p + 1;
+      if (x && linkX[p - 1] && chosen[p - 1] >= 0) neighbors[count++] = p - 1;
+      if (linkY[p] && chosen[p + width] >= 0) neighbors[count++] = p + width;
+      if (y && linkY[p - width] && chosen[p - width] >= 0) neighbors[count++] = p - width;
+      if (!count) continue;
+      let best = Infinity, pick = chosen[p];
+      for (let v = 0; v < views.length; v++) {
+        const w = views[v].trust[p];
+        if (!(w > 0)) continue;
+        let energy = -Math.log(Math.max(w, params.epsilon)) * atlasParams.unaryWeight;
+        for (let i = 0; i < count; i++) {
+          const q = neighbors[i];
+          energy += pairCost(views, p, q, v, chosen[q]);
+        }
+        if (energy < best - params.epsilon) { best = energy; pick = v; }
+      }
+      if (pick !== chosen[p]) { chosen[p] = pick; changed++; }
+    }
+    if (!changed) break;
+  }
+  return { chosen, rounds };
+}
+
+export function chooseViewPerTexel(views, adjacency, guide) {
+  const n = checkAtlasInputs(guide, adjacency);
+  for (let v = 0; v < views.length; v++) {
+    const name = 'views[' + v + ']';
+    checkObservation(views[v], n, name);
+    if (views[v].interior !== undefined) check(views[v].interior, Float32Array, n, name + '.interior');
+  }
+  return chooseLabels(views, adjacency, guide);
+}
+
+function prepareStencil(level) {
+  const { width, label, linkX, linkY, anchor } = level;
+  const edges = new Uint8Array(label.length), diag = anchor.slice();
+  for (let p = 0; p < label.length; p++) {
+    if (!label[p]) continue;
+    if (linkX[p] && label[p + 1]) { edges[p] |= atlasParams.right; diag[p]++; }
+    if (p % width && linkX[p - 1] && label[p - 1]) { edges[p] |= atlasParams.left; diag[p]++; }
+    if (linkY[p] && label[p + width]) { edges[p] |= atlasParams.down; diag[p]++; }
+    if (p >= width && linkY[p - width] && label[p - width]) { edges[p] |= atlasParams.up; diag[p]++; }
+  }
+  return { ...level, edges, diag };
+}
+
+function neighborSum(sum, u, i, rowStride, edges) {
+  if (edges & atlasParams.right) sum += u[i + 3];
+  if (edges & atlasParams.left) sum += u[i - 3];
+  if (edges & atlasParams.down) sum += u[i + rowStride];
+  if (edges & atlasParams.up) sum += u[i - rowStride];
+  return sum;
+}
+
+function relax({ width, height, diag, edges, rhs, u }, sweeps) {
+  const omega = atlasParams.omega, rowStride = 3 * width;
+  for (let sweep = 0; sweep < sweeps; sweep++) for (let parity = 0; parity < 2; parity++) {
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = (y + parity) & 1; x < width; x += 2) {
+        const p = row + x;
+        if (!(diag[p] > 0)) continue;
+        const gain = omega / diag[p], links = edges[p];
+        for (let i = 3 * p; i < 3 * p + 3; i++) {
+          u[i] = (1 - omega) * u[i] + gain * neighborSum(rhs[i], u, i, rowStride, links);
+        }
+      }
+    }
+  }
+}
+
+function restrictResidual(fine) {
+  const width = fine.width / 2, height = fine.height / 2, n = width * height;
+  const label = new Uint32Array(n), rhs = new Float64Array(3 * n), anchor = new Float64Array(n);
+  const linkX = new Uint8Array(n), linkY = new Uint8Array(n);
+  for (let cy = 0; cy < height; cy++) for (let cx = 0; cx < width; cx++) {
+    const p = cy * width + cx, first = 2 * cy * fine.width + 2 * cx;
+    for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+      const q = first + dy * fine.width + dx;
+      if (!fine.label[q]) continue;
+      if (!label[p]) label[p] = fine.label[q];
+      if (label[p] !== fine.label[q]) continue;
+      anchor[p] += fine.anchor[q];
+      for (let c = 0; c < 3; c++) {
+        const i = 3 * q + c;
+        const au = fine.diag[q] * fine.u[i] - neighborSum(0, fine.u, i, 3 * fine.width, fine.edges[q]);
+        rhs[3 * p + c] += fine.rhs[i] - au;
+      }
+    }
+  }
+  for (let p = 0; p < n; p++) {
+    if (!label[p]) continue;
+    const x = p % width, y = Math.floor(p / width), first = 2 * y * fine.width + 2 * x;
+    if (x + 1 < width && label[p] === label[p + 1]) {
+      linkX[p] = Boolean(fine.linkX[first + 1] || fine.linkX[first + fine.width + 1]);
+    }
+    if (y + 1 < height && label[p] === label[p + width]) {
+      linkY[p] = Boolean(fine.linkY[first + fine.width] || fine.linkY[first + fine.width + 1]);
+    }
+  }
+  return prepareStencil({ width, height, label, linkX, linkY, anchor, rhs, u: new Float64Array(3 * n) });
+}
+
+function poissonCycle(level, depth) {
+  const { width, height, label, u } = level;
+  relax(level, depth === 0 ? atlasParams.fineSweeps : atlasParams.coarseSweeps);
+  if (depth >= atlasParams.maxDepth || width < atlasParams.minFineSide || height < atlasParams.minFineSide
+      || width % 2 || height % 2) {
+    relax(level, atlasParams.bottomSweeps);
+    return;
+  }
+  const coarse = restrictResidual(level);
+  poissonCycle(coarse, depth + 1);
+  for (let cy = 0; cy < coarse.height; cy++) for (let cx = 0; cx < coarse.width; cx++) {
+    const p = cy * coarse.width + cx;
+    if (!coarse.label[p]) continue;
+    for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+      const q = (2 * cy + dy) * width + 2 * cx + dx;
+      if (label[q] !== coarse.label[p]) continue;
+      for (let c = 0; c < 3; c++) u[3 * q + c] += coarse.u[3 * p + c];
+    }
+  }
+  relax(level, atlasParams.postSweeps);
+}
+
+function solvePoisson(target, targetTrust, diffX, diffY, adjacency, guide, screen) {
+  const { width, height } = guide, n = width * height, out = new Float32Array(4 * n);
+  const label = new Uint32Array(n);
+  let total = 0, count = 0;
+  for (let p = 0; p < n; p++) {
+    if (!(targetTrust[p] > 0) || !guide.label[p]) continue;
+    label[p] = guide.label[p]; total += targetTrust[p]; count++;
+  }
+  if (!count) return out;
+  const mean = total / count, anchor = new Float64Array(n), rhs = new Float64Array(3 * n), u = target.slice();
+  for (let p = 0; p < n; p++) if (label[p]) {
+    anchor[p] = screen * clamp(targetTrust[p] / mean, atlasParams.minAnchor, atlasParams.maxAnchor);
+  }
+  const level = prepareStencil({ width, height, label, linkX: adjacency.linkX, linkY: adjacency.linkY, anchor, rhs, u });
+  for (let p = 0; p < n; p++) {
+    if (!label[p]) continue;
+    const edges = level.edges[p];
+    for (let i = 3 * p; i < 3 * p + 3; i++) {
+      let b = anchor[p] * target[i];
+      if (edges & atlasParams.right) b -= diffX[i];
+      if (edges & atlasParams.left) b += diffX[i - 3];
+      if (edges & atlasParams.down) b -= diffY[i];
+      if (edges & atlasParams.up) b += diffY[i - 3 * width];
+      rhs[i] = b;
+    }
+  }
+  for (let i = 0; i < atlasParams.cycles; i++) poissonCycle(level, 0);
+  for (let p = 0; p < n; p++) if (label[p]) {
+    for (let c = 0; c < 3; c++) out[4 * p + c] = clamp(u[3 * p + c], 0, 1);
+    out[4 * p + 3] = 1;
+  }
+  return out;
+}
+
+export function screenedPoissonBlend(target, targetTrust, diffX, diffY, adjacency, guide, screen = atlasParams.screen) {
+  const n = checkAtlasInputs(guide, adjacency);
+  check(target, Float64Array, 3 * n, 'target');
+  check(targetTrust, Float64Array, n, 'targetTrust');
+  check(diffX, Float64Array, 3 * n, 'diffX');
+  check(diffY, Float64Array, 3 * n, 'diffY');
+  return solvePoisson(target, targetTrust, diffX, diffY, adjacency, guide, screen);
+}
+
+function sourceColors(views, source) {
+  const out = new Float32Array(4 * source.length);
+  for (let p = 0; p < source.length; p++) {
+    if (source[p] < 0) continue;
+    const rgba = views[source[p]].rgba, i = 4 * p;
+    out[i] = rgba[i]; out[i + 1] = rgba[i + 1]; out[i + 2] = rgba[i + 2]; out[i + 3] = 1;
+  }
+  return out;
+}
+
+function divideRgb(sum, weight, texels, out) {
+  for (const p of texels) {
+    if (!(weight[p] > 0)) continue;
+    const i = 3 * p;
+    for (let c = 0; c < 3; c++) out[i + c] = sum[i + c] / weight[p];
+  }
+}
+
+function alignInOrder(views, adjacency, guide) {
+  const n = guide.label.length, aligned = [];
+  const sum = new Float64Array(3 * n), trustSum = new Float64Array(n), ref = new Float64Array(3 * n);
+  let flowViews = 0;
+  for (const view of views) {
+    let rgba = view.rgba;
+    if (aligned.length) {
+      divideRgb(sum, trustSum, adjacency.texels, ref);
+      const flow = alignObservation(view, ref, trustSum, adjacency, guide);
+      rgba = flow.rgba;
+      if (flow.shifted) flowViews++;
+    }
+    aligned.push({ rgba, trust: view.trust });
+    for (const p of adjacency.texels) {
+      const w = view.trust[p];
+      if (!(w > 0)) continue;
+      for (let c = 0; c < 3; c++) sum[3 * p + c] += w * rgba[4 * p + c];
+      trustSum[p] += w;
+    }
+  }
+  return { aligned, flowViews };
+}
+
+function blendSources(views, chosen, adjacency, guide) {
+  const n = chosen.length, { texels, linkX, linkY } = adjacency;
+  const target = new Float64Array(3 * n), targetTrust = new Float64Array(n);
+  const diffX = new Float64Array(3 * n), diffY = new Float64Array(3 * n);
+  const weightX = new Float64Array(n), weightY = new Float64Array(n);
+  function addGradient(p, q, v, w, { rgba, trust }, diff, weight) {
+    if (!(trust[q] > 0)) return;
+    const m = Math.min(w, trust[q]);
+    const e = m * m * (chosen[p] === v && chosen[q] === v ? atlasParams.chosenGradient : 1);
+    for (let c = 0; c < 3; c++) diff[3 * p + c] += e * (rgba[4 * q + c] - rgba[4 * p + c]);
+    weight[p] += e;
+  }
+  for (let v = 0; v < views.length; v++) {
+    const view = views[v];
+    for (const p of texels) {
+      const w = view.trust[p];
+      if (!(w > 0)) continue;
+      const wd = w * (chosen[p] === v ? atlasParams.chosenData : 1);
+      for (let c = 0; c < 3; c++) target[3 * p + c] += wd * view.rgba[4 * p + c];
+      targetTrust[p] += wd;
+      if (linkX[p]) addGradient(p, p + 1, v, w, view, diffX, weightX);
+      if (linkY[p]) addGradient(p, p + guide.width, v, w, view, diffY, weightY);
+    }
+  }
+  divideRgb(target, targetTrust, texels, target);
+  divideRgb(diffX, weightX, texels, diffX);
+  divideRgb(diffY, weightY, texels, diffY);
+  return solvePoisson(target, targetTrust, diffX, diffY, adjacency, guide, atlasParams.screen);
+}
+
+export function consolidateAtlasViews(views, guide, { keepRatio = atlasParams.keepRatio } = {}) {
+  const adjacency = atlasAdjacency(guide), { width, height } = guide, n = width * height;
+  const winner = new Int16Array(n).fill(-1), best = new Float64Array(n);
+  for (let v = 0; v < views.length; v++) {
+    checkObservation(views[v], n, 'views[' + v + ']');
+    for (const p of adjacency.texels) {
+      const q = views[v].trust[p];
+      if (!(q > 0) || (best[p] > 0 && best[p] >= keepRatio * q)) continue;
+      best[p] = q; winner[p] = v;
+    }
+  }
+  const hard = measureSeams(sourceColors(views, winner), winner, adjacency, width, height);
+  const { views: clean, mask, texels, observations } = carveSilhouetteBleed(views, guide);
+  const { aligned, flowViews } = alignInOrder(clean, adjacency, guide);
+  const { chosen, rounds } = chooseLabels(aligned, adjacency, guide);
+  const labeled = measureSeams(sourceColors(aligned, chosen), chosen, adjacency, width, height);
+  const rgba = blendSources(aligned, chosen, adjacency, guide);
+  const final = measureSeams(rgba, chosen, adjacency, width, height);
+  return { rgba, winner, chosen, adjacency, bleed: { mask, texels, observations }, flowViews, rounds, seams: { hard, labeled, final } };
+}
+
+function padColors(image, width, height) {
+  let old = image;
+  for (let pass = 0; pass < atlasParams.paddingPasses; pass++) {
+    const next = pass + 1 === atlasParams.paddingPasses ? new Float32Array(old) : new Float64Array(old);
+    for (let p = 0; p < width * height; p++) {
+      if (old[4 * p + 3] > 0) continue;
+      const x = p % width, y = Math.floor(p / width);
+      let r = 0, g = 0, b = 0, alpha = Infinity, count = 0;
+      for (let yy = Math.max(0, y - 1); yy <= Math.min(height - 1, y + 1); yy++) {
+        for (let xx = Math.max(0, x - 1); xx <= Math.min(width - 1, x + 1); xx++) {
+          const i = 4 * (yy * width + xx), a = old[i + 3];
+          if (!(a > 0)) continue;
+          r += old[i]; g += old[i + 1]; b += old[i + 2];
+          alpha = Math.min(alpha, a); count++;
+        }
+      }
+      if (!count) continue;
+      const i = 4 * p;
+      next[i] = r / count; next[i + 1] = g / count; next[i + 2] = b / count; next[i + 3] = alpha;
+    }
+    old = next;
+  }
+  return old;
+}
+
+export function consolidationWriteback(result, guide, present) {
+  estimatePlaneTolerance(guide);
+  const { width, height, label } = guide, n = label.length, { rgba, chosen, bleed } = result;
+  check(rgba, Float32Array, 4 * n, 'result.rgba');
+  if (present === undefined) return { color: padColors(rgba, width, height), offset: null };
+  check(present, Float32Array, 4 * n, 'present');
+  check(chosen, Int16Array, n, 'result.chosen');
+  check(bleed.mask, Uint8Array, n, 'result.bleed.mask');
+  const color = rgba.slice(), offset = new Float64Array(4 * n);
+  for (let p = 0; p < n; p++) {
+    const i = 4 * p;
+    if (!(rgba[i + 3] > 0) || !(present[i + 3] > 0)) continue;
+    for (let c = 0; c < 3; c++) offset[i + c] = rgba[i + c] - present[i + c];
+    offset[i + 3] = 1;
+    const x = p % width, y = Math.floor(p / width);
+    let seam = bleed.mask[p] !== 0;
+    for (let k = 0; k < 4 && !seam; k++) {
+      const nx = x + params.tapX[k], ny = y + params.tapY[k];
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+      const q = ny * width + nx;
+      seam = chosen[q] >= 0 && chosen[q] !== chosen[p] && label[q] === label[p];
+    }
+    color[i + 3] = seam ? 1 : atlasParams.interiorAlpha;
+  }
+  return { color: padColors(color, width, height), offset: padColors(offset, width, height) };
 }
