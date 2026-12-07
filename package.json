@@ -51,6 +51,7 @@
     "test:env": "node --test \"tests/env/*.test.mjs\"",
     "qa": "node tools/qa/cli.mjs",
     "paint": "node tools/paint/cli.mjs",
+    "dcc:sync": "node tools/dcc/sync.mjs",
     "test:qa": "node --test \"tests/qa/*.test.mjs\"",
     "comp:scan": "node tools/compliance/scan.mjs",
     "comp:rights": "node tools/compliance/rights-inventory.mjs --check",
