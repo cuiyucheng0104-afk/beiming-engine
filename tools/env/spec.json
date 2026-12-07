@@ -976,12 +976,59 @@
     {
       "name": "COMFY_URL",
       "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "共享 GPU 检查时查询的 ComfyUI 队列地址",
+      "purpose": "共享 GPU 检查时查询的 ComfyUI 队列地址；绘制贴图命令没设 BEIMING_PAINT_LOCAL_URL 时也用它当本机出图服务地址",
       "default": "http://127.0.0.1:8188",
       "readBy": [
         "engine/render/lib/slots.mjs",
-        "engine/render/native.mjs"
+        "engine/render/native.mjs",
+        "tools/paint/cli.mjs"
       ]
+    },
+    {
+      "name": "BEIMING_PAINT_BACKEND",
+      "group": "绘制贴图（tools/paint）",
+      "purpose": "绘制贴图命令的出图后端：comfyui（本机出图服务，AI 生成）或 procedural（程序化纹理，不用 AI）；--backend 优先",
+      "default": "comfyui",
+      "readBy": [
+        "tools/paint/cli.mjs"
+      ]
+    },
+    {
+      "name": "BEIMING_PAINT_LOCAL_URL",
+      "group": "绘制贴图（tools/paint）",
+      "purpose": "绘制贴图命令连的本机出图服务地址，只收 127.0.0.1 或 [::1] 的字面量；--local-url 优先，没设再退到 COMFY_URL",
+      "default": "http://127.0.0.1:8188",
+      "readBy": [
+        "tools/paint/cli.mjs"
+      ]
+    },
+    {
+      "name": "BEIMING_PAINT_WORKFLOW",
+      "group": "绘制贴图（tools/paint）",
+      "purpose": "绘制贴图命令用的 ComfyUI 工作流文件（「导出（API）」存的 JSON）；--workflow 优先",
+      "default": "不设（comfyui 后端必需）",
+      "readBy": [
+        "tools/paint/cli.mjs"
+      ]
+    },
+    {
+      "name": "BEIMING_PAINT_TIMEOUT_MS",
+      "group": "绘制贴图（tools/paint）",
+      "purpose": "绘制贴图命令每个视角出图的总时限（毫秒，1000–3600000）；--timeout-ms 优先",
+      "default": "600000",
+      "readBy": [
+        "tools/paint/cli.mjs"
+      ]
+    },
+    {
+      "name": "SOURCE_DATE_EPOCH",
+      "group": "绘制贴图（tools/paint）",
+      "purpose": "可复现构建的通行约定（十进制秒）：绘制贴图命令新建会话时拿它当创建时间，同样的输入写出逐字节相同的溯源记录",
+      "default": "不设（用当前时间）",
+      "readBy": [
+        "tools/paint/cli.mjs"
+      ],
+      "external": "可复现构建约定"
     },
     {
       "name": "BNE_OUT",
