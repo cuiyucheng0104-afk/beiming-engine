@@ -675,6 +675,34 @@ test('GLB：bufferView 带扩展、多个 buffer、第 0 个 buffer 带 uri 时�
   }
 });
 
+test('GLB：buffer 带扩展、BIN 里有不被任何视图覆盖的数据时整份不改写', () => {
+  // 第二段字节不在任何视图里，只可能被扩展按偏移直接引用。
+  const orphan = edit => glbOf([pngs[0], Uint8Array.of(0xae, 0xc3, 0x44, 0x1d, 0x93, 0x0b, 0xb8, 0x65)], json => {
+    const view = json.bufferViews.pop();
+    json.images.pop();
+    json.textures.pop();
+    edit(json, view);
+  });
+  const zeros = glbOf([pngs[0], new Uint8Array(8)], json => {
+    json.bufferViews.pop();
+    json.images.pop();
+    json.textures.pop();
+  });
+  const cases = [
+    [orphan((json, view) => {
+      json.buffers[0].extensions = { VENDOR_private: { byteOffset: view.byteOffset, byteLength: view.byteLength } };
+    }), 'buffer 带扩展，整份文件不改写'],
+    [glbOf([pngs[0]], json => { json.buffers[0].extensions = { VENDOR_private: {} }; }), 'buffer 带扩展，整份文件不改写'],
+    [orphan(() => {}), 'BIN 里有不被任何 bufferView 覆盖的数据，整份文件不改写'],
+    [zeros, 'BIN 里有不被任何 bufferView 覆盖的数据，整份文件不改写'],
+  ];
+  for (const [input, reason] of cases) {
+    const result = rewriteGlbWithKtx2(input);
+    assert.deepEqual(result.glb, new Uint8Array(input));
+    assert.deepEqual(result.images, [{ image: 0, action: 'kept', reason }]);
+  }
+});
+
 test('GLB：BIN 后面的其他分块原样保留', () => {
   const base = glbOf([pngs[0]]);
   const extra = Buffer.alloc(12);

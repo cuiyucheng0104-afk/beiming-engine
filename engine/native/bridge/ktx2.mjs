@@ -3,7 +3,8 @@
 //   encodeKtx2Uastc(rgba, width, height, { kind = 'color' }?) → Uint8Array；含完整缩小链的 KTX2 文件。
 //   rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' }?) → { glb, images }；新文件字节与逐图处理记录。
 //     images 每项是 { image, action: 'ktx2' | 'kept', kind?, width?, height?, bytes?, reason? }，留原样时 reason 写原因。
-//     拿不准的一律留原样：带 tRNS 的 PNG 当透明图；bufferView 带扩展、buffer 不止一个或第 0 个 buffer 带 uri 时整份不改写；
+//     拿不准的一律留原样：带 tRNS 的 PNG 当透明图；bufferView 或 buffer 带扩展、buffer 不止一个、第 0 个 buffer 带 uri、
+//     BIN 里有不被任何视图覆盖的数据时整份不改写；
 //     已带 KHR_texture_basisu 的贴图不动，它的回退图也不转；BIN 后面的分块按原顺序原字节接回。
 //   rgba 是自上而下的 RGBA 字节，宽高以像素计。kind 取 color、normal 或 data，strictAlpha 也可取 error。
 import { inflateSync } from 'node:zlib';
@@ -421,6 +422,23 @@ function packGlb(gltf, bin, tail, replacements) {
   return out;
 }
 
+// 没被任何视图覆盖的字节可能由扩展按偏移直接引用，重排会把它们丢掉。不超过 3 个的零字节是对齐填充，不算。
+function hasOrphanBytes(bin, views) {
+  if (!bin) return false;
+  const covered = new Uint8Array(bin.length);
+  for (const v of views) {
+    const start = v.byteOffset ?? 0, end = start + v.byteLength;
+    // 坏视图留给后面的校验报错。
+    if (v.buffer !== 0 || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end > bin.length) return false;
+    covered.fill(1, start, end);
+  }
+  for (let i = 0, gap = 0; i < bin.length; i++) {
+    if (covered[i]) gap = 0;
+    else if (bin[i] || ++gap > 3) return true;
+  }
+  return false;
+}
+
 export function rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' } = {}) {
   if (!ArrayBuffer.isView(glb) || !(glb instanceof Uint8Array)) throw new TypeError('需要 GLB 字节数组（Uint8Array）');
   if (strictAlpha !== 'fallback-png' && strictAlpha !== 'error') throw new RangeError('strictAlpha 只能是 fallback-png 或 error');
@@ -430,7 +448,9 @@ export function rewriteGlbWithKtx2(glb, { strictAlpha = 'fallback-png' } = {}) {
   // 重排 BIN 只搬普通视图覆盖的字节，扩展单独引用的数据或别的 buffer 会丢，这类文件整份留原样。
   const keepAll = views.some(v => v.extensions) ? 'bufferView 带扩展（如网格压缩），整份文件不改写'
     : gltf.buffers?.length > 1 ? 'GLB 有不止一个 buffer，整份文件不改写'
-      : gltf.buffers?.[0] && Object.hasOwn(gltf.buffers[0], 'uri') ? '第 0 个 buffer 带 uri，整份文件不改写' : '';
+      : gltf.buffers?.[0] && Object.hasOwn(gltf.buffers[0], 'uri') ? '第 0 个 buffer 带 uri，整份文件不改写'
+        : gltf.buffers?.[0]?.extensions ? 'buffer 带扩展，整份文件不改写'
+          : hasOrphanBytes(bin, views) ? 'BIN 里有不被任何 bufferView 覆盖的数据，整份文件不改写' : '';
   if (keepAll) return { glb: new Uint8Array(glb), images: gltf.images.map((_, image) => ({ image, action: 'kept', reason: keepAll })) };
   if (!bin || gltf.buffers?.some(b => Object.hasOwn(b, 'uri')) || views.some(v => v.buffer !== 0)) {
     throw new RangeError(embeddedOnly);
