@@ -175,6 +175,9 @@ test('06 建后端时依次检查后端名、时限、地址、工作流', () =>
   assert.equal(proc.aigc, false);
   assert.equal(proc.url, null);
   assert.equal(local().aigc, true);
+  // 每出一张视角图的花费（美元）：本仓库只有本机零花费的后端
+  assert.equal(proc.unitUsd, 0);
+  assert.equal(local().unitUsd, 0);
   for (const value of [proc, local(), BACKENDS, PLACEHOLDERS]) assert.ok(Object.isFrozen(value));
 });
 

@@ -7,7 +7,7 @@ import { CliError, sha256 } from '../../tools/lib/cli.mjs';
 import { encodePng } from '../../tools/lib/png.mjs';
 import {
   SESSION_SCHEMA, RUN_FILE, stableJson, sessionKey, openSession, setPlan, viewOrder,
-  pendingViews, recordView, readView, writeOutput, finishSession, sessionDone,
+  pendingViews, recordView, readView, writeOutput, finishSession, sessionDone, countCall, intactViews,
 } from '../../tools/paint/lib/session.mjs';
 
 const inputs = {
@@ -63,7 +63,7 @@ test('新会话的记录已落盘，同时打开同一目录报忙', t => {
   assert.throws(() => f.open({ createdAt: '无日期' }), TypeError);
   const s = f.open();
   const expected = {
-    schema: SESSION_SCHEMA, id: sessionKey(inputs), inputs, mesh, createdAt, plan: null, views: {}, partial: true, outputs: [],
+    schema: SESSION_SCHEMA, id: sessionKey(inputs), inputs, mesh, createdAt, plan: null, views: {}, calls: 0, partial: true, outputs: [],
   };
   assert.equal(fs.readFileSync(path.join(f.dir, RUN_FILE), 'utf8'), JSON.stringify(expected, null, 1) + '\n');
   assert.deepEqual(s.data, expected);
@@ -308,4 +308,31 @@ test('续跑时没登记的同名视角图当作残留，允许重画', t => {
   s = f.open();
   record(s, 0);
   assert.equal(readView(s, 0).data[0], 10);
+});
+
+test('出图次数累计落盘，旧记录没有这一项当 0；图还在的视角数只读地数，缺图、换图、符号链接都不算', t => {
+  const f = fixture(t);
+  let s = f.open();
+  setPlan(s, plan);
+  assert.equal(countCall(s), 1);
+  record(s, 0);
+  assert.equal(countCall(s), 2);
+  record(s, 2);
+  s.release();
+  const file = path.join(f.dir, RUN_FILE);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.calls, 2);
+  assert.equal(intactViews(f.dir, saved), 2);
+  fs.rmSync(path.join(f.dir, 'views', '0.png'));
+  assert.equal(intactViews(f.dir, saved), 1);
+  fs.writeFileSync(path.join(f.dir, 'views', '2.png'), 'x');
+  assert.equal(intactViews(f.dir, saved), 0);
+  assert.equal(intactViews(f.dir, { views: { '../x': { sha256: 'a' } } }), 0);
+  assert.equal(intactViews(f.dir, null), 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(saved, null, 1) + '\n');
+  // 旧版本写的记录没有 calls
+  delete saved.calls;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  s = f.open();
+  assert.equal(countCall(s), 1);
 });

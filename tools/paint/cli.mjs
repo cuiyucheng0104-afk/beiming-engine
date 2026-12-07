@@ -4,8 +4,9 @@
 // 浏览器只做两件事（读模型、画画面几何），只放行发给本进程静态服务的请求；出图请求、读写文件、规划、投射、整合都在 Node 里。
 // 放行判定只降权、不重画：离群视角按降权后的观测整合，结论写进记录交给机器 QA 和人。
 //
-//   runPaint({ mesh, renderScreen, provider, session, workflow, produceId, signal, onEvent, memoryLimit })
-//     → { session, views, painted, reused, coverage, outputs, aigc, projection }：不碰浏览器的那部分流程
+//   runPaint({ mesh, renderScreen, provider, session, workflow, produceId, signal, onEvent, memoryLimit, maxCalls })
+//     → { session, views, painted, reused, calls, coverage, outputs, aigc, projection }：不碰浏览器的那部分流程
+//     calls 是这次向出图后端发出的请求数（失败的也算）；到了 maxCalls 还有视角没画 → contract.paint-max-calls
 //   estimatePaintMemory({ views, atlasSize, viewPixels }) → 投射与整合阶段的内存估计（字节）
 //   command：defineCommand 的结果（node tools/paint/cli.mjs --help 看选项）
 import fs from 'node:fs';
@@ -27,7 +28,8 @@ import { encodePng } from '../lib/png.mjs';
 import { buildProvenance, checkProvenance } from './lib/provenance.mjs';
 import { BACKENDS, createProvider, DEFAULT_LOCAL_URL, resolveLocalUrl } from './lib/provider.mjs';
 import {
-  finishSession, openSession, pendingViews, readView, recordView, RUN_FILE, sessionDone, sessionKey, setPlan, viewOrder, writeOutput,
+  countCall, finishSession, intactViews, openSession, pendingViews, readView, recordView, RUN_FILE, sessionDone, sessionKey, setPlan, viewOrder,
+  writeOutput,
 } from './lib/session.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -47,7 +49,7 @@ export function estimatePaintMemory({ views, atlasSize, viewPixels }) {
 const gib = bytes => (bytes / 2 ** 30).toFixed(1);
 
 export async function runPaint({
-  mesh, renderScreen, provider, session, workflow = null, produceId, signal, onEvent = () => {}, memoryLimit = Infinity,
+  mesh, renderScreen, provider, session, workflow = null, produceId, signal, onEvent = () => {}, memoryLimit = Infinity, maxCalls = Infinity,
 }) {
   const inp = session.data.inputs, id = session.data.id;
   // 贴图坐标先查：缺了或不能用时不必花时间规划视角。
@@ -73,9 +75,14 @@ export async function runPaint({
   const cell = Math.max(1e-4, meshBounds(mesh).diag / 128);
   const total = plan.views.length;
 
-  let painted = 0;
+  let painted = 0, calls = 0;
   for (const vid of pendingViews(session)) {
     signal?.throwIfAborted();
+    if (calls >= maxCalls) {
+      throw new CliError('contract.paint-max-calls', `还有视角没画，但这次最多只许出 ${maxCalls} 张图`, {
+        hint: '已画的都留着；要接着画，调大或去掉 --max-calls 重跑同一条命令',
+      });
+    }
     const view = plan.views[vid], h = height(view);
     const screen = await renderScreen(view, w, h);
     const p = plan.parent[vid];
@@ -84,6 +91,8 @@ export async function runPaint({
       const img = readView(session, p);
       ref = { width: img.width, height: img.height, rgba: img.data };
     }
+    calls++;
+    countCall(session);
     const r = await provider.paint({
       tag: 'bp-' + id + '-v' + vid, viewId: vid, screen, ref, prompt: inp.prompt, negative: inp.negative, seed: inp.seed, cell,
     }, signal);
@@ -140,7 +149,7 @@ export async function runPaint({
   const outputs = [atlas, record, quality];
   finishSession(session, outputs);
   return {
-    session: id, views: total, painted, reused: total - painted, coverage: surface ? seen / surface : 0, outputs, aigc: prov.aigc.contains,
+    session: id, views: total, painted, reused: total - painted, calls, coverage: surface ? seen / surface : 0, outputs, aigc: prov.aigc.contains,
     projection: { decision: gate.decision, score: critic.score, verdict: critic.verdict },
   };
 }
@@ -194,7 +203,7 @@ function unpack(obj) {
 async function run(ctx) {
   const { opts, env } = ctx;
   // ── 1. 选项、环境变量与范围（不碰外部环境）
-  for (const [flag, min, max] of [['seed', 0, 2147483647], ['views', 1, 64], ['view-size', 64, 2048], ['atlas-size', 64, 4096]]) {
+  for (const [flag, min, max] of [['seed', 0, 2147483647], ['views', 1, 64], ['view-size', 64, 2048], ['atlas-size', 64, 4096], ['max-calls', 0, 64]]) {
     if (opts[flag] !== null) inRange(opts[flag], '--' + flag, min, max);
   }
   const seed = opts.seed ?? 0, views = opts.views ?? 12, viewSize = opts['view-size'] ?? 1024, atlasSize = opts['atlas-size'] ?? 1024;
@@ -254,9 +263,11 @@ async function run(ctx) {
   const prior = readRecord(out);
   const same = prior?.id === id && prior.views && typeof prior.views === 'object';
   if (opts['dry-run']) {
+    // 已画的只数图还在、摘要对得上的：其余的开会话时会被丢掉重画，照样要出图
+    const recorded = same ? intactViews(out, prior) : 0;
     return { data: {
-      session: id, out, backend, url: provider.url, aigc: provider.aigc,
-      recorded: same ? Object.keys(prior.views).length : 0, done: Boolean(same && prior.partial === false),
+      session: id, out, backend, url: provider.url, aigc: provider.aigc, unitUsd: provider.unitUsd, views, timeoutMs,
+      recorded, done: Boolean(same && prior.partial === false && recorded === Object.keys(prior.views).length),
     } };
   }
 
@@ -285,7 +296,7 @@ async function run(ctx) {
       const total = session.data.plan?.views.length ?? 0;
       const outputs = session.data.outputs;
       return {
-        data: { session: id, views: total, painted: 0, reused: total, coverage: null, outputs, aigc: provider.aigc },
+        data: { session: id, views: total, painted: 0, reused: total, calls: 0, coverage: null, outputs, aigc: provider.aigc },
         outputs: listOutputs(outputs), runJson,
       };
     }
@@ -349,6 +360,7 @@ async function run(ctx) {
     const renderScreen = async (view, w, h) => unpack(await call(a => globalThis.paintScreen(a.view, a.w, a.h), { view, w, h }));
     const r = await runPaint({
       mesh, renderScreen, provider, session, workflow, signal: ctx.signal, memoryLimit: Math.floor(os.totalmem() * MEMORY_SHARE),
+      maxCalls: opts['max-calls'] ?? Infinity,
       onEvent: e => ctx.log.info(`视角 ${e.id} 画好（${e.done}/${e.total}）`),
     });
     if (r.projection.verdict !== 'pass') {
@@ -396,12 +408,13 @@ export const command = defineCommand({
     views: { type: 'integer', arg: '<个数>', describe: '视角上限 1–64（默认 12）' },
     'view-size': { type: 'integer', arg: '<像素>', describe: '每视角画面宽度 64–2048（默认 1024）' },
     'atlas-size': { type: 'integer', arg: '<像素>', describe: '贴图边长 64–4096（默认 1024）' },
+    'max-calls': { type: 'integer', arg: '<张数>', describe: '这次最多向出图后端要几张图 0–64（默认不限）；到了上限还有视角没画就停（退出码 4），已画的留着' },
     gpu: { type: 'string', arg: '<策略>', describe: 'required | any | software-ok（同渲染器，默认读 BEIMING_GPU）' },
     'dry-run': { type: 'boolean', describe: '只解析和检查：不联系出图服务、不起浏览器、不写盘' },
   },
   exitCodes: {
     0: '成功', 1: '运行失败', 2: '用法错误', 3: '缺外部环境（本机出图服务没开、没有浏览器、缺工作流）',
-    4: '模型或工作流不合格', 5: '资源忙（同目录有人在画、渲染槽位满、共享显卡忙）', 124: '超时', 130: '收到 SIGINT', 143: '收到 SIGTERM',
+    4: '模型或工作流不合格；到了 --max-calls 的上限还有视角没画', 5: '资源忙（同目录有人在画、渲染槽位满、共享显卡忙）', 124: '超时', 130: '收到 SIGINT', 143: '收到 SIGTERM',
   },
   run,
 });
