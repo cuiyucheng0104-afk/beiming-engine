@@ -257,6 +257,38 @@ test('地面与盒子的遮蔽对照 64 条余弦加权射线，近壁与盒底�
   t.diagnostic('遮蔽 MAE=' + (error/n).toFixed(4) + ' r=' + correlation.toFixed(4));
 });
 
+test('遮蔽改用弯曲法线方式时多出四通道弯曲法线图，默认方式逐字节不变', () => {
+  const box = makeMesh({ ...box8(0,0.5,0,1,1,1), uvs: new Float32Array(16) });
+  const mesh = mergeMeshes([floor(8), box]), options = { resolution: 128, aoRadius: 0.4 };
+  const base = bakePbrMaps(mesh, null, options), named = bakePbrMaps(mesh, null, { ...options, aoMode: 'sdf13' });
+  assert.equal('bentRgba' in base, false);
+  assert.deepStrictEqual(Object.keys(named), Object.keys(base));
+  for (const key of ['normalRgb', 'ormRgb', 'mask']) assert.deepStrictEqual(bytes(named[key]), bytes(base[key]));
+  const bent = bakePbrMaps(mesh, null, { ...options, aoMode: 'hybrid-bent' });
+  const again = bakePbrMaps(mesh, null, { ...options, aoMode: 'hybrid-bent' });
+  assert.deepStrictEqual(bytes(again.bentRgba), bytes(bent.bentRgba));
+  assert.deepStrictEqual(bytes(again.ormRgb), bytes(bent.ormRgb));
+  assert.deepStrictEqual(bytes(bent.normalRgb), bytes(base.normalRgb));
+  assert.equal(bent.bentRgba.length, 4*128*128);
+  for (let i = 0; i < bent.mask.length; i++) assert.equal(bent.bentRgba[4*i+3], bent.ormRgb[3*i]);
+  // 空旷的角上方向就是朝上的法线、全开；贴着盒子 +x 壁的地面方向偏向 +x、变暗。
+  const at = i => Array.from(bent.bentRgba.subarray(4*i, 4*i+4));
+  assert.deepStrictEqual(at(2*128+2), [128, 255, 128, 255]);
+  const [x, y, , open] = at(64*128+81);
+  assert.ok(x >= 150 && y >= 200 && open <= 200, 'x=' + x + ' y=' + y + ' a=' + open);
+  assert.throws(() => bakePbrMaps(mesh, null, { ...options, aoMode: 'bent' }), RangeError);
+});
+
+test('弯曲法线图随图岛外扩，够不着的像素解码后无方向', () => {
+  const mesh = { verts: [0,0,0, 1,0,0, 0,0,-1], tris: [0,1,2], uvs: [0.25,0.25, 0.5,0.25, 0.25,0.5] };
+  const { mask, bentRgba, ormRgb } = bakePbrMaps(mesh, null, { resolution: 32, aoMode: 'hybrid-bent' });
+  assert.equal(mask.filter(x => x === 0).length, 476);
+  for (let i = 0; i < mask.length; i++) {
+    const texel = Array.from(bentRgba.subarray(4*i, 4*i+4));
+    assert.deepStrictEqual(texel, mask[i] ? [128, 255, 128, ormRgb[3*i]] : [128, 128, 128, 0]);
+  }
+});
+
 test('外扩仅用轮初供体，整数平均，多图与四通道共用掩码', () => {
   const mask = new Uint8Array(35), maps = Array.from({ length: 3 }, () => new Uint8Array(35));
   mask[17] = mask[18] = 1;
