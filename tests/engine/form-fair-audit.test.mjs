@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBvh, makeMesh, mergeMeshes } from '../../engine/form/bvh.js';
+import { Session } from 'node:inspector/promises';
+import { buildBvh, makeMesh, mergeMeshes, meshBounds } from '../../engine/form/bvh.js';
 import { auditGeometry, computeDihedralHygiene, computeVertexMeanCurvature, fairPositions } from '../../engine/form/fair.js';
 
 function box8(cx, cy, cz, sx, sy, sz) {
@@ -157,6 +158,23 @@ const unitBox = () => box8(0, 0, 0, 1, 1, 1);
 const tetra = () => makeMesh({ verts: [1,1,1, 1,-1,-1, -1,1,-1, -1,-1,1, 1,0,0], tris: [0,1,2, 0,3,1, 0,2,3, 1,3,2, 0,1,4] });
 function near(actual, expected, tolerance) {
   assert.ok(Math.abs(actual - expected) < tolerance, `实际 ${actual}，期望 ${expected}，容差 ${tolerance}`);
+}
+
+function uprightTetra(height, extraVerts = []) {
+  return makeMesh({ verts: [-1,0,-1, 1,0,-1, 0,0,1, 0,height,0, ...extraVerts],
+    tris: [0,1,2, 0,3,1, 1,3,2, 2,3,0] });
+}
+
+function stepLimit(mesh) {
+  const lengths = [];
+  for (let f = 0; f < mesh.tris.length; f += 3) {
+    for (let j = 0; j < 3; j++) {
+      const a = 3 * mesh.tris[f + j], b = 3 * mesh.tris[f + (j + 1) % 3];
+      lengths.push(Math.hypot(...[0, 1, 2].map(k => mesh.verts[a + k] - mesh.verts[b + k])));
+    }
+  }
+  lengths.sort((a, b) => a - b);
+  return Math.min(0.025 * meshBounds(mesh).diag, 0.35 * lengths[Math.floor(lengths.length / 2)]);
 }
 
 test('二面角按棱长加权，排除退化面和非流形边', () => {
@@ -369,4 +387,106 @@ test('空网格和无面的点云、小网格、错误参数与输入所有权',
     assert.throws(() => fn({ ...tri, tris: [0,1,3] }), { name: 'RangeError', message: 'tris 顶点索引越界' });
     assert.throws(() => fn({ ...tri, verts: [NaN, 0, 0] }), TypeError);
   }
+});
+
+test('底面渐变带内的三个钉点逐位固定', () => {
+  const mesh = uprightTetra(3, [0, -1e-6, 0]);
+  const result = fairPositions(mesh, { creaseDeg: 180 });
+  assert.equal(result.pinnedCount, 4);
+  assert.deepEqual(result.verts.subarray(0, 9), mesh.verts.subarray(0, 9));
+});
+
+test('细高四面体沿体积梯度回正', () => {
+  const result = fairPositions(uprightTetra(10), { iters: 1, tau: 0.2, restore: 0, creaseDeg: 180 });
+  assert.ok(result.volumeRelDelta < 1e-4, String(result.volumeRelDelta));
+});
+
+test('单轮与收尾投影的合成位移守住两步上限', () => {
+  const box = unitBox();
+  box.verts[3 * 1 + 1] += 1;
+  box.verts[3 * 5 + 2] += 1;
+  // 抬高一个角使半边中位数主导限步，能区分单看光顺位移和限制合成位移。
+  const tall = unitBox();
+  tall.verts[3 * 1 + 1] += 30;
+  tall.verts[1] -= 1;
+  for (const mesh of [box, tall]) {
+    const maxStep = stepLimit(mesh);
+    const result = fairPositions(mesh, { iters: 1, tau: 0.2, restore: 0, creaseDeg: 180 });
+    assert.equal(result.iterations, 1);
+    assert.ok(result.maxDisplacement <= 2 * maxStep + 1e-12, `${result.maxDisplacement} > ${2 * maxStep}`);
+  }
+});
+
+test('零初值自由顶点接受固定边界的右端贡献', () => {
+  const fan = makeMesh({ verts: [-1,1,-1, 1,1,-1, 1,1,1, -1,1,1, 0,0,0, 0,-1,0],
+    tris: [4,1,0, 4,2,1, 4,3,2, 4,0,3] });
+  const result = fairPositions(fan, { iters: 1, restore: 0, creaseDeg: 180 });
+  const area = Math.sqrt(2), mass = 4 * area / 3;
+  const time = 0.0025 * 0.25 * (8 + 2 * 2), boundary = 4 * time / area;
+  near(result.verts[13], boundary / (mass + boundary), 1e-12);
+  assert.equal(result.unconvergedSolves, 0);
+
+  // 令质量项与固定边界贡献相消；有效右端为零，非零初值仍须解到零。
+  const y = -0.01, slant = Math.sqrt(1 + (1 - y) * (1 - y));
+  fan.verts[13] = y;
+  const tau = -(4 * slant / 3) * y / (4 / slant) / (0.25 * (8 + 2 * 2));
+  const cancelled = fairPositions(fan, { iters: 1, tau, restore: 0, creaseDeg: 180 });
+  near(cancelled.verts[13], 0, 1e-12);
+  assert.equal(cancelled.unconvergedSolves, 0);
+});
+
+test('外部 BVH 的坐标与索引逐元素匹配', () => {
+  const tri = makeMesh({ verts: [0,0,0, 1,0,0, 0,1,0], tris: [0,1,2] });
+  const result = auditGeometry(tri);
+  for (const mesh of [tri, structuredClone(tri)]) assert.deepEqual(auditGeometry(tri, { bvh: buildBvh(mesh) }), result);
+  for (const mesh of [place(tri, 0, 100, 0, 0), { ...tri, tris: Uint32Array.of(1, 2, 0) }]) {
+    assert.throws(() => auditGeometry(tri, { bvh: buildBvh(mesh) }), { name: 'RangeError', message: 'bvh 不是由这个网格建的' });
+  }
+});
+
+test('翻面盒按面积占比，远处另一盒不改变结果', () => {
+  const flipped = unitBox();
+  [flipped.tris[1], flipped.tris[2]] = [flipped.tris[2], flipped.tris[1]];
+  for (const z of [3, 5]) {
+    const report = auditGeometry(mergeMeshes([flipped, box8(0, 0, z, 1, 1, 1)]));
+    assert.equal(report.floating[0].comp, 0);
+    near(report.floating[0].share, 1 / 3, 1e-12);
+  }
+});
+
+test('穿插已并岛时无需建立子 BVH', async () => {
+  const mesh = mergeMeshes([unitBox(), box8(0, 0, 0, 2, 0.1, 0.3)]);
+  const bvh = buildBvh(mesh), session = new Session();
+  session.connect();
+  try {
+    await session.post('Profiler.enable');
+    await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: false });
+    assert.equal(auditGeometry(mesh, { bvh }).contactIslands, 1);
+    const { result } = await session.post('Profiler.takePreciseCoverage');
+    const url = new URL('../../engine/form/bvh.js', import.meta.url).href;
+    const calls = result.find(script => script.url === url).functions;
+    // 覆盖率只列执行过的函数；已提供整网格 BVH，本例应完全省去子树构建。
+    assert.equal(calls.find(fn => fn.functionName === 'buildBvh')?.ranges[0].count ?? 0, 0);
+  } finally {
+    session.disconnect();
+  }
+});
+
+test('两万独立三角形格阵逐件成岛', t => {
+  const verts = [], tris = [];
+  for (let z = 0; z < 100; z++) {
+    for (let x = 199; x >= 0; x--) {
+      const i = verts.length / 3;
+      verts.push(x,0,z, x+0.0625,0,z, x,0,z+0.0625);
+      tris.push(i, i + 1, i + 2);
+    }
+  }
+  const mesh = makeMesh({ verts, tris });
+  const start = performance.now();
+  const report = auditGeometry(mesh, { gapTolRatio: 0.0001 });
+  t.diagnostic(`两万件格阵审计 ${(performance.now() - start).toFixed(2)} ms`);
+  assert.equal(report.components, 20000);
+  assert.equal(report.contactIslands, 20000);
+  assert.equal(report.floating.length, 19999);
+  assert.equal(report.minFloatingGap, 1 - 0.0625);
 });

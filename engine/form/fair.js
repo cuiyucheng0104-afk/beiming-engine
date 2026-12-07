@@ -2,8 +2,10 @@
 //   computeDihedralHygiene(mesh, {creaseDeg}?) → 硬棱长度占比、面板折角 RMS（度）、硬棱顶点标记。
 //   computeVertexMeanCurvature(mesh) → 每顶点有向平均曲率（逆米），外凸为正。
 //   fairPositions(mesh, {iters, tau, restore, creaseDeg}?) → 新位置、迭代状态、面板起伏、体积及最大位移。
+//       每轮光顺加体积回正，每点最多移动 maxStep；收尾回正另算一步，也受此限。体积可能有余差，以 volumeRelDelta 为准。
 //   auditGeometry(mesh, {bvh, gapTolRatio, macroShareThresh, creaseDeg, symSamples, maxPairs, seed}?)
 //       → 连通件、接触岛、悬浮间隙、件内与跨件交对、面板起伏和两个竖直镜面的采样误差。
+//       intersectionsTruncated 为真时，跨件交对可能漏计，并岛可能不全，接触岛和悬浮件可能偏多；应调大 maxPairs 重算。
 import { mulberry } from '../core/math.js';
 import { makeMesh, meshBounds, meshStats, buildBvh, closestPoint, selfIntersectingTris } from './bvh.js';
 
@@ -34,8 +36,10 @@ function edgeTable({ verts, tris }) {
     while (end < order.length && lo(order[end]) === a && hi(order[end]) === b) end++;
     if (a !== b) {
       for (let k = start; k < end; k++) edgeOfHalf[order[k]] = edges.length;
+      const paired = end - start === 2;
       edges.push({ a, b, count: end - start, first: Math.floor(h / 3),
-        second: end - start === 2 ? Math.floor(order[start + 1] / 3) : -1 });
+        opposed: paired && tris[h] !== tris[order[start + 1]],
+        second: paired ? Math.floor(order[start + 1] / 3) : -1 });
     }
     start = end;
   }
@@ -176,25 +180,30 @@ export function computeVertexMeanCurvature(mesh) {
 
 // 仅在自由顶点上取内积。初始矩阵乘保留边界值，后续搜索方向的边界值恒为零。
 function solve(L, initial, alpha, mask, maxIterations) {
-  const { mass, diag } = L, n = mass.length, x = initial.slice();
+  const { mass, diag, rows, cols, values } = L, n = mass.length, x = initial.slice();
   const r = new Float64Array(n), p = new Float64Array(n), ap = new Float64Array(n), inv = new Float64Array(n);
   let bSq = 0, rSq = 0, rz = 0;
   for (let i = 0; i < n; i++) {
-    if (mask[i] <= 1e-9) continue;
+    if (mask[i] === 0) continue;
     const b = mass[i] * initial[i];
-    bSq += b * b;
+    let boundary = 0;
+    for (let k = rows[i]; k < rows[i + 1]; k++) {
+      if (mask[cols[k]] === 0) boundary += values[k] * initial[cols[k]];
+    }
+    const freeRhs = b + alpha * boundary;
+    bSq += freeRhs * freeRhs;
     r[i] = b - (mass[i] * x[i] + alpha * lapRow(L, i, x));
     inv[i] = 1 / Math.max(mass[i] + alpha * diag[i], 1e-24);
     p[i] = r[i] * inv[i];
     rSq += r[i] * r[i];
     rz += r[i] * p[i];
   }
-  if (bSq <= 1e-30) return { x, converged: true };
-  const tolerance = 1e-12 * bSq;
+  if (bSq <= 1e-30 && rSq <= 1e-30) return { x, converged: true };
+  const tolerance = 1e-12 * (bSq <= 1e-30 ? rSq : bSq);
   for (let step = 0; step < maxIterations && rSq > tolerance && rz > 1e-30; step++) {
     let pAp = 0;
     for (let i = 0; i < n; i++) {
-      if (mask[i] <= 1e-9) continue;
+      if (mask[i] === 0) continue;
       ap[i] = mass[i] * p[i] + alpha * lapRow(L, i, p);
       pAp += p[i] * ap[i];
     }
@@ -203,14 +212,14 @@ function solve(L, initial, alpha, mask, maxIterations) {
     let nextRz = 0;
     rSq = 0;
     for (let i = 0; i < n; i++) {
-      if (mask[i] <= 1e-9) continue;
+      if (mask[i] === 0) continue;
       x[i] += length * p[i];
       r[i] -= length * ap[i];
       rSq += r[i] * r[i];
       nextRz += r[i] * (r[i] * inv[i]);
     }
     const beta = nextRz / rz;
-    for (let i = 0; i < n; i++) if (mask[i] > 1e-9) p[i] = r[i] * inv[i] + beta * p[i];
+    for (let i = 0; i < n; i++) if (mask[i] !== 0) p[i] = r[i] * inv[i] + beta * p[i];
     rz = nextRz;
   }
   return { x, converged: rSq <= tolerance };
@@ -230,21 +239,21 @@ function volume({ verts, tris }, center) {
 }
 
 function projectVolume(mesh, center, target, mask, diag, passes) {
-  const { verts, tris } = mesh;
+  const { verts } = mesh;
   for (let pass = 0; pass < passes; pass++) {
     const err = target - volume(mesh, center);
     if (Math.abs(err) <= 1e-4 * Math.abs(target)) break;
-    const faces = faceGeometry(mesh);
-    let effectiveArea = 0;
-    for (let f = 0; f < faces.twiceArea.length; f++) {
-      const h = 3 * f;
-      effectiveArea += faces.twiceArea[f] / 2 * ((mask[tris[h]] + mask[tris[h + 1]] + mask[tris[h + 2]]) / 3);
-    }
-    if (effectiveArea <= 1e-12) break;
-    const step = clamp(0.75 * err / effectiveArea, -0.025 * diag, 0.025 * diag);
-    const sums = vertexAreaVectors(mesh, faces);
+    const sums = vertexAreaVectors(mesh, faceGeometry(mesh));
+    let derivative = 0;
     for (let i = 0; i < mask.length; i++) {
-      if (mask[i] <= 0) continue;
+      if (mask[i] === 0) continue;
+      const a = 3 * i;
+      derivative += mask[i] * Math.sqrt(squared(sums[a], sums[a + 1], sums[a + 2])) / 6;
+    }
+    if (derivative <= 1e-12) break;
+    const step = clamp(0.75 * err / derivative, -0.025 * diag, 0.025 * diag);
+    for (let i = 0; i < mask.length; i++) {
+      if (mask[i] === 0) continue;
       const a = 3 * i, length = Math.sqrt(squared(sums[a], sums[a + 1], sums[a + 2]));
       if (length > 1e-15) for (let k = a; k < a + 3; k++) verts[k] += sums[k] / length * step * mask[i];
     }
@@ -312,16 +321,29 @@ export function fairPositions(mesh, { iters = 3, tau = 0.0025, restore = 0.35, c
   const crease = creaseDeg === panelDeg ? panel : hygiene(mesh, topo, faces, creaseDeg);
   const mask = Float64Array.from(crease.creaseVerts, (hard, i) => {
     const h = clamp((verts[3 * i + 1] - bounds.min[1]) / (0.06 * Math.max(bounds.size[1], 1e-6)), 0, 1);
-    return hard ? 0 : h * h * (3 - 2 * h);
+    const weight = h * h * (3 - 2 * h);
+    return hard || weight <= 1e-9 ? 0 : weight;
   });
   for (const { a, b, count } of topo.edges) if (count !== 2) mask[a] = mask[b] = 0;
-  for (const m of mask) if (m <= 1e-9) result.pinnedCount++;
+  for (const m of mask) if (m === 0) result.pinnedCount++;
   const lengths = Float64Array.from(tris, (v, h) => distance(verts, 3 * v, verts, 3 * tris[nextHalf(h)])).sort();
   const maxStep = Math.min(0.025 * diag, 0.35 * Math.max(lengths[Math.floor(lengths.length / 2)], 1e-9));
   const time = tau * 0.25 * diag * diag, threshold = 1e-16 * diag * diag;
   const protectedFaces = Uint8Array.from(faces.twiceArea, (_, i) =>
     squared(faces.vectors[3 * i], faces.vectors[3 * i + 1], faces.vectors[3 * i + 2]) > threshold);
-  const closed = meshStats(mesh).watertight && Math.abs(volumeBefore) > 1e-12;
+  const closed = Math.abs(volumeBefore) > 1e-12 && topo.edges.every(edge => edge.opposed) && meshStats(mesh).watertight;
+  function project(start, candidate, passes) {
+    if (!closed) return candidate;
+    const trial = { verts: candidate.slice(), tris };
+    projectVolume(trial, bounds.center, volumeBefore, mask, diag, passes);
+    for (let a = 0; a < start.length; a += 3) {
+      const length = distance(trial.verts, a, start, a);
+      if (length <= maxStep) continue;
+      const scale = maxStep / length;
+      for (let k = a; k < a + 3; k++) trial.verts[k] = start[k] + (trial.verts[k] - start[k]) * scale;
+    }
+    return collapses(trial, trial.verts, protectedFaces, threshold) ? candidate : trial.verts;
+  }
   const current = { verts: result.verts, tris };
   for (let round = 0; round < iters; round++) {
     const L = laplacian(current, topo, round ? faceGeometry(current) : faces);
@@ -333,11 +355,10 @@ export function fairPositions(mesh, { iters = 3, tau = 0.0025, restore = 0.35, c
       candidate = current.verts.map((x, i) => d[i] === 0 ? x : x + 0.25 * d[i]);
       if (collapses(current, candidate, protectedFaces, threshold)) { result.aborted = 'collapse'; break; }
     }
-    current.verts = candidate;
+    current.verts = project(current.verts, candidate, 6);
     result.iterations++;
-    if (closed) projectVolume(current, bounds.center, volumeBefore, mask, diag, 6);
   }
-  if (closed) projectVolume(current, bounds.center, volumeBefore, mask, diag, 8);
+  current.verts = project(current.verts, current.verts, 8);
   result.verts = current.verts;
   result.volumeAfter = volume(current, bounds.center);
   if (Math.abs(volumeBefore) > 1e-12) result.volumeRelDelta = Math.abs(result.volumeAfter - volumeBefore) / Math.abs(volumeBefore);
@@ -381,7 +402,7 @@ function componentsOf({ verts, tris, triPart }, { edges }, { twiceArea }, center
     totalArea += twiceArea[f] / 2;
     piece.sixVol += sixVolume(verts, 3 * tris[h], 3 * tris[h + 1], 3 * tris[h + 2], center);
   }
-  for (const { count, first } of edges) if (count !== 2) pieces[labels[first]].closed = false;
+  for (const { opposed, first } of edges) if (!opposed) pieces[labels[first]].closed = false;
   let closedVolume = 0, totalShare = 0;
   for (const p of pieces) {
     p.volume = p.closed ? Math.abs(p.sixVol / 6) : 0;
@@ -396,7 +417,7 @@ function componentsOf({ verts, tris, triPart }, { edges }, { twiceArea }, center
   return { pieces, labels };
 }
 
-function pieceBvh({ verts, tris }, faces) {
+function pieceSurface({ verts, tris }, faces) {
   const localIds = new Map(), localVerts = [], localTris = new Uint32Array(3 * faces.length);
   let write = 0;
   for (const f of faces) {
@@ -409,12 +430,17 @@ function pieceBvh({ verts, tris }, faces) {
       localTris[write++] = localIds.get(id);
     }
   }
-  return buildBvh({ verts: Float64Array.from(localVerts), tris: localTris });
+  const mesh = { verts: Float64Array.from(localVerts), tris: localTris };
+  return { mesh, bounds: meshBounds(mesh), bvh: null };
 }
 
-function boxesNear(a, b, tol) {
-  for (let k = 0; k < 3; k++) if (a.max[k] + tol < b.min[k] - tol || b.max[k] + tol < a.min[k] - tol) return false;
-  return true;
+function boxGap(a, b) {
+  let sum = 0;
+  for (let k = 0; k < 3; k++) {
+    const d = Math.max(0, a.min[k] - b.max[k], b.min[k] - a.max[k]);
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
 }
 
 function vertexGap(source, target, limit, firstHit) {
@@ -429,7 +455,8 @@ function vertexGap(source, target, limit, firstHit) {
     }
     const lowerBound = Math.sqrt(boxSq);
     if (lowerBound > limit || (!firstHit && lowerBound === limit)) continue;
-    const hit = closestPoint(target, p, { maxDist: limit });
+    target.bvh ??= buildBvh(target.mesh);
+    const hit = closestPoint(target.bvh, p, { maxDist: limit });
     if (hit) {
       if (firstHit) return hit.dist;
       limit = best = hit.dist;
@@ -438,13 +465,35 @@ function vertexGap(source, target, limit, firstHit) {
   return best;
 }
 
+function gapToIsland(surface, members) {
+  function bothWays(other, limit) {
+    const forward = Math.min(limit, vertexGap(surface, other, limit, false));
+    return Math.min(forward, vertexGap(other, surface, forward, false));
+  }
+  if (members.length === 1) return bothWays(members[0], Infinity);
+  const order = members.map(other => ({ other, lower: boxGap(surface.bounds, other.bounds) }));
+  order.sort((a, b) => a.lower - b.lower);
+  let gap = Infinity;
+  for (const { other, lower } of order) {
+    if (lower >= gap) break;
+    gap = bothWays(other, gap);
+  }
+  return gap;
+}
+
 function classifyIslands(mesh, pieces, islands, tol, macroShareThresh, report) {
   if (pieces.length === 1) { report.contactIslands = 1; return; }
-  const trees = pieces.map(p => pieceBvh(mesh, p.faces));
-  for (let a = 0; a < trees.length; a++) {
-    for (let b = a + 1; b < trees.length; b++) {
-      if (islands.root(a) === islands.root(b) || !boxesNear(trees[a].bounds, trees[b].bounds, tol)) continue;
-      if (vertexGap(trees[a], trees[b], tol, true) <= tol || vertexGap(trees[b], trees[a], tol, true) <= tol) islands.join(a, b);
+  const surfaces = pieces.map(p => pieceSurface(mesh, p.faces));
+  const order = pieces.map((_, i) => i).sort((a, b) => surfaces[a].bounds.min[0] - surfaces[b].bounds.min[0] || a - b);
+  for (let i = 0; i < order.length; i++) {
+    const a = order[i], left = surfaces[a], box = left.bounds;
+    for (let j = i + 1; j < order.length; j++) {
+      const b = order[j], right = surfaces[b], other = right.bounds;
+      if (other.min[0] - tol > box.max[0] + tol) break;
+      if (other.min[1] - tol > box.max[1] + tol || box.min[1] - tol > other.max[1] + tol ||
+          other.min[2] - tol > box.max[2] + tol || box.min[2] - tol > other.max[2] + tol) continue;
+      if (islands.root(a) === islands.root(b)) continue;
+      if (vertexGap(left, right, tol, true) <= tol || vertexGap(right, left, tol, true) <= tol) islands.join(a, b);
     }
   }
   const shares = new Float64Array(pieces.length);
@@ -455,16 +504,12 @@ function classifyIslands(mesh, pieces, islands, tol, macroShareThresh, report) {
     report.contactIslands++;
     if (shares[i] > shares[main]) main = i;
   }
-  const mainTrees = trees.filter((_, i) => islands.root(i) === main);
+  const members = surfaces.filter((_, i) => islands.root(i) === main);
   let minGap = Infinity;
   for (let comp = 0; comp < pieces.length; comp++) {
     if (islands.root(comp) === main) continue;
     const piece = pieces[comp], macro = piece.share > macroShareThresh;
-    let gap = Infinity;
-    for (const tree of mainTrees) {
-      gap = Math.min(gap, vertexGap(trees[comp], tree, gap, false));
-      gap = Math.min(gap, vertexGap(tree, trees[comp], gap, false));
-    }
+    const gap = gapToIsland(surfaces[comp], members);
     report.floating.push({ comp, parts: [...piece.parts].sort((a, b) => a - b), share: piece.share, macro, gap });
     if (macro) report.macroDisconnectedCount++;
     else report.microFloatingCount++;
@@ -512,6 +557,10 @@ function symmetry({ verts, tris }, { twiceArea }, bvh, center, diag, samples, se
   return { symErrX, symErrZ, symErr: Math.min(symErrX, symErrZ) };
 }
 
+function sameValues(a, b) {
+  return a === b || (a.length === b?.length && a.every((value, i) => value === b[i]));
+}
+
 export function auditGeometry(mesh, { bvh, gapTolRatio = 0.004, macroShareThresh = 0.005, creaseDeg = 45,
   symSamples = 512, maxPairs = 250000, seed = 1 } = {}) {
   mesh = makeMesh(mesh);
@@ -521,7 +570,9 @@ export function auditGeometry(mesh, { bvh, gapTolRatio = 0.004, macroShareThresh
   if (!Number.isInteger(symSamples) || symSamples < 32 || symSamples > 2048) throw new RangeError('symSamples 须为 32 至 2048 的整数');
   if (!Number.isSafeInteger(maxPairs) || maxPairs <= 0) throw new RangeError('maxPairs 须为正安全整数');
   if (!Number.isInteger(seed)) throw new RangeError('seed 须为整数');
-  if (bvh !== undefined && bvh?.mesh?.tris?.length !== mesh.tris.length) throw new RangeError('bvh 面数与网格不同');
+  if (bvh !== undefined && (!sameValues(mesh.verts, bvh?.mesh?.verts) || !sameValues(mesh.tris, bvh?.mesh?.tris))) {
+    throw new RangeError('bvh 不是由这个网格建的');
+  }
   const report = { components: 0, contactIslands: 0, macroDisconnectedCount: 0, microFloatingCount: 0,
     floatingShare: 0, minFloatingGap: 0, floating: [], withinIntersections: 0, crossIntersections: 0, intersectingFaces: 0,
     intersectionsTruncated: false, sharpEdgeFrac: 0, panelRmsDeg: 0, symErrX: 0, symErrZ: 0, symErr: 0 };
