@@ -102,6 +102,15 @@
     "poseEyes"
    ]
   },
+  "engine/form/fair.js": {
+   "stability": "experimental",
+   "exports": [
+    "auditGeometry",
+    "computeDihedralHygiene",
+    "computeVertexMeanCurvature",
+    "fairPositions"
+   ]
+  },
   "engine/form/loft.js": {
    "stability": "stable",
    "exports": [
