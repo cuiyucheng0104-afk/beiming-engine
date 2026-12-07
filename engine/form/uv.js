@@ -1052,6 +1052,21 @@ function stripRectangle(mesh, box, faces) {
     if (size > largest) { largest = size; face = t; }
   }
   if (face === undefined || !box.w || !box.h || area < 0.998*box.w*box.h) return null;
+  // 面积凑满还不够，只用一次的边必须正好围成包围盒的四边，叠放的面不能借出不存在的边。
+  const once = new Map(), key = v => Math.round(mesh.uvs[2*v]*100000)+','+Math.round(mesh.uvs[2*v+1]*100000);
+  for (const t of faces) for (let k = 0; k < 3; k++) {
+    const p = mesh.tris[3*t+k], q = mesh.tris[3*t+(k+1)%3], e = [key(p),key(q)].sort().join('|');
+    if (once.has(e)) once.set(e,null);
+    else once.set(e,[mesh.uvs[2*p],mesh.uvs[2*p+1],mesh.uvs[2*q],mesh.uvs[2*q+1]]);
+  }
+  const tol = 1e-4*Math.max(box.w,box.h), on = (a,b,x) => Math.abs(a-x) <= tol && Math.abs(b-x) <= tol;
+  let border = 0;
+  for (const e of once.values()) if (e) {
+    const [u0,v0,u1,v1] = e;
+    if (!on(u0,u1,box.minU) && !on(u0,u1,box.maxU) && !on(v0,v1,box.minV) && !on(v0,v1,box.maxV)) return null;
+    border += Math.hypot(u1-u0,v1-v0);
+  }
+  if (Math.abs(border-2*(box.w+box.h)) > 1e-3*(box.w+box.h)) return null;
   const [a,b,c] = uvTriangle(mesh,face), det = turn(a,b,c);
   if (Math.abs(det) < 1e-14) return null;
   const i = mesh.tris[3*face], origin = mesh.verts.subarray(3*i,3*i+3);
@@ -1167,6 +1182,9 @@ export function repackWeightedUv(mesh, { weight, seen, unseenScale = 0.3, ...pac
   const longest = islandBounds(mesh,islands).reduce((n,b) => Math.max(n,Math.max(b.w,b.h)*scale[b.id]),0);
   if (!Number.isFinite(longest) || (longest > 0 && longest*largestPower <= 1)) throw noRoom();
   const { mesh: result, vertexSource, gain } = packUvPages(mesh,islands,scale,new Uint8Array(islands.count),1,packing);
+  // 密度比例过悬殊时，小比例片的坐标写进单精度后会重合。
+  for (let t = 0; t < n; t++) if (turn(...uvTriangle(mesh,t)) && !turn(...uvTriangle(result,t)))
+    throw new RangeError('权重比例过大，第 '+t+' 个面的贴图坐标在单精度下坍缩');
   return { mesh: result, vertexSource, triIsland: islands.of, islands: islands.count, islandScale: scale, gain };
 }
 
@@ -1174,13 +1192,16 @@ function checkPages(pages) {
   if (![1,4,16].includes(pages)) throw new RangeError('页数只能是 1、4 或 16');
 }
 
-function clipUvPolygon(poly, axis, line, sign) {
+function clipUvPolygon(poly, axis, line, sign, tol) {
+  const d = poly.map(p => sign*(p[axis]-line)), snap = d.map(x => Math.abs(x) <= tol ? 0 : x);
+  // 整块都贴在格线上时按重心归到一侧，格线两侧的判定互补，同一块不会两边都出。
+  if (snap.every(x => x === 0)) {
+    const side = d.reduce((s,x) => s+x,0);
+    return side > 0 || (side === 0 && sign > 0) ? poly : [];
+  }
   const clipped = [];
   for (let i = 0; i < poly.length; i++) {
-    const a = poly[i], b = poly[(i+1)%poly.length];
-    let da = sign*(a[axis]-line), db = sign*(b[axis]-line);
-    if (Math.abs(da) <= 1e-6) da = 0;
-    if (Math.abs(db) <= 1e-6) db = 0;
+    const a = poly[i], b = poly[(i+1)%poly.length], da = snap[i], db = snap[(i+1)%poly.length];
     if (da >= 0) clipped.push(a);
     if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
       const f = da/(da-db), p = a.map((x,k) => x+(b[k]-x)*f);
@@ -1191,19 +1212,31 @@ function clipUvPolygon(poly, axis, line, sign) {
   return clipped;
 }
 
-function splitFaceCells(tri, box, emit) {
-  const { minU, minV, nx, ny, cw, ch, base } = box, [a,b,c] = tri;
-  const cell = (x,lo,size,n) => n === 1 ? 0 : Math.min(n-1,Math.max(0,Math.floor((x-lo)/size+1e-9)));
-  const left = cell(Math.min(a[0],b[0],c[0]),minU,cw,nx), right = cell(Math.max(a[0],b[0],c[0])-1e-12,minU,cw,nx);
-  const down = cell(Math.min(a[1],b[1],c[1]),minV,ch,ny), up = cell(Math.max(a[1],b[1],c[1])-1e-12,minV,ch,ny);
+// 切块遍历的候选格总数上限，超过时输出面数与内存都会失控。
+const MAX_SPLIT_CELLS = 1 << 22;
+
+function faceCells({ tris, uvs }, t, { minU, minV, nx, ny, cw, ch }) {
+  const cell = (x,lo,size,n) => n === 1 ? 0 : Math.min(n-1,Math.max(0,Math.floor((x-lo)/size)));
+  let left = Infinity, right = -Infinity, down = Infinity, up = -Infinity;
+  for (let h = 3*t; h < 3*t+3; h++) {
+    const u = uvs[2*tris[h]], v = uvs[2*tris[h]+1];
+    left = Math.min(left,u); right = Math.max(right,u); down = Math.min(down,v); up = Math.max(up,v);
+  }
+  return [cell(left,minU,cw,nx),cell(right,minU,cw,nx),cell(down,minV,ch,ny),cell(up,minV,ch,ny)];
+}
+
+function splitFaceCells(tri, [left,right,down,up], box, emit) {
+  const { minU, minV, nx, ny, cw, ch, base } = box, det = turn(...tri), sign = Math.sign(det);
+  // 贴线容差与退化门槛都按格和原面的尺度取，极扁的面切开后不会整块判成退化；绕向反了的碎片只是舍入噪声。
+  const floor = 1e-9*Math.min(Math.abs(det),cw*ch), tu = 1e-6*cw, tv = 1e-6*ch;
   for (let j = down; j <= up; j++) for (let i = left; i <= right; i++) {
     let p = tri;
-    if (i > 0) p = clipUvPolygon(p,0,minU+i*cw,1);
-    if (i+1 < nx) p = clipUvPolygon(p,0,minU+(i+1)*cw,-1);
-    if (j > 0) p = clipUvPolygon(p,1,minV+j*ch,1);
-    if (j+1 < ny) p = clipUvPolygon(p,1,minV+(j+1)*ch,-1);
+    if (i > 0) p = clipUvPolygon(p,0,minU+i*cw,1,tu);
+    if (i+1 < nx) p = clipUvPolygon(p,0,minU+(i+1)*cw,-1,tu);
+    if (j > 0) p = clipUvPolygon(p,1,minV+j*ch,1,tv);
+    if (j+1 < ny) p = clipUvPolygon(p,1,minV+(j+1)*ch,-1,tv);
     for (let q = 1; q+1 < p.length; q++) {
-      if (Math.abs(turn(p[0],p[q],p[q+1])) >= 1e-12) emit(p[0],p[q],p[q+1],base+j*nx+i);
+      if (sign*turn(p[0],p[q],p[q+1]) > floor) emit(p[0],p[q],p[q+1],base+j*nx+i);
     }
   }
 }
@@ -1234,6 +1267,14 @@ export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals
     if (base > 0x100000000) throw new RangeError('无效的岛长度上限');
     if (count > 1) { cut++; pieces += count; }
   }
+  let candidates = 0;
+  islands.of.forEach((id,t) => {
+    const b = boxes[id];
+    if (b.nx === 1 && b.ny === 1) { candidates++; return; }
+    const [left,right,down,up] = faceCells(mesh,t,b);
+    candidates += (right-left+1)*(up-down+1);
+  });
+  if (candidates > MAX_SPLIT_CELLS) throw new RangeError(`切块需要遍历 ${candidates} 个候选格，超过上限 ${MAX_SPLIT_CELLS}`);
   const verts = [], tris = [], uvs = [], colors = mesh.colors ? [] : undefined, outNormals = normals ? [] : null;
   const sources = [], pieceIds = [], reused = new Map();
   function attributes(i) {
@@ -1269,7 +1310,7 @@ export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals
       sources.push(t); pieceIds.push(b.base);
     } else {
       const tri = [attributes(mesh.tris[3*t]),attributes(mesh.tris[3*t+1]),attributes(mesh.tris[3*t+2])];
-      splitFaceCells(tri,b,(a,b,c,piece) => {
+      splitFaceCells(tri,faceCells(mesh,t,b),b,(a,b,c,piece) => {
         tris.push(vertex(a,t),vertex(b,t),vertex(c,t));
         sources.push(t); pieceIds.push(piece);
       });

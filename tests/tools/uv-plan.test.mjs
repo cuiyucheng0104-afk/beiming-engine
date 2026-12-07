@@ -86,7 +86,7 @@ test('四页长盒的布局指纹、切块和三角形来源都能从文件读�
   assert.deepEqual(data.strips,{ before: 6, islands: 3 });
   assert.deepEqual([data.split.cut,data.split.pieces,data.islands,data.gain,data.fingerprint,data.metrics.overlap],[1,20,22,8.203125,'b6c7a577',0]);
   assert.deepEqual([data.pages,data.grid,data.fill.length],[4,2,4]);
-  assert.equal(outputs.length,1); assert.equal(path.resolve(root,outputs[0].path),file);
+  assert.equal(outputs.length,1); assert.equal(path.resolve(root,outputs[0].path),fs.realpathSync(file));
   const saved = JSON.parse(fs.readFileSync(file,'utf8')), mesh = makeMesh(saved);
   assert.equal(layoutFingerprint(mesh),'b6c7a577'); assert.equal(mesh.tris.length/3,76);
   assert.equal(saved.triSource.length,76); assert.ok(saved.triSource.every(i => Number.isInteger(i) && i >= 0 && i < 12));
@@ -145,4 +145,26 @@ test('试算无写入，重复写入须显式覆盖，独立两次输出逐字�
   assert.equal(human.status,0,human.stderr); assert.match(human.stdout,/b6c7a577/);
   assert.deepEqual(fs.readFileSync(path.join(second,'uv-plan.json')),bytes);
   assert.deepEqual(fs.readdirSync(out),['uv-plan.json']);
+});
+
+test('切块后有原面面积不守恒时退出 4，写明原面编号且不写文件', t => {
+  const { input, out, write } = fixture(t);
+  // 第 2 面在贴图上退化成线段，三维面积占不到 1%，体检判为健康；它所在的片会被切开。
+  write({ verts: [0,0,0, 1,0,0, 1,0.5,0, 0,0.5,0, 0.5,0,0.01], tris: [0,1,2, 0,2,3, 0,4,1],
+    uvs: [0,0, 1,0, 1,0.5, 0,0.5, 0.5,0] });
+  const { error } = json([input,'--out',out],4);
+  assert.equal(error.code,'contract.uv-coverage'); assert.match(error.message,/第 2 个三角形/);
+  assert.equal(fs.existsSync(out),false);
+});
+
+test('输出目录含符号链接和 .. 时按文件系统语义解析', { skip: process.platform === 'win32' && '需要符号链接' }, t => {
+  const { dir, input } = fixture(t), run = path.join(dir,'run'), source = path.join(dir,'assets','source');
+  fs.mkdirSync(run); fs.mkdirSync(source,{ recursive: true });
+  fs.symlinkSync(path.join('..','assets','source'),path.join(run,'link'));
+  fs.writeFileSync(path.join(run,'uv-plan.json'),'保留原文件');
+  const { outputs } = json([input,'--out',path.join(run,'link')+path.sep+'..','--force']);
+  const target = path.join(fs.realpathSync(dir),'assets','uv-plan.json');
+  assert.equal(path.resolve(root,outputs[0].path),target); assert.ok(fs.existsSync(target));
+  assert.equal(fs.readFileSync(path.join(run,'uv-plan.json'),'utf8'),'保留原文件');
+  assert.deepEqual(fs.readdirSync(path.join(dir,'assets')).sort(),['source','uv-plan.json']);
 });

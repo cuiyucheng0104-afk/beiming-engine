@@ -496,3 +496,51 @@ test('非矩形片的最长边也参与条带上限，小部件的片在同一�
   const small = rowMesh(4,3,i => [0,0,i < 2 ? 1 : 0.05,1],i => Number(i >= 2));
   assert.deepEqual(packMultiPageUv(small,{ pages: 4 }).triPage,Uint8Array.of(0,0,1,1,2,2,2,2));
 });
+
+function faceArea(mesh, t) {
+  const [x,y,z] = edge(mesh,t,0,'verts',3), [u,v,w] = edge(mesh,t,1,'verts',3);
+  return norm([y*w-z*v,z*u-x*w,x*v-y*u])/2;
+}
+function areaBySource(r, count) {
+  const sums = new Float64Array(count);
+  r.triSource.forEach((f,t) => { sums[f] += faceArea(r.mesh,t); });
+  return sums;
+}
+
+test('切块按格尺度判退化，极扁的三角形切开后面积不丢', () => {
+  const flat = makeMesh({ ...triangle, uvs: [0,0,1,0,0,1e-8] }), r = splitOversizedIslands(flat,{ pages: 1 });
+  assert.ok(r.mesh.tris.length > 0); assert.ok(r.triSource.every(f => f === 0));
+  close(areaBySource(r,1)[0],0.5,1e-9);
+  assert.equal(atlasMetrics(r.mesh).flipped,0);
+});
+
+test('贴近格线又横跨格线的面只按一侧归属，各原面面积守恒', () => {
+  const points = [[0,0],[0.5-4e-7,0],[0.5+4e-7,0],[1,0],[0,0.1],[0.5,0.1],[1,0.1]];
+  const m = makeMesh({ verts: points.flatMap(([u,v]) => [u,v,0]), uvs: points.flat(), tris: [0,1,5, 0,5,4, 1,2,5, 2,3,5, 3,6,5] });
+  const r = splitOversizedIslands(m,{ limit: 0.5 }), sums = areaBySource(r,5);
+  assert.equal(r.cut,1);
+  for (let t = 0; t < 5; t++) close(sums[t]/faceArea(m,t),1,1e-9);
+});
+
+test('切块的候选格总数超过上限时报错，不先遍历', () => {
+  const m = makeMesh({ ...triangle, uvs: [0,0,1,0,0,1] });
+  assert.throws(() => splitOversizedIslands(m,{ limit: 1/16384 }),
+    { name: 'RangeError', message: '切块需要遍历 268435456 个候选格，超过上限 4194304' });
+});
+
+test('权重比例让非退化面在单精度下坍缩时拒绝', () => {
+  const m = makeMesh({ verts: [0,0,0,1,0,0,0,1,0, 0,0,5,1,0,5,0,1,5], tris: [0,1,2,3,4,5],
+    uvs: [0.1,0.1,0.4,0.1,0.1,0.4, 0.5,0.5,0.8,0.5,0.5,0.8] });
+  rangeError(() => repackWeightedUv(m,{ weight: [1,1e-12] }),'权重比例过大，第 1 个面的贴图坐标在单精度下坍缩');
+  assert.equal(repackWeightedUv(m,{ weight: [1,1e-3] }).islands,2);
+});
+
+test('矩形判定按真实边界验四边，重复的半片三角形不能借包围盒补出的边拼条', () => {
+  const a = [0,0.5,0, 1,0.5,0, 1,0.75,0, 0,0.75,0], aUv = [0,0, 0.2,0, 0.2,0.05, 0,0.05];
+  const real = makeMesh({ verts: [...a, 0,0.25,0, 1,0.25,0, 1,0.5,0, 0,0.5,0], tris: [0,1,2, 0,2,3, 4,5,6, 4,6,7],
+    uvs: [...aUv, 0.5,0, 0.7,0, 0.7,0.05, 0.5,0.05] });
+  assert.equal(joinRectStrips(real).joined,2);
+  const doubled = makeMesh({ verts: [...a, 0,0.25,0, 1,0.25,0, 1,0.5,0], tris: [0,1,2, 0,2,3, 4,5,6, 4,5,6],
+    uvs: [...aUv, 0.5,0, 0.7,0, 0.7,0.05] });
+  assert.deepEqual([joinRectStrips(doubled).before,joinRectStrips(doubled).joined],[2,0]);
+});

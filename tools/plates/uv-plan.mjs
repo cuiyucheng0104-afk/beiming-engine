@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 规划网格贴图布局，校验通过后写出普通数组和每个三角形的来源。
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { makeMesh } from '../../engine/form/bvh.js';
 import { atlasMetrics, auditUvHealth, joinRectStrips, packMultiPageUv, repackWeightedUv,
   splitOversizedIslands, unwrapPreservingSeams } from '../../engine/form/uv.js';
@@ -23,8 +23,28 @@ function readInput(file) {
   }
 }
 
+function faceArea({ verts, tris }, t) {
+  const p = k => verts.subarray(3*tris[3*t+k],3*tris[3*t+k]+3), [a,b,c] = [p(0),p(1),p(2)];
+  const e = [b[0]-a[0],b[1]-a[1],b[2]-a[2]], f = [c[0]-a[0],c[1]-a[1],c[2]-a[2]];
+  return Math.hypot(e[1]*f[2]-e[2]*f[1],e[2]*f[0]-e[0]*f[2],e[0]*f[1]-e[1]*f[0])/2;
+}
+
+// 各步都保持面序，triSource 指回输入面；切块丢面或重复出面都会让某个原面的面积对不上。
+function checkCoverage(input, output, triSource) {
+  const sums = new Float64Array(input.tris.length/3);
+  triSource.forEach((t,i) => { sums[t] += faceArea(output,i); });
+  const bad = [];
+  sums.forEach((sum,t) => {
+    const area = faceArea(input,t);
+    if (area > 0 && Math.abs(sum-area) > 1e-6*area) bad.push(t);
+  });
+  if (bad.length) throw new CliError('contract.uv-coverage',
+    `第 ${bad[0]} 个三角形切块后的面积为原面的 ${+(sums[bad[0]]/faceArea(input,bad[0])).toPrecision(6)} 倍，共 ${bad.length} 个原面不守恒`,
+    '检查该面的贴图坐标是否退化');
+}
+
 function plan({ mesh, weight, seen }, pages, mode) {
-  const health = auditUvHealth(mesh);
+  const input = mesh, health = auditUvHealth(mesh);
   if (mode === 'never' && !health.healthy) throw new CliError('contract.uv-unhealthy',health.problems.join('，'),'使用 --unwrap auto 重展');
   let unwrap = null, weighted = null, strips, split, packed;
   try {
@@ -47,6 +67,7 @@ function plan({ mesh, weight, seen }, pages, mode) {
     if (err instanceof RangeError) throw new CliError('contract.uv-plan',err.message,'检查网格的几何尺寸与贴图坐标');
     throw err;
   }
+  checkCoverage(input,packed.mesh,split.triSource);
   const metrics = atlasMetrics(packed.mesh);
   if (metrics.overlap || metrics.flipped || metrics.outOfRange)
     throw new CliError('contract.uv-layout',`布局验收发现重叠 ${metrics.overlap}、翻面 ${metrics.flipped}、越界 ${metrics.outOfRange}`,'检查输入面的朝向与接缝');
@@ -55,13 +76,15 @@ function plan({ mesh, weight, seen }, pages, mode) {
     split: { limit: split.limit, cut: split.cut, pieces: split.pieces }, pages, grid, islands, gain, fill: Array.from(fill), fingerprint, metrics } };
 }
 
-function writePlan(file, { mesh, triSource, data }, force) {
+function writePlan(out, { mesh, triSource, data }, force) {
   const body = {};
   for (const key of ['verts','tris','uvs','colors','triMat','triPart','partNames']) {
     if (mesh[key] !== undefined) body[key] = Array.from(mesh[key]);
   }
   const text = JSON.stringify({ ...body, triSource: Array.from(triSource), pages: data.pages, grid: data.grid, fingerprint: data.fingerprint })+'\n';
-  mkdirSync(dirname(file),{ recursive: true });
+  // 先按文件系统语义解析原样的输出目录，符号链接后的 .. 不能被字符串拼接提前消掉。
+  mkdirSync(out,{ recursive: true });
+  const file = join(realpathSync.native(out),'uv-plan.json');
   let tmp, fd;
   for (let i = 0; fd === undefined; i++) {
     tmp = file+'.'+process.pid+'.'+i+'.tmp';
@@ -104,7 +127,7 @@ export const command = defineCommand({
     const result = plan(readInput(ctx.args.input),Number(o.pages),o.unwrap), { data } = result;
     const outputs = [];
     if (!o['dry-run']) {
-      try { outputs.push(writePlan(join(o.out,'uv-plan.json'),result,o.force)); } catch (err) {
+      try { outputs.push(writePlan(o.out,result,o.force)); } catch (err) {
         if (err instanceof CliError || !err.code) throw err;
         throw new CliError('failure.io','写入 uv-plan.json 失败（'+err.code+'）','检查输出目录的权限、文件系统与可用空间');
       }
