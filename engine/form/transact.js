@@ -2,12 +2,15 @@
 // 断言没过或某一步报错时不采纳，交回的还是传进来的网格；候选的统计和没过的断言一并带回，调用方看得到差多远。
 //   transact(mesh, steps, asserts?, {strict}?) → {status, mesh, candidate}
 //     steps    [{name, run}]：run(网格) 返回网格，或带 mesh 字段的对象（repair.js 等现有函数的返回形状）。可以是空数组（只当断言闸门用）。
+//              run 要是同步函数：交回 Promise 按「不是网格」回滚。
 //     asserts  [{metric, op, value}]：metric 是 meshStats 的标量字段（见 METRICS）；op 是 == != < <= > >= 之一；
 //              value 是有限数，watertight 是布尔且只能配 == 或 !=。写错的断言在跑任何步骤之前就抛错。
-//     strict   默认 true。false 时断言没过也采纳，没过的照样记在 candidate.failed。
+//     strict   默认 true。false 时断言没过也采纳，没过的照样记在 candidate.failed。只传布尔值：null、0 这类假值同样会关掉严格判定。
 //     status   'COMMIT'（mesh 是候选网格）或 'ROLLBACK'（mesh 就是传进来的那个对象，内容没被碰过）。
+//              候选网格只带 makeMesh 认识的字段；步骤交回的是它拿到的副本或新建的网格时，候选与输入不共用数组。
 //     candidate {stats, steps: [{name, ok}], failed: [{metric, op, value, actual}], error}
 //       stats 是候选网格的 meshStats，某一步报错时为 null；error 是 {step, message} 或 null；报错那一步之后的步骤不跑也不列。
+//       统计值不是有限数（坐标极大）时那条断言算没过；转成 JSON 后这个值是 null。
 //   步骤拿到的是输入的副本：就地改网格的步骤也回滚得了。
 //   METRICS  能写进断言的字段名（冻结）。
 // shortcut: 断言只认 meshStats 的标量；要按拓扑质量（最小角、长宽比）断言时再把 repair.js 的 topologyStats 接进来。
