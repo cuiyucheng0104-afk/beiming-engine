@@ -54,6 +54,7 @@ films/<名字>/
 | GPU 着色器里的程序形变 | 写配方 `recipe`：`bridge/rig.mjs` 把弯曲波换成骨骼、`geometry.mjs` 合并实例 / morph、`bake.mjs` 烘反照率 | 已实测：鲲（回归基准 `examples/raea/expected-assets.json`） |
 | 外部 GLB / glTF | `models` 写 `from`；`.glb` 复制后做结构检查 | `.glb` 已实测；`.gltf` 未实测 |
 | 给模型出多级简化、压小顶点数据、另存 USDZ | 代码生成的 `models` 条目加 `lods: [0.5, 0.25]`，同目录另写 `<名>.lod1.glb`、`<名>.lod2.glb`（`--jobs` 并行）；已有的 GLB 用 `npm run native:batch -- <in.glb…> --out-dir <目录> [--lods …] [--quantize]`；`bridge/quantize.mjs` 的 `quantizeGlb` 把静态网格的顶点换成整数（蒙皮、形变和碰撞体保持原样），`bridge/usdz.mjs` 的 `exportUsdz` 把网格和贴图打成 USDZ | 已实测：渡船两级简化（硬边多，824 面减到 544 / 478 面，报告会写明没到目标）、渡船与鲲的量化（被换掉的顶点数据小一半；渡船整个文件约小两成，鲲的体积大头是贴图和带骨骼的网格，整个文件只小约百分之一）、USDZ 过系统自带检查并能渲染 |
+| 把模型的贴图换成 KTX2（省显存） | 代码生成的 `models` 条目加 `ktx2: true`，或导出命令加 `--ktx2`：内嵌的不透明 PNG 贴图换成 KTX2（显存约为原来的四分之一），带透明度、宽高不是 4 的倍数的留原样，逐张结果写进报告的 `ktx2.images`；可以和 `lods` 一起用，每一级都换。默认不转 | 已实测：无头浏览器用 KTX2 加载器回读落盘的文件，和转换前的贴图逐像素比（测试图案 34 dB）。**原生运行时能不能读这种贴图没有验证过，给它用的模型先别开** |
 | 图片 | `images`（`edge` 有机软边 / 圆形收边，`crop` 裁一块、`flip` 翻转）；`<Backdrop>` 二维底板、`<PlateCard>` 三维面片 | 已实测（`crop` / `flip` 只有单测） |
 | A / C 路线的页面作品 | `sequences` 写 `page`：逐帧渲成图集（`<SequencePlane>`）或透明逐帧 PNG（`<FrameSequence>`） | 已实测：《北冥》页面 → 面片；毛笔片名页面 → 透明叠层 |
 | 视频 / 图片序列 | `sequences` 写 `video` / `frames` | 视频已实测；图片目录未单独实测 |

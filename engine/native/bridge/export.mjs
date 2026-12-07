@@ -10,12 +10,13 @@
 // runtime 记录 three 版本、Playwright 与 Chromium 版本和实际参数，不写死。
 //
 // 用法
-//   node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--json]
+//   node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--ktx2] [--json]
 //        读 <作品目录>/film.json 的 native.models 里由代码生成的条目（有 module 或 recipe 的），写进 <作品目录>/media/
 //   node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args '<JSON>'] [--length 米 | --scale 倍]
 //        [--clip '{"name":"Idle","pose":"pose","duration":4,"fps":30}'] [--prefix 名] --out <输出.glb> [--jobs <1-16>]
 //        临时导出一个对象（模块路径相对当前目录，须在仓库内）
 //   --jobs <1-16> 控制多级简化的线程数，默认 1。
+//   --ktx2 把这次导出的每个模型都当作条目里写了 "ktx2": true。
 //   退出码：0 · 1 导出 / 回读失败 · 2 用法 · 3 缺浏览器或依赖 · 4 结构检查不通过 · 124 超时（--timeout 秒，默认 900）
 //
 // models 条目（film.json，路径相对作品目录）
@@ -30,6 +31,10 @@
 //     "validate": { "animated": true, "clip": "Idle", … },  见 validate.mjs
 //     "lods": [0.5, 0.25],                  按面数比例在同目录另写 <名>.lod1.glb、<名>.lod2.glb，保留节点、材质和动画，
 //                                           过同样的结构检查，报告记入 lods（faces 是按网格数据算的简化前、目标、简化后面数；硬边、接缝和边界多的模型减不到目标）。配方的 lod 字段仍由配方解释。
+//     "ktx2": true,                         把内嵌的不透明 PNG 贴图换成 KTX2（显存约为原来的四分之一），文件带必需扩展 KHR_texture_basisu；
+//                                           带透明度、宽高不是 4 的倍数的贴图留原样，逐张处理结果记入报告的 ktx2.images。默认不转。
+//                                           回读用 KTX2 加载器读落盘的字节；配方自带的 verify 仍核对转换前的字节（它不认 KTX2），另加一次通用回读记入 ktx2.roundTrip。
+//                                           原生运行时能不能读这种贴图没有验证过，给它用的模型先别开。
 //     "report": "ferry-report.json" }       报告文件名
 //   { "to": "kun.glb", "recipe": "tools/export-kun-browser.mjs", "lod": 0.5, … }
 //        复杂生物（GPU 形变要换成骨骼、反照率烘焙）写配方：模块导出 build(ctx, asset) 与可选 verify(ctx, bytes, all)
@@ -43,14 +48,18 @@ import { CliError, EXIT, bind, exitWith, fail, log, onCleanup, offCleanup } from
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
 import { readFilmDocumentAsync } from '../../../tools/lib/film-json.mjs';
 import { lodFaces, lodName, lodNote, runBatch } from './batch.mjs';
-import { validateGLB } from './validate.mjs';
+import { rewriteGlbWithKtx2 } from './ktx2.mjs';
+import { validateGLB, validateGLBBuffer } from './validate.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const MIME = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.json': 'application/json', '.glb': 'model/gltf-binary', '.png': 'image/png', '.jpg': 'image/jpeg', '.wasm': 'application/wasm' };
+const MIME = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.json': 'application/json', '.glb': 'model/gltf-binary', '.png': 'image/png', '.jpg': 'image/jpeg', '.ktx2': 'image/ktx2', '.wasm': 'application/wasm' };
 const sha = buf => createHash('sha256').update(buf).digest('hex');
 const inRepo = p => { const r = relative(ROOT, p); if (r.startsWith('..') || resolve(ROOT, r) !== p) throw fail(EXIT.USAGE, 'path', `路径不在仓库内：${p}`, '资产桥只服务仓库里的文件；把模块放进仓库（作品目录或 engine/）'); return r.split(sep).join('/'); };
 export const isGenerated = m => Boolean(m.module || m.recipe);
 const reportName = a => a.report || String(a.to).replace(/\.glb$/i, '-report.json');
+const KTX2_EXT = 'KHR_texture_basisu';
+// 结构检查的期望：开了 ktx2 的条目放行这一个必需扩展，其余照条目自己写的
+const expectOf = a => a.ktx2 ? { ...(a.validate || {}), allowExtensions: [...new Set([...(a.validate?.allowExtensions || []), KTX2_EXT])] } : a.validate || {};
 
 // 作品全部条目的产物（模型、各级简化、报告、预览）两两不重名。按实际落盘的路径比：./x、x/、a/../x 和 x 是同一个文件，
 // 只差大小写也算重（大小写不敏感的文件系统上是同一个文件）。.part 结尾留给导出时的暂存文件，产物不许用。
@@ -78,6 +87,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
         !Array.from(m.lods).every((r,i) => Number.isFinite(r) && r > 0 && r < 1 && (!i || r < m.lods[i-1])))) {
       throw fail(EXIT.CONTRACT, 'model-entry', `${m.to} 的 lods 要是 1～4 个从大到小、都在 0 和 1 之间的比例：${JSON.stringify(m.lods)}`);
     }
+    if (m.ktx2 !== undefined && typeof m.ktx2 !== 'boolean') throw fail(EXIT.CONTRACT, 'model-entry', `${m.to} 的 ktx2 要写 true 或 false：${JSON.stringify(m.ktx2)}`);
     return a;
   });
   if (!assets.length) return {};
@@ -91,6 +101,8 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
     }
   }
   const writes = new Set(assets.map(a => a.to));
+  const wantsKtx2 = new Set(assets.filter(a => a.ktx2).map(a => a.to)), ktx2Images = new Map();
+  const keepsOriginal = new Set(assets.filter(a => a.ktx2 && a.lods).map(a => a.to)), originals = new Map();   // 多级简化要用转换前的字节
   const served = new Map();                 // 浏览器实际请求过的仓库文件 → sha256（报告的依赖记录）
   const part = n => resolve(outDir, `${n}.part`);
   // 临时文件独占新建：已有的（上次中断留下的、链接）不覆盖也不删，清理只删本次建的
@@ -111,8 +123,17 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
         if (!writes.has(n)) throw new Error('Output not allowed');
         const chunks = []; let size = 0;
         for await (const chunk of req) { size += chunk.length; if (size >= 64_000_000) throw new Error('64 MB budget exceeded'); chunks.push(chunk); }
-        await putPart(n, Buffer.concat(chunks)).catch(e => { partError ??= e; throw e; });
-        res.end('ok'); return;
+        let bytes = Buffer.concat(chunks);
+        if (wantsKtx2.has(n)) {
+          // 贴图在落盘前换好：浏览器拿回落盘的字节做回读，核对的就是最后留下的文件
+          if (keepsOriginal.has(n)) originals.set(n, bytes);
+          const { glb, images } = rewriteGlbWithKtx2(bytes);
+          bytes = Buffer.from(glb.buffer, glb.byteOffset, glb.byteLength);
+          ktx2Images.set(n, images);
+        }
+        await putPart(n, bytes).catch(e => { partError ??= e; throw e; });
+        if (wantsKtx2.has(n)) { res.setHeader('Content-Type', 'model/gltf-binary'); res.end(bytes); } else res.end('ok');
+        return;
       }
       if (path === '/') {
         res.setHeader('Content-Type', 'text/html');
@@ -169,9 +190,10 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       const r = reports[a.to];
       if (!r) throw fail(EXIT.FAIL, 'bridge', `浏览器端没有 ${a.to} 的报告`);
       const tmp = part(a.to);
-      try { r.structuralValidation = await validateGLB(tmp, a.validate || {}); }
+      try { r.structuralValidation = await validateGLB(tmp, expectOf(a)); }
       catch (e) { throw fail(EXIT.CONTRACT, 'glb', `${a.to} 结构检查不通过：${e.message}`, '修好模块 / 配方后重导；正式路径上的旧文件没有被覆盖'); }
       r.sha256 = sha(await readFile(tmp));
+      if (a.ktx2) r.ktx2 = { ...r.ktx2, images: ktx2Images.get(a.to) || [] };
       r.asset = Object.fromEntries(Object.entries(m(a)).filter(([k]) => !k.endsWith('Rel')));
       r.runtime = runtime;
       r.sourceHashes = repo;
@@ -180,7 +202,8 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
     if (levels.length) {
       const tasks = [];
       for (const a of assets) if (a.lods) {
-        const bytes = await readFile(part(a.to));
+        // 简化不接受已带必需扩展的输入：开了 ktx2 的从转换前的字节简化，每一级简化完再换贴图
+        const bytes = a.ktx2 ? originals.get(a.to) : await readFile(part(a.to));
         reports[a.to].lods = [];
         for (const ratio of a.lods) tasks.push({ bytes, ratio, validate: a.validate || {} });
       }
@@ -188,9 +211,20 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       for (const [i, { asset, ratio, to }] of levels.entries()) {
         const result = results[i];
         if (!result.ok) throw fail(result.error.exitCode, 'lod', to + ' 生成失败：' + result.error.message, '换个比例，或去掉 lods');
-        const { glb, triangles, lod } = result.value;
+        const { triangles, lod } = result.value;
+        let { glb } = result.value;
+        const entry = { to, ratio, triangles, faces: lodFaces(lod) };
+        if (asset.ktx2) {
+          const converted = rewriteGlbWithKtx2(glb), count = list => list.filter(x => x.action === 'ktx2').length;
+          glb = Buffer.from(converted.glb.buffer, converted.glb.byteOffset, converted.glb.byteLength);
+          entry.ktx2Images = count(converted.images);
+          // 各级的贴图和原模型是同一批：转成 KTX2 的张数不一样说明这一级没按同样的方式处理
+          if (entry.ktx2Images !== count(ktx2Images.get(asset.to) || [])) throw fail(EXIT.FAIL, 'lod', `${to} 转成 KTX2 的贴图张数（${entry.ktx2Images}）和 ${asset.to} 不一样`, '去掉 lods 或 ktx2 其中一个');
+          try { validateGLBBuffer(glb, expectOf(asset)); }
+          catch (e) { throw fail(EXIT.CONTRACT, 'glb', `${to} 换贴图后结构检查不通过：${e.message}`, '去掉 lods 或 ktx2 其中一个'); }
+        }
         await putPart(to, glb);
-        reports[asset.to].lods.push({ to, ratio, triangles, faces: lodFaces(lod), sha256: sha(glb) });
+        reports[asset.to].lods.push({ ...entry, sha256: sha(glb) });
         say(`${to}：${triangles} 三角面` + lodNote(lod));
       }
     }
@@ -217,8 +251,8 @@ export const command = defineCommand({
   name: 'native:bridge',
   summary: '通用资产桥：浏览器里用 engine 搭的 three.js 对象 → GLB（可带骨骼 / morph 动作），回读与结构检查通过才落盘',
   usage: [
-    'node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--json]',
-    'node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args <JSON>] [--length <米> | --scale <倍>] [--clip <JSON>] [--prefix <名>] --out <输出.glb> [--jobs <1-16>]',
+    'node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--ktx2] [--json]',
+    'node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args <JSON>] [--length <米> | --scale <倍>] [--clip <JSON>] [--prefix <名>] --out <输出.glb> [--jobs <1-16>] [--ktx2]',
   ],
   description: [
     '第一种读 <作品目录>/film.json 的 native.models 里由代码生成的条目（带 module 或 recipe），写进 <作品目录>/media/；',
@@ -230,6 +264,7 @@ export const command = defineCommand({
     jobs: { type: 'integer', arg: '<1-16>', min: 1, max: 16, describe: '多级简化的并行线程数（默认 1）' },
     only: { type: 'list', split: ',', arg: '<a.glb,…>', describe: '只导这几个产物' },
     preview: { type: 'boolean', describe: '另存一张回读预览图（条目的 preview 字段）' },
+    ktx2: { type: 'boolean', describe: '把内嵌的不透明 PNG 贴图换成 KTX2（等于每个条目都写 "ktx2": true；默认不转）' },
     module: { type: 'string', arg: '<模块.js>', describe: '临时导出：模块路径' },
     export: { type: 'string', arg: '<函数名>', describe: '临时导出：模块里返回 Object3D 的函数' },
     args: { type: 'string', arg: '<JSON>', describe: '临时导出：传给函数的参数' },
@@ -254,6 +289,7 @@ export const command = defineCommand({
       const entry = { to: basename(out), module: a.module, export: a.export, args: a.args ? json('args') : undefined, prefix: a.prefix || undefined };
       if (a.length !== null) entry.length = a.length;
       if (a.scale !== null) entry.scale = a.scale;
+      if (a.ktx2) entry.ktx2 = true;
       if (a.clip) { entry.clip = json('clip'); entry.validate = { animated: true, clip: entry.clip.name || 'Idle', loop: entry.clip.loop !== false }; }
       await exportModels([entry], { baseDir: process.cwd(), outDir: dirname(out), preview: a.preview, timeoutMs, jobs: ctx.opts.jobs ?? 1 });
       return { outputs: [{ path: repoPath(out), sha256: sha(await readFile(out)), kind: 'glb' }] };
@@ -264,7 +300,7 @@ export const command = defineCommand({
     try { film = (await readFilmDocumentAsync(resolve(dir, 'film.json'))).value; } catch { throw fail(EXIT.USAGE, 'no-film', `${dir} 下没有可读的 film.json`, '参数要给作品目录（例如 films/<名字>）'); }
     const only = a.only.length ? a.only : null;
     checkProductNames(film.native?.models || []);
-    const models = (film.native?.models || []).filter(isGenerated).filter(x => !only || only.includes(x.to));
+    const models = (film.native?.models || []).filter(isGenerated).filter(x => !only || only.includes(x.to)).map(x => a.ktx2 ? { ...x, ktx2: true } : x);
     if (!models.length) throw fail(EXIT.USAGE, 'nothing-to-do', 'film.json 里没有要由代码生成的模型（native.models 中带 module / recipe 的条目）', only ? `--only 给的是 ${only.join('、')}，核对产物名` : null);
     const reports = await exportModels(models, { baseDir: dir, outDir: resolve(dir, 'media'), preview: a.preview, timeoutMs, jobs: ctx.opts.jobs ?? 1 });
     return { outputs: models.flatMap(x => [{ to: x.to, sha256: reports[x.to].sha256 }, ...(x.lods ? reports[x.to].lods : [])]
