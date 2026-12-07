@@ -417,6 +417,15 @@
     "wireOutlines"
    ]
   },
+  "engine/stage/pin-notes.js": {
+   "stability": "experimental",
+   "exports": [
+    "anchorNotes",
+    "blendNoteRegion",
+    "placeLabel",
+    "visibleNotes"
+   ]
+  },
   "engine/stage/plates.js": {
    "stability": "stable",
    "exports": [
