@@ -1464,9 +1464,11 @@ def light_entry(obj, evaluated, owners):
         norm = float(np.linalg.norm(vec))
         if not math.isfinite(norm) or norm == 0:
             raise ValueError(f'平行光 {obj.name} 的方向退化')
-        light = dict(name=obj.name, type='sun', dir=(vec / norm).tolist(), irradiance=float(data.energy))
+        light = dict(name=obj.name, type='sun', dir=(vec / norm).tolist(), irradiance=float(data.energy), angle=float(data.angle))
         if not math.isfinite(light['irradiance']) or light['irradiance'] < 0:
             raise ValueError(f'灯 {obj.name} 的辐照度必须是非负有限数')
+        if not 0 <= light['angle'] <= math.pi:
+            raise ValueError(f'平行光 {obj.name} 的张角必须在 0 到 π 弧度之间')
     else:
         raise ValueError(f'灯 {obj.name} 的类型 {data.type}/{getattr(data, "shape", "")} 不受支持')
     light.update(color=list(data.color), visibleToCamera=bool(evaluated.visible_camera))

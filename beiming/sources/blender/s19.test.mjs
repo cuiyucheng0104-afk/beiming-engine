@@ -277,6 +277,29 @@ print('S19JSON' + json.dumps([entry((1, 1, 1, 1), 1.5), entry((1, 0, 0, 1), 0), 
   assert.match(negative, /自发光强度是负的/);
 });
 
+test('S19 平行光的张角：原样写进 angle（弧度），改过的、默认的、0 都照写', { skip: SKIP }, () => {
+  const code = `
+import json, math, sys
+sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('.', import.meta.url)))})
+import bpy, export_pack
+def entry(angle):
+    d = bpy.data.lights.new('sun', 'SUN')
+    if angle is not None:
+        d.angle = angle
+    o = bpy.data.objects.new('sun', d)
+    bpy.context.scene.collection.objects.link(o)
+    dg = bpy.context.evaluated_depsgraph_get()
+    return export_pack.light_entry(o, o.evaluated_get(dg), {})
+print('S19JSON' + json.dumps([entry(math.radians(2)), entry(None), entry(0.0)]))
+`;
+  const out = execFileSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  const [two, fresh, zero] = JSON.parse(out.split('\n').find((l) => l.startsWith('S19JSON')).slice(7));
+  assert.equal(two.type, 'sun');
+  assert.ok(Math.abs(two.angle - 2 * Math.PI / 180) < 1e-7, String(two.angle));
+  assert.ok(Math.abs(fresh.angle - 0.526 * Math.PI / 180) < 1e-7, `新建灯的默认张角 ${fresh.angle}`);
+  assert.equal(zero.angle, 0);
+});
+
 test('S19 cards-data：默认导出全镜头，轨道相机与 render 的世界矩阵一致', { skip: SKIP }, async (t) => {
   const root = await temporary(t), cards = ['cards/camera/spline'];
   const library = await loadCards(cards), assets = await loadAssets();
