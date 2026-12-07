@@ -35,8 +35,7 @@ import { defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs';
 import { ffmpegBins } from '../../tools/env/lib/ffmpeg.mjs';
 import { pythonEnv, resolvePython } from '../../tools/env/lib/python.mjs';
 import { readFilmSpec, hashAsset } from './film.mjs';
-import { lodName } from './bridge/batch.mjs';
-import { exportModels, isGenerated } from './bridge/export.mjs';
+import { checkProductNames, exportModels, isGenerated } from './bridge/export.mjs';
 import { validateGLB } from './bridge/validate.mjs';
 import { runCond } from './cond-cli.mjs';
 import { makeSequence } from './sequence.mjs';
@@ -81,14 +80,7 @@ export async function prepare(dir, { only = null, preview = false, timeout = nul
   }
   if (want('models')) {
     const gen = (N.models || []).filter(isGenerated);
-    const names = new Set((N.models || []).map(m => String(m.to).toLowerCase()));
-    for (const m of gen) if (Array.isArray(m.lods)) {
-      for (const i of m.lods.keys()) {
-        const to = lodName(m.to, i+1);
-        if (names.has(to.toLowerCase())) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + to);
-        names.add(to.toLowerCase());
-      }
-    }
+    checkProductNames(N.models || []);
     for (const m of (N.models || []).filter(m => !isGenerated(m))) {
       if (!m.from) throw fail(EXIT.CONTRACT, 'model-entry', `models 条目要有 from（外部模型）或 module / recipe（代码生成）：${JSON.stringify(m)}`);
       if (m.lods !== undefined) throw fail(EXIT.CONTRACT, 'model-entry', `外部模型 ${m.to} 不支持 lods（多级简化只对代码生成的模型做）`);
@@ -119,7 +111,7 @@ export async function prepare(dir, { only = null, preview = false, timeout = nul
       const rt = Object.values(reports).find(r => r?.runtime)?.runtime;
       if (rt) Object.assign(tools, { three: rt.three, playwright: rt.playwright, browser: rt.browser });
       for (const m of gen) {
-        made.push(m.to, m.report || m.to.replace(/\.glb$/i, '-report.json'), ...(reports[m.to]?.lods ?? []).map(l => l.to));
+        made.push(m.to, m.report || m.to.replace(/\.glb$/i, '-report.json'), ...(m.lods ? reports[m.to].lods : []).map(l => l.to));
         for (const [f, h] of Object.entries(reports[m.to]?.sourceHashes || {})) inputs[`repo:${f}`] = h;
       }
     }

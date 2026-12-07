@@ -336,7 +336,7 @@ test('共享位置按网格独立量化，方向、坐标和索引按访问器�
   for (const key of ['TANGENT','NORMAL','TEXCOORD_0','_ORIGINAL']) assert.equal(a.attributes[key], b.attributes[key]);
   assert.equal(a.indices, b.indices);
   assert.equal(file.json.accessors[a.attributes._ORIGINAL].componentType, 5126);
-  assert.deepEqual(components(file, a.attributes.TANGENT).slice(0,8), [-127,64,127,127,-127,64,127,-127]);
+  assert.deepEqual(components(file, a.attributes.TANGENT).slice(0,8), [-88,22,88,127,-88,22,88,-127]);
   assert.deepEqual(file.json.nodes.slice(2).map(node => node.translation), [[0.5,0,0],[4.25,0.25,0.375]]);
   assert.equal(result.report.vertexBytesBefore, 768*2 + 24*(16+12));
   const input = unpackGlb(source);
@@ -561,4 +561,20 @@ test('拒绝非法包名、网格、材质名、贴图种类和损坏的 PNG 签
   assert.throws(() => exportUsdz({ mesh, textures: { emissive: fakePng(0) } }), RangeError);
   assert.throws(() => exportUsdz({ mesh, textures: { orm: Buffer.alloc(8) } }), RangeError);
   assert.throws(() => exportUsdz({ mesh, textures: { normal: signature } }), TypeError);
+});
+
+test('网格名以 UCX_ 开头时按碰撞体锁定', () => {
+  const input = scene({ meshes: [{ name: 'UCX_Box', primitives: [B()] }], nodes: [{ name: 'Body', mesh: 0 }] });
+  const { glb: output, report } = quantizeGlb(input);
+  assert.deepEqual(report.locked, [{ mesh: 0, name: 'UCX_Box', reason: 'collider' }]);
+  assert.deepEqual(output, input);
+});
+
+test('非单位法线和切线先归一化再量化，零向量保持为零', () => {
+  const p = B();
+  p.attributes.NORMAL.data = Array.from({ length: 24 }, (_, i) => [[2,1,0], [0,0,0]][i] ?? [0,0,0.5]).flat();
+  p.attributes.TANGENT = float('VEC4', Array(24).fill([0,3,4,-1]).flat());
+  const packed = unpackGlb(quantizeGlb(box(p)).glb), q = packed.json.meshes[0].primitives[0];
+  assert.deepEqual(Array.from(components(packed, q.attributes.NORMAL).slice(0, 9)), [114,57,0, 0,0,0, 0,0,127]);
+  assert.deepEqual(Array.from(components(packed, q.attributes.TANGENT).slice(0, 4)), [0,76,102,-127]);
 });

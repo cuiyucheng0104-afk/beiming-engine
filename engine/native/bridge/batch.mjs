@@ -6,6 +6,7 @@
 //   runBatch(tasks, { jobs, timeoutMs })：返回 Promise，包含按任务顺序排列的成功值或错误。
 //   command：批量读写 GLB 的命令声明，供 runCli 调用。
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, relative, resolve, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -295,13 +296,13 @@ export function buildLod(bytes, ratio) {
 
 export function processOne(bytes, { ratio = null, quantize = false, validate = {} } = {}) {
   if (!(bytes instanceof Uint8Array)) throw new TypeError('GLB 要是 Uint8Array');
-  let glb, lod = null;
+  let glb, lod = null, locked;
   if (ratio !== null) ({ glb, report: lod } = buildLod(bytes, ratio));
   else glb = Buffer.from(bytes);
-  if (quantize) glb = quantizeGlb(glb).glb;
+  if (quantize) ({ glb, report: { locked } } = quantizeGlb(glb));
   try {
     const expect = quantize ? { ...validate, allowExtensions: [...(validate.allowExtensions ?? []), QUANT_EXT] } : validate;
-    return { glb, triangles: validateGLBBuffer(glb, expect).sceneTriangles, lod };
+    return { glb, triangles: validateGLBBuffer(glb, expect).sceneTriangles, lod, ...(quantize && { locked }) };
   } catch (e) { throw new RangeError('产物结构检查不通过：' + e.message, { cause: e }); }
 }
 
@@ -377,7 +378,9 @@ async function fileId(path) {
 }
 async function writeProduct(path, glb) {
   const part = path + '.part';
-  const file = await open(part, 'wx');
+  let file;
+  try { file = await open(part, 'wx'); }
+  catch (e) { if (e.code === 'EEXIST') e.message = `临时文件已存在：${part}（可能是上次中断留下的，确认没用后自己删掉再重跑）`; throw e; }
   const clean = onCleanup(() => rm(part, { force: true }));
   try {
     try { await file.writeFile(glb); } finally { await file.close(); }
@@ -429,24 +432,26 @@ export const command = defineCommand({
         tasks.push({ bytes, ratio, quantize: opts.quantize, validate });
       }
     }
+    await mkdir(dir, { recursive: true });
+    // 按文件系统解析：链接后的 .. 要回到链接目标的上级，和 mkdir 落到同一个目录
+    const out = realpathSync.native(dir);
     for (const { output } of rows) {
       let id;
-      try { id = await fileId(resolve(dir, output)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      try { id = await fileId(resolve(out, output)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       if (inputFiles.has(id)) throw fail(EXIT.USAGE, 'same-file', '产物与输入同路径：' + output);
     }
-    await mkdir(dir, { recursive: true });
     const batch = await runBatch(tasks, { jobs: opts.jobs ?? 1, timeoutMs: 1000*opts.timeout });
     const outputs = [], results = [];
     for (const [i, result] of batch.entries()) {
-      const row = rows[i], path = resolve(dir, row.output);
+      const row = rows[i], path = resolve(out, row.output);
       let error = result.error;
       if (result.ok) {
-        const { glb, triangles, lod } = result.value;
+        const { glb, triangles, lod, locked } = result.value;
         try {
           await writeProduct(path, glb);
           const sha256 = createHash('sha256').update(glb).digest('hex'), rel = relative(root, path);
           outputs.push({ path: rel.startsWith('..' + sep) || isAbsolute(rel) ? basename(path) : rel.split(sep).join('/'), sha256, kind: 'glb' });
-          results.push({ ...row, ok: true, triangles, ...(lod && { faces: lodFaces(lod) }), bytes: glb.length, sha256 });
+          results.push({ ...row, ok: true, triangles, ...(lod && { faces: lodFaces(lod) }), ...(locked && { locked }), bytes: glb.length, sha256 });
           log(`${row.output}：${triangles} 三角面` + (lod ? lodNote(lod) : ''));
           continue;
         } catch (e) { error = { exitCode: EXIT.FAIL, message: '写入产物失败：' + e.message }; }

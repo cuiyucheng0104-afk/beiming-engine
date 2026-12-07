@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, mkdir, readFile, readdir, writeFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readdir, writeFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { buildLod, processOne, runBatch } from '../../engine/native/bridge/batch.mjs';
 import { QUANT_EXT, parseGlb, readAccessor } from '../../engine/native/bridge/quantize.mjs';
@@ -13,7 +13,6 @@ import { validateGLBBuffer } from '../../engine/native/bridge/validate.mjs';
 import { exportModels } from '../../engine/native/bridge/export.mjs';
 import { prepare } from '../../engine/native/prepare.mjs';
 import { browserOk } from '../ci/browser.mjs';
-export const BEIMING_TEST_SERIAL = '覆盖工作线程使用一毫秒整批时限时的终止与清理';
 const size = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
 const types = { 5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
 const float = (type, data) => ({ type, componentType: 5126, data });
@@ -302,7 +301,13 @@ test('工作线程按任务顺序返回，线程数不影响字节和失败记�
   for (const jobs of [0,17,1.5]) await assert.rejects(runBatch([],{jobs}),RangeError);
   for (const timeoutMs of [0,NaN,Infinity]) await assert.rejects(runBatch([],{timeoutMs}),RangeError);
   assert.equal((await runBatch([{ bytes: small }], { timeoutMs: 2**31 }))[0].value.triangles, 320);
-  await assert.rejects(runBatch([{ bytes: sphereGlb(6), ratio: 0.5 }],{timeoutMs: 1}),{exitCode: 124});
+});
+
+test('整批时限到了就拒绝并终止工作线程，不看任务快慢', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = runBatch([{ bytes: sphereGlb(1) }],{timeoutMs: 1000});
+  t.mock.timers.tick(1000);
+  await assert.rejects(pending,{exitCode: 124});
 });
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -424,4 +429,88 @@ test('真实渡船保留基本文件，另写两级通过结构检查的网格�
   assert.deepEqual(report.lods,desired);
   assert.deepEqual(JSON.parse(await readFile(join(dir,asset.report),'utf8')).lods,desired);
   assert.deepEqual((await readdir(dir)).sort(),[asset.to,asset.report,...desired.map(x => x.to)].sort());
+});
+
+test('批量命令按文件系统解析经过链接再带上级目录的产物目录', { skip: process.platform === 'win32' && '要建符号链接' }, async t => {
+  const dir = await temp(t), x = join(dir,'x.glb'), real = join(dir,'real','deliver');
+  await writeFile(x,sphereGlb(1));
+  await mkdir(join(dir,'real','sub'),{recursive:true}); await mkdir(join(dir,'deliver'));
+  await symlink(join(dir,'real','sub'),join(dir,'link'));
+  await writeFile(join(dir,'deliver','x.glb'),'旁边的文件');
+  const out = join(dir,'link') + '/../deliver', env = cli([x,'--out-dir',out,'--json'],0);
+  assert.equal(await readFile(join(dir,'deliver','x.glb'),'utf8'),'旁边的文件');
+  assert.equal(sha(await readFile(join(real,'x.glb'))),env.data.results[0].sha256);
+  const y = join(real,'y.glb');
+  await writeFile(y,'输入');
+  assert.equal(cli([y,'--out-dir',out,'--json'],2).error.code,'usage.same-file');
+  assert.equal(await readFile(y,'utf8'),'输入');
+});
+
+test('批量命令遇到已有临时文件时报出路径、不动它', async t => {
+  const dir = await temp(t), x = join(dir,'x.glb'), out = join(dir,'out'), part = join(out,'x.glb.part');
+  await writeFile(x,sphereGlb(1)); await mkdir(out); await writeFile(part,'上次留下');
+  const env = cli([x,'--out-dir',out,'--json'],1);
+  assert.ok(env.data.results[0].error.includes(part) && /删/.test(env.data.results[0].error),env.data.results[0].error);
+  assert.equal(await readFile(part,'utf8'),'上次留下');
+});
+
+test('批量量化在每行结果里保留锁定原因', async t => {
+  const dir = await temp(t), x = join(dir,'rig.glb');
+  await writeFile(x,riggedGlb(1));
+  const env = cli([x,'--out-dir',join(dir,'out'),'--quantize','--json'],0);
+  assert.deepEqual(env.data.results[0].locked,[{mesh:0,name:'rig',reason:'skin'}]);
+});
+
+test('资产桥在筛选前按完整清单核对模型、级别、报告和预览重名', async t => {
+  const dir = await temp(t), outDir = join(dir,'absent'), module = 'engine/x.js';
+  for (const models of [
+    [{to:'ship.glb',module,lods:[0.5],report:'ship.lod1.glb'}],
+    [{to:'ship.glb',module,report:'SHIP.GLB'}],
+    [{to:'a.glb',module,preview:'B-report.json'},{to:'b.glb',module}],
+    [{to:'a.glb',module},{to:'A.GLB',module}],
+  ]) {
+    await assert.rejects(exportModels(models,{baseDir:root,outDir,log:()=>{}}),{exitCode:4,code:'contract.asset-name'},JSON.stringify(models));
+    await assert.rejects(stat(outDir),{code:'ENOENT'});
+  }
+  await writeFile(join(dir,'film.json'),JSON.stringify({route:'b',fps:24,size:[64,64],dur:1,native:{models:[
+    {to:'ship.lod1.glb',from:'x.glb'},{to:'ship.glb',module:join(root,module),lods:[0.5]}]}}));
+  const run = spawnSync(process.execPath,[join(root,'engine','native','bridge','export.mjs'),dir,'--only','ship.glb','--json'],{cwd:root,timeout:120000,encoding:'utf8'});
+  assert.equal(run.status,4,run.stderr); assert.equal(JSON.parse(run.stdout).error.code,'contract.asset-name');
+  await assert.rejects(stat(join(dir,'media')),{code:'ENOENT'});
+  await writeFile(join(dir,'film.json'),JSON.stringify({route:'b',fps:24,size:[64,64],dur:1,native:{models:[
+    {to:'a.glb',module:'gen.js',report:'b.glb'},{to:'b.glb',from:'missing.glb'}]}}));
+  await assert.rejects(prepare(dir,{only:['models']}),{exitCode:4,code:'contract.asset-name'});
+});
+
+const recipe = join(root,'tests','native','fixtures','report-lods-recipe.mjs');
+test('资产桥只独占新建临时文件，不覆盖也不删除已有的临时文件', {
+  skip: !browserOk && '没有可用的无头浏览器（npm run setup）', timeout: 300000,
+}, async t => {
+  const dir = await temp(t), victim = join(dir,'victim.txt'), link = join(dir,'box.lod1.glb.part');
+  await writeFile(victim,'别的文件');
+  await symlink(victim,link);
+  const run = () => exportModels([{to:'box.glb',recipe,lods:[0.5]}],{baseDir:root,outDir:dir,timeoutMs:240000,log:()=>{}});
+  await assert.rejects(run(),e => e.message.includes(link));
+  assert.equal(await readFile(victim,'utf8'),'别的文件');
+  assert.ok((await lstat(link)).isSymbolicLink());
+  assert.deepEqual((await readdir(dir)).sort(),['box.lod1.glb.part','victim.txt']);
+  await rm(link); await writeFile(join(dir,'box.glb.part'),'上次留下');
+  await assert.rejects(run(),e => e.message.includes(join(dir,'box.glb.part')));
+  assert.equal(await readFile(join(dir,'box.glb.part'),'utf8'),'上次留下');
+  assert.deepEqual((await readdir(dir)).sort(),['box.glb.part','victim.txt']);
+});
+
+test('不写 lods 的配方自定义报告字段原样写出，准备与资产桥命令只登记实际产物', {
+  skip: !browserOk && '没有可用的无头浏览器（npm run setup）', timeout: 300000,
+}, async t => {
+  const dir = await temp(t);
+  await writeFile(join(dir,'film.json'),JSON.stringify({route:'b',fps:24,size:[64,64],dur:1,native:{models:[{to:'box.glb',recipe}]}}));
+  await prepare(dir,{only:['models']});
+  assert.deepEqual(JSON.parse(await readFile(join(dir,'media','box-report.json'),'utf8')).lods,{high:500});
+  const prepared = JSON.parse(await readFile(join(dir,'media','prepared.json'),'utf8'));
+  assert.ok(JSON.stringify(prepared).includes('box-report.json'));
+  const run = spawnSync(process.execPath,[join(root,'engine','native','bridge','export.mjs'),dir,'--json'],{cwd:root,timeout:240000,encoding:'utf8'});
+  assert.equal(run.status,0,run.stderr);
+  const env = JSON.parse(run.stdout);
+  assert.deepEqual(env.outputs,[{path:'box.glb',sha256:sha(await readFile(join(dir,'media','box.glb'))),kind:'glb'}]);
 });

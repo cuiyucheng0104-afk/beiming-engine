@@ -35,7 +35,7 @@
 //        复杂生物（GPU 形变要换成骨骼、反照率烘焙）写配方：模块导出 build(ctx, asset) 与可选 verify(ctx, bytes, all)
 //   { "to": "x.glb", "from": "path/to/x.glb" }   外部模型：由 prepare.mjs 复制并检查，这里跳过
 import { createServer } from 'node:http';
-import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, open, rename, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, relative, extname, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -50,6 +50,19 @@ const MIME = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.json': 'ap
 const sha = buf => createHash('sha256').update(buf).digest('hex');
 const inRepo = p => { const r = relative(ROOT, p); if (r.startsWith('..') || resolve(ROOT, r) !== p) throw fail(EXIT.USAGE, 'path', `路径不在仓库内：${p}`, '资产桥只服务仓库里的文件；把模块放进仓库（作品目录或 engine/）'); return r.split(sep).join('/'); };
 export const isGenerated = m => Boolean(m.module || m.recipe);
+const reportName = a => a.report || String(a.to).replace(/\.glb$/i, '-report.json');
+
+// 作品全部条目的产物（模型、各级简化、报告、预览）两两不重名；只差大小写也算重（大小写不敏感的文件系统上是同一个文件）
+export function checkProductNames(models) {
+  const names = new Set();
+  for (const m of models) {
+    const extra = isGenerated(m) ? [...(Array.isArray(m.lods) ? m.lods.map((_, i) => lodName(m.to, i+1)) : []), reportName(m), ...(m.preview ? [m.preview] : [])] : [];
+    for (const n of [m.to, ...extra]) {
+      if (names.has(String(n).toLowerCase())) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + n, '改 to、report、preview，或去掉 lods');
+      names.add(String(n).toLowerCase());
+    }
+  }
+}
 
 // models：条目数组；baseDir：条目里相对路径的基准；outDir：输出目录
 export async function exportModels(models, { baseDir, outDir, preview = false, log: say = log, timeoutMs = 900000, jobs = 1 } = {}) {
@@ -66,15 +79,21 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
   });
   if (!assets.length) return {};
   const levels = assets.flatMap(a => (a.lods ?? []).map((ratio,i) => ({ asset: a, ratio, to: lodName(a.to, i+1) })));
-  const names = new Set(assets.map(a => a.to.toLowerCase()));
-  for (const { to } of levels) {
-    if (names.has(to.toLowerCase())) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + to, '改 to 或去掉 lods');
-    names.add(to.toLowerCase());
-  }
+  checkProductNames(assets);
   await mkdir(outDir, { recursive: true });
   const writes = new Set(assets.map(a => a.to));
   const served = new Map();                 // 浏览器实际请求过的仓库文件 → sha256（报告的依赖记录）
   const part = n => resolve(outDir, `${n}.part`);
+  // 临时文件独占新建：已有的（上次中断留下的、链接）不覆盖也不删，清理只删本次建的
+  const created = new Set();
+  let partError = null;
+  async function putPart(n, bytes) {
+    let file;
+    try { file = await open(part(n), 'wx'); }
+    catch (e) { throw e.code === 'EEXIST' ? fail(EXIT.FAIL, 'part-exists', `临时文件已存在：${part(n)}`, '可能是上次中断留下的，确认没用后自己删掉再重跑') : e; }
+    created.add(part(n));
+    try { await file.writeFile(bytes); } finally { await file.close(); }
+  }
   const server = createServer(async (req, res) => {
     try {
       const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
@@ -83,7 +102,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
         if (!writes.has(n)) throw new Error('Output not allowed');
         const chunks = []; let size = 0;
         for await (const chunk of req) { size += chunk.length; if (size >= 64_000_000) throw new Error('64 MB budget exceeded'); chunks.push(chunk); }
-        await writeFile(part(n), Buffer.concat(chunks));
+        await putPart(n, Buffer.concat(chunks)).catch(e => { partError ??= e; throw e; });
         res.end('ok'); return;
       }
       if (path === '/') {
@@ -108,7 +127,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
   const shutdown = onCleanup(async () => {
     await browser?.close().catch(() => {});
     await new Promise(r => server.close(r));
-    if (!done) for (const a of [...assets, ...levels]) await rm(part(a.to), { force: true });
+    if (!done) for (const p of created) await rm(p, { force: true });
   });
   try {
     say(`资产桥：${assets.map(a => a.to).join('、')}（临时回环端口 ${port}）`);
@@ -126,6 +145,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       reports = await Promise.race([page.evaluate(() => window.task), timer]);
     } catch (e) {
       if (e instanceof CliError) throw e;
+      if (partError) throw partError;
       throw fail(EXIT.FAIL, 'bridge', `浏览器端导出失败：${String(e.message || e).replace(/^page\.evaluate: /, '').split('\n')[0]}`, pageErrors.length ? `页面报错：${pageErrors[0]}` : '常见原因：配方或模块的 import 路径不对、three 版本不符、回读断言失败');
     }
     if (!reports || typeof reports !== 'object') throw fail(EXIT.FAIL, 'bridge', '浏览器端没有返回报告对象', pageErrors[0] || '');
@@ -160,7 +180,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
         const result = results[i];
         if (!result.ok) throw fail(result.error.exitCode, 'lod', to + ' 生成失败：' + result.error.message, '换个比例，或去掉 lods');
         const { glb, triangles, lod } = result.value;
-        await writeFile(part(to), glb);
+        await putPart(to, glb);
         reports[asset.to].lods.push({ to, ratio, triangles, faces: lodFaces(lod), sha256: sha(glb) });
         say(`${to}：${triangles} 三角面` + lodNote(lod));
       }
@@ -169,8 +189,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       await rename(part(a.to), resolve(outDir, a.to));
       const r = reports[a.to];
       if (a.lods) for (const level of r.lods) await rename(part(level.to), resolve(outDir, level.to));
-      const reportName = a.report || a.to.replace(/\.glb$/i, '-report.json');
-      await writeFile(resolve(outDir, reportName), JSON.stringify(r, null, 2) + '\n');
+      await writeFile(resolve(outDir, reportName(a)), JSON.stringify(r, null, 2) + '\n');
       say(JSON.stringify({ asset: a.to, bytes: r.bytes, sha256: r.sha256, triangles: r.structuralValidation.sceneTriangles, clips: r.structuralValidation.animations.map(({ name, duration, channels, paths, maxLoopError }) => ({ name, duration, channels, paths, maxLoopError })) }));
     }
     done = true;
@@ -235,10 +254,11 @@ export const command = defineCommand({
     let film;
     try { film = (await readFilmDocumentAsync(resolve(dir, 'film.json'))).value; } catch { throw fail(EXIT.USAGE, 'no-film', `${dir} 下没有可读的 film.json`, '参数要给作品目录（例如 films/<名字>）'); }
     const only = a.only.length ? a.only : null;
+    checkProductNames(film.native?.models || []);
     const models = (film.native?.models || []).filter(isGenerated).filter(x => !only || only.includes(x.to));
     if (!models.length) throw fail(EXIT.USAGE, 'nothing-to-do', 'film.json 里没有要由代码生成的模型（native.models 中带 module / recipe 的条目）', only ? `--only 给的是 ${only.join('、')}，核对产物名` : null);
     const reports = await exportModels(models, { baseDir: dir, outDir: resolve(dir, 'media'), preview: a.preview, timeoutMs, jobs: ctx.opts.jobs ?? 1 });
-    return { outputs: models.flatMap(x => [{ to: x.to, sha256: reports[x.to].sha256 }, ...(reports[x.to].lods ?? [])]
+    return { outputs: models.flatMap(x => [{ to: x.to, sha256: reports[x.to].sha256 }, ...(x.lods ? reports[x.to].lods : [])]
       .map(({ to, sha256 }) => ({ path: repoPath(resolve(dir, 'media', to)), sha256, kind: 'glb' }))) };
   },
 });

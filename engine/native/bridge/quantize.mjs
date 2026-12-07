@@ -167,7 +167,7 @@ export function rebuild(json, bin, fresh) {
 function lockReason(mesh, nodes, accessors) {
   if (!nodes.length) return 'unused';
   if (nodes.some(n => n.skin !== undefined)) return 'skin';
-  if (nodes.some(n => n.name?.startsWith('UCX_'))) return 'collider';
+  if (mesh.name?.startsWith('UCX_') || nodes.some(n => n.name?.startsWith('UCX_'))) return 'collider';
   if (mesh.primitives.some(p => p.targets?.length)) return 'morph';
   if (mesh.primitives.some(p => (p.mode ?? 4) !== 4)) return 'mode';
   for (const p of mesh.primitives) {
@@ -221,8 +221,9 @@ function encodePosition(frame, id, report) {
 function encodeDirection(values, { count, type }) {
   const n = components[type], bytes = Buffer.alloc(count * 4);
   for (let row = 0; row < count; row++) {
+    const length = Math.hypot(values[row * n], values[row * n + 1], values[row * n + 2]) || 1;
     for (let k = 0; k < 3; k++) {
-      const x = Math.max(-1, Math.min(1, values[row * n + k]));
+      const x = Math.max(-1, Math.min(1, values[row * n + k] / length));
       bytes.writeInt8(Math.round(x * 127), row * 4 + k);
     }
     if (n === 4) bytes.writeInt8(values[row * n + 3] < 0 ? -127 : 127, row * 4 + 3);
