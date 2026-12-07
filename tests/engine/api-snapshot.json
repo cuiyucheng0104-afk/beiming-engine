@@ -410,6 +410,17 @@
     "trackCanvasActor"
    ]
   },
+  "engine/stage/view-plan.js": {
+   "stability": "experimental",
+   "exports": [
+    "computeBudgetAdvice",
+    "orderAutoregressiveViews",
+    "planAdaptiveScene",
+    "planObjectViews",
+    "probeViewsCpu",
+    "sampleShotViews"
+   ]
+  },
   "engine/look/bloom.js": {
    "stability": "stable",
    "exports": [
