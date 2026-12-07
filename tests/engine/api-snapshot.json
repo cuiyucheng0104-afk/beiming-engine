@@ -263,10 +263,18 @@
    "stability": "experimental",
    "exports": [
     "atlasMetrics",
+    "auditUvHealth",
     "buildAtlas",
+    "joinRectStrips",
+    "layoutFingerprint",
     "packCharts",
+    "packMultiPageUv",
+    "partitionAuthoredCharts",
+    "repackWeightedUv",
     "segmentCharts",
-    "unwrapCharts"
+    "splitOversizedIslands",
+    "unwrapCharts",
+    "unwrapPreservingSeams"
    ]
   },
   "engine/shade/detail-layer.js": {
@@ -440,6 +448,15 @@
    "stability": "stable",
    "exports": [
     "wireOutlines"
+   ]
+  },
+  "engine/stage/pin-notes.js": {
+   "stability": "experimental",
+   "exports": [
+    "anchorNotes",
+    "blendNoteRegion",
+    "placeLabel",
+    "visibleNotes"
    ]
   },
   "engine/stage/plates.js": {

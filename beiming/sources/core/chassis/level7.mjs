@@ -5,7 +5,7 @@
 //   反弹、夹取、滤光泽、是否开运动模糊与快门角）与它在源场景里是第几帧（source.frame，冻结的静止段每帧都是同一帧）。
 //   场景包：<场景包目录>/<段>/pack.json。ext 的 blender.sourceFrames 列出每一行是源场景的第几帧，参考那一帧在哪一行照它找。开快门的段
 //   前后各多导一帧，段首那一帧以帧为中心的快门窗口取得到镜头开始前的那段（核心直接出帧，不经出片链，出片链在镜头第一帧截窗口的那条
-//   规矩碰不到这里）。
+//   规矩碰不到这里）。场景包可以带快门里的子帧行（场景包契约 3.8 `frames.shutter`，导出时开 shutterStates），带了的窗口照它插值。
 // 每一帧：
 //   核心照 ref.json 的设置出 spp 个样本、带出层（color、depth、objectId、motion、降噪特征），种子照参考（ref.seeds[0]，seed00 用的那个），
 //   开运动模糊的帧快门以帧为中心（Cycles 的默认位置），快门里取 --shutter-samples 个时刻。同一个常驻 core-render serve 出整段。
@@ -35,8 +35,11 @@
 //   闪烁读数。
 // 确定性：--determinism 点名的段（段名或「段名:帧数」，帧数默认整段），另起一个 serve 进程把这些帧再渲一遍，逐帧比 color.f32 与 motion.f32
 //   （开快门的那一份）的 SHA-256。
-// 段首窗口：开快门的段另渲两帧——场景包第一行开快门必须被拒（那一行之前没有行）；场景包抄一份、第一行换成第二行（镜头开始前的状态冻成
-//   第一帧的），段首那一帧的颜色必须和原包的不同，说明窗口用到了镜头开始前那一行；两行本来就一样（参考在镜次开头把时间夹住了）时只记下。
+// 段首窗口：开快门的段另渲两帧——场景包第一行开快门必须被拒（那一行之前没有行）；场景包抄一份、段首那一帧快门在帧起点之前那一段插值
+//   要用的关键时刻（leadKeys：没有子帧行时是前一行；带子帧行的包是这一帧偏移为负的子帧行，窗口比导出时的快门宽时还有前一帧偏移为正的
+//   子帧行或前一行）冻成段首那一帧的状态
+//   （frozenLead），段首那一帧的颜色必须和原包的不同，说明窗口用到了镜头开始前的状态；这些关键时刻本来就一样（参考在镜次开头把时间
+//   夹住了）时只记下。带子帧行的包第一行的窗口有它自己的子帧行盖着，不查被拒。
 // 渲染之前：读齐各段的参考帧，哪一帧的 seeds[0] 不是 32 位无符号整数就报错（不拿缺省种子顶）；核对各段是不是 FORMAL.segments 登记
 //   的那一段（源帧范围、快门角），对不上的这一轮只当诊断。
 // 正式结论（report.ok）还要齐：登记的三段都判了且都对得上登记、每段正好 FORMAL.frames 帧且帧号从 0 起连续、抽检帧都在（段内的问题见
@@ -336,21 +339,75 @@ function probeGate(value, floor) {
   try { return floorGate({ pack: { floor: { rerunBitExact: true, seedVsSeedPsnr: 0, seedVsSeedFlipMean: Math.min(floor, 1) } }, value: Math.min(value, 1) }); } catch (e) { return { status: 'fail', reason: e.message }; }
 }
 
-/** 场景包抄一份、第一行换成第二行（三张逐帧表），返回新目录 */
-export function frozenLead(packDir, dest) {
+/** 核心读快门窗口端点时吸到子帧行上的容差（帧），同 pack.rs 的 KEY_SLACK */
+const KEY_SLACK = 1e-6;
+
+/**
+ * 第 idx 行那一帧快门在帧起点之前那一段（[open, 0)，open 是快门打开的时刻相对帧起点的帧数）插值要用的关键时刻，照核心 pack.rs 的
+ * keys 与 moment_rows：整帧行与子帧行按时刻排，相邻帧的子帧行与这一帧的落在同一刻时留这一帧的；从不晚于 open 的最后一个起，到帧起点
+ * 之前为止（窗口端点在最早的子帧行之前不到 KEY_SLACK 的算落在它上面）。[{ t, row, j }]，j 是子帧偏移的下标，整帧行没有 j。
+ * 从帧起点打开的是空的
+ */
+export function leadKeys(pack, idx, open) {
+  if (!(open < 0)) return [];
+  const offsets = pack.frames.shutter?.offsets ?? [], sub = (row, base, keep) => offsets.flatMap((o, j) => (keep(o) ? [{ t: base + o, row, j }] : []));
+  const keys = [...(idx > 0 ? [{ t: -1, row: idx - 1 }, ...sub(idx - 1, -1, (o) => o > 0)] : []), ...sub(idx, 0, () => true), { t: 0, row: idx }]
+    .sort((a, b) => a.t - b.t || (a.row !== idx) - (b.row !== idx)).filter((x, i, all) => i === 0 || x.t !== all[i - 1].t);
+  const first = keys[0], t = open < first.t && first.t - open <= KEY_SLACK && first.j !== undefined ? first.t : open;
+  return keys.slice(Math.max(keys.findLastIndex((x) => x.t <= t), 0)).filter((x) => x.t < 0);
+}
+
+/**
+ * 场景包抄一份、段首那一帧（第 idx 行，默认第二行）快门在帧起点之前那一段插值要用的关键时刻（leadKeys；open 是快门打开的时刻相对帧起点
+ * 的帧数，默认以帧为中心 180 度）冻成第 idx 行的整帧状态，返回新目录与 same（冻了也渲不出两样：这些关键时刻本来就和第 idx 行一样，
+ * 或者相邻两个里有一个是被隐藏的实例行，核心在那一段取第 idx 行的）。只动实例与相机（核心在快门里只插值这两样，灯与景深取第 idx
+ * 行的）：整帧行整行换；子帧行（场景包契约 3.8）的每一列照字段名从整帧表取（整帧相机表还可能带 focusDist、fstop，列的次序不定）。
+ * 窗口外的行不动：动了也渲不出两样，却会让 same 记成变了。窗口没伸到帧起点之前（从帧起点打开）的什么都不动，same 是 true
+ */
+export function frozenLead(packDir, dest, idx = 1, open = -0.25) {
   fs.rmSync(dest, { recursive: true, force: true });
   fs.cpSync(packDir, dest, { recursive: true });
   const pack = JSON.parse(fs.readFileSync(path.join(dest, 'pack.json'), 'utf8')), root = fs.realpathSync(dest);
-  let same = true;
-  for (const t of ['instances', 'camera', 'lights']) {
-    const spec = pack.frames[t], file = path.join(dest, spec.file), dir = fs.realpathSync(path.dirname(file));
+  const used = leadKeys(pack, idx, open);
+  if (!used.length) return { dir: dest, same: true };
+  const read = (spec) => {
+    const file = path.join(dest, spec.file), dir = fs.realpathSync(path.dirname(file));
     if (dir !== root && !dir.startsWith(root + path.sep)) throw new Error(`逐帧表 ${spec.file} 不在副本目录里，不改`);
-    const data = readF32(file), row = data.length / spec.shape[0];
-    if (data.subarray(0, row).some((v, i) => v !== data[row + i])) same = false;
-    data.copyWithin(0, row, 2 * row);
-    // 抄过来的表可能是指回原包的符号链接：先删掉链接本身再写新文件，不写穿到原包
-    fs.rmSync(file);
-    fs.writeFileSync(file, new Uint8Array(data.buffer));
+    return { file, data: readF32(file) };
+  };
+  // 抄过来的表可能是指回原包的符号链接：先删掉链接本身再写新文件，不写穿到原包
+  const write = ({ file, data }) => { fs.rmSync(file); fs.writeFileSync(file, new Uint8Array(data.buffer)); };
+  // 一条记录（实例表是一个实例，相机表是一帧）里各列的起点：mat16 占 16 个数，别的 1 个
+  const columns = (fields) => { let n = 0; const start = {}; for (const f of fields) { start[f] = n; n += f === 'mat16' ? 16 : 1; } return { start, width: n }; };
+  const sub = pack.frames.shutter, m = sub?.offsets.length ?? 0;
+  let same = true;
+  for (const t of ['instances', 'camera']) {
+    const whole = read(pack.frames[t]), table = sub ? read(sub[t]) : null, fields = sub ? sub[t].fields : t === 'camera' ? ['mat16', 'fovY'] : ['mat16'];
+    const [cw, cs] = [pack.frames[t].fields, fields].map(columns), rowW = whole.data.length / pack.frames[t].shape[0], n = rowW / cw.width;
+    const subAt = (x, r) => ((x.row * m + x.j) * n + r) * cs.width;
+    // 第 r 条记录在关键时刻 x 的插值的那几列，按 fields 排
+    const state = (x, r) => {
+      if (x.j !== undefined) return table.data.slice(subAt(x, r), subAt(x, r) + cs.width);
+      const out = new Float32Array(cs.width);
+      for (const f of fields) out.set(whole.data.subarray(x.row * rowW + r * cw.width + cw.start[f], x.row * rowW + r * cw.width + cw.start[f] + (f === 'mat16' ? 16 : 1)), cs.start[f]);
+      return out;
+    };
+    // 左上 3×3 全 0 的实例行是被隐藏的（pack.rs hidden）：相邻两个关键时刻有一个是，核心那一段取第 idx 行的（instance_at）
+    const hidden = (a) => t === 'instances' && [0, 1, 2, 4, 5, 6, 8, 9, 10].every((i) => a[i] === 0);
+    const chain = [...used, { t: 0, row: idx }];
+    for (let r = 0; r < n; r++) {
+      const target = state({ row: idx }, r), at = (x) => state(x, r), eq = (a) => a.every((v, i) => v === target[i]);
+      for (let i = 1; i < chain.length; i++) {
+        const [a, b] = [at(chain[i - 1]), at(chain[i])];
+        if (!hidden(a) && !hidden(b) && !(eq(a) && eq(b))) same = false;
+      }
+    }
+    for (const x of used) {
+      if (x.j === undefined) whole.data.copyWithin(x.row * rowW, idx * rowW, (idx + 1) * rowW);
+      else for (let r = 0; r < n; r++) table.data.set(state({ row: idx }, r), subAt(x, r));
+    }
+    write(whole);
+    if (table) write(table);
   }
   return { dir: dest, same };
 }
@@ -432,15 +489,18 @@ async function runSegment({ seg, frames, formalIssues, packs, run, serve, oidnBi
   const { flicker, negative } = segmentFlicker(load, kept.length, { w: kept[0].w, h: kept[0].h, moving });
   let lead = null;
   if (moving) {
-    // 段首窗口：场景包第一行开快门必须被拒；第一行冻成第二行之后段首那一帧必须变（两行本来一样时只记下）
-    const f = frames[0], idx = packRow(pack, f.frame);
-    const before = await serve.send({ ...renderRequest(f, packDir, 0, steps), out: path.join(work, 'lead-0.png'), passes: path.join(work, 'lead-0') });
-    const frozen = frozenLead(packDir, path.join(work, 'lead-pack'));
+    // 段首窗口：场景包第一行开快门必须被拒；段首那一帧快门打开之前的状态冻成它自己的之后（frozenLead）段首那一帧必须变（本来一样时
+    // 只记下）。带子帧行的包第一行自己的子帧行就盖得住窗口，不查被拒（firstRowRejected 记 null）
+    const f = frames[0], idx = packRow(pack, f.frame), subRows = Boolean(pack.frames.shutter);
+    const before = subRows ? null : await serve.send({ ...renderRequest(f, packDir, 0, steps), out: path.join(work, 'lead-0.png'), passes: path.join(work, 'lead-0') });
+    // 快门打开的时刻相对帧起点（帧），同核心 ShutterPosition::open（快门角按 32 位浮点读）
+    const req = renderRequest(f, packDir, idx, steps), w = Math.fround(req.shutterAngle) / 360;
+    const frozen = frozenLead(packDir, path.join(work, 'lead-pack'), idx, { start: 0, center: -w / 2, end: -w }[req.shutterPosition]);
     const changed = await serve.send({ ...renderRequest(f, frozen.dir, idx, steps), out: path.join(work, 'lead.png'), passes: path.join(work, 'lead') });
     if (!changed.ok) throw new Error(`${seg} 段首冻结前一行的那一帧 render-pack 失败：${JSON.stringify(changed.error ?? changed)}`);
     const differs = sha(fs.readFileSync(path.join(work, 'lead', 'color.f32'))) !== hashes[0].color;
-    const firstRowRejected = !before.ok && before.error?.code === 'usage.bad-argument' && before.error?.at === 'frame';
-    lead = { packRow: idx, firstRowRejected, previousRowSame: frozen.same, differs, shutter: kept[0].shutter, pass: firstRowRejected && (frozen.same || differs) };
+    const firstRowRejected = subRows ? null : !before.ok && before.error?.code === 'usage.bad-argument' && before.error?.at === 'frame';
+    lead = { packRow: idx, firstRowRejected, previousRowSame: frozen.same, differs, shutter: kept[0].shutter, pass: firstRowRejected !== false && (frozen.same || differs) };
     for (const d of ['lead', 'lead-0', 'lead-pack']) fs.rmSync(path.join(work, d), { recursive: true, force: true });
   }
   const ok = problems.length === 0 && flicker.pass && probes.every((p) => p.pass) && negative.caught && (!lead || lead.pass);
@@ -573,7 +633,7 @@ export const command = defineCommand({
       for (const p of s.probes) ctx.out(`    ${p.pass ? '✓' : '✗'} 单帧第 ${p.k} 帧 HDR-FLIP ${x(p.value)}，门 ${x(p.threshold)}（地板 ${x(p.floor)}）`);
       const neg = s.negative, what = neg.kind === 'misalign' ? `核心一侧沿位移的轨迹每帧再挪 (${neg.shift.map((v) => +v.toFixed(3)).join(', ')}) 像素` : `第 ${neg.frame} 帧亮度乘 ${neg.gain}`;
       ctx.out(`    ${neg.caught ? '✓' : '✗'} 负对照（${what}，有效窗口 ${neg.validWindows}）：照常 ${neg.base.medianRatio?.toFixed(3)}/${neg.base.p95Ratio?.toFixed(3)}${neg.base.pass ? '过' : '不过'}，换上之后 ${neg.medianRatio?.toFixed(3)}/${neg.p95Ratio?.toFixed(3)}${neg.caught ? '，由过变不过' : '，没判出来'}`);
-      if (s.lead) ctx.out(`    ${s.lead.pass ? '✓' : '✗'} 段首窗口：场景包第一行开快门${s.lead.firstRowRejected ? '被拒' : '没被拒'}；前一行${s.lead.previousRowSame ? '与段首同一状态（镜次从这一帧开始，只记）' : `换掉后段首那一帧${s.lead.differs ? '变了' : '没变'}`}`);
+      if (s.lead) ctx.out(`    ${s.lead.pass ? '✓' : '✗'} 段首窗口：场景包第一行开快门${s.lead.firstRowRejected === null ? '不查（快门里有子帧行）' : s.lead.firstRowRejected ? '被拒' : '没被拒'}；快门打开之前的状态${s.lead.previousRowSame ? '与段首同一状态（镜次从这一帧开始，只记）' : `换掉后段首那一帧${s.lead.differs ? '变了' : '没变'}`}`);
     }
     for (const d of report.determinism) ctx.out(`${d.ok ? '✓' : '✗'} 确定性 ${d.seg}：${d.same}/${d.frames} 帧 color 与 motion 两遍逐位相同`);
     for (const g of report.gaps) ctx.out(`✗ 不齐（只当诊断）：${g}`);
