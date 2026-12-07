@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.19，2026-12-06）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.20，2026-12-07）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -549,7 +549,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 - 灯组数是这次渲染请求的灯组数，不是场景里的。开渲之前按 `步长 × 16 × 宽 × 高` 算缓冲大小（`film_bytes`），超过显卡单个缓冲绑定的上限就报错，并写明这个分辨率下这次最多能要几组。参考数：英伟达那块显卡上单个缓冲最大 2 GiB，4K 时每像素最多 16 个 vec4，也就是 6 个灯组。
 - 输出通道的灯组在代码里统一叫 `lightgroup`。它与上游那个「每 16 盏灯一组的包围球表」（`LIGHT_GROUP`、`light_group_at`）不是一回事。
-- 请求灯组：`core-render render-pack --passes` 请求场景包里的全部灯组（组名按在灯清单里第一次出现的次序，下标就是灯记录里的槽位），层文件 `lightgroup-<名>.f32`，通道声明里是 `lightgroup:<名>`；Rust 的入口是 `Params.film = KernelFilm::new(n)`。任务描述里还没有请求灯组的字段。读回在 `Frame.lightgroups`（每组一层，每个像素的均值）。
+- 请求灯组：`core-render render-pack --passes` 请求场景包里的全部灯组（组名按在灯清单里第一次出现的次序，下标就是灯记录里的槽位；场景包写了 `world.group` 时世界的组排在灯的各组之后，与灯同名就并进那一组），层文件 `lightgroup-<名>.f32`，通道声明里是 `lightgroup:<名>`；Rust 的入口是 `Params.film = KernelFilm::new(n)`。任务描述里还没有请求灯组的字段。读回在 `Frame.lightgroups`（每组一层，每个像素的均值）。
 
 **光路通道**（输出通道契约 3.1、5.11；1.2.8 加）：
 
@@ -598,7 +598,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 函数 | 做什么 | 状态 |
 |---|---|---|
 | `film_pixel_first()` | 这个像素在 `film` 里的第一个 vec4。步长只在这里乘 | 已落地 |
-| `film_add_light(L, bounce, lightgroup)` | 路径上的一次贡献（已乘通量、已夹取）：加进这个样本的颜色；`lightgroup` 不是 `LIGHTGROUP_NONE` 时，同一个值直接加进那个灯组（还要求槽位小于请求的灯组数、值是有限的）。`bounce`：这次贡献出在路径的第几个顶点，现在没人用（留给按直接光、间接光分夹取上限） | 加进颜色的一支已落地。往灯组里写的那一支 1.2.2 起落地：`light.wgsl` 的 `film_add_direct`（逐盏的直接光）、`film_add_forward`（材质采样打中矩形纯光、落进平行光的盘）带灯的槽位；主循环里别的调用（雾、介质、天空、发光三角）照旧传 `LIGHTGROUP_NONE` |
+| `film_add_light(L, bounce, lightgroup)` | 路径上的一次贡献（已乘通量、已夹取）：加进这个样本的颜色；`lightgroup` 不是 `LIGHTGROUP_NONE` 时，同一个值直接加进那个灯组（还要求槽位小于请求的灯组数、值是有限的）。`bounce`：这次贡献出在路径的第几个顶点，现在没人用（留给按直接光、间接光分夹取上限） | 加进颜色的一支已落地。往灯组里写的那一支 1.2.2 起落地：`light.wgsl` 的 `film_add_direct`（逐盏的直接光）、`film_add_forward`（材质采样打中矩形纯光、落进平行光的盘）带灯的槽位；1.2.20 起逃逸到背景的光（主循环）与对环境做的直接光采样（`light.wgsl` 的 `direct_light`、`env_light_direct_p`，`volume.wgsl` 的体积直接光）带世界的槽位 `world_lightgroup()`，场景包没写 `world.group` 时它就是 `LIGHTGROUP_NONE`；主循环里别的调用（雾、介质、发光三角）照旧传 `LIGHTGROUP_NONE` |
 | `film_write_aux(AuxSample)` | 写辅助样本的两格，覆盖写 | 已落地（入口 `aux_sample` 调它） |
 | `film_write_sample(SampleResult)` | 样本结束时写其余通道。每个样本调一次。四格先都读出来再写回去（读一格写一格地交替，苹果显卡上稳态慢约 1%） | 已落地 |
 | `film_lp_shadow(L, dw, gw)`、`film_lp_forward(L, background)` | 光路通道：阴影射线的一次贡献（`dw`、`gw` 是这一次求值的漫反射、光泽份额，只在路径还没散射时用）；射线路上打到的发光与背景。都在 `film_add_light` 的同一处调，收同一个值 | 已落地（1.2.8），只在编译开关 `light_passes` 的变体里（与颜色同趟合流） |
@@ -617,7 +617,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 `AuxSample`：`depth`（f32）、`object_id`（u32，小于 2^24）、`motion`（vec2）、`normal`（vec3）、`hit`（vec4，1.2.1 加：命中点与物体表下标加 1）、`prim`（u32，1.2.16 加：命中的三角形，内核的全局号）。`motion` 已定义、恒 0，其余已落地。
 
-场景包的三种灯（移植的闭包上；本地灯多于 `RIS_EXACT` 盏时挑中的那一盏同样）逐盏调用 `film_add_light`、逐盏夹取：上游的亮度夹取 `misc.x` 与编译开关 `sample_clamp` 的变体里照 Cycles 口径的 `film_clamp_contribution`，都按每一盏灯的贡献夹（Cycles 的 `film_write_direct_light` 按每条阴影射线夹），灯组与颜色加的是同一个值。上游顶替的闭包、发光三角与天空的直接光仍是几样的和，在主循环的调用处夹。弹射数照 Cycles 各调用处的口径：直接光用着色点所在的顶点号，路上找到的发光、背景、雾、介质发光、矩形纯光与平行光的盘用那一段射线的顶点号减 1（相机射线是 −1）。
+场景包的三种灯（移植的闭包上；本地灯多于 `RIS_EXACT` 盏时挑中的那一盏同样）逐盏调用 `film_add_light`、逐盏夹取：上游的亮度夹取 `misc.x` 与编译开关 `sample_clamp` 的变体里照 Cycles 口径的 `film_clamp_contribution`，都按每一盏灯的贡献夹（Cycles 的 `film_write_direct_light` 按每条阴影射线夹），灯组与颜色加的是同一个值。上游顶替的闭包、发光三角与天空的直接光仍是几样的和，在主循环的调用处夹（场景包写了 `world.group` 时，移植的闭包上天空的直接光也改成单独调用、单独夹，同逐盏的灯）。弹射数照 Cycles 各调用处的口径：直接光用着色点所在的顶点号，路上找到的发光、背景、雾、介质发光、矩形纯光与平行光的盘用那一段射线的顶点号减 1（相机射线是 −1）。
 
 读回与写文件：Rust 读回时按 `FILM_*` 取，除以样本数（辅助四格是覆盖写的原值，不除）。上游的 `--hdr`、图像输出、CPU 降噪读的还是颜色、反照率、法线与两个方差量，结果不变。不透明度进 `Frame::alpha`；要辅助层时（`Gpu::render` 的 `aux`：用编译开关 `aux` 的变体，颜色样本与辅助样本两个管线）辅助层与覆盖率进 `Frame::aux`。`core-render render-pack --passes DIR` 把它们照输出通道契约写成层文件，见 [README.md](README.md)「读场景包」。
 
@@ -750,6 +750,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 70. 自适应采样照 Cycles（1.2.18），差在几处，出的图不受影响或只在下面说的情形里有差：（1）两趟扩张一个像素一条线程、读一格写另一格，Cycles 是一行（一列）一条线程原地改；原地改出来的不往后传，两种写法结果相同，函数级比对拿 16 个像素的一行（一列）对 Cycles 的 `film_adaptive_sampling_filter_x`、`_y` 真函数逐个比（`../fncheck/registry.mjs`）。（2）不数还剩几个像素、全收敛之后不提前停：Cycles 在 `adaptive_check` 数出 0 个时停采；这里照旧调度到采样数，每个像素只读一格收敛标记就退出，出的图相同，多的只是几次空调度。（3）误差里的胶片曝光取 1：场景包不带 Cycles 的 `film.exposure`，它的缺省就是 1。（4）三个分量之和是负数时 Cycles 开方得非数、判不收敛，这里返回浮点最大值，判法相同（着色语言里负数开方的结果不确定）。（5）只在最终渲染的口径：`reset` 恒为假，没有视口里逐步降低阈值的那一套。（6）还不能与快门分几步的运动模糊一起开（各步是不同时刻的场景，全部步渲完之前停采会截断拖尾），开了报错。
 71. 关焦散（1.2.19）照 Cycles 的原理化 BSDF、独立玻璃与折射、闭包组合图里的这几样。「上一次散射是漫反射」照 Cycles 的 `integrate_surface`（kernel/integrator/shade_surface.h:774-789）交给着色的原始可见类判：带漫反射那一位就算，漫透射（Translucent）之后也算；`path_state_ray_visibility` 去掉透射过来的漫反射位只用于求交。没有照到的：上游顶替的那一路（`CLOSURE_LEGACY`：有清漆、漫反射粗糙度、透明度小于 1、或不走 Cycles 透射的透射时整个材质走它）不滤，连同 Cycles 原理化里清漆不建时自发光也不按清漆衰减的那一处。关焦散只有 `render-pack` 开得了（命令行、请求或场景包的 `integrator`），而场景包进来的材质走不到这一路：契约没有清漆、漫反射粗糙度与透明度（`src/pack.rs` 的材质换算写 `clearcoat: None`、`opacity: 1`），透射都走 Cycles 口径（`MATERIAL_FLAG_CYCLES_TRANSMISSION`）。以后给场景包加这几样参数之前要先把它们移出上游那一路。内核里没有 Cycles 的光泽卡通、绒面、毛发闭包，不涉及。
+72. 世界的灯组（1.2.20）照 Cycles 只认光源是背景的贡献：相机直接看到的背景与反弹后逃逸到背景的光（`kernel/film/light_passes.h` 的 `film_write_background` 传 `kernel_data.background.lightgroup`，带 `light_sample_mis_weight_forward_background` 的权重）、表面与体积里对背景做的直接光采样（`kernel/light/light.h` 的 `light_sample` 取 `object_lightgroup(kg, ls->object)`，背景灯那个物体的灯组由 `blender/light.cpp` 设成世界的；`film_write_direct_light` 写进去）。世界体积自己的发光不进（`kernel/integrator/shade_volume.h` 传 `object_lightgroup(kg, sd->object)`，世界体积没有物体，得 `LIGHTGROUP_NONE`）。与 Cycles 不同的一处：胶片透明又开了 Background 通道时，Cycles 把相机直接看到的背景也写进世界的灯组（`film_write_background` 里灯组那一句不分透明与否），这里背景对相机不可见时这一份不进颜色也不进灯组。
 
 ## 编号登记表
 
@@ -845,7 +846,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
-| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示）、`caustics_off`（1.2.19，原 `reserved2`：关焦散的两位，`CAUSTICS_OFF_REFLECTIVE` = 1、`CAUSTICS_OFF_REFRACTIVE` = 2，0 两样都开；宿主照 `render-pack` 的请求或场景包的 `integrator` 填，`FilmSwitches::of` 按它开两个编译开关，内核不读），余 `reserved3` 空着 |
+| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `has_transparent_shadow`（1.2.15，原 `reserved0`，场景含透明闭包或含透明阴影分支的闭包组合图时置 1）、`cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示）、`caustics_off`（1.2.19，原 `reserved2`：关焦散的两位，`CAUSTICS_OFF_REFLECTIVE` = 1、`CAUSTICS_OFF_REFRACTIVE` = 2，0 两样都开；宿主照 `render-pack` 的请求或场景包的 `integrator` 填，`FilmSwitches::of` 按它开两个编译开关，内核不读）、`world_lightgroup`（1.2.20，原 `reserved3`：世界的灯组槽位加 1，0 是世界不进任何灯组；宿主照场景包的 `world.group` 填，内核经 `light.wgsl` 的 `world_lightgroup()` 读），没有空位了 |
 | `adaptive`（`KernelAdaptive`） | 1 个 vec4（1.2.18 加），只在编译开关 `adaptive_sampling` 的变体里声明 | 核心帧源（成像） | `reserved` 一格 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。

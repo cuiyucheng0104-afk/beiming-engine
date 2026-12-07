@@ -1432,6 +1432,10 @@ def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
     if env_meta is None:
         camera_visible = _world_visible_to_camera(scene, world, check_rays=any(color))
     entry = dict(color=color, visibleToCamera=camera_visible)
+    # 世界的分灯组（World > Settings > Light Group）：非空时写 world.group，不合组名写法的照灯名那样改写
+    group = getattr(world, 'lightgroup', '')
+    if group:
+        entry['group'] = group if re.fullmatch(r'[a-z0-9][a-z0-9-]*', group) else re.sub('[^a-z0-9-]+', '-', group.lower()).strip('-') or 'world'
     if env_meta is not None:
         entry['env'] = env_meta
     if volume is not None:

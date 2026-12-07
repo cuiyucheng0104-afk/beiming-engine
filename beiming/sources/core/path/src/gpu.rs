@@ -343,7 +343,8 @@ pub struct KernelN2Ext {
     /// 北冥：关焦散（`CAUSTICS_OFF_REFLECTIVE`、`CAUSTICS_OFF_REFRACTIVE` 两位，0 两样都开，Cycles 的缺省）。render-pack 照请求或
     /// 场景包填；按它选编译开关 `caustics_reflective_off`、`caustics_refractive_off`（`FilmSwitches::of`），内核不读。
     pub caustics_off: u32,
-    pub reserved3: u32,
+    /// 北冥：世界（环境、背景）的灯组槽位加 1；0 是世界不进任何灯组。照场景包的 `world.group` 填（`Pack::world_lightgroup`）。
+    pub world_lightgroup: u32,
 }
 
 /// 北冥：`KernelN2Ext::caustics_off` 的两位：关反射焦散（Cycles `caustics_reflective` 关）、关折射焦散（`caustics_refractive` 关）。
@@ -352,7 +353,7 @@ pub const CAUSTICS_OFF_REFRACTIVE: u32 = 2;
 
 impl Default for KernelN2Ext {
     fn default() -> Self {
-        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, caustics_off: 0, reserved3: 0 }
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, caustics_off: 0, world_lightgroup: 0 }
     }
 }
 

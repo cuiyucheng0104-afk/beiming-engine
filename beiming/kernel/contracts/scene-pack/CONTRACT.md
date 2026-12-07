@@ -281,6 +281,9 @@
 | `visibleToCamera` | 布尔 | 无 | 是 | | 相机能不能直接看见背景（常量 `color` 或环境贴图 `env`） |
 | `volume` | 对象 | 无 | 否 | 见 3.5「均质体积」 | 世界空间的均质背景体积介质 |
 | `env` | 对象 | 无 | 否 | 见下表 | 等距柱状环境贴图；存在时替代常量 `color` 作为环境辐射度并开启背景重要性采样 |
+| `group` | 字符串 | 无 | 否 | 写法同 `lights[].group` | 世界的分灯组名：背景朝场景里发的光（常量 `color` 或 `env`）记进输出通道契约（PS）的 `lightgroup:<名>`，口径见本表后一段。和某盏灯的组同名时并进同一组。不出现表示世界不进任何分灯组，读法和加这个字段之前相同 |
+
+`world.group` 记进分灯组的是光源为背景的全部贡献，照 Cycles：相机直接看到的背景，经过任意次反弹之后逃逸到背景的光，表面和体积里对背景做的直接光采样（都带多重重要性采样的权重）。世界体积自己的发光不算，太阳光和自发光表面不算。`world.visibleToCamera` 是 `false` 时相机直接看到的背景不进颜色，也不进这一组。
 
 `world.env`：
 
@@ -673,3 +676,4 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 2026-12-04 | 3.5 参数登记表加 `toon` 闭包的 15 个参数（`shade1Color`、`shade2Color`、`step1`、`feather1`、`step2`、`feather2`、`shadowDepth`、`castShade`、`rimColor`、`rimAmt`、`rimPower`、`rimInside`、`rimDirK`、`indirectGain`、`proxyAlbedo`）与表后的写法，`graph`、`volume` 两行写明 `toon` 不得带；3.6 灯表加可选字段 `toonRole`；新加 5.14；第 6 节删掉「`toon` 闭包用哪些参数」一行；结构定义 `params` 加这 15 个键（`surface` 不收它们），`toon` 的条件分支，灯加 `toonRole`（至多一盏 `key`）；加例子 `toon.json`。不变量、判定函数、格式标识没动，版本不升 | 卡通材质与写实材质要在同一帧里互相投影、反射、溢色；`toon` 枚举早就收着，只差参数登记。照契约写法约定第 6 节，加可选字段不算破坏，不写这几项的包读法不变 |
 | 2026-12-06 | 3.2 加可选字段 `integrator`，新加 3.12：两项关焦散 `causticsReflective`、`causticsRefractive` | 帧源要能照 Cycles 关反射焦散、关折射焦散（第 7 级运动镜头的参考是关着焦散渲的）；加可选字段不算破坏，不写 `integrator` 的包读法不变 |
 | 2026-12-07 | 第 2 节加「子帧状态表」；3.1、3.8 加可选字段 `frames.shutter`（`offsets` 与 `instances`、`camera` 两张表）、`Table.shape` 放到 4 维、列登记表与「各张表的形状」跟着加；3.11 `tables.frameInstances` 可以抽子帧行、`reads[].table` 加两个值；SP1 的「怎么查」、SP3 与 SP8 的条文把子帧状态表算进去，SP8 加反例 `SP8-shutter-wrong-count.json`；新加 SP20 与两个反例；5.2 加两条；第 6 节第一行定成另加行。结构定义、判定函数与例子（`shutter.json`、`check-shutter.json`）同步。格式标识不变，版本不升 | 快门里带加速度的运动和变焦，只在整帧之间插值对不上 Cycles 在快门里求的那几刻；加可选字段不算破坏，不带 `frames.shutter` 的包读法不变 |
+| 2026-12-07 | 3.6 `world` 加可选字段 `group` 与表后一段（哪些贡献算世界的分灯组）；结构定义 `world` 加 `group`；例子 `world-env.json`、`check-world-env.json` 写上 `group`。不变量、判定函数、格式标识没动，版本不升 | 帧源要能直接交出世界这一组的分灯组层（场景里有自发光物体时拿颜色减各灯组派生不出来）；加可选字段不算破坏，不写 `group` 的包读法不变 |

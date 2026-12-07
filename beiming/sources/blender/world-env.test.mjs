@@ -465,7 +465,7 @@ print('RESULT:' + json.dumps({
   }
 });
 
-test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收，相机看得见的矩形灯要拒收；关着焦散时写进 integrator', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
+test('导出器：胶片透明（Film > Transparent）时背景对相机不可见：常量世界与要烘焙的世界都照这一条写 visibleToCamera，多帧之间这一条变了要拒收，相机看得见的矩形灯要拒收；关着焦散时写进 integrator；世界的分灯组写进 world.group', { skip: SKIP_BLENDER, timeout: 120000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'beiming-wenv-film-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const py = `
@@ -581,6 +581,16 @@ try:
 except Exception as e:
     caus['caus-key1-20'] = str(e)
 print('CAUS ' + json.dumps(caus, sort_keys=True, ensure_ascii=False))
+# 世界的分灯组（World 的 lightgroup）：空的不写 world.group，非空的写上，不合组名写法的照灯名那样改写；常量世界与要烘焙的世界一样
+grp = {}
+for procedural in (False, True):
+    for k, name in enumerate(('', 'world', 'Sky Dome')):
+        scene = build(procedural, False)
+        scene.world.lightgroup = name
+        tag = f"grp-{'proc' if procedural else 'const'}-{k}"
+        export(scene, tag, [1], noop_pose)
+        grp[tag] = json.loads((root / tag / 'pack.json').read_text())['world'].get('group')
+print('GRP ' + json.dumps(grp, sort_keys=True))
 print('SEEN ' + json.dumps(seen, sort_keys=True))
 `;
   const stdout = runBlender(py);
@@ -593,6 +603,8 @@ print('SEEN ' + json.dumps(seen, sort_keys=True))
   assert.equal(lamp['lamp-hidden'], null);
   const caus = JSON.parse(stdout.split('\n').find((l) => l.startsWith('CAUS ')).slice(5));
   assert.match(caus['caus-key1-20'] ?? '没拒收', /第 20 帧关焦散的设置变化/);
+  const grp = JSON.parse(stdout.split('\n').find((l) => l.startsWith('GRP ')).slice(4));
+  assert.deepEqual(grp, { 'grp-const-0': null, 'grp-const-1': 'world', 'grp-const-2': 'sky-dome', 'grp-proc-0': null, 'grp-proc-1': 'world', 'grp-proc-2': 'sky-dome' });
   delete caus['caus-key1-20'];
   assert.deepEqual(caus, { 'caus-11': null, 'caus-01': { causticsReflective: false }, 'caus-10': { causticsRefractive: false }, 'caus-00': { causticsReflective: false, causticsRefractive: false }, 'caus-key20': { causticsReflective: false } });
 });

@@ -454,6 +454,8 @@ test('场景包可选 world.env：正例与 SP1/SP8 文件引用/字节数通过
   assert.deepEqual(loaded.validate(JSON.parse(checkText)), { contract: 'scene-pack', schemaErrors: [], violations: {} });
   for (const mutate of [
     (p) => { delete p.world.env.strength; },
+    (p) => { delete p.world.group; },
+    (p) => { p.world.group = 'sky-2'; },
     (p) => { p.world.env.strength = 0; },
     (p) => { p.world.env.file = 'env/sky.f32'; p.world.visibleToCamera = true; },
     (p) => { p.world.volume = { homogeneous: true, kind: 'scatter', color: [0.8, 0.85, 0.9], density: 0.1, anisotropy: 0.2 }; },
@@ -464,6 +466,9 @@ test('场景包可选 world.env：正例与 SP1/SP8 文件引用/字节数通过
   }
   // 反例（Schema）：路径穿越、绝对路径、反斜杠、盘符、空段、非 .f32 扩展名、尺寸非正整数、负/非有限/非数字强度、多余键、缺必填键
   for (const mutate of [
+    (p) => { p.world.group = 'Sky'; },
+    (p) => { p.world.group = ''; },
+    (p) => { p.world.group = 3; },
     (p) => { p.world.env.file = '../world_env.f32'; },
     (p) => { p.world.env.file = '/abs/world_env.f32'; },
     (p) => { p.world.env.file = 'sub\\world_env.f32'; },

@@ -209,7 +209,8 @@ struct KernelN2Ext {
     cam_near_bits: u32,
     caustics_off: u32,              // 关焦散：位 0 反射焦散关、位 1 折射焦散关，0 两样都开（Cycles 的缺省）。宿主照请求填，按它选
                                     // 编译开关 caustics_reflective_off、caustics_refractive_off；内核不读
-    reserved3: u32,
+    world_lightgroup: u32,          // 世界（环境、背景）的灯组槽位加 1；0：世界不进任何灯组（light.wgsl 的 world_lightgroup）。宿主照场景包的
+                                    // world.group 填
 };
 
 // 北冥：自适应采样（1 个 vec4，src/gpu.rs `KernelAdaptive`）。只在编译开关 adaptive_sampling 的变体里有，连同 Params 里的那一格：

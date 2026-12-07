@@ -762,6 +762,8 @@ pub struct Scene {
     pub cycles_volumes: Vec<GpuCyclesVolume>,
     pub world_volume: u32,
     pub has_object_volumes: bool,
+    /// 北冥：世界（环境、背景）的灯组槽位加 1（进 `KernelN2Ext::world_lightgroup`）；0 是世界不进任何灯组。
+    pub world_lightgroup: u32,
     /// 北冥：卡通参数表（`heap::Table::ToonMaterials`），场景里有卡通材质时与 `materials` 一样长，否则是空的。
     pub toon_materials: Vec<GpuToonMaterial>,
 }
@@ -2110,6 +2112,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         gpu_instances: vec![],
         cycles_volumes: vec![],
         world_volume: VOLUME_NONE,
+        world_lightgroup: 0,
         has_object_volumes: false,
         toon_materials: vec![],
     })

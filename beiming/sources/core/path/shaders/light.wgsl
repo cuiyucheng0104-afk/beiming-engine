@@ -1327,6 +1327,14 @@ fn light_lightgroup(li: Light) -> u32 {
     return select(slot, LIGHTGROUP_NONE, slot == LIGHTGROUP_SLOT_MASK);
 }
 
+// 世界（环境、背景）写进 film 的第几个灯组（LIGHTGROUP_NONE：不进灯组）。照 Cycles：相机直接看到的背景与反弹后逃逸到
+// 背景的光（kernel/film/light_passes.h 的 film_write_background 传 kernel_data.background.lightgroup，每一次弹射都一样，
+// 值已乘多重重要性采样的权重）、表面与体积里对背景做的直接光采样（kernel/light/light.h 的 light_sample 取
+// object_lightgroup(ls->object)，背景灯那个物体的灯组由 blender/light.cpp 设成世界的灯组；kernel/film/light_passes.h 的
+// film_write_direct_light 把阴影射线带的贡献写进它）都进世界的灯组。P.n2.world_lightgroup 存槽位加 1，0 减 1 正是
+// LIGHTGROUP_NONE
+fn world_lightgroup() -> u32 { return P.n2.world_lightgroup - 1u; }
+
 // 上游点光与聚光的两样附加项：衰减范围的窗与聚光锥（场景脚本的灯才有；场景包的点光 range 是 0、不是聚光，恒为 1）。
 // Cycles 的点光没有这两项，聚光锥也不是这个式子
 fn local_atten(li: Light, x: vec3<f32>) -> f32 {
@@ -1601,8 +1609,25 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     if (env_on) {
         // (`state.legacy.split_frac` is the sky sample's where its BSDF was not 0; where it was, e is 0.)
         let e = env_light(sd, o);
-        sum += e;
-        state.legacy.dl_spec += e * state.legacy.split_frac;
+        if (ported && P.n2.world_lightgroup != 0u) {
+            // 北冥：世界进了灯组：环境这一份照逐盏的灯单独进颜色与世界的灯组（同 direct_light_p 的 env_light_direct_p），
+            // 不并进返回值。世界没进灯组时走下面原样的那一支，出图逐位不变
+            if (any(e > vec3<f32>(0.0))) {
+                @if(light_passes) {
+                    let ee = surface_shader_bsdf_eval(sd, sample_env(rng_legacy(D_ENV)), SHADER_USE_MIS);
+                    film_lp.lamp_diffuse_weight = film_lp_share(ee.diffuse, ee.sum);
+                    film_lp.lamp_glossy_weight = film_lp_share(ee.glossy, ee.sum);
+                }
+                var env_scale = 1.0;
+                @if(light_pick) { env_scale = pick_w; }
+                let kept = film_add_direct(e, world_lightgroup(), env_scale);
+                state.legacy.dl_spec += e * kept * state.legacy.split_frac;
+                @if(light_passes) { lamp_spec += e * kept * state.legacy.split_frac; }
+            }
+        } else {
+            sum += e;
+            state.legacy.dl_spec += e * state.legacy.split_frac;
+        }
     }
     @if(light_pick) if (pick_w > 1.0) {
         sum = sum_sun + (sum - sum_sun) * pick_w;
@@ -1865,7 +1890,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             film_lp.lamp_diffuse_weight = dw_e;
             film_lp.lamp_glossy_weight = select(film_lp_share(e.glossy, e.sum), vec3<f32>(1.0) - dw_e, (e.diffuse + e.glossy == e.sum) & nz);
         }
-        let kept = film_add_direct(c, LIGHTGROUP_NONE, scale);
+        let kept = film_add_direct(c, world_lightgroup(), scale);
         return c * kept * state.legacy.split_frac;
     }
 

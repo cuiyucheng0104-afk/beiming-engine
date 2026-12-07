@@ -139,8 +139,8 @@ fn film_pixel_first() -> u32 { return state.render_pixel_index * P.film.film_str
 
 // 路径上的一次贡献（已乘通量、已夹取）：加进这个样本的颜色；`lightgroup` 不是 LIGHTGROUP_NONE 时，同一个值直接加进
 // film 里的那个灯组。每一次贡献调一次。`bounce`：这次贡献出在路径的第几个顶点（以后按它分直接光与间接光的夹取上限）。
-// 现在各处传的都是 LIGHTGROUP_NONE，而且一次调用里还是几盏灯的和：把算灯的函数改成逐盏调用、带上灯组槽位，
-// 是做灯的人的活。夹取在调用处：上游的亮度夹取，编译开关 sample_clamp 的变体里再经 film_clamp_contribution（Cycles 的口径）。
+// 逐盏的灯带自己的灯组槽位，环境与背景带世界的（light.wgsl 的 world_lightgroup）；自发光的面与上游顶替的几路仍传
+// LIGHTGROUP_NONE。夹取在调用处：上游的亮度夹取，编译开关 sample_clamp 的变体里再经 film_clamp_contribution（Cycles 的口径）。
 // 一个像素一条线程，直接加没有竞争。非有限的值不进灯组（颜色那边在样本结束时整个样本一起查）。
 fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
     film_sample.L += L;
