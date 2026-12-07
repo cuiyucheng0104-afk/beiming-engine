@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { isoLocal } from '../../engine/production/review.js';
 import {
-  buildApproval, chargedMicro, cleanPaintEnv, createPlan, hasLedger, memoryWarnings, preflightAct, readMemory, readPlan, reserveLedger, settleLedger,
-  spentMicro, toMicro, updateMemory, validateApproval, viewKey, writeApproval,
+  buildApproval, callsMade, claimLedger, cleanPaintEnv, createPlan, listPlans, memoryWarnings, preflightAct, readMemory, readPlan, reserveLedger,
+  settleLedger, spentMicro, toMicro, updateMemory, validateApproval, viewKey, writeApproval,
 } from '../../tools/film/lib/spend.mjs';
 
 const RAW = { id: 'spend-t', aigc: { contains: true, tools: ['ComfyUI'] } };
@@ -122,20 +122,36 @@ test('07 台账：占用后剩余变少，同一审批单只用一次，按实�
   assert.equal(toMicro(1) - spentMicro(filmDir), toMicro(0.88));
   // 台账不在产物目录里：清掉 out/ 之后已花不清零，审批单也不能再用
   fs.rmSync(path.join(filmDir, 'out'), { recursive: true, force: true });
-  assert.equal(hasLedger(filmDir, 'spend-2026-12-07.json'), true);
+  assert.equal(fs.existsSync(path.join(filmDir, 'approvals', 'used', 'spend-2026-12-07.json')), true);
   assert.equal(toMicro(1) - spentMicro(filmDir), toMicro(0.88));
   assert.throws(() => reserveLedger(filmDir, { approval: 'spend-2026-12-07.json', plan: 'a'.repeat(16), reservedUsd: 0.4 }),
     e => e.code === 'contract.paint-approval-used');
 });
 
-test('07b 结算：按画成的张数算；没正常结束时在途的那一张也算已花，不超过计划上限', () => {
-  const at = (painted, ok, calls = 10) => chargedMicro({ painted, calls, unitUsd: 0.04, ok });
-  assert.equal(at(10, true), toMicro(0.4));
-  assert.equal(at(3, true), toMicro(0.12));
-  assert.equal(at(3, false), toMicro(0.16));
-  assert.equal(at(0, false), toMicro(0.04));
-  assert.equal(at(10, false), toMicro(0.4));
-  assert.equal(at(0, false, 0), 0);
+test('07b 结算：按绘制会话记录里出图次数的前后差算，不封顶；记录被重建过就按新记录的全算', () => {
+  assert.equal(callsMade(null, null), 0);
+  assert.equal(callsMade(null, { calls: 12 }), 12);
+  assert.equal(callsMade({ calls: 10 }, { calls: 12 }), 2);
+  assert.equal(callsMade({ calls: 3 }, { calls: 3 }), 0);
+  // 旧记录没有这一项：当 0
+  assert.equal(callsMade({ views: {} }, { calls: 4 }), 4);
+  assert.equal(callsMade({ calls: 10 }, { calls: 4 }), 4);
+  assert.equal(callsMade({ calls: 2 }, { calls: -1 }), 0);
+});
+
+test('07c 认领台账：只认没人领过的预留；领过的、结算过的、不在的都拒绝', async t => {
+  const filmDir = work(t), name = 'spend-2026-12-07.json';
+  const used = e => e.code === 'contract.paint-approval-used' && e.exitCode === 4;
+  assert.throws(() => claimLedger(filmDir, name, 'job-1'), used);
+  reserveLedger(filmDir, { approval: name, plan: 'a'.repeat(16), reservedUsd: 0.4 });
+  assert.equal(claimLedger(filmDir, name, 'job-1').jobId, 'job-1');
+  assert.throws(() => claimLedger(filmDir, name, 'job-1'), used);
+  assert.throws(() => claimLedger(filmDir, name, 'job-2'), used);
+  settleLedger(filmDir, name, { spentUsd: 0.12, status: 'done' });
+  assert.throws(() => claimLedger(filmDir, name, 'job-3'), used);
+  assert.equal(spentMicro(filmDir), toMicro(0.12));
+  fs.writeFileSync(path.join(filmDir, 'approvals', 'used', 'spend-2026-12-08.json'), '{');
+  assert.throws(() => claimLedger(filmDir, 'spend-2026-12-08.json', 'job-4'), used);
 });
 
 test('08 执行前核对：要审批、批错计划、计划过期、超预算、全部合格', async t => {
@@ -150,11 +166,35 @@ test('08 执行前核对：要审批、批错计划、计划过期、超预算�
   reserveLedger(filmDir, { approval: 'spend-2000-01-01.json', plan: 'c'.repeat(16), reservedUsd: 0.7 });
   await assert.rejects(act({ approvalName: ok }), e => e.code === 'contract.paint-over-budget');
   fs.rmSync(path.join(filmDir, 'approvals', 'used', 'spend-2000-01-01.json'));
+  // 已画的视角图不在了：要出 12 张，比计划的 10 张多，即使没超过批准额度也要重新出计划
+  await assert.rejects(act({ approvalName: ok, dryRun: fakeDry({ recorded: 0 }) }), e => e.code === 'contract.paint-plan-stale' && /12 张/.test(e.message));
+  assert.equal(fs.existsSync(path.join(filmDir, 'approvals', 'used', ok)), false);
   const r = await act({ approvalName: ok });
   assert.equal(r.reservedUsd, 0.4);
   assert.equal(r.calls, 10);
   const ledger = JSON.parse(fs.readFileSync(path.join(filmDir, 'approvals', 'used', ok), 'utf8'));
   assert.deepEqual(ledger, { approval: ok, plan: p.id, jobId: null, reservedUsd: 0.4, spentUsd: null, status: 'reserved' });
+});
+
+test('08b 执行前核对：要出的图比计划少（接着画）放行并按现在的张数预留；计划时已做完、现在又要出图就算过期', async t => {
+  const filmDir = work(t);
+  const { plan: p } = await createPlan({ filmDir, film: FILM, model: MODEL, argv: ARGV, budgetUsd: 1, now: NOW, dryRun: fakeDry() });
+  const ok = writeApproval(filmDir, approval(p, { maxSpendUsd: 0.5 })).file.slice('approvals/'.length);
+  const r = await preflightAct({ filmDir, film: FILM, plan: p, approvalName: ok, dryRun: fakeDry({ recorded: 9 }) });
+  assert.deepEqual([r.calls, r.reservedUsd, r.ledger], [3, 0.12, ok]);
+  const { plan: done } = await createPlan({ filmDir, film: FILM, model: MODEL, argv: ARGV, budgetUsd: 1, now: NOW, dryRun: fakeDry({ recorded: 12, done: true }) });
+  assert.equal(done.calls, 0);
+  await assert.rejects(preflightAct({ filmDir, film: FILM, plan: done, dryRun: fakeDry({ recorded: 11, done: false }) }),
+    e => e.code === 'contract.paint-plan-stale');
+});
+
+test('08c 列计划：读不出来或被改过的那份只交回计划号，不挡住别的', async t => {
+  const filmDir = work(t);
+  const { plan: p } = await createPlan({ filmDir, film: FILM, model: MODEL, argv: ARGV, budgetUsd: 1, now: NOW, dryRun: fakeDry() });
+  const bad = 'f'.repeat(16);
+  fs.writeFileSync(path.join(filmDir, 'out', 'paint-plans', `${bad}.json`), '{');
+  const list = listPlans(filmDir);
+  assert.deepEqual(list.map(x => [x.id, x.invalid === true]).sort(), [[p.id, false], [bad, true]].sort());
 });
 
 test('09 成败记忆：视角键取整、成败计数、提醒、坏文件报错', t => {

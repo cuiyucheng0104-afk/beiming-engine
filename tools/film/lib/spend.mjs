@@ -8,10 +8,12 @@
 //   modelRef(file)                                 模型必须在仓库里 → { path（相对仓库根）, sha256 }
 //   createPlan({ filmDir, film, model, argv, budgetUsd, now, dryRun }) → { plan, file, created, spentUsd, remainingUsd, overBudget }
 //   readPlan(filmDir, id)                          读 out/paint-plans/<id>.json；不在 → usage.paint-plan-missing；内容和计划号对不上（被改过）→ contract.paint-plan-invalid
+//   listPlans(filmDir)                             全部计划；读不出来的那份交回 { id, invalid: true }，不让一份坏文件挡住查看
 //   buildApproval / validateApproval / writeApproval / readApproval   审批单 approvals/spend-<日期>[-n].json（只增不改）
-//   spentMicro(filmDir) / reserveLedger / settleLedger / removeLedger / readLedgers / hasLedger   花费台账 approvals/used/<审批单文件名>（随作品提交）
-//   chargedMicro({ painted, calls, unitUsd, ok })  结算金额（微美元）
+//   spentMicro(filmDir) / reserveLedger / claimLedger / settleLedger / removeLedger / readLedgers   花费台账 approvals/used/<审批单文件名>（随作品提交）
+//   callsMade(before, after)                       这次任务向出图后端发了几次请求：绘制会话记录里累计次数的前后差
 //   preflightAct({ filmDir, film, plan, approvalName, dryRun }) → { calls, estimateUsd, reservedUsd, approval, ledger }
+//     calls 是执行时最多出几张图（不超过计划里的张数，多了 → contract.paint-plan-stale），后台任务拿它当绘制命令的硬上限
 //   viewKey / readMemory / writeMemory / updateMemory / memoryWarnings   成败记忆 out/paint-memory.json
 //   aigcProblems(filmRaw, aiBackend)               用 AI 出图时作品描述要声明 AI 生成内容
 import fs from 'node:fs';
@@ -171,7 +173,13 @@ export function readPlan(filmDir, id) {
 export function listPlans(filmDir) {
   const dir = plansDir(filmDir);
   if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter(n => /^[0-9a-f]{16}\.json$/.test(n)).sort().map(n => readPlan(filmDir, n.slice(0, 16)));
+  return fs.readdirSync(dir).filter(n => /^[0-9a-f]{16}\.json$/.test(n)).sort().map(n => {
+    const id = n.slice(0, 16);
+    try { return readPlan(filmDir, id); } catch (e) {
+      if (!(e instanceof FilmError)) throw e;
+      return { id, invalid: true };
+    }
+  });
 }
 
 // ───────── 审批单
@@ -239,12 +247,13 @@ export function readApproval(filmDir, name) {
 
 // 台账和审批单放在一起、随作品提交：out/ 是产物目录，清一次就等于已花清零、审批单能再用
 const ledgerDir = filmDir => path.join(filmDir, 'approvals', 'used');
-export const hasLedger = (filmDir, approval) => fs.existsSync(path.join(ledgerDir(filmDir), approval));
 
-/** 结算金额（微美元）：画成的张数 × 单价，不超过计划的上限。 */
-// shortcut: 没正常结束时多记一张（在途的那次出图可能已被计费），接入按次计费的后端时改成按后端报的实际花费结算
-export function chargedMicro({ painted, calls, unitUsd, ok }) {
-  return Math.min(calls, painted + (ok ? 0 : 1)) * toMicro(unitUsd);
+const callCount = run => (Number.isSafeInteger(run?.calls) && run.calls >= 0 ? run.calls : 0);
+/** 这次任务向出图后端发了几次请求：会话记录里累计次数的前后差（失败、被取消、图没存下来的也算）。记录被重建过（次数变小）就按新记录的全算。 */
+// shortcut: 按请求次数乘单价结算，接入按实际用量计费的后端时改成按后端报的花费
+export function callsMade(before, after) {
+  const b = callCount(before), a = callCount(after);
+  return a >= b ? a - b : a;
 }
 
 export function readLedgers(filmDir) {
@@ -270,6 +279,16 @@ export function reserveLedger(filmDir, { approval, plan, reservedUsd }) {
   return rec;
 }
 
+/** 后台任务开工时认领台账：只认还没人领过的预留。别的状态（用过、领过、文件不在）一律拒绝，同一笔批准不会被第二个任务再花一遍。 */
+export function claimLedger(filmDir, approval, jobId) {
+  let rec = null;
+  try { rec = JSON.parse(fs.readFileSync(path.join(ledgerDir(filmDir), approval), 'utf8')); } catch { /* 下面报 */ }
+  if (rec?.status !== 'reserved' || rec.jobId !== null) {
+    throw new FilmError(EXIT.CONTRACT, 'paint-approval-used', `审批单 ${approval} 的花费预留不在，或者已经被别的任务用过`, '每张审批单只用一次；要再花钱，先请人再批一张');
+  }
+  return settleLedger(filmDir, approval, { jobId });
+}
+
 export function settleLedger(filmDir, approval, changes) {
   const file = path.join(ledgerDir(filmDir), approval);
   const rec = { ...JSON.parse(fs.readFileSync(file, 'utf8')), ...changes };
@@ -287,6 +306,10 @@ export async function preflightAct({ filmDir, film, plan, approvalName = null, d
     throw new FilmError(EXIT.CONTRACT, 'paint-plan-stale', '模型或参数在出计划之后变了', '重新 film paint-plan');
   }
   const calls = now.done ? 0 : Math.max(0, now.views - now.recorded);
+  // 要出的图比计划多（已画的视角图被删了、会话目录被清了）：人批的是那份计划的张数，多出来的要重新算账
+  if (calls > plan.calls) {
+    throw new FilmError(EXIT.CONTRACT, 'paint-plan-stale', `现在要出 ${calls} 张图，比计划的 ${plan.calls} 张多（已画的视角图不在了）`, '重新 film paint-plan');
+  }
   const estimate = calls * toMicro(now.unitUsd);
   assertAigc(film.raw, now.aigc);
   const out = { calls, estimateUsd: fromMicro(estimate), reservedUsd: 0, approval: approvalName, ledger: null };

@@ -112,7 +112,7 @@ function loadRecord(file, inputs, mesh, createdAt) {
     data = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (error) {
     if (error.code === 'ENOENT') {
-      return { schema: SESSION_SCHEMA, id: sessionKey(inputs), inputs, mesh, createdAt, plan: null, views: {}, partial: true, outputs: [] };
+      return { schema: SESSION_SCHEMA, id: sessionKey(inputs), inputs, mesh, createdAt, plan: null, views: {}, calls: 0, partial: true, outputs: [] };
     }
     throw recordError(`会话记录读不出来：${error.message}`);
   }
@@ -180,6 +180,24 @@ export function setPlan(s, plan) {
 
 export const viewOrder = s => s.data.plan.waves.flat();
 export const pendingViews = s => viewOrder(s).filter(id => !Object.hasOwn(s.data.views, id));
+
+const callCount = record => (Number.isSafeInteger(record?.calls) && record.calls >= 0 ? record.calls : 0);
+
+/** 出图前先记一次：出图服务按次计费，失败、被取消、图没存下来的那次也算。返回累计次数。 */
+export function countCall(s) {
+  const calls = callCount(s.data) + 1;
+  save(s, { calls });
+  return calls;
+}
+
+/** 只读：记录里图还在、摘要对得上的视角数（开会话时其余的会被丢掉重画）。 */
+export function intactViews(dir, record) {
+  let n = 0;
+  for (const [id, view] of Object.entries(record?.views ?? {})) {
+    try { if (matches(dir, viewFile(id), view?.sha256)) n++; } catch { /* 视角号不对或路径上有符号链接：当作要重画 */ }
+  }
+  return n;
+}
 
 export function recordView(s, id, png, { requestId, backend }) {
   const file = viewFile(id);

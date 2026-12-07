@@ -9,6 +9,8 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import { main } from '../../tools/film/cli.mjs';
 import { listJobs, waitJob } from '../../tools/film/lib/jobs.mjs';
+import { checkPaintOutputs, paintTask } from '../../tools/film/lib/paint-task.mjs';
+import { createPlan, readMemory, reserveLedger } from '../../tools/film/lib/spend.mjs';
 import { listTools } from '../../tools/mcp/server.mjs';
 import { sha256 } from '../../tools/lib/cli.mjs';
 import { runPaint } from '../../tools/paint/cli.mjs';
@@ -158,6 +160,19 @@ test('06 paint-status：列出计划、任务和会话', async () => {
   assert.equal(memory.meshes, 1);
 });
 
+test('06b 画完之后视角图被删：新计划算出要补画的张数；拿「已做完」时出的旧计划去执行 → 退出 4，不起新任务', async () => {
+  const done = (await film(['paint-plan', w.dir, w.model, ...PAINT])).env.data.plan;
+  assert.deepEqual([done.calls, done.recorded > 0], [0, true]);
+  fs.rmSync(path.join(w.dir, ...done.out.split('/'), 'views', '0.png'));
+  const again = (await film(['paint-plan', w.dir, w.model, ...PAINT])).env.data.plan;
+  assert.equal(again.recorded, done.recorded - 1);
+  assert.equal(again.calls, again.views - again.recorded);
+  const r = await film(['paint-act', w.dir, done.id]);
+  assert.equal(r.code, 4, r.stderr);
+  assert.equal(r.env.error.code, 'contract.paint-plan-stale');
+  assert.equal(listJobs(w.dir).length, 1);
+});
+
 // 同一个立方体、JSON 块里多一项 asset.extras：仍是合法的 glTF 二进制，只是字节变了（末尾追加字节会让文件长度和头里写的对不上，成了坏模型）
 function touchedGlb() {
   const jsonLen = glb.readUInt32LE(12);
@@ -189,4 +204,134 @@ test('08 MCP：暴露 paint-plan、paint-act、paint-status，不暴露 paint-ap
   for (const n of ['film_paint_plan', 'film_paint_act', 'film_paint_status']) assert.ok(names.includes(n), n);
   assert.ok(!names.includes('film_paint_approve'));
   assert.equal(tools.find(t => t.name === 'film_paint_plan').inputSchema.properties.model.format, 'path');
+});
+
+// 绘制命令的替身：把会话记录里的出图次数加上 add，按 code 退出；收到的参数另存一份供核对
+let fakes = 0;
+function fakeCli(dir, { add, code, corrupt = false }) {
+  const file = path.join(dir, `fake-paint-${++fakes}.mjs`);
+  fs.writeFileSync(file, `import fs from 'node:fs';
+const argv = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(file + '.argv')}, JSON.stringify(argv));
+const record = argv[argv.indexOf('--out') + 1] + '/paint-run.json';
+const run = JSON.parse(fs.readFileSync(record, 'utf8'));
+run.calls = (run.calls ?? 0) + ${add};
+fs.writeFileSync(record, ${corrupt} ? '{' : JSON.stringify(run));
+process.stdout.write(JSON.stringify({ ok: false, exitCode: ${code}, error: { code: 'failure.fake', message: '替身失败', hint: null } }));
+process.exit(${code});
+`);
+  return file;
+}
+
+test('09 后台任务的结算：按实际发出的出图请求数记；被取消不记成视角失败；要花钱必须认领到没用过的花费预留', async () => {
+  const v = newWork();
+  const real = (await film(['paint-plan', v.dir, v.model, ...PAINT])).env.data.plan;
+  // 画到第 3 张时出图报错：留下一个带视角计划、只画了一部分的会话
+  const inputs = { mesh: sha256(glb), backend: 'procedural', workflow: null, prompt: '', negative: '', seed: 1, views: 8, viewSize: 64, atlasSize: 64 };
+  const out = path.join(v.dir, ...real.out.split('/'));
+  const session = openSession(out, { inputs, mesh: { file: 'cube.glb', bytes: glb.length }, createdAt: '2026-12-07T00:00:00.000Z' });
+  const base = createProvider({ backend: 'procedural' });
+  let calls = 0;
+  const flaky = { ...base, paint(input, signal) { if (++calls > 2) throw new Error('出图坏了'); return base.paint(input, signal); } };
+  try {
+    const mesh = cubeMesh();
+    await assert.rejects(runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: flaky, session }));
+  } finally {
+    session.release();
+  }
+  const record = path.join(out, 'paint-run.json');
+  const run = JSON.parse(fs.readFileSync(record, 'utf8'));
+  const recorded = Object.keys(run.views).length;
+  assert.ok(run.plan && recorded < run.plan.views.length, '要留下没画完的视角');
+  assert.deepEqual([recorded, run.calls], [2, 3], '失败的那次出图也记进累计次数');
+  // 仓库里的后端单价都是 0：带价的计划用干跑替身造（会话、参数都照真计划）
+  const raw = JSON.parse(fs.readFileSync(path.join(v.dir, 'film.json'), 'utf8'));
+  const dryRun = async () => ({ session: real.session, backend: 'procedural', aigc: false, unitUsd: 0.04, views: real.views, timeoutMs: real.timeoutMs, recorded, done: false });
+  const { plan } = await createPlan({ filmDir: v.dir, film: { id: raw.id, raw }, model: real.model, argv: real.argv, budgetUsd: 1, now: new Date(), dryRun });
+  assert.equal(plan.out, real.out);
+  assert.equal(plan.calls, 6);
+  const ledgerOf = name => JSON.parse(fs.readFileSync(path.join(v.dir, 'approvals', 'used', name), 'utf8'));
+  const ctx = (n, args, signal = new AbortController().signal) => ({
+    filmDir: v.dir, jobDir: path.join(v.dir, 'out', 'jobs', `job-t${n}`), signal, emit() {},
+    args: { plan: plan.id, approval: args.ledger, calls: 4, ...args },
+  });
+  const reserve = name => { reserveLedger(v.dir, { approval: name, plan: plan.id, reservedUsd: 0.16 }); return name; };
+
+  // 一、启动前就被取消：一次请求都没发，记 0；成败记忆里不把视角记成失败
+  const a = reserve('spend-2026-12-07.json');
+  await assert.rejects(paintTask(ctx(1, { ledger: a }, AbortSignal.abort())));
+  assert.deepEqual(ledgerOf(a), { approval: a, plan: plan.id, jobId: 'job-t1', reservedUsd: 0.16, spentUsd: 0, status: 'cancelled' });
+  const views = Object.values(readMemory(v.dir).meshes[sha256(glb)]?.views ?? {});
+  assert.ok(views.every(x => x.failed === 0 && x.lastError === null), JSON.stringify(views));
+
+  // 二、同一笔预留已经被领过：第二个任务拒绝，台账不动
+  await assert.rejects(paintTask(ctx(2, { ledger: a })), e => e.code === 'contract.paint-approval-used');
+  assert.equal(ledgerOf(a).jobId, 'job-t1');
+
+  // 三、绘制命令发了 3 次请求后失败：记 3 次的钱；出图上限照核对时的张数传给绘制命令
+  const b = reserve('spend-2026-12-07-2.json');
+  const cli = fakeCli(v.dir, { add: 3, code: 1 });
+  await assert.rejects(paintTask(ctx(3, { ledger: b }), { cli }), e => e.code === 'failure.fake');
+  assert.deepEqual(ledgerOf(b), { approval: b, plan: plan.id, jobId: 'job-t3', reservedUsd: 0.16, spentUsd: 0.12, status: 'failed' });
+  const argv = JSON.parse(fs.readFileSync(cli + '.argv', 'utf8'));
+  assert.deepEqual(argv.slice(argv.indexOf('--max-calls'), argv.indexOf('--max-calls') + 2), ['--max-calls', '4']);
+  assert.equal(JSON.parse(fs.readFileSync(record, 'utf8')).calls, 6);
+
+  // 四、要花钱却没有花费预留、出图张数超过计划：都不开工
+  await assert.rejects(paintTask(ctx(4, { ledger: null }), { cli }), e => e.code === 'contract.paint-approval-required');
+  await assert.rejects(paintTask(ctx(5, { ledger: reserve('spend-2026-12-07-3.json'), calls: 7 }), { cli }), e => e.code === 'usage.paint-task-args');
+  assert.equal(ledgerOf('spend-2026-12-07-3.json').status, 'reserved');
+  assert.equal(JSON.parse(fs.readFileSync(record, 'utf8')).calls, 6);
+
+  // 五、任务结束后会话记录读不出来：不知道发了几次请求，按上限记
+  const c = reserve('spend-2026-12-07-4.json');
+  await assert.rejects(paintTask(ctx(6, { ledger: c }), { cli: fakeCli(v.dir, { add: 1, code: 1, corrupt: true }) }));
+  assert.deepEqual([ledgerOf(c).spentUsd, ledgerOf(c).status], [0.16, 'failed']);
+});
+
+test('09b 成功后的强检：溯源记录缺失、和绘制命令报的不一致、内容不合格、含 AI 生成内容而作品没声明，都不放行', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-outputs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const inputs = { mesh: sha256(glb), backend: 'comfyui', workflow: sha256(JSON.stringify(WORKFLOW)), prompt: '', negative: '', seed: 1, views: 8, viewSize: 64, atlasSize: 64 };
+  const out = path.join(dir, 'ai');
+  const session = openSession(out, { inputs, mesh: { file: 'cube.glb', bytes: glb.length }, createdAt: '2026-12-07T00:00:00.000Z' });
+  try {
+    const mesh = cubeMesh();
+    // 出图用程序化的替身，只把后端名换成本机出图服务：要的是一份写着含 AI 生成内容的真溯源记录
+    const provider = { ...createProvider({ backend: 'procedural' }), backend: 'comfyui', aigc: true };
+    await runPaint({ mesh, renderScreen: cpuScreens(mesh), provider, session, workflow: WORKFLOW });
+  } finally {
+    session.release();
+  }
+  const file = path.join(out, 'provenance.json'), good = fs.readFileSync(file);
+  const envelope = { outputs: [{ kind: 'texture', sha256: 'x' }, { kind: 'provenance', sha256: sha256(good) }] };
+  const declared = () => ({ aigc: { contains: true, kinds: ['visual'], tools: ['ComfyUI'] } });
+  const check = (extra = {}) => checkPaintOutputs({ out, envelope, loadRaw: declared, ...extra });
+  check();
+  assert.throws(() => check({ loadRaw: () => ({}) }), e => e.code === 'contract.paint-aigc' && e.exitCode === 4);
+  const provenance = text => e => e.code === 'contract.paint-provenance' && e.message.includes(text);
+  assert.throws(() => check({ envelope: { outputs: [] } }), provenance('不一致'));
+  fs.writeFileSync(file, Buffer.concat([good, Buffer.from(' ')]));
+  assert.throws(() => check(), provenance('不一致'));
+  const bad = Buffer.from(JSON.stringify({ ...JSON.parse(good), schema: 'x' }));
+  fs.writeFileSync(file, bad);
+  assert.throws(() => check({ envelope: { outputs: [{ kind: 'provenance', sha256: sha256(bad) }] } }), provenance('不合格'));
+  fs.writeFileSync(file, '{');
+  assert.throws(() => check({ envelope: { outputs: [{ kind: 'provenance', sha256: sha256('{') }] } }), provenance('不是 JSON'));
+  fs.rmSync(file);
+  assert.throws(() => check(), provenance('没有溯源记录'));
+});
+
+test('10 paint-plan：上次失败的视角在给人看的结果里也有提醒', async () => {
+  const v = newWork();
+  const key = '1.000,0.000,0.000|-1.000,0.000,0.000';
+  fs.mkdirSync(path.join(v.dir, 'out'), { recursive: true });
+  fs.writeFileSync(path.join(v.dir, 'out', 'paint-memory.json'), JSON.stringify({ schema: 'beiming-paint-memory/v1',
+    meshes: { [sha256(glb)]: { views: { [key]: { ok: 0, failed: 1, lastError: 'failure.paint-http', lastSession: 's' } } } } }));
+  const out = sink(), err = sink();
+  const code = await main(['paint-plan', v.dir, v.model, ...PAINT], { stdout: out.stream, stderr: err.stream, env: env(), setExitCode: false });
+  assert.equal(code, 0, err.text);
+  assert.match(out.text, new RegExp(`提醒：视角 ${key.replace(/[.|]/g, '\\$&')} 上次出图失败（failure\\.paint-http）`));
+  const r = await film(['paint-plan', v.dir, v.model, ...PAINT]);
+  assert.deepEqual(r.env.warnings.map(w => w.code), ['paint.view-failed-before']);
 });

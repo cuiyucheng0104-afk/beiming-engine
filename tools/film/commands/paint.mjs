@@ -69,8 +69,11 @@ export const PAINT_APPROVE_DOC = {
 export const PAINT_ACT_DOC = {
   summary: '核对计划与审批后，在后台任务里绘制贴图',
   usage: ['npm run film -- paint-act <作品目录> <计划号> [--approval spend-<日期>.json] [--json]'],
-  description: ['先重新干跑核对计划还有效、审批单合格、额度和预算够，再启动后台任务并立刻返回任务号；用 film job-status <作品> <任务号> --wait 等结果。'],
-  exitCodes: { 0: '已启动', 2: '用法错误（没有这份计划或审批单）', 4: '计划过期、要审批、审批不合格、超额度或超预算', 5: '作品已有活动任务' },
+  description: [
+    '先重新干跑核对计划还有效、审批单合格、额度和预算够，再启动后台任务并立刻返回任务号；用 film job-status <作品> <任务号> --wait 等结果。',
+    '后台任务最多只出核对时算出的张数（不超过计划），到了上限就停；花费按实际向出图后端发出的请求数结算，失败和被取消的那次也算。',
+  ],
+  exitCodes: { 0: '已启动', 2: '用法错误（没有这份计划或审批单）', 4: '计划过期（模型或参数变了、要出的图比计划多）、要审批、审批不合格、超额度或超预算', 5: '作品已有活动任务' },
 };
 export const PAINT_STATUS_DOC = {
   summary: '只读列出绘制计划、审批、花费、后台任务和绘制会话',
@@ -94,6 +97,7 @@ export async function paintPlanCommand(opts, [filmDir, model]) {
   const human = [
     `计划 ${plan.id}：最多出 ${plan.calls} 张视角图（共 ${plan.views} 个，已画 ${plan.recorded}），单价 ${plan.unitUsd} 美元，估算 ${plan.estimateUsd} 美元。`,
     `预算 ${plan.budgetUsd} 美元，已花 ${r.spentUsd}，剩余 ${r.remainingUsd}${r.overBudget ? '（估算超过剩余预算，批准时会被拦下）' : ''}。`,
+    ...plan.warnings.map(w => `提醒：${w.message}。${w.hint}`),
     next,
   ].join('\n');
   return {
@@ -133,7 +137,7 @@ export async function paintActCommand(opts, [filmDir, id]) {
   const pre = await preflightAct({ filmDir: dir, film: f, plan, approvalName: opts.approval ?? null });
   let job;
   try {
-    job = await startJob(dir, { kind: 'paint', module: 'tools/film/lib/paint-task.mjs', export: 'paintTask', args: { plan: plan.id, approval: pre.approval } });
+    job = await startJob(dir, { kind: 'paint', module: 'tools/film/lib/paint-task.mjs', export: 'paintTask', args: { plan: plan.id, approval: pre.approval, calls: pre.calls, ledger: pre.ledger } });
   } catch (e) {
     if (pre.ledger) removeLedger(dir, pre.ledger);
     throw e;
@@ -154,11 +158,16 @@ export function paintStatusCommand(opts, [filmDir]) {
     return { name: n, plan: rec?.plan?.id ?? null };
   }) : [];
   const ledgers = readLedgers(dir);
-  const plans = listPlans(dir).sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0)).map(p => ({
-    id: p.id, createdAt: p.createdAt, calls: p.calls, estimateUsd: p.estimateUsd, budgetUsd: p.budgetUsd,
-    approvals: approvals.filter(a => a.plan === p.id).map(a => a.name),
-    used: ledgers.filter(l => l.plan === p.id).at(-1)?.status ?? null,
-  }));
+  const all = listPlans(dir);
+  // 读不出来或被改过的计划排在最后，只列计划号
+  const plans = [
+    ...all.filter(p => !p.invalid).sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0)).map(p => ({
+      id: p.id, createdAt: p.createdAt, calls: p.calls, estimateUsd: p.estimateUsd, budgetUsd: p.budgetUsd,
+      approvals: approvals.filter(a => a.plan === p.id).map(a => a.name),
+      used: ledgers.filter(l => l.plan === p.id).at(-1)?.status ?? null,
+    })),
+    ...all.filter(p => p.invalid),
+  ];
   const jobs = listJobs(dir).filter(j => j.kind === 'paint').map(({ jobId, status, startedAt }) => ({ jobId, status, startedAt }));
   const paintDir = path.join(dir, 'out', 'paint');
   const sessions = (fs.existsSync(paintDir) ? fs.readdirSync(paintDir).sort() : []).flatMap(name => {
@@ -172,7 +181,8 @@ export function paintStatusCommand(opts, [filmDir]) {
   const data = { plans, spentUsd, jobs, sessions, memory };
   const human = [
     `计划 ${plans.length} 份，已花 ${spentUsd} 美元`,
-    ...plans.map(p => `  ${p.id}  ${p.createdAt}  ${p.calls} 张  估算 ${p.estimateUsd}  审批 ${p.approvals.join('、') || '无'}  ${p.used ?? '未用'}`),
+    ...plans.map(p => (p.invalid ? `  ${p.id}  读不出来或被改过，删掉后重新 film paint-plan`
+      : `  ${p.id}  ${p.createdAt}  ${p.calls} 张  估算 ${p.estimateUsd}  审批 ${p.approvals.join('、') || '无'}  ${p.used ?? '未用'}`)),
     `后台任务 ${jobs.length} 个`, ...jobs.map(j => `  ${j.jobId}  ${j.status}`),
     `绘制会话 ${sessions.length} 个`, ...sessions.map(s => `  ${s.session}  ${s.partial ? '未完' : '完成'}  ${s.views} 个视角`),
   ].join('\n');

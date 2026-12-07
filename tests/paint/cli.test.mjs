@@ -138,7 +138,7 @@ test('工作流：没给退出 3，不是 JSON 退出 4', async t => {
 
 test('数值超出范围：退出码 2', async t => {
   const { model } = files(t);
-  for (const extra of [['--timeout-ms', '999'], ['--atlas-size', '5000'], ['--seed', '-1']]) {
+  for (const extra of [['--timeout-ms', '999'], ['--atlas-size', '5000'], ['--seed', '-1'], ['--max-calls', '65'], ['--max-calls', '-1']]) {
     assert.equal((await paint([model, '--backend', 'procedural', ...extra])).code, 2, extra.join(' '));
   }
   const r = await paint([model, '--backend', 'procedural'], { BEIMING_PAINT_TIMEOUT_MS: '12x' });
@@ -202,6 +202,65 @@ test('已完成的不起浏览器：直接交回已有产物', async t => {
   assert.equal(r.envelope.data.painted, 0);
   assert.equal(r.envelope.outputs.length, 3);
   assert.deepEqual(r.envelope.outputs.map(o => o.kind), ['texture', 'provenance', 'qa']);
+});
+
+test('出图张数上限：到了上限就停、已画的留着，再跑接着画；出图失败的那次也记进累计次数', async t => {
+  const { dir } = files(t);
+  const inputs = { ...defaults, seed: 1, views: 8, viewSize: 64, atlasSize: 64 };
+  const open = () => openSession(path.join(dir, 'capped'), { inputs, mesh: { file: 'cube.glb', bytes: glb.length }, createdAt: '2026-12-07T00:00:00.000Z' });
+  const mesh = cubeMesh(), base = createProvider({ backend: 'procedural' });
+  let session = open();
+  try {
+    await assert.rejects(runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: base, session, maxCalls: 2 }),
+      e => e.code === 'contract.paint-max-calls' && e.exitCode === 4);
+    assert.equal(Object.keys(session.data.views).length, 2);
+    assert.equal(session.data.calls, 2);
+    // 上限是 0：一张都不出，累计次数不动
+    await assert.rejects(runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: base, session, maxCalls: 0 }), e => e.code === 'contract.paint-max-calls');
+    assert.equal(session.data.calls, 2);
+    // 出图报错：请求已经发出去了，照样记一次
+    const broken = { ...base, paint() { throw new Error('出图坏了'); } };
+    await assert.rejects(runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: broken, session }), /出图坏了/);
+    assert.equal(Object.keys(session.data.views).length, 2);
+    assert.equal(session.data.calls, 3);
+  } finally {
+    session.release();
+  }
+  session = open();
+  try {
+    const total = session.data.plan.views.length;
+    const r = await runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: base, session, maxCalls: total - 2 });
+    assert.equal(r.calls, total - 2);
+    assert.equal(r.painted, total - 2);
+    assert.equal(session.data.calls, total + 1);
+  } finally {
+    session.release();
+  }
+});
+
+test('只检查：已画的只数图还在的视角；删了视角图就不算做完，也不写盘', async t => {
+  const { dir, model } = files(t);
+  const out = path.join(dir, 'dry');
+  const inputs = { ...defaults, seed: 1, views: 8, viewSize: 64, atlasSize: 64 };
+  const session = openSession(out, { inputs, mesh: { file: 'cube.glb', bytes: glb.length }, createdAt: '2026-12-07T00:00:00.000Z' });
+  let total;
+  try {
+    const mesh = cubeMesh();
+    total = (await runPaint({ mesh, renderScreen: cpuScreens(mesh), provider: createProvider({ backend: 'procedural' }), session })).views;
+  } finally {
+    session.release();
+  }
+  const argv = [model, '--dry-run', '--backend', 'procedural', '--out', out, '--views', '8', '--view-size', '64', '--atlas-size', '64', '--seed', '1'];
+  const done = (await paint(argv)).envelope.data;
+  assert.deepEqual([done.recorded, done.done], [total, true]);
+  fs.rmSync(path.join(out, 'views', '0.png'));
+  const record = fs.readFileSync(path.join(out, 'paint-run.json'), 'utf8');
+  const missing = (await paint(argv)).envelope.data;
+  assert.deepEqual([missing.recorded, missing.done], [total - 1, false]);
+  // 图被换成别的内容也一样
+  fs.writeFileSync(path.join(out, 'views', '1.png'), 'x');
+  assert.equal((await paint(argv)).envelope.data.recorded, total - 2);
+  assert.equal(fs.readFileSync(path.join(out, 'paint-run.json'), 'utf8'), record);
 });
 
 test('用本机出图服务画完的再跑：服务关着也直接交回；产物被动过要接着画时才去探活', async t => {
