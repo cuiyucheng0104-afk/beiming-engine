@@ -275,15 +275,6 @@
       "reason": "RAG 知识库里一条被收录项目的许可元数据字段（nurb 项目）：这是「描述第三方项目用了什么许可」的数据，不是许可正文、也不是从上游运行时搬来的源码",
       "owner": "forma",
       "added": "2026-12-07"
-    },
-    {
-      "rule": "comp.fsl-boundary",
-      "path": "packages/forma/**",
-      "match": "Rust / WESL",
-      "kind": "false-positive",
-      "reason": "beiming-forma 是本仓库自有的 Rust 子系统（几何内核 / 管道语言 / CLI / MCP / 打印切片 / WASM），与上游原生运行时无关；许可见 packages/forma/LICENSE 与 REUSE.toml 的 packages/forma 条目，依据 docs/rights/forma-merge.md",
-      "owner": "forma",
-      "added": "2026-12-07"
     }
   ]
 }

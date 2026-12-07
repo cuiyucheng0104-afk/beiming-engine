@@ -72,8 +72,6 @@ if (UPSTREAM_SHAPE.test(rel) && !SELF_RUST_PREFIX.test(rel)) { /* 报错 */ }
 放行范围**只有** `packages/forma/` 这一条路径前缀，可审计、可 review。
 其余任何位置出现 Rust 仍然照原样报错，防上游污染的原意完整保留。
 
-`tools/compliance/allowlist.json` 里另有一条同规则的兜底条目，写明了理由（自家 Rust 子系统）。
-
 ### 3.2 `comp.private-network` / `comp.local-paths`（内网地址与本机路径）
 
 forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商手册、JSON Schema 定义），里面有两类误报：
@@ -129,7 +127,7 @@ forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商
 
 - `REUSE.toml` —— `packages/forma/**` 的许可标识
 - `tools/compliance/lib/patterns.mjs` —— `SELF_RUST_PREFIX` 放行
-- `tools/compliance/allowlist.json` —— 4 条 research 目录的误报登记 + 1 条 Rust 兜底
+- `tools/compliance/allowlist.json` —— 4 条 research 目录的误报登记
 - `tools/repo-check/rules/agent/instruction-files.json` —— AGENTS.md / SKILL.md 登记
 - `tests/forma/smoke.mjs` —— engine↔forma WASM 通道冒烟测试
 - `beiming/cards/asset/forma/` —— 资产卡 `asset.forma`（WASM 与命令行两条通道）
