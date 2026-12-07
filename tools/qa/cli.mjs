@@ -8,6 +8,7 @@
 //   sync     <成片>   声画同步：作品描述的事件帧 vs 最终音轨的起音
 //   layer-a           几何：悬空大件、自相交、立着稳不稳、表面起伏（读运行目录 work/geometry.json 或 --geometry）
 //   sweep             几何：运动过程中道具凸包有没有互相穿入（同上）
+//   projection        贴图绘制：多视角投射的溢色、接缝、覆盖、多视角复核（读运行目录 work/projection.json 或 --projection）
 //   report   <成片>   以上全部 → qa/report.json + report.md + contact.jpg
 //   profiles          列出交付档位及来源
 //   validate <报告>   校验一份 qa/report.json 的结构
@@ -41,6 +42,7 @@ const COMMON = {
   '--plates': { type: 'string', desc: '渲染期底板投影表；母版默认读取同级 work/plates.json' },
   '--run-dir': { type: 'string', desc: '读取此运行目录 work/ 下的渲染期记录' },
   '--geometry': { type: 'string', desc: '几何记录；缺省读取运行目录的 work/geometry.json' },
+  '--projection': { type: 'string', desc: '投射质检记录；缺省读取运行目录的 work/projection.json' },
 };
 const pick = (...keys) => Object.fromEntries(keys.map(k => [k, COMMON[k]]));
 const PAGE = {
@@ -60,12 +62,13 @@ const SUBS = {
   sync: { args: '<成片>', pos: 1, options: { ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), '--events': { type: 'string', desc: '事件表（film.json 或 events.json）；缺省用作品描述的 events' } } },
   'layer-a': { args: '', pos: 0, options: pick('--geometry', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout') },
   sweep: { args: '', pos: 0, options: pick('--geometry', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout') },
+  projection: { args: '', pos: 0, options: pick('--projection', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout') },
   report: {
     args: '<成片>', pos: 1,
     options: {
-      ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), ...PAGE, ...pick('--telemetry', '--plates', '--geometry', '--run-dir'),
+      ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), ...PAGE, ...pick('--telemetry', '--plates', '--geometry', '--projection', '--run-dir'),
       '--events': { type: 'string', desc: '事件表（缺省用作品描述的 events）' },
-      '--skip': { type: 'list', desc: '跳过的检查组：delivery,visual,texts,plates,sync,layer-a,sweep' },
+      '--skip': { type: 'list', desc: '跳过的检查组：delivery,visual,texts,plates,projection,sync,layer-a,sweep' },
       '--no-sheet': { type: 'boolean', desc: '不出联系表' },
     },
   },
@@ -80,6 +83,7 @@ const DESC = {
   sync: '声画同步（事件帧 vs 起音，按 craft/animation.md §5.7 的不对称容差）',
   'layer-a': '几何：悬空大件、自相交、立着稳不稳、表面起伏（读几何记录，不看画面）',
   sweep: '几何：运动过程中道具凸包有没有互相穿入（读几何记录，不看画面）',
+  projection: '多视角投射绘制（溢色、接缝、覆盖、多视角复核）；读绘制时写的 projection.json，不看画面',
   report: '全部检查 → qa/report.json + report.md + contact.jpg',
   profiles: '列出交付档位、来源与关键数值',
   validate: '校验 qa/report.json 的结构（附录 C8）',
@@ -154,17 +158,23 @@ async function runGroups(sub, opts, input) {
   const run = opts.runDir ? path.resolve(opts.runDir) : input && ['master.mp4', 'animatic.mp4'].includes(path.basename(input)) ? path.dirname(path.resolve(input)) : null;
   const recordVideo = input || (run && ['master.mp4', 'animatic.mp4'].map(name => path.join(run, name)).find(file => fs.existsSync(file)));
   const ctx = context(opts, recordVideo || (run && path.join(run, 'master.mp4')));
+  // 读进来的每一份文件都记下来：写输出前要核对输出文件不是其中任何一份（撞名会把它覆盖掉）
+  const reads = [];
+  const RECORDS = { geometry: '几何记录', projection: '投射质检记录', texts: '文字采样表', plates: '底板投影表', telemetry: '画面遥测' };
   function recordFile(name) {
+    let file;
     if (opts[name]) {
-      const file = path.resolve(opts[name]);
+      file = path.resolve(opts[name]);
       checkInput(file);
-      return file;
+    } else {
+      file = run && path.join(run, 'work', name + '.json');
+      // 几何、投射记录是断开的链接时也算有记录：留给读取去报记录不合规，硬门不能因此悄悄跳过
+      if (!file || !(['geometry', 'projection'].includes(name) ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file))) return null;
     }
-    const file = run && path.join(run, 'work', name + '.json');
-    // 几何记录是断开的链接时也算有记录：留给读取去报记录不合规，硬门不能因此悄悄跳过
-    return file && (name === 'geometry' ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file)) ? file : null;
+    if (!reads.some(([f]) => f === file)) reads.push([file, RECORDS[name] ?? name + ' 记录']);
+    return file;
   }
-  const ALL = ['delivery', 'visual', 'texts', 'plates', 'sync', 'layer-a', 'sweep'];
+  const ALL = ['delivery', 'visual', 'texts', 'plates', 'projection', 'sync', 'layer-a', 'sweep'];
   const GEOMETRY = ['layer-a', 'sweep'];
   const groups = sub === 'report' ? ALL.filter(g => !(opts.skip || []).includes(g)) : [sub];
   const bad = (opts.skip || []).filter(g => !ALL.includes(g));
@@ -176,7 +186,8 @@ async function runGroups(sub, opts, input) {
     if (file) geometry = readGeometry(file, { filmFrameCount: ctx.film?.frameCount ?? null });
   }
   const offlinePlates = sub === 'plates' && !opts.images.length && recordFile('plates');
-  const noFfmpeg = sub === 'texts' || offlinePlates || groups.every(g => GEOMETRY.includes(g));
+  // 几何与投射记录都不读视频，只跑这几组时不探测 FFmpeg
+  const noFfmpeg = sub === 'texts' || offlinePlates || groups.every(g => [...GEOMETRY, 'projection'].includes(g));
   const env = noFfmpeg ? { node: process.versions.node, platform: `${process.platform}-${process.arch}`, warnings: [] } : await envInfo();
   const warnings = [...ctx.warnings, ...env.warnings];
   const checks = [], skipped = [], extra = {}, errors = [];
@@ -263,6 +274,18 @@ async function runGroups(sub, opts, input) {
         const projDir = (hasPage || useOffscreen) ? pageDir : null;
         const r = await runPlates({ pageDir: projDir, offscreen: useOffscreen, size: pageSize(opts), root: (projDir && repoRootOf(projDir)) || ROOT, profile: ctx.profile, film: ctx.film, step: opts.step || 1, images, readyTimeoutMs: (opts.readyTimeout || 120) * 1000, timeoutMs: ctx.timeoutMs });
         recordPageGroup(g, r);
+      } else if (g === 'projection') {
+        const file = recordFile('projection');
+        if (!file) {
+          const why = '没有投射质检记录（work/projection.json，也可用 --projection 指定）';
+          if (sub === 'projection') throw new QaError('usage.bad-value', why, { hint: '用 --projection 指定记录，或用 --run-dir 指向带 work/projection.json 的运行目录', exitCode: EXIT.USAGE });
+          skipped.push({ group: 'projection', reason: why });
+          continue;
+        }
+        log(`▶ projection：读取 ${rel(file)}`);
+        const { runProjectionFromJson } = await import('./checks/projection.mjs');
+        const r = runProjectionFromJson({ projectionFile: file, profile: ctx.profile, root: ROOT });
+        checks.push(...r.checks); warnings.push(...r.warnings); extra.projection = r.summary;
       } else if (g === 'sync') {
         // 事件表：--events 优先；作品描述没写 events 时，先找运行目录的 events.json，再找作品目录的 events.json
         let evFile = opts.events ? path.resolve(opts.events) : null;
@@ -274,6 +297,7 @@ async function runGroups(sub, opts, input) {
           evFile = path.join(ctx.film.dir, 'events.json');
           warnings.push(`作品描述没有 events，声画同步改用 ${rel(evFile)}`);
         }
+        if (evFile) reads.push([evFile, '事件表']);
         const events = evFile ? loadEvents(evFile, ctx.film?.fps || null) : (ctx.film?.events || []);
         if (!events.some(e => e.needsSound)) {
           const why = opts.events ? `${opts.events} 里没有要求有声的事件` : '作品描述没有要求有声的事件（events[].audio / sfx / cue）';
@@ -316,7 +340,7 @@ async function runGroups(sub, opts, input) {
     profile: ctx.profile, checks, groups: groups.filter(g => !skipped.some(s => s.group === g)), skipped, warnings,
     env: { ffmpeg: env.ffmpeg ?? null, node: env.node, platform: env.platform }, extra: { ...extra, facts: facts || null, framesOfInterest: foi },
   });
-  return { report, errors, ctx, probe, foi, geometryFile: geometry?.file ?? null };
+  return { report, errors, ctx, probe, foi, reads };
 }
 
 // 同一个文件按文件标识比：只差大小写的名字、硬链接、符号链接都认得出；输出还不存在时不可能覆盖谁
@@ -394,7 +418,7 @@ async function main(argv) {
   if (opts.help) { process.stdout.write(usage(sub) + '\n'); return { code: EXIT.OK, command, silent: true }; }
   if (positionals.length < spec.pos) throw usageError(`缺少参数 ${spec.args}`, `node tools/qa/cli.mjs ${sub} --help`, 'usage.missing-argument');
 
-  ROOT = repoRootOf((sub !== 'plates' && positionals[0]) || opts.page || opts.film || opts.runDir || opts.texts || opts.plates || opts.geometry || positionals[0] || process.cwd()) || REPO_ROOT;
+  ROOT = repoRootOf((sub !== 'plates' && positionals[0]) || opts.page || opts.film || opts.runDir || opts.texts || opts.plates || opts.geometry || opts.projection || positionals[0] || process.cwd()) || REPO_ROOT;
   if (sub === 'profiles') {
     const store = loadProfiles({ root: ROOT, file: opts.profilesFile || null });
     const list = [...store.profiles.values()].map(p => ({ id: p.id, label: p.label, source: p.source, width: p.width, height: p.height, fps: p.fps, pixFmt: p.video.pixFmt, color: `${p.video.colorRange}/${p.video.colorSpace}`, loudness: `${p.audio.integratedLufs}±${p.audio.lufsTolerance} LUFS`, truePeak: `≤${p.audio.truePeakMaxDbtp} dBTP` }));
@@ -413,7 +437,7 @@ async function main(argv) {
 
   const input = spec.pos ? positionals[0] : null;
   if (input) checkInput(input);
-  const { report, errors, ctx, probe, foi, geometryFile } = await runGroups(sub, opts, input);
+  const { report, errors, ctx, probe, foi, reads } = await runGroups(sub, opts, input);
   if (sub === 'report' && !report.checks.length) {
     throw usageError(`没有执行任何检查，不写报告：${report.skipped.map(x => `${x.group}（${x.reason}）`).join('、') || '全部检查组都被 --skip 跳过'}`, '少跳过几组，或给出几何记录（--geometry / 运行目录的 work/geometry.json）');
   }
@@ -421,7 +445,11 @@ async function main(argv) {
   let outDir = opts.out ? path.resolve(opts.out) : null;
   if (sub === 'report') outDir = outDir || defaultOutDir(input);
   const outNames = sub === 'report' ? ['report.json', 'report.md', 'contact.jpg'] : outDir ? [`${sub}.json`] : [];
-  for (const [read, what] of [[geometryFile, '几何记录'], [ctx.filmFile, '作品描述']]) {
+  // 点了名的记录即使所属的组被跳过、没真读，也不许被输出盖掉
+  const inputs = [...reads, [ctx.filmFile, '作品描述'], [input, '成片'], [opts.profilesFile, '档位表'],
+    ...['geometry', 'projection', 'texts', 'plates', 'telemetry', 'events'].map(k => [opts[k], `--${k} 给的文件`]),
+    ...(opts.waivers || []).map(f => [f, '豁免文件']), ...(opts.images || []).map(f => [f, '输入图片'])];
+  for (const [read, what] of inputs) {
     const hit = read && outNames.map(n => path.join(outDir, n)).find(f => sameFile(f, read));
     if (hit) throw usageError(`输出文件 ${rel(hit)} 就是读取的${what}，写报告会覆盖${what}`, `把 --out 换到别的目录，或把${what}换个文件名`);
   }
