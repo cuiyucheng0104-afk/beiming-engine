@@ -255,6 +255,16 @@
     "unwrapCharts"
    ]
   },
+  "engine/shade/detail-layer.js": {
+   "stability": "experimental",
+   "exports": [
+    "detailCoarseLod",
+    "detailField",
+    "detailLayer",
+    "detailMix",
+    "detailNormalHooks"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
@@ -366,6 +376,13 @@
    "exports": [
     "domeGeo",
     "domePlate"
+   ]
+  },
+  "engine/stage/env-dome.js": {
+   "stability": "experimental",
+   "exports": [
+    "envDomeImage",
+    "skyGradient"
    ]
   },
   "engine/stage/film.js": {
@@ -628,6 +645,17 @@
     "pointAt",
     "project",
     "spanPoints"
+   ]
+  },
+  "engine/paint/ground-tile.js": {
+   "stability": "experimental",
+   "exports": [
+    "balanceTiles",
+    "paintedGroundTone",
+    "standingFloorY",
+    "tileDirectionality",
+    "tileGround",
+    "wallNearness"
    ]
   },
   "engine/paint/ink.js": {
