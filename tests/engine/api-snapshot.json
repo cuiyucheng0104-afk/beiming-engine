@@ -173,6 +173,12 @@
     "shapeInside"
    ]
   },
+  "engine/form/subdiv.js": {
+   "stability": "experimental",
+   "exports": [
+    "subdivideLoop"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
