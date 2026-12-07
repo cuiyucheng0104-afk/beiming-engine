@@ -242,10 +242,11 @@ test('早退交回的副本带齐输入的全部通道，且不与输入共用�
 });
 
 // 立方体旁接一片比格距窄得多的薄翼，沿中线分成两排；sides 为真时把两侧顶点排在中线前面。
-function finned(sidesFirst) {
-  const box = cube(), half = 0.005, stations = 9;
+// lift 不为零时两侧向同一边抬起，成 V 形：lift 取 0.003 时两侧各离中线 0.005，彼此相距 0.008。
+function finned(sidesFirst, lift = 0) {
+  const box = cube(), half = lift ? 0.004 : 0.005, stations = 9;
   const rows = sidesFirst ? [-half, half, 0] : [0, -half, half], verts = [], tris = [];
-  for (const y of rows) for (let i = 0; i < stations; i++) verts.push(1 + i/(stations-1), 0.5 + y, 0.5);
+  for (const off of rows) for (let i = 0; i < stations; i++) verts.push(1 + i/(stations-1), 0.5 + (off ? lift : 0), 0.5 + off);
   const at = (y, i) => rows.indexOf(y)*stations + i;
   for (let i = 0; i+1 < stations; i++) for (const [lo, hi] of [[-half, 0], [0, half]]) {
     tris.push(at(lo,i), at(lo,i+1), at(hi,i+1), at(lo,i), at(hi,i+1), at(hi,i));
@@ -279,6 +280,8 @@ test('格点没采到任何表面时按 unresolved 早退，交回输入的副�
   const source = makeMesh({ verts, tris: [0,1,2, 3,4,5, 6,8,7, 6,7,9, 7,8,9, 8,6,9] });
   const result = voxelRemesh(source, { res: 16 });
   assert.equal(result.earlyExit, 'unresolved');
+  assert.deepEqual(result.grid, [23, 15, 15]);
+  assert.equal(result.cells, 5175);
   assert.equal(result.tris, 6);
   assert.equal(hashMesh(result.mesh), hashMesh(source));
   assert.notEqual(result.mesh.verts, source.verts);
@@ -288,4 +291,28 @@ test('没被任何面引用的孤点不把共面的模型判成立体', () => {
   const flat = plane(4);
   const out = voxelRemesh(makeMesh({ verts: [...flat.verts, 0.5, 0.5, 9], tris: flat.tris.slice() }));
   assert.equal(out.earlyExit, 'planar');
+});
+
+test('折成 V 形的薄翼两侧相距超过焊点直径，不被中线吞掉，两种编号结果相同', () => {
+  const a = voxelRemesh(finned(false, 0.003), { res: 16 }), b = voxelRemesh(finned(true, 0.003), { res: 16 });
+  assert.equal(hashMesh(a.mesh), hashMesh(b.mesh));
+  for (const r of [a, b]) {
+    assert.ok(meshBounds(r.mesh).max[0] > 1.9, `薄翼应伸到 x≈2，实际 ${meshBounds(r.mesh).max[0]}`);
+    assert.equal(r.watertight, true);
+  }
+});
+
+test('每个面各存各的顶点时，把顶点整体倒序不改变结果', () => {
+  // 少两个面的破立方体，补洞要走到；重合的点焊成一个后，面的先后不能再带着焊接前的编号。
+  const open = cube(2), keep = open.tris.subarray(0, open.tris.length - 6), n = keep.length;
+  const verts = new Float64Array(3*n), reversed = new Float64Array(3*n);
+  for (let k = 0; k < n; k++) for (let d = 0; d < 3; d++) {
+    verts[3*k+d] = open.verts[3*keep[k]+d];
+    reversed[3*(n-1-k)+d] = verts[3*k+d];
+  }
+  const forward = makeMesh({ verts, tris: Uint32Array.from({ length: n }, (_, k) => k) });
+  const backward = makeMesh({ verts: reversed, tris: Uint32Array.from({ length: n }, (_, k) => n-1-k) });
+  const a = voxelRemesh(forward, { res: 16 }), b = voxelRemesh(backward, { res: 16 });
+  assert.equal(a.watertight, true);
+  assert.equal(hashMesh(a.mesh), hashMesh(b.mesh));
 });

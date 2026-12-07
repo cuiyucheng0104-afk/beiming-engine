@@ -3,9 +3,11 @@
 //   返回 {mesh, res, h, grid, cells, tris, watertight, selfIntersections, rollback, earlyExit}。
 //   h 为米，grid 数格点；新网格只携带位置、索引和输入已有的材质。
 //   早退（empty 空、degenerate 全退化、planar 共面、unresolved 格点没采到表面）交回输入的完整副本，
-//   全部通道都在；前三种不建格，格点数为零。厚度不到包围盒对角线百万分之一的按共面算。
-//   比格距二十分之一还小的零件在这个分辨率下不存在，不进输出；比一格还小的零件不保证采得到。
-//   结果只由几何决定：顶点怎么编号、面怎么排、每个面从哪个顶点写起都不影响输出。
+//   全部通道都在；前三种不建格，格点数为零，unresolved 照实报建过的格子。厚度不到包围盒对角线百万分之一的按共面算。
+//   重建前先焊点：只合并离同一个代表点不超过格距四十分之一的点，所以相距超过格距二十分之一的两点
+//   不会被焊到一起；比格距四十分之一还小的零件焊成一点，不进输出；比一格还小的零件不保证采得到。
+//   几何只由输入的几何决定：顶点怎么编号、面怎么排、每个面从哪个顶点写起都不影响输出的位置和索引。
+//   材质取离新面重心最近的原面；两个原面一样近时取面号小的那个。
 import { clamp } from '../core/math.js';
 import { buildBvh, closestPoint, closestPtOnTri, countSelfIntersections, makeMesh,
   meshBounds, meshStats, selfIntersectingTris } from './bvh.js';
@@ -42,7 +44,8 @@ function classify({ verts, tris }, bounds, h) {
   return 'planar';
 }
 
-// 焊接按顶点号先到先得、补洞按面的先后走；先把顶点按坐标、面按顶点号排好，结果才只由几何决定。
+// 焊接按顶点号先到先得、补洞按面的先后走；顶点按坐标、面按顶点号排好，结果才只由几何决定。
+// 焊接前后各排一次：重合的点焊成一个之后，面的先后还留着焊接前的编号痕迹。
 function canonical({ verts, tris }) {
   const n = verts.length/3, order = Array.from({ length: n }, (_, i) => i);
   order.sort((a, b) => verts[3*a]-verts[3*b] || verts[3*a+1]-verts[3*b+1] || verts[3*a+2]-verts[3*b+2]);
@@ -57,7 +60,7 @@ function canonical({ verts, tris }) {
 }
 
 function seal(mesh) {
-  const welded = weld(canonical(mesh), { eps: 0.05, preserveParts: false }).mesh;
+  const welded = canonical(weld(canonical(mesh), { eps: 0.025, preserveParts: false }).mesh);
   return fillHoles(fixNormals(welded).mesh, { maxEdges: 1024 }).mesh;
 }
 
@@ -276,10 +279,10 @@ function report(mesh, res, h, grid, cells, rollback, earlyExit) {
 export function voxelRemesh(mesh, { res = 64, maxCells = 4_500_000 } = {}) {
   if (!Number.isInteger(res) || res < 16 || res > 256) throw new RangeError('res 必须是 [16, 256] 内的整数');
   const bounds = meshBounds(mesh), longest = Math.max(...bounds.size), h = longest/res;
-  const early = reason => {
+  const early = (reason, grid = [0,0,0], cells = 0) => {
     const copy = {};
     for (const [key, channel] of Object.entries(mesh)) copy[key] = channel.slice();
-    return report(makeMesh(copy), res, h, [0,0,0], 0, 'none', reason);
+    return report(makeMesh(copy), res, h, grid, cells, 'none', reason);
   };
   const reason = classify(mesh, bounds, h);
   if (reason) return early(reason);
@@ -297,7 +300,7 @@ export function voxelRemesh(mesh, { res = 64, maxCells = 4_500_000 } = {}) {
   if (!sealed.tris.length) return early('degenerate');
   const field = exteriorField(distanceBand(sealed, grid, cells), grid);
   const out = extract(field, grid);
-  if (!out.tris.length) return early('unresolved');
+  if (!out.tris.length) return early('unresolved', grid, cells);
   const base = out.verts.slice(), stars = vertexStars(out);
   smooth(out, stars);
   project(out, stars, sealed);
