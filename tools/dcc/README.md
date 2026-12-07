@@ -30,7 +30,7 @@ node tools/dcc/sync.mjs films/<名字> --paint <绘制输出目录> --glb <模�
 
 ## 在 Blender 里手动运行
 
-- 命令行：`blender -b --factory-startup --python <同步包>/import_blender.py -- <要存的 .blend>`。`--` 后不给路径就只导入、不存盘；这个路径只在无头运行（`-b`）时认。带骨架的模型，导入器给骨骼显示用的辅助网格留在它自己的隐藏集合里，不算进结果的网格数。无头运行且没有打开任何 .blend 时从空场景开始（不带 Blender 自带的方块、灯和相机）；先打开了某个 .blend 就导入到它里面。
+- 命令行：`blender -b --factory-startup --python <同步包>/import_blender.py -- <要存的 .blend>`。`--` 后不给路径就只导入、不存盘（给了不止一个路径也一样，不报错）；这个路径只在无头运行（`-b`）时认。带骨架的模型，导入器给骨骼显示用的辅助网格留在它自己的隐藏集合里，不算进结果的网格数。无头运行且没有打开任何 .blend 时从空场景开始（不带 Blender 自带的方块、灯和相机）；先打开了某个 .blend 就导入到它里面。
 - 界面里：先把当前 .blend 存到同步包目录，再在文本编辑器里打开 `import_blender.py` 运行，模型导入到当前场景；没存时脚本会报「请用 --python 运行，或先把 .blend 存到同步包目录」。界面里出错只在文本编辑器里报错，不会关掉 Blender。
 - 节点和输入按类型、标识找，中文界面也能用。脚本最后打印一行 `BEIMING_DCC_RESULT {…}`，出错打印 `BEIMING_DCC_ERROR …`，无头运行时以退出码 1 结束。
 
