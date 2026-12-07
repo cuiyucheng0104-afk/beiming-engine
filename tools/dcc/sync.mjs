@@ -15,6 +15,7 @@ import { writeJsonAtomic } from '../../engine/production/io.js';
 import { bind, spawnStream } from '../../engine/native/cli.mjs';
 import { createRunDir } from '../film/lib/rundir.mjs';
 import { CliError, defineCommand, isMain, repoRel, runCli, sha256 } from '../lib/cli.mjs';
+import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { checkProvenance } from '../paint/lib/provenance.mjs';
 import { RUN_FILE, stableJson } from '../paint/lib/session.mjs';
 
@@ -91,10 +92,9 @@ function insideRepo(p) {
 }
 
 function readFilm(dir) {
-  let doc;
-  try { doc = JSON.parse(fs.readFileSync(path.join(dir, 'film.json'), 'utf8')); } catch {
-    throw usage('dcc-film', `不是作品目录（没有可读的 film.json）：${repoRel(ROOT, dir)}`, '给 films/<名字>');
-  }
+  const read = tryReadFilmDocument(path.join(dir, 'film.json'));
+  if (!read) throw usage('dcc-film', `不是作品目录（没有可读的 film.json）：${repoRel(ROOT, dir)}`, '给 films/<名字>');
+  const doc = read.value;
   return typeof doc?.id === 'string' && doc.id ? doc.id : path.basename(dir);
 }
 
