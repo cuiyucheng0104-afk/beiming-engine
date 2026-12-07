@@ -1,7 +1,7 @@
 // 世界坐标下的拓扑指标、穿刺面数对和凸包形状。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { topologyMetrics, countPiercingPairs, checkHull, PIERCING_PAIR_BUDGET } from '../../engine/native/bridge/topology.mjs';
+import { topologyMetrics, countPiercingPairs, checkHull, PIERCING_PAIR_BUDGET, PIERCING_SCAN_BUDGET } from '../../engine/native/bridge/topology.mjs';
 
 function mesh(points, corners) {
   return { positions: new Float64Array(points.flat()), indices: new Uint32Array(corners) };
@@ -180,6 +180,9 @@ test('预算只数包围盒相交的候选：规整的大平面不会因为扫�
   }
   const data = { ...mesh(points, corners), triInstance: new Uint32Array(corners.length / 3) };
   assert.deepEqual(countPiercingPairs({ ...data, budget: 50_000 }), { total: 0, within: 0, cross: 0 });
+  // 只在扫描轴上挨着的面对不占候选预算，但扫描本身也有上限：排布极端的海量面到点就报没做完，不会一直跑
+  assert.ok(Number.isInteger(PIERCING_SCAN_BUDGET) && PIERCING_SCAN_BUDGET > PIERCING_PAIR_BUDGET);
+  assert.throws(() => countPiercingPairs({ ...data, scanBudget: 1000 }), { message: '自交检查没做完：扫描轴上已比较 1000 对面，预算 1000 对' });
 });
 
 test('凸包须是一个连通外壳，凸性按自身尺度判断', () => {

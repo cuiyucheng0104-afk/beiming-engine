@@ -3,7 +3,8 @@
 //   topologyOfParts(parts) 同上，parts 是若干 { positions, indices, edges? }，各自的顶点号互不相通；
 //     edges 可传 edgeStats(indices) 的结果，同一份索引被多处引用时只统计一次。
 //   countPiercingPairs({ positions, indices, triInstance, limit, budget }) → { total, within, cross }，triInstance 每面一个实例号；
-//     数到超过 limit 对就停；包围盒相交的候选对超过 budget（默认 PIERCING_PAIR_BUDGET）时抛出「自交检查没做完」。
+//     数到超过 limit 对就停；包围盒相交的候选对超过 budget（默认 PIERCING_PAIR_BUDGET）、或扫描轴上的比较次数超过 scanBudget
+//     （默认 PIERCING_SCAN_BUDGET）时抛出「自交检查没做完」。
 //   checkHull({ name, positions, indices, maxVerts }) → { verts, faces, volume }，形状不合规时抛出原因。
 //   positions 为 Float64Array，每顶点三个分量；indices 与 triInstance 为 Uint32Array，每面三个顶点号。
 //
@@ -21,6 +22,9 @@ const length = a => Math.hypot(a[0], a[1], a[2]);
 // 计入的候选被一侧或共面排除的每对约 10 纳秒，要完整求交线的约 1 微秒，
 // 一亿对最坏也在两分钟内结束，低于素材准备默认 600 秒的时限；一万个包围盒完全重叠的共面面（约五千万对）仍能扫完。
 export const PIERCING_PAIR_BUDGET = 100_000_000;
+// 扫描轴上的比较次数上限（每次约 5 纳秒，两百亿次约两分钟）。规整的百万面网格约二十亿次；
+// 海量面在扫描轴上全都重叠、只在另两个轴上分开时比较次数按面数平方涨，到这个数就报没做完。
+export const PIERCING_SCAN_BUDGET = 20_000_000_000;
 
 function vertexCount(indices) {
   let n = 0;
@@ -199,7 +203,7 @@ function piercing(positions, indices, i, j, tol) {
   return !onOneEdge(a, at(sa, lo), at(sa, hi)) && !onOneEdge(b, at(sb, lo), at(sb, hi));
 }
 
-export function countPiercingPairs({ positions, indices, triInstance, limit = Infinity, budget = PIERCING_PAIR_BUDGET }) {
+export function countPiercingPairs({ positions, indices, triInstance, limit = Infinity, budget = PIERCING_PAIR_BUDGET, scanBudget = PIERCING_SCAN_BUDGET }) {
   const faces = indices.length / 3, boxes = new Float64Array(6 * faces);
   // 每面单位法向与平面偏移，内层循环先用它排除整面落在对方一侧或与对方共面的候选。
   const planes = new Float64Array(4 * faces), size = new Float64Array(faces);
@@ -241,10 +245,12 @@ export function countPiercingPairs({ positions, indices, triInstance, limit = In
     }
     return above === 3 || below === 3 ? 1 : above + below === 0 ? 2 : 0;
   };
-  let within = 0, crossCount = 0, scanned = 0;
+  let within = 0, crossCount = 0, scanned = 0, compared = 0;
   for (let i = 0; i < sorted.length; i += 6) {
     const f = order[i / 6];
     for (let j = i + 6; j < sorted.length && sorted[j] <= sorted[i + 3]; j += 6) {
+      if (compared === scanBudget) throw new Error(`自交检查没做完：扫描轴上已比较 ${compared} 对面，预算 ${scanBudget} 对`);
+      compared++;
       if (sorted[j + 1] > sorted[i + 4] || sorted[j + 4] < sorted[i + 1]
         || sorted[j + 2] > sorted[i + 5] || sorted[j + 5] < sorted[i + 2]) continue;
       if (scanned === budget) throw new Error(`自交检查没做完：已扫 ${scanned} 对候选，预算 ${budget} 对`);
