@@ -311,3 +311,265 @@ test('折痕角与迭代次数超出范围时返回对应错误', () => {
   for (const iters of [-1, 65, 1.5]) assert.throws(() => crossField(mesh, { iters }),
     { name: 'RangeError', message: 'iters 必须是 0 到 64 的整数' });
 });
+
+import { mulberry } from '../../engine/core/math.js';
+import { buildAdjacency, meshStats } from '../../engine/form/bvh.js';
+import { quadRetopo } from '../../engine/form/retopo.js';
+
+function scrambled(base, flips, seed) {
+  const tris = [...base.tris], verts = base.verts.slice(), rnd = mulberry(seed);
+  for (let step = 0; step < flips; step++) {
+    const t = Math.floor(rnd() * (tris.length / 3)), i = Math.floor(rnd() * 3);
+    const o = buildAdjacency({ verts, tris }).triNbr[3 * t + i];
+    if (o < 0) continue;
+    const face = triple(tris, t), other = triple(tris, o);
+    const a = face[i], b = face[(i + 1) % 3], c = face[(i + 2) % 3];
+    const j = other.findIndex((v, k) => v === b && other[(k + 1) % 3] === a);
+    if (j < 0) continue;
+    const d = other[(j + 2) % 3];
+    if (c === d || tris.some((v, h) => {
+      const w = tris[h % 3 === 2 ? h - 2 : h + 1];
+      return (v === c && w === d) || (v === d && w === c);
+    })) continue;
+    const [pa, pb, pc, pd] = [a, b, c, d].map(v => triple(verts, v));
+    const n = cross(sub(pb, pa), sub(pc, pa));
+    const after = [cross(sub(pa, pc), sub(pd, pc)), cross(sub(pb, pd), sub(pc, pd))];
+    if (!after.every(nn => dot(n, nn) > 0.3 * Math.hypot(...n) * Math.hypot(...nn))) continue;
+    tris.splice(3 * t, 3, c, a, d);
+    tris.splice(3 * o, 3, d, b, c);
+  }
+  return makeMesh({ verts, tris });
+}
+
+function polygonNormal(points) {
+  const n = [0, 0, 0];
+  for (let i = 0; i < 4; i++) {
+    const p = points[i], q = points[(i + 1) % 4];
+    for (let k = 0; k < 3; k++) {
+      const j = (k + 1) % 3, l = (k + 2) % 3;
+      n[k] += (p[j] - q[j]) * (p[l] + q[l]);
+    }
+  }
+  return n;
+}
+
+function checkQuadMesh(input, options, orientation) {
+  const hash = hashMesh(input), r = quadRetopo(input, options);
+  assert.equal(hashMesh(input), hash);
+  const repeat = quadRetopo(input, options);
+  assert.equal(hashMesh(input), hash);
+  assert.equal(hashMesh(r.mesh), hashMesh(repeat.mesh));
+  assert.deepEqual(r.quads, repeat.quads);
+  assert.deepEqual(r.triQuad, repeat.triQuad);
+  assert.deepEqual(Object.keys(r.mesh).sort(), Object.keys(input).sort());
+  for (const key of Object.keys(input)) {
+    if (key === 'partNames') {
+      assert.deepEqual(r.mesh[key], input[key]);
+      assert.notEqual(r.mesh[key], input[key]);
+    } else assert.notEqual(r.mesh[key].buffer, input[key].buffer);
+  }
+  if (repeat.mesh.verts.length) repeat.mesh.verts[0] += 1;
+  assert.equal(hashMesh(input), hash);
+  const { quads, triQuad, nQuads, residualTris, mesh } = r, count = mesh.tris.length / 3;
+  assert.ok(quads instanceof Uint32Array && triQuad instanceof Int32Array);
+  assert.equal(quads.length, 4 * nQuads);
+  assert.equal(triQuad.length, count);
+  assert.equal(count, 2 * nQuads + residualTris);
+  assert.equal(r.quadTriRatio, count ? 2 * nQuads / count : 0);
+  if (options?.allQuads) assert.equal(residualTris, 0);
+  else {
+    assert.equal(count, input.tris.length / 3);
+    assert.equal(mesh.verts.length, input.verts.length);
+  }
+  const before = meshStats(input), after = meshStats(mesh);
+  for (const key of ['boundaryEdges', 'nonManifoldEdges', 'windingConflicts']) {
+    assert.equal(after[key], before[key] * (options?.allQuads ? 2 : 1), key);
+  }
+  assert.equal(after.watertight, before.watertight);
+  let outside = 0, sumDev = 0;
+  for (let q = 0; q < nQuads; q++) {
+    const ids = [...quads.subarray(4 * q, 4 * q + 4)], [a, b, c, d] = ids;
+    assert.equal(new Set(ids).size, 4);
+    assert.deepEqual(triple(mesh.tris, 2 * q), [a, b, c]);
+    assert.deepEqual(triple(mesh.tris, 2 * q + 1), [a, c, d]);
+    const points = ids.map(v => triple(mesh.verts, v));
+    if (orientation === 'plane') assert.ok(polygonNormal(points)[1] > 0);
+    if (orientation === 'sphere') {
+      const center = points[0].map((_, k) => points.reduce((s, p) => s + p[k], 0) / 4);
+      assert.ok(dot(polygonNormal(points), center) > 0);
+    }
+    for (let i = 0; i < 4; i++) {
+      const u = sub(points[(i + 1) % 4], points[i]), v = sub(points[(i + 3) % 4], points[i]);
+      const angle = Math.atan2(Math.hypot(...cross(u, v)), dot(u, v)) / DEG;
+      if (angle < 30 || angle > 150) outside++;
+      sumDev += Math.abs(angle - 90);
+    }
+  }
+  assert.equal(r.angOutPct, nQuads ? outside / (4 * nQuads) * 100 : 0);
+  assert.ok(Math.abs(r.meanAngleDevDeg - (nQuads ? sumDev / (4 * nQuads) : 0)) <= 1e-9);
+  for (let t = 0; t < count; t++) assert.equal(triQuad[t], t < 2 * nQuads ? Math.floor(t / 2) : -1);
+  return r;
+}
+
+function reportQuads(t, name, r) {
+  const { nQuads, residualTris, quadTriRatio, angOutPct, meanAngleDevDeg } = r;
+  t.diagnostic(JSON.stringify({ name, nQuads, residualTris, quadTriRatio, angOutPct, meanAngleDevDeg }));
+}
+
+for (const [name, make, expected, orientation] of [
+  ['平面', () => plane(12), 144, 'plane'], ['圆柱', () => cylinder(), 192],
+  ['立方体', () => voxels([[0,0,0]], 4), 96], ['凹体素块', () => voxels([[0,0,0],[1,0,0],[0,1,0]], 3), 126],
+  ['圆环', () => torus(), 1152], ['细分球', () => icosphere(3), null, 'sphere'],
+  ['乱序平面', () => scrambled(plane(16), 400, 7), null, 'plane'],
+  ['乱序立方体', () => scrambled(voxels([[0,0,0]], 6), 300, 5), null],
+]) {
+  test(name + '的配对、绕向与全四边细分', t => {
+    const input = make(), r = checkQuadMesh(input, {}, orientation);
+    reportQuads(t, '配对', r);
+    if (expected !== null) {
+      assert.equal(r.nQuads, expected);
+      assert.equal(r.quadTriRatio, 1);
+      assert.equal(r.residualTris, 0);
+      assert.equal(r.angOutPct, 0);
+      if (name === '圆环') assert.ok(r.meanAngleDevDeg < 3);
+      else assert.ok(r.meanAngleDevDeg <= 1e-9);
+    } else if (orientation === 'sphere') {
+      assert.ok(r.quadTriRatio >= 0.99);
+    } else {
+      const raw = checkQuadMesh(input, { alignPasses: 0 }, orientation);
+      reportQuads(t, '零轮', raw);
+      assert.ok(r.nQuads > raw.nQuads);
+      assert.ok(r.quadTriRatio >= 0.95);
+      if (name === '乱序立方体') assert.ok(Math.abs(meshStats(r.mesh).volume - 1) <= 1e-9);
+    }
+    assert.ok(r.angOutPct <= 5);
+    const full = checkQuadMesh(input, { allQuads: true }, orientation);
+    reportQuads(t, '细分', full);
+    assert.equal(full.nQuads, 4 * r.nQuads + 3 * r.residualTris);
+    assert.equal(full.quadTriRatio, 1);
+    assert.ok(full.angOutPct <= 5);
+    if (name === '平面') assert.equal(meshStats(full.mesh).boundaryEdges, 96);
+    if (orientation === 'sphere') assert.ok(Math.abs(full.meanAngleDevDeg - r.meanAngleDevDeg) < 1);
+  });
+}
+
+test('通道按四边形来源复制，边中点与面心插值', t => {
+  const base = voxels([[0,0,0],[1,0,0],[0,1,0]], 3), tags = [], parts = [], uv = [];
+  for (let i = 0; i < base.tris.length / 3; i++) {
+    const pts = facePoints(base, i), n = faceNormal(pts).map(Math.abs);
+    tags.push(n.indexOf(Math.max(...n)));
+    parts.push(pts.reduce((s, p) => s + p[1], 0) / 3 > 1 ? 1 : 0);
+  }
+  for (let i = 0; i < base.verts.length; i += 3) uv.push(base.verts[i] / 2, base.verts[i + 2]);
+  const input = makeMesh({ ...base, triMat: tags, triPart: parts, partNames: ['low', 'high'],
+    uvs: uv, colors: base.verts.map(x => x / 2) });
+  for (const allQuads of [false, true]) {
+    const r = checkQuadMesh(input, { allQuads }), out = r.mesh;
+    reportQuads(t, allQuads ? '细分' : '配对', r);
+    assert.equal(r.quadTriRatio, 1);
+    assert.equal(r.nQuads, allQuads ? 504 : 126);
+    for (const key of ['triMat', 'triPart']) assert.equal(out[key].length, 2 * r.nQuads);
+    for (let q = 0; q < r.nQuads; q++) {
+      const pts = Array.from(r.quads.subarray(4 * q, 4 * q + 4), v => triple(out.verts, v));
+      const n = polygonNormal(pts).map(Math.abs), axis = n.indexOf(Math.max(...n));
+      const part = pts.reduce((sum, p) => sum + p[1], 0) / 4 > 1 ? 1 : 0;
+      for (const t of [2 * q, 2 * q + 1]) {
+        assert.equal(out.triMat[t], axis);
+        assert.equal(out.triPart[t], part);
+      }
+    }
+    const count = out.verts.length / 3;
+    assert.equal(out.uvs.length, 2 * count);
+    assert.equal(out.colors.length, 3 * count);
+    for (const [key, width] of [['uvs', 2], ['colors', 3]]) {
+      assert.deepEqual(out[key].subarray(0, input[key].length), input[key]);
+      for (let k = 0; k < width; k++) {
+        const values = input[key].filter((_, i) => i % width === k);
+        const lo = Math.min(...values), hi = Math.max(...values);
+        for (let i = input[key].length + k; i < out[key].length; i += width) {
+          assert.ok(out[key][i] >= lo && out[key][i] <= hi);
+        }
+      }
+    }
+    for (let v = base.verts.length / 3; v < count; v++) {
+      const [x, y, z] = triple(out.verts, v);
+      const expected = [x / 2, z, x / 2, y / 2, z / 2];
+      const actual = [...out.uvs.subarray(2 * v, 2 * v + 2), ...triple(out.colors, v)];
+      // 输入通道与位置线性相关，允许首轮写入单精度的一个舍入误差。
+      assert.ok(actual.every((value, k) => Math.abs(value - expected[k]) <= 2 ** -23));
+    }
+  }
+});
+
+test('降低折痕角时，四边形止于折线', t => {
+  const input = bent();
+  for (const creaseDeg of [10, 30]) {
+    const r = checkQuadMesh(input, { creaseDeg });
+    reportQuads(t, String(creaseDeg), r);
+    if (creaseDeg === 30) assert.equal(r.quadTriRatio, 1);
+    else for (let q = 0; q < r.nQuads; q++) {
+      const xs = Array.from(r.quads.subarray(4 * q, 4 * q + 4), v => r.mesh.verts[3 * v]);
+      assert.ok(!(Math.min(...xs) < 0 && Math.max(...xs) > 0));
+    }
+  }
+});
+
+test('空网格保留孤点与空通道，单面细分按首次创建顺序编号', t => {
+  for (const verts of [[], [2,3,4]]) {
+    const empty = makeMesh({ verts, tris: [], uvs: new Float32Array(2 * verts.length / 3), triMat: [], partNames: [] });
+    for (const allQuads of [false, true]) {
+      const r = checkQuadMesh(empty, { allQuads });
+      assert.deepEqual(r.mesh, empty);
+      assert.deepEqual([r.nQuads, r.residualTris, r.quadTriRatio, r.angOutPct, r.meanAngleDevDeg], [0,0,0,0,0]);
+    }
+  }
+  const single = makeMesh({ verts: [0,0,0, 3,0,0, 0,0,3], tris: [0,2,1] });
+  const r = checkQuadMesh(single), full = checkQuadMesh(single, { allQuads: true });
+  assert.deepEqual([r.nQuads, r.residualTris], [0, 1]);
+  assert.equal(full.nQuads, 3);
+  assert.equal(meshStats(full.mesh).boundaryEdges, 6);
+  assert.deepEqual([...full.quads], [0,3,6,5, 3,2,4,6, 5,6,4,1]);
+  assert.deepEqual([...full.mesh.verts.subarray(9)], [0,0,1.5, 1.5,0,1.5, 1.5,0,0, 1,0,1]);
+  reportQuads(t, '单面细分', full);
+});
+
+test('非流形边与同向共边隔开配对，退化面保留', t => {
+  const verts = [0,0,0, 1,0,0, 0,0,-1, 0,0,1, 0,1,0];
+  for (const tris of [[0,1,2, 1,0,3, 0,1,4], [0,1,2, 0,1,3]]) {
+    const mesh = makeMesh({ verts, tris }), r = checkQuadMesh(mesh), full = checkQuadMesh(mesh, { allQuads: true });
+    assert.equal(r.nQuads, 0);
+    assert.equal(full.nQuads, 3 * r.residualTris);
+    reportQuads(t, '细分', full);
+  }
+  const degenerate = makeMesh({ verts: [0,0,0, 1,0,0, 2,0,0, 1,0,-1], tris: [0,1,2, 0,3,1, 1,3,2] });
+  assert.equal(checkQuadMesh(degenerate).nQuads, 0);
+});
+
+test('四边重拓扑在空输入上也校验选项', () => {
+  const empty = makeMesh({ verts: [], tris: [] });
+  for (const [name, values, message] of [
+    ['creaseDeg', [4, 90, NaN], 'creaseDeg 必须在 5 到 89 度之间'],
+    ['minCornerDeg', [0, 90, NaN], 'minCornerDeg 必须在 1 到 89 度之间'],
+    ['maxCornerDeg', [90, 180, Infinity], 'maxCornerDeg 必须在 91 到 179 度之间'],
+    ['alignPasses', [-1, 11, 1.5], 'alignPasses 必须是 0 到 10 的整数'],
+  ]) for (const value of values) assert.throws(() => quadRetopo(empty, { [name]: value }), { name: 'RangeError', message });
+  assert.throws(() => quadRetopo(empty, { allQuads: 1 }), { name: 'TypeError', message: 'allQuads 必须是布尔值' });
+});
+
+test('内角门槛和拆开的贴图缝分别阻止斜四边形配对', () => {
+  const mesh = makeMesh({ verts: [0,0,0, 2,0,0, 3,0,1, 1,0,1], tris: [0,3,2, 0,2,1] });
+  const paired = checkQuadMesh(mesh);
+  assert.equal(paired.nQuads, 1);
+  assert.ok(Math.abs(paired.meanAngleDevDeg - 45) <= 1e-12);
+  for (const options of [{ minCornerDeg: 50 }, { maxCornerDeg: 130 }]) assert.equal(checkQuadMesh(mesh, options).nQuads, 0);
+  const seam = makeMesh({ verts: [...mesh.verts, 0,0,0, 3,0,1], tris: [0,3,2, 4,5,1],
+    uvs: [0,0, 1,0, 1,1, 0,1, 1,0, 0,1] });
+  assert.equal(checkQuadMesh(seam).nQuads, 0);
+  assert.equal(checkQuadMesh(seam, { allQuads: true }).nQuads, 6);
+});
+
+test('三角形的三个角重合时细分后的零长边角度为零', () => {
+  const mesh = makeMesh({ verts: [1,2,3], tris: [0,0,0] });
+  const r = quadRetopo(mesh, { allQuads: true });
+  assert.deepEqual([r.nQuads, r.residualTris, r.quadTriRatio, r.angOutPct, r.meanAngleDevDeg], [3, 0, 1, 100, 90]);
+});

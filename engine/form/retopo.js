@@ -16,6 +16,9 @@
 //   同一份输入的结果逐位确定；同一形状换一套顶点编号，等长边的处理次序会变，结果可以不同。
 //   crossField(mesh, {creaseDeg = 30, iters = 8}?) → {dirs, locked, meanDevDeg}。按折痕角与平滑轮数求逐面四向场，
 //   返回面内单位方向、逐面标记（0 自由、1 硬边锁定、2 退化）和非硬边两侧的平均十字夹角（度）。
+//   quadRetopo(mesh, {creaseDeg = 30, minCornerDeg = 25, maxCornerDeg = 155, alignPasses = 3, allQuads = false}?)
+//   → {mesh, quads, triQuad, nQuads, residualTris, quadTriRatio, angOutPct, meanAngleDevDeg}。按折痕与内角门槛
+//   对齐并配对相邻三角形，可选全四边细分。前两个三角形组成首个四边形，依次类推，剩余三角形在末尾。
 import { makeMesh, buildAdjacency, buildBvh, closestPoint, selfIntersectingTris, countSelfIntersections } from './bvh.js';
 
 const ascending = (a, b) => a - b;
@@ -742,4 +745,367 @@ export function crossField(mesh, { creaseDeg = 30, iters = 8 } = {}) {
   if (!Number.isInteger(iters) || iters < 0 || iters > 64) throw new RangeError('iters 必须是 0 到 64 的整数');
   const { dirs, locked, meanDevDeg } = crossFieldData(mesh, creaseDeg, iters);
   return { dirs, locked, meanDevDeg };
+}
+
+const angleDeg = cosine => Math.acos(Math.max(-1, Math.min(1, cosine))) / DEG;
+const clamp01 = x => Math.max(0, Math.min(1, x));
+const edgeRatio = (x, y) => Math.min(x, y) / Math.max(x, y);
+const quadEdgeKey = (a, b) => Math.min(a, b) + '/' + Math.max(a, b);
+const diagonalRange = 1 - Math.SQRT1_2;
+
+function meshPoints(mesh) {
+  return Array.from({ length: mesh.verts.length / 3 }, (_, v) => triple(mesh.verts, v));
+}
+
+function meanEdgeLength(tris, points) {
+  let sum = 0;
+  for (let h = 0; h < tris.length; h += 3) {
+    for (let i = 0; i < 3; i++) sum += distance(points[tris[h + i]], points[tris[h + (i + 1) % 3]]);
+  }
+  return tris.length ? sum / tris.length : 0;
+}
+
+function faceAxes(field) {
+  const u = field.normals.map((_, t) => triple(field.dirs, t));
+  const v = field.normals.map((n, t) => cross(n, u[t]));
+  return (d, t) => Math.max(Math.abs(dot(d, u[t])), Math.abs(dot(d, v[t])));
+}
+
+// 非硬边的两面必反向共边。记录翻边前的四角，每次只用本轮尚未改写的两面。
+function softEdges(tris, { hard, adjacency }) {
+  const edges = [];
+  for (let h = 0; h < tris.length; h++) {
+    const t0 = Math.floor(h / 3), t1 = adjacency.triNbr[h];
+    if (hard[h] || t1 <= t0) continue;
+    const i = h % 3, a = tris[h], b = tris[3 * t0 + (i + 1) % 3], c = tris[3 * t0 + (i + 2) % 3];
+    const other = triple(tris, t1), d = other[(other.indexOf(a) + 1) % 3];
+    edges.push({ t0, t1, a, b, c, d, lo: Math.min(a, b), hi: Math.max(a, b) });
+  }
+  return edges.sort((p, q) => p.lo - q.lo || p.hi - q.hi);
+}
+
+function triangleCost(x, y, z) {
+  const [s0, s1, s2] = [x, y, z].sort(ascending);
+  return s0 + s1 + (1 - s2);
+}
+
+function alignQuads(work, field, ref, minArea, cosCrease) {
+  const { tris } = work, points = meshPoints(work), alpha = faceAxes(field);
+  const edges = new Set(), val = new Uint32Array(points.length), locked = new Uint8Array(points.length);
+  const touched = new Uint8Array(tris.length / 3);
+  for (let h = 0; h < tris.length; h++) {
+    const a = tris[h], b = tris[h % 3 === 2 ? h - 2 : h + 1];
+    const key = quadEdgeKey(a, b);
+    if (a !== b && !edges.has(key)) {
+      edges.add(key);
+      val[a]++; val[b]++;
+    }
+    if (field.hard[h]) locked[a] = locked[b] = 1;
+  }
+  for (const { t0, t1, a, b, c, d } of softEdges(tris, field)) {
+    if (touched[t0] || touched[t1] || c === d || edges.has(quadEdgeKey(c, d))) continue;
+    const pa = points[a], pb = points[b], pc = points[c], pd = points[d];
+    const n0 = areaVector(pc, pa, pd), n1 = areaVector(pd, pb, pc);
+    if (length(n0) <= minArea || length(n1) <= minArea) continue;
+    const old0 = areaVector(pa, pb, pc), old1 = areaVector(pb, pa, pd);
+    const nref = unit(old0.map((x, k) => x + old1[k])), u0 = unit(n0), u1 = unit(n1);
+    if (dot(u0, nref) < 0.70 || dot(u1, nref) < 0.70 || dot(u0, u1) < cosCrease) continue;
+    function diag(p, q) {
+      const e = sub(q, p);
+      if (!length(e)) return 0;
+      const u = unit(e);
+      return clamp01((1 - 0.5 * (alpha(u, t0) + alpha(u, t1))) / diagonalRange);
+    }
+    const ab = diag(pa, pb), bc = diag(pb, pc), ca = diag(pc, pa);
+    const ad = diag(pa, pd), db = diag(pd, pb), cd = diag(pc, pd);
+    const oldCost = triangleCost(ab, bc, ca) + triangleCost(ab, ad, db);
+    const newCost = triangleCost(ca, ad, cd) + triangleCost(db, bc, cd);
+    // (v−6)² 减去变度后的平方：两个端点各少一邻点，两个对角各多一邻点。
+    const valGain = 2 * (val[a] + val[b] - val[c] - val[d]) - 4;
+    if (oldCost - newCost + 0.25 * valGain <= 0.12) continue;
+    tris.set([c, a, d], 3 * t0);
+    tris.set([d, b, c], 3 * t1);
+    edges.delete(quadEdgeKey(a, b)); edges.add(quadEdgeKey(c, d));
+    val[a]--; val[b]--; val[c]++; val[d]++;
+    touched[t0] = touched[t1] = 1;
+  }
+
+  // 由翻边后的面重建一环。目标取自同一快照，折叠检查用已接受的最新位置。
+  const current = points.slice(), incident = points.map(() => []);
+  for (let h = 0; h < tris.length; h++) incident[tris[h]].push(Math.floor(h / 3));
+  for (let v = 0; v < points.length; v++) {
+    if (locked[v] || val[v] < 3) continue;
+    const neighbors = new Set();
+    for (const t of incident[v]) for (let i = 0; i < 3; i++) {
+      const w = tris[3 * t + i];
+      if (w !== v) neighbors.add(w);
+    }
+    const sum = [0, 0, 0], ring = [...neighbors].sort(ascending);
+    for (const w of ring) for (let k = 0; k < 3; k++) sum[k] += points[w][k];
+    const target = points[v].map((x, k) => x + 0.25 * (sum[k] / ring.length - x));
+    const q = closestPoint(ref, target)?.point ?? target;
+    const valid = incident[v].every(t => {
+      const ids = triple(tris, t), tri = ids.map(w => current[w]);
+      const before = areaVector(...tri);
+      tri[ids.indexOf(v)] = q;
+      const after = areaVector(...tri), size = length(after);
+      return size > minArea && dot(after, before) > 0.45 * length(before) * size;
+    });
+    if (valid) {
+      current[v] = q;
+      work.verts.set(q, 3 * v);
+    }
+  }
+}
+
+function quadCandidate(edge, points, alpha, limits) {
+  const { a, b, c, d, t0, t1 } = edge;
+  // 硬边已剔除退化面，各面内部三点互异，只剩两个对角可能重合。
+  if (c === d) return null;
+  const ids = [a, d, b, c], pts = ids.map(v => points[v]);
+  const [pa, pd, pb, pc] = pts, n0 = areaVector(pa, pb, pc), n1 = areaVector(pb, pa, pd);
+  const { minArea, minLength, creaseDeg, minCornerDeg, maxCornerDeg } = limits;
+  if (length(n0) <= minArea || length(n1) <= minArea) return null;
+  const dih = angleDeg(dot(unit(n0), unit(n1)));
+  if (dih > creaseDeg) return null;
+  const nq = unit(n0.map((x, k) => x + n1[k]));
+  if (dot(areaVector(pa, pd, pc), nq) <= minArea || dot(areaVector(pb, pc, pd), nq) <= minArea) return null;
+  const angles = [], lengths = [];
+  let dev = 0, fieldDev = 0;
+  for (let k = 0; k < 4; k++) {
+    const u = sub(pts[(k + 1) % 4], pts[k]), w = sub(pts[(k + 3) % 4], pts[k]);
+    const lu = length(u), lw = length(w);
+    if (lu <= minLength || lw <= minLength || dot(cross(u, w), nq) <= minArea) return null;
+    const ang = angleDeg(dot(u, w) / (lu * lw));
+    if (ang < minCornerDeg || ang > maxCornerDeg) return null;
+    angles.push(ang); lengths.push(lu);
+    dev += Math.abs(ang - 90);
+    fieldDev += (1 - alpha(unit(u), k < 2 ? t1 : t0)) / diagonalRange;
+  }
+  const [e0, e1, e2, e3] = lengths;
+  const A = clamp01(dev / 4 / 90), H = clamp01(dih / creaseDeg);
+  const Y = 1 - 0.5 * (edgeRatio(e0, e2) + edgeRatio(e1, e3));
+  const G = 1 - Math.min(1, distance(pb, pa) / distance(pc, pd));
+  const R = 1 - edgeRatio((e0 + e2) / 2, (e1 + e3) / 2), Fd = clamp01(fieldDev / 4);
+  const cost = 1.6 * A + 1.2 * H + 0.6 * Y + 0.4 * G + 0.2 * R + 0.8 * Fd;
+  return { ids, angles, t0, t1, weight: Math.max(10 - cost, 1) };
+}
+
+function matchQuads(edges, count) {
+  const adj = Array.from({ length: count }, () => []);
+  for (let e = 0; e < edges.length; e++) {
+    adj[edges[e].t0].push(e);
+    adj[edges[e].t1].push(e);
+  }
+  const partner = new Int32Array(count).fill(-1), partnerEdge = new Int32Array(count).fill(-1);
+  const other = (e, v) => edges[e].t0 === v ? edges[e].t1 : edges[e].t0;
+  const weight = e => edges[e].weight;
+  function match(e) {
+    const { t0, t1 } = edges[e];
+    partner[t0] = t1; partner[t1] = t0;
+    partnerEdge[t0] = partnerEdge[t1] = e;
+  }
+
+  const active = Uint8Array.from(adj, row => row.length), leaves = [];
+  for (let t = 0; t < count; t++) if (active[t] === 1) leaves.push(t);
+  leaves.sort((x, y) => weight(adj[y][0]) - weight(adj[x][0]) || x - y);
+  for (let i = 0; i < leaves.length; i++) {
+    const u = leaves[i];
+    if (partner[u] >= 0 || active[u] !== 1) continue;
+    let e = adj[u].find(id => partner[other(id, u)] < 0);
+    if (e === undefined) continue;
+    const v = other(e, u);
+    for (const id of adj[v]) {
+      const x = other(id, v);
+      if (x !== u && partner[x] < 0 && active[x] === 1 && weight(id) > weight(e)) e = id;
+    }
+    match(e);
+    for (const t of [other(e, v), v]) for (const id of adj[t]) {
+      const x = other(id, t);
+      if (partner[x] < 0 && active[x] > 0 && --active[x] === 1) leaves.push(x);
+    }
+  }
+  const order = edges.map((_, e) => e).sort((i, j) => weight(j) - weight(i) || i - j);
+  for (const e of order) if (partner[edges[e].t0] < 0 && partner[edges[e].t1] < 0) match(e);
+
+  function improvePath(start) {
+    const path = [start], added = [];
+    let best = 1e-7, bestEdges, last;
+    function visit(x, gain) {
+      for (const e of adj[x]) {
+        const y = other(e, x);
+        if (partner[x] === y || path.includes(y)) continue;
+        const py = partner[y];
+        if (py >= 0 && path.includes(py)) continue;
+        const delta = py < 0 ? gain + weight(e) : gain + weight(e) - weight(partnerEdge[y]);
+        added.push(e);
+        if (delta > best) {
+          best = delta;
+          bestEdges = added.slice();
+          last = y;
+        }
+        if (py >= 0 && added.length < 5) {
+          path.push(y, py);
+          visit(py, delta);
+          path.length -= 2;
+        }
+        added.pop();
+      }
+    }
+    visit(start, 0);
+    if (!bestEdges) return false;
+    const displaced = partner[last];
+    if (displaced >= 0) partner[displaced] = partnerEdge[displaced] = -1;
+    for (const e of bestEdges) match(e);
+    return true;
+  }
+
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    for (let s = 0; s < count; s++) if (partner[s] < 0 && adj[s].length && improvePath(s)) changed = true;
+    for (let a = 0; a < count; a++) {
+      const b = partner[a];
+      if (b <= a) continue;
+      for (const ac of adj[a]) {
+        const c = other(ac, a), d = partner[c];
+        if (c === b || d < 0 || d === a || d === b) continue;
+        const bd = adj[b].find(id => other(id, b) === d);
+        if (bd === undefined || weight(ac) + weight(bd) - weight(partnerEdge[a]) - weight(partnerEdge[c]) <= 1e-7) continue;
+        match(ac); match(bd);
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+  const faces = [], residual = [];
+  for (let t = 0; t < count; t++) {
+    if (partner[t] < 0) residual.push(t);
+    else if (t < partner[t]) faces.push(edges[partnerEdge[t]]);
+  }
+  return { faces, residual };
+}
+
+function quadMetrics(faces) {
+  let outside = 0, sum = 0;
+  for (const { angles } of faces) for (const angle of angles) {
+    if (angle < 30 || angle > 150) outside++;
+    sum += Math.abs(angle - 90);
+  }
+  const count = 4 * faces.length;
+  return { angOutPct: count ? outside / count * 100 : 0, meanAngleDevDeg: count ? sum / count : 0 };
+}
+
+function pairUp(mesh, field, limits) {
+  const points = meshPoints(mesh), alpha = faceAxes(field), edges = [];
+  for (const edge of softEdges(mesh.tris, field)) {
+    const candidate = quadCandidate(edge, points, alpha, limits);
+    if (candidate) edges.push(candidate);
+  }
+  const pairs = matchQuads(edges, mesh.tris.length / 3);
+  return { ...pairs, ...quadMetrics(pairs.faces) };
+}
+
+function subdivideQuads(source, pairs, ref) {
+  const verts = Array.from(source.verts), channels = [];
+  if (source.uvs) channels.push(['uvs', 2, Array.from(source.uvs)]);
+  if (source.colors) channels.push(['colors', 3, Array.from(source.colors)]);
+  const faces = [], middle = new Map();
+  function addPoint(ids) {
+    const p = [0, 0, 0], v = verts.length / 3;
+    for (const id of ids) for (let k = 0; k < 3; k++) p[k] += verts[3 * id + k];
+    for (let k = 0; k < 3; k++) p[k] /= ids.length;
+    const hit = closestPoint(ref, p);
+    verts.push(...(hit ? p.map((x, k) => x + 0.5 * (hit.point[k] - x)) : p));
+    for (const [, width, values] of channels) for (let k = 0; k < width; k++) {
+      let sum = 0;
+      for (const id of ids) sum += values[width * id + k];
+      values.push(sum / ids.length);
+    }
+    return v;
+  }
+  function split(ids, t0) {
+    const mids = ids.map((a, i) => {
+      const b = ids[(i + 1) % ids.length], key = quadEdgeKey(a, b);
+      if (!middle.has(key)) middle.set(key, addPoint([a, b]));
+      return middle.get(key);
+    });
+    const center = addPoint(ids), [a, b, c, d] = ids, [ab, bc, cd, da] = mids;
+    function add(ring) {
+      const pts = ring.map(v => triple(verts, v));
+      const angles = pts.map((p, i) => {
+        const u = sub(pts[(i + 1) % 4], p), w = sub(pts[(i + 3) % 4], p);
+        const denom = length(u) * length(w);
+        return denom ? angleDeg(dot(u, w) / denom) : 0;
+      });
+      faces.push({ ids: ring, angles, t0 });
+    }
+    add([a, ab, center, mids.at(-1)]);
+    add([ab, b, bc, center]);
+    if (ids.length === 4) {
+      add([center, bc, c, cd]);
+      add([da, center, cd, d]);
+    } else add([cd, center, bc, c]);
+  }
+  for (const { ids, t0 } of pairs.faces) split(ids, t0);
+  for (const t of pairs.residual) split(triple(source.tris, t), t);
+  const geometry = { ...source, verts: new Float64Array(verts) };
+  for (const [key, , values] of channels) geometry[key] = new Float32Array(values);
+  return { geometry, pairs: { faces, residual: [], ...quadMetrics(faces) } };
+}
+
+function packQuads(source, pairs, ref) {
+  let geometry = source;
+  if (ref) ({ geometry, pairs } = subdivideQuads(source, pairs, ref));
+  const { faces, residual, angOutPct, meanAngleDevDeg } = pairs;
+  const nQuads = faces.length, residualTris = residual.length, nTris = 2 * nQuads + residualTris;
+  const tris = new Uint32Array(3 * nTris), quads = new Uint32Array(4 * nQuads), triQuad = new Int32Array(nTris).fill(-1);
+  const out = { verts: ref ? geometry.verts : geometry.verts.slice(), tris };
+  for (const key of ['uvs', 'colors']) if (geometry[key]) out[key] = ref ? geometry[key] : geometry[key].slice();
+  if (source.partNames) out.partNames = source.partNames.slice();
+  for (const key of ['triMat', 'triPart']) if (source[key]) out[key] = new Uint16Array(nTris);
+  function write(t, ids, src) {
+    tris.set(ids, 3 * t);
+    if (out.triMat) out.triMat[t] = source.triMat[src];
+    if (out.triPart) out.triPart[t] = source.triPart[src];
+  }
+  for (let q = 0; q < nQuads; q++) {
+    const { ids, t0 } = faces[q], [a, b, c, d] = ids;
+    quads.set(ids, 4 * q);
+    write(2 * q, [a, b, c], t0);
+    write(2 * q + 1, [a, c, d], t0);
+    triQuad[2 * q] = triQuad[2 * q + 1] = q;
+  }
+  for (let i = 0; i < residualTris; i++) write(2 * nQuads + i, triple(source.tris, residual[i]), residual[i]);
+  return { mesh: makeMesh(out), quads, triQuad, nQuads, residualTris, quadTriRatio: nTris ? 2 * nQuads / nTris : 0,
+    angOutPct, meanAngleDevDeg };
+}
+
+export function quadRetopo(mesh, { creaseDeg = 30, minCornerDeg = 25, maxCornerDeg = 155, alignPasses = 3, allQuads = false } = {}) {
+  if (!Number.isFinite(creaseDeg) || creaseDeg < 5 || creaseDeg > 89) throw new RangeError('creaseDeg 必须在 5 到 89 度之间');
+  if (!Number.isFinite(minCornerDeg) || minCornerDeg < 1 || minCornerDeg > 89) throw new RangeError('minCornerDeg 必须在 1 到 89 度之间');
+  if (!Number.isFinite(maxCornerDeg) || maxCornerDeg < 91 || maxCornerDeg > 179) throw new RangeError('maxCornerDeg 必须在 91 到 179 度之间');
+  if (!Number.isInteger(alignPasses) || alignPasses < 0 || alignPasses > 10) throw new RangeError('alignPasses 必须是 0 到 10 的整数');
+  if (typeof allQuads !== 'boolean') throw new TypeError('allQuads 必须是布尔值');
+  if (!mesh.tris.length) return packQuads(mesh, { faces: [], residual: [], angOutPct: 0, meanAngleDevDeg: 0 }, null);
+
+  const align = alignPasses > 0 && mesh.tris.length >= 6;
+  const ref = align || allQuads ? buildBvh(mesh) : null;
+  const lm = meanEdgeLength(mesh.tris, meshPoints(mesh)), minArea = 1e-12 * lm * lm;
+  const limits = { creaseDeg, minCornerDeg, maxCornerDeg, minArea, minLength: 1e-6 * lm };
+  const initial = crossFieldData(mesh, creaseDeg, 8);
+  let selected = mesh, pairs = pairUp(mesh, initial, limits);
+  if (align) {
+    const work = { ...mesh, verts: mesh.verts.slice(), tris: mesh.tris.slice() }, cosCrease = Math.cos(creaseDeg * DEG);
+    for (let pass = 0; pass < alignPasses; pass++) {
+      alignQuads(work, pass ? crossFieldData(work, creaseDeg, 8) : initial, ref, minArea, cosCrease);
+    }
+    const aligned = pairUp(work, crossFieldData(work, creaseDeg, 8), limits);
+    if (aligned.faces.length > pairs.faces.length ||
+        (aligned.faces.length === pairs.faces.length && aligned.meanAngleDevDeg < pairs.meanAngleDevDeg)) {
+      selected = work;
+      pairs = aligned;
+    }
+  }
+  return packQuads(selected, pairs, allQuads ? ref : null);
 }
