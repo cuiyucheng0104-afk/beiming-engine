@@ -4,6 +4,12 @@
 //   markConvexEdges(mesh, { angleDeg = 38 }) → { edge, hard, found }，依次为逐角三分量距离（米）、逐面棱位掩码、凸棱数。
 //   attachPom({ THREE }, material, { islands, depth = 0.025, shadow = 0.8 }) → 无返回值。深度以米计，阴影强度为 0～1。
 //   setPomHeight(material, texture) → 无返回值。传入线性单通道高度图（白高黑低），传 null 关闭，无需重编。
+//   createMaterialPageLod({ pages, load, upload, nextFrame, budget = 4 }) → { update, status, dispose }。
+// 每页提供 material 和常驻 low；load(页号) 取高清，upload(纹理) 上传，nextFrame() 等下一帧，budget 限制高清页数。
+// update(dt, { hits, pixelsPerMetre }) 返回本次载入的 Promise 或 null；status() 返回状态副本；dispose() 退回低清并释放高清。
+// 调用方从镜头沿 7×6 个标准化设备坐标发射单位射线：x = −0.9 + 0.3i（i = 0…6），y = −0.8 + 0.32j（j = 0…5）。
+// 用 engine/form/bvh.js 的 raycast 取 120 米内全场最近命中，将 { page: triPage[三角形号], distance: t } 加入 hits，未命中略过。
+// pixelsPerMetre = 画面高度像素 / (2 × tan(竖直视场角 / 2))。每页材质和掩码均使用该页的局部贴图坐标。
 // toGeometry 保留 RawMesh 顶点顺序：geometry.setAttribute('parallaxIsland', new THREE.BufferAttribute(vertexIsland, 1))。
 // 掩码用 new THREE.DataTexture(data, size, size)，设置 needsUpdate = true；第零行对应 v = 0。
 // 高度图与 map 同向，使用线性过滤和多级。各页共享高度量程，低清每 2×2 格平均；掩码边长应小于等于高度图边长。
@@ -412,4 +418,139 @@ export function setPomHeight(material, texture) {
   if (texture !== null) validatePomHeight(material, texture);
   uniforms.uParallaxHeight.value = texture;
   uniforms.uParallaxReady.value = texture === null ? 0 : 1;
+}
+
+export function createMaterialPageLod({ pages, load, upload, nextFrame, budget = 4 } = {}) {
+  if (!Array.isArray(pages) || !pages.length) throw new RangeError('需要至少一页');
+  if ([load, upload, nextFrame].some(fn => typeof fn !== 'function')) throw new TypeError('需要 load、upload、nextFrame 三个函数');
+  if (!Number.isInteger(budget) || budget < 0) throw new RangeError('无效的高清页预算');
+  const noPom = p => '第 ' + p + ' 页给了高度图，但材质没有挂视差贴图';
+  for (const [p, page] of pages.entries()) {
+    if (!page?.material || !page.low?.map) throw new TypeError('第 ' + p + ' 页缺 material 或 low.map');
+    if (page.low.heightMap != null && !page.material.userData?.pom) throw new TypeError(noPom(p));
+  }
+  // 高度应与即将装上的 low.map 同向；先检查完所有页，避免构造失败时只装了一部分。
+  for (const { low } of pages) if (low.heightMap != null) validatePomHeight(low, low.heightMap);
+
+  const count = pages.length, need = new Float64Array(count);
+  const high = Array(count).fill(null), errors = Array(count).fill(null);
+  let since = 0, loading = false, disposed = false;
+  const textures = maps => [maps.map, maps.normalMap, maps.heightMap].filter(Boolean);
+  const uses = new Map();
+  // 同一纹理可兼作两张图，多个纹理也可能共用位图；最后一个高清引用撤下时才释放，低清引用常驻。
+  function* resources(list) {
+    for (const texture of list) {
+      const image = texture.image;
+      yield [texture, 'dispose'];
+      if (image?.close) yield [image, 'close'];
+    }
+  }
+  function retain(list) {
+    for (const [resource] of resources(list)) uses.set(resource, (uses.get(resource) ?? 0) + 1);
+  }
+  function release(list) {
+    let failure;
+    for (const [resource, method] of resources(list)) {
+      const left = uses.get(resource) - 1;
+      if (left) uses.set(resource, left);
+      else {
+        uses.delete(resource);
+        try { resource[method](); } catch (e) { failure ??= e; }
+      }
+    }
+    return failure;
+  }
+
+  function bind({ material, low }, maps) {
+    material.map = maps.map;
+    if (maps.normalMap) material.normalMap = maps.normalMap;
+    if (material.userData?.pom) setPomHeight(material, maps.heightMap ?? low.heightMap ?? null);
+  }
+  for (const page of pages) {
+    retain(textures(page.low));
+    bind(page, page.low);
+  }
+  function demote(p) {
+    const old = high[p];
+    bind(pages[p], pages[p].low);
+    high[p] = null;
+    return release(textures(old));
+  }
+  const matches = (a, b) => a.colorSpace === b.colorSpace && a.flipY === b.flipY && a.channel === b.channel;
+  async function promote(p, evict) {
+    loading = true;
+    let staged = [];
+    const page = pages[p], { material, low } = page;
+    try {
+      if (evict >= 0) {
+        const failure = demote(evict);
+        if (failure) throw failure;
+      }
+      const { map, normalMap = null, heightMap = null } = await load(p) ?? {};
+      const maps = { map, normalMap, heightMap };
+      staged = textures(maps);
+      retain(staged);
+      const prefix = '第 ' + p + ' 页';
+      if (!map) throw new Error(prefix + '的高清贴图缺 map');
+      if (normalMap && !low.normalMap) throw new Error(prefix + '低清没有法线贴图，高清也不能带');
+      if (!matches(map, low.map)) throw new Error(prefix + '高清 map 的色彩空间、flipY 或通道和低清不同');
+      if (normalMap && !matches(normalMap, low.normalMap)) throw new Error(prefix + '高清法线贴图的色彩空间、flipY 或通道和低清不同');
+      if (heightMap != null) {
+        if (!material.userData?.pom) throw new Error(noPom(p));
+        validatePomHeight(material, heightMap);
+      }
+      for (let i = 0; i < staged.length; i++) {
+        if (i > 0) await nextFrame();
+        await upload(staged[i]);
+      }
+      if (disposed) throw new Error('已释放');
+      // 上传回调可能改过纹理属性。只有开始切换后才需要回滚，校验或载入失败时不写材质。
+      try { bind(page, maps); } catch (e) { bind(page, low); throw e; }
+      high[p] = maps;
+      errors[p] = null;
+    } catch (e) {
+      need[p] = 0;
+      errors[p] = e?.message ?? String(e);
+      release(staged);
+    } finally {
+      loading = false;
+    }
+  }
+
+  function update(dt, { hits = [], pixelsPerMetre } = {}) {
+    if (!Number.isFinite(dt) || dt < 0) throw new RangeError('无效的时间步长');
+    since += dt;
+    if (since < 0.5) return null;
+    since = 0;
+    if (!Number.isFinite(pixelsPerMetre) || pixelsPerMetre <= 0) throw new RangeError('无效的每米像素数');
+    if (!Array.isArray(hits)) throw new RangeError('命中的页号无效');
+    for (const hit of hits) if (!Number.isInteger(hit?.page) || hit.page < 0 || hit.page >= count) throw new RangeError('命中的页号无效');
+    for (const hit of hits) if (!Number.isFinite(hit.distance) || hit.distance < 0) throw new RangeError('命中的距离无效');
+    for (let p = 0; p < count; p++) need[p] *= 0.8;
+    for (const { page, distance } of hits) need[page] = Math.max(need[page], pixelsPerMetre / Math.max(distance, 0.5));
+    if (loading || disposed || budget === 0) return null;
+
+    let best = -1, least = -1, occupied = 0;
+    for (let p = 0; p < count; p++) {
+      if (high[p]) {
+        occupied++;
+        if (least < 0 || need[p] < need[least]) least = p;
+      } else if (need[p] > 12 && (best < 0 || need[p] > need[best])) best = p;
+    }
+    if (best < 0 || (occupied >= budget && need[least] * 1.5 > need[best])) return null;
+    return promote(best, occupied >= budget ? least : -1);
+  }
+  function status() {
+    return { state: high.map(maps => maps ? 'high' : 'low'), need: need.slice(), loading, errors: errors.slice() };
+  }
+  function dispose() {
+    disposed = true;
+    let failure;
+    for (let p = 0; p < count; p++) if (high[p]) {
+      const error = demote(p);
+      failure ??= error;
+    }
+    if (failure) throw failure;
+  }
+  return { update, status, dispose };
 }

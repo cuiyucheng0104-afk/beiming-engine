@@ -310,3 +310,250 @@ test('高度替换只更新现有 uniform，失败时保留已生效的高度', 
   assert.equal(uniforms.uParallaxReady.value, 0);
   assert.equal(m.version, version);
 });
+
+import { createMaterialPageLod } from '../../engine/shade/pom.js';
+
+function tex(name) {
+  const t = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+  t.name = name;
+  t.userData.disposals = 0;
+  t.userData.closes = 0;
+  t.addEventListener('dispose', () => { t.userData.disposals++; });
+  t.image.close = () => { t.userData.closes++; };
+  return t;
+}
+const plainMat = () => new THREE.MeshStandardMaterial({ map: tex('init') });
+function pomMat() {
+  const m = plainMat();
+  attachPom({ THREE }, m, { islands: tex('isl') });
+  return m;
+}
+const pageMaps = (p, level) => ({ map: tex('m' + p + level), normalMap: tex('n' + p + level), heightMap: tex('h' + p + level) });
+const view = (...pairs) => ({ pixelsPerMetre: 600, hits: pairs.map(([page, distance]) => ({ page, distance })) });
+const transfers = (log = []) => ({ upload: t => log.push('up:' + t.name), nextFrame: async () => { log.push('frame'); } });
+function checkMaps(material, { map, normalMap = null, heightMap = null }) {
+  assert.equal(material.map, map);
+  assert.equal(material.normalMap, normalMap);
+  if (material.userData.pom) {
+    assert.equal(material.userData.pom.uParallaxHeight.value, heightMap);
+    assert.equal(material.userData.pom.uParallaxReady.value, heightMap ? 1 : 0);
+  }
+}
+function checkReleased(maps, count) {
+  for (const t of Object.values(maps)) assert.deepEqual([t.userData.disposals, t.userData.closes], [count, count], t.name);
+}
+
+test('半秒量一次需求，高清三图传完同帧切换，预算挤占先退回低清', async () => {
+  const pages = [0, 1, 2].map(p => ({ material: pomMat(), low: pageMaps(p, 'L') }));
+  const high = [0, 1, 2].map(p => pageMaps(p, 'H')), log = [], frames = transfers(log);
+  const versions = pages.map(({ material }) => material.version);
+  const lod = createMaterialPageLod({ pages, budget: 1, load: async p => high[p], ...frames,
+    upload(t) {
+      const p = high.findIndex(maps => Object.values(maps).includes(t));
+      checkMaps(pages[p].material, pages[p].low);
+      frames.upload(t);
+    },
+  });
+  for (const { material, low } of pages) checkMaps(material, low);
+  assert.equal(lod.update(.3, view([0, 2])), null);
+  assert.deepEqual(lod.status().need, Float64Array.of(0, 0, 0));
+  const first = lod.update(.3, view([0, 2], [1, 100]));
+  assert.ok(first instanceof Promise);
+  assert.equal(lod.status().loading, true);
+  assert.deepEqual(lod.status().need, Float64Array.of(300, 6, 0));
+  await first;
+  assert.deepEqual(log, ['up:m0H','frame','up:n0H','frame','up:h0H']);
+  assert.deepEqual(lod.status().state, ['high','low','low']);
+  checkMaps(pages[0].material, high[0]);
+  for (const expected of [240, 192, 153.6, 122.88]) {
+    assert.equal(lod.update(.5, view([1, 4])), null);
+    assert.ok(Math.abs(lod.status().need[0] - expected) < 1e-9);
+    assert.equal(lod.status().need[1], 150);
+  }
+  const second = lod.update(.5, view([1, 4]));
+  assert.ok(second instanceof Promise);
+  assert.ok(Math.abs(lod.status().need[0] - 98.304) < 1e-9);
+  checkMaps(pages[0].material, pages[0].low);
+  checkReleased(high[0], 1);
+  await second;
+  assert.deepEqual(lod.status().state, ['low','high','low']);
+  checkMaps(pages[1].material, high[1]);
+  lod.dispose();
+  lod.dispose();
+  checkReleased(high[1], 1);
+  for (const [p, { material, low }] of pages.entries()) {
+    checkMaps(material, low);
+    checkReleased(low, 0);
+    assert.equal(material.version, versions[p]);
+  }
+});
+
+test('高清缺高度时沿用低清高度；载入和法线校验失败只清零对应页', async () => {
+  const pages = [
+    { material: pomMat(), low: { map: tex('m0L'), heightMap: tex('h0L') } },
+    { material: pomMat(), low: { map: tex('m1L') } }, { material: plainMat(), low: { map: tex('m2L') } },
+  ];
+  const high = [{ map: tex('m0H') }, { map: tex('m1H'), normalMap: tex('n1H') }];
+  const requests = [], log = [];
+  const lod = createMaterialPageLod({ pages, budget: 3, ...transfers(log), load: async p => {
+    requests.push(p);
+    if (p === 2) throw new Error('网络错误');
+    return high[p];
+  } });
+  checkMaps(pages[1].material, pages[1].low);
+  await lod.update(.5, view([0, 1], [1, 3], [2, 2]));
+  const state = ['high','low','low'];
+  assert.deepEqual(lod.status(), { state, need: Float64Array.of(600, 200, 300), loading: false, errors: [null,null,null] });
+  checkMaps(pages[0].material, { ...high[0], heightMap: pages[0].low.heightMap });
+  await lod.update(.5, view());
+  assert.deepEqual(lod.status(), { state, need: Float64Array.of(480, 160, 0), loading: false, errors: [null,null,'网络错误'] });
+  await lod.update(.5, view());
+  assert.deepEqual(lod.status(), { state, need: Float64Array.of(384, 0, 0), loading: false,
+    errors: [null, '第 1 页低清没有法线贴图，高清也不能带', '网络错误'] });
+  assert.deepEqual(requests, [0, 2, 1]);
+  assert.deepEqual(log, ['up:m0H']);
+  checkMaps(pages[1].material, pages[1].low);
+  checkReleased(high[1], 1);
+  lod.dispose();
+  checkReleased(pages[0].low, 0);
+});
+
+test('等待载入时仍量需求；中途释放后收到的高清图全部回收', async () => {
+  for (const stop of [false, true]) {
+    const pages = [0, 1].map(p => ({ material: pomMat(), low: pageMaps(p, 'L') }));
+    const high = pageMaps(0, 'H'), gate = Promise.withResolvers(), calls = [];
+    const lod = createMaterialPageLod({ pages, ...transfers(), load: p => { calls.push(p); return gate.promise; } });
+    const pending = lod.update(.5, view([0, 2]));
+    assert.equal(lod.update(.5, view([1, 0])), null);
+    assert.deepEqual(calls, [0]);
+    assert.deepEqual(lod.status().need, Float64Array.of(240, 1200));
+    if (stop) lod.dispose();
+    gate.resolve(high);
+    await pending;
+    assert.equal(lod.status().loading, false);
+    if (stop) {
+      assert.deepEqual(lod.status().state, ['low', 'low']);
+      assert.deepEqual(lod.status().errors, ['已释放', null]);
+      assert.equal(lod.status().need[0], 0);
+      assert.equal(lod.update(.5, view([0, 1])), null);
+      checkMaps(pages[0].material, pages[0].low);
+    } else {
+      checkMaps(pages[0].material, high);
+      assert.deepEqual(lod.status().state, ['high','low']);
+      lod.dispose();
+    }
+    checkReleased(high, 1);
+    checkReleased(pages[0].low, 0);
+  }
+});
+
+test('高清各通道在上传之前一起校验，失败后可用新命中重新升级', async () => {
+  const wrongMap = '第 0 页高清 map 的色彩空间、flipY 或通道和低清不同';
+  for (const [change, error] of [
+    [h => { delete h.map; }, '第 0 页的高清贴图缺 map'],
+    [h => { h.map.flipY = true; }, wrongMap],
+    [h => { h.map.colorSpace = THREE.SRGBColorSpace; }, wrongMap],
+    [h => { h.map.channel = 1; }, wrongMap],
+    [h => { h.normalMap.channel = 1; }, '第 0 页高清法线贴图的色彩空间、flipY 或通道和低清不同'],
+    [h => { h.heightMap.colorSpace = THREE.SRGBColorSpace; }, '高度图必须是线性数据（colorSpace 为 NoColorSpace）'],
+  ]) {
+    const page = { material: pomMat(), low: pageMaps(0, 'L') }, log = [], bad = pageMaps(0, 'H');
+    change(bad);
+    let next = bad;
+    const lod = createMaterialPageLod({ pages: [page], ...transfers(log), load: async () => next });
+    await lod.update(.5, view([0, 1]));
+    checkMaps(page.material, page.low);
+    checkReleased(bad, 1);
+    assert.deepEqual(log, []);
+    assert.deepEqual(lod.status(), { state: ['low'], need: Float64Array.of(0), loading: false, errors: [error] });
+    next = pageMaps(0, 'H');
+    await lod.update(.5, view([0, 1]));
+    checkMaps(page.material, next);
+    assert.deepEqual(lod.status().errors, [null]);
+    lod.dispose();
+  }
+  const low = { map: tex('m0L') }, high = { map: tex('m0H'), heightMap: tex('h0H') };
+  const lod = createMaterialPageLod({ pages: [{ material: plainMat(), low }], load: async () => high, ...transfers() });
+  await lod.update(.5, view([0, 1]));
+  assert.deepEqual(lod.status().errors, ['第 0 页给了高度图，但材质没有挂视差贴图']);
+  checkReleased(high, 1);
+});
+
+test('传图或等帧失败时三图仍为低清，已暂存的高清图全部释放', async () => {
+  for (const stage of ['upload', 'nextFrame']) {
+    const page = { material: pomMat(), low: pageMaps(0, 'L') }, high = pageMaps(0, 'H');
+    const lod = createMaterialPageLod({ pages: [page], load: async () => high, ...transfers(),
+      [stage]: async () => { throw new Error('传图中断'); },
+    });
+    await lod.update(.5, view([0, 1]));
+    assert.deepEqual(lod.status(), { state: ['low'], need: Float64Array.of(0), loading: false, errors: ['传图中断'] });
+    checkMaps(page.material, page.low);
+    checkReleased(high, 1);
+    checkReleased(page.low, 0);
+  }
+});
+
+test('页号打破同需求平局，恰好达到挤占倍率可升级，状态返回副本', async () => {
+  const pages = [0,1,2].map(p => ({ material: plainMat(), low: { map: tex('m' + p + 'L') } }));
+  const calls = [], lod = createMaterialPageLod({ pages, budget: 2, ...transfers(), load: async p => {
+    calls.push(p);
+    return { map: tex('m' + p + 'H') };
+  } });
+  assert.equal(lod.update(.5, view([2, 50])), null);
+  const tie = view([1, 6], [0, 6], [1, 100]);
+  await lod.update(.5, tie);
+  await lod.update(.5, tie);
+  const copy = lod.status();
+  copy.state.fill('low');
+  copy.errors.fill('改动');
+  copy.need.fill(0);
+  assert.deepEqual(lod.status().state, ['high','high','low']);
+  assert.deepEqual(lod.status().errors, [null,null,null]);
+  assert.equal(lod.status().need[0], 100);
+  await lod.update(.5, view([2, 4], [1, 6], [0, 6]));
+  assert.deepEqual(calls, [0,1,2]);
+  assert.deepEqual(lod.status().state, ['low','high','high']);
+  lod.dispose();
+});
+
+test('低清常驻，即使高清复用低清纹理或位图', async () => {
+  const low = pageMaps(0, 'L'), high = { map: tex('m0H'), normalMap: low.normalMap };
+  high.map.image = low.map.image;
+  const page = { material: pomMat(), low };
+  const lod = createMaterialPageLod({ pages: [page], load: async () => high, ...transfers() });
+  await lod.update(.5, view([0, 1]));
+  lod.dispose();
+  checkMaps(page.material, low);
+  assert.equal(high.map.userData.disposals, 1);
+  checkReleased(low, 0);
+});
+
+test('构造和逐帧量需求按规定顺序报错，预算为零仍记录命中', () => {
+  const options = { load: async () => ({ map: tex('mH') }), ...transfers() };
+  const pages = [0,1,2].map(p => ({ material: plainMat(), low: { map: tex('m' + p + 'L') } }));
+  for (const value of [undefined, [], {}]) throws(() => createMaterialPageLod({ pages: value }), RangeError, '需要至少一页');
+  for (const name of ['load','upload','nextFrame']) {
+    throws(() => createMaterialPageLod({ pages, ...options, [name]: null }), TypeError, '需要 load、upload、nextFrame 三个函数');
+  }
+  for (const budget of [-1, 1.2, Infinity]) throws(() => createMaterialPageLod({ pages, ...options, budget }), RangeError, '无效的高清页预算');
+  for (const page of [null, { low: pages[0].low }, { material: plainMat(), low: {} }]) {
+    throws(() => createMaterialPageLod({ pages: [pages[0], page], ...options }), TypeError, '第 1 页缺 material 或 low.map');
+  }
+  const heightMap = Object.assign(tex('hL'), { colorSpace: THREE.SRGBColorSpace });
+  const bad = { material: plainMat(), low: { map: tex('mL'), heightMap } };
+  throws(() => createMaterialPageLod({ pages: [bad], ...options }), TypeError, '第 0 页给了高度图，但材质没有挂视差贴图');
+  bad.material = pomMat();
+  const init = pages[0].material.map;
+  throws(() => createMaterialPageLod({ pages: [pages[0], bad], ...options }), RangeError, '高度图必须是线性数据（colorSpace 为 NoColorSpace）');
+  assert.equal(pages[0].material.map, init);
+  const lod = createMaterialPageLod({ pages, budget: 0, ...options });
+  throws(() => lod.update(-1), RangeError, '无效的时间步长');
+  throws(() => lod.update(.5, { pixelsPerMetre: 0 }), RangeError, '无效的每米像素数');
+  for (const hits of [{}, [null], [{ page: 3 }], [{ page: .5 }]]) {
+    throws(() => lod.update(.5, { pixelsPerMetre: 600, hits }), RangeError, '命中的页号无效');
+  }
+  throws(() => lod.update(.5, view([1, 1], [0, NaN])), RangeError, '命中的距离无效');
+  assert.deepEqual(lod.status().need, Float64Array.of(0, 0, 0));
+  assert.equal(lod.update(.5, view([1, 0])), null);
+  assert.deepEqual(lod.status().need, Float64Array.of(0, 1200, 0));
+});
