@@ -240,3 +240,52 @@ test('早退交回的副本带齐输入的全部通道，且不与输入共用�
   }
   assert.deepEqual(out.mesh.partNames, ['左','右']);
 });
+
+// 立方体旁接一片比格距窄得多的薄翼，沿中线分成两排；sides 为真时把两侧顶点排在中线前面。
+function finned(sidesFirst) {
+  const box = cube(), half = 0.005, stations = 9;
+  const rows = sidesFirst ? [-half, half, 0] : [0, -half, half], verts = [], tris = [];
+  for (const y of rows) for (let i = 0; i < stations; i++) verts.push(1 + i/(stations-1), 0.5 + y, 0.5);
+  const at = (y, i) => rows.indexOf(y)*stations + i;
+  for (let i = 0; i+1 < stations; i++) for (const [lo, hi] of [[-half, 0], [0, half]]) {
+    tris.push(at(lo,i), at(lo,i+1), at(hi,i+1), at(lo,i), at(hi,i+1), at(hi,i));
+  }
+  return mergeMeshes([box, makeMesh({ verts, tris })]);
+}
+
+test('薄翼不因顶点编号的先后而整片消失，两种编号重建出同一张网格', () => {
+  const a = voxelRemesh(finned(false), { res: 16 }), b = voxelRemesh(finned(true), { res: 16 });
+  assert.equal(hashMesh(a.mesh), hashMesh(b.mesh));
+  for (const r of [a, b]) {
+    assert.ok(meshBounds(r.mesh).max[0] > 1.9, `薄翼应伸到 x≈2，实际 ${meshBounds(r.mesh).max[0]}`);
+    assert.equal(r.watertight, true);
+  }
+});
+
+test('面的排列顺序和每个面从哪个顶点写起不影响结果', () => {
+  const source = finned(false), n = source.tris.length/3, tris = new Uint32Array(source.tris.length);
+  for (let t = 0; t < n; t++) {
+    const from = 3*((t*7 + 3) % n), turn = t % 3;
+    for (let k = 0; k < 3; k++) tris[3*t + k] = source.tris[from + (k + turn) % 3];
+  }
+  const shuffled = makeMesh({ verts: source.verts.slice(), tris });
+  assert.equal(hashMesh(voxelRemesh(shuffled, { res: 16 }).mesh), hashMesh(voxelRemesh(source, { res: 16 }).mesh));
+});
+
+test('格点没采到任何表面时按 unresolved 早退，交回输入的副本而不是空网格', () => {
+  // 两端各一个小三角片把格距定成 1，中间放一个比一格还小的封闭四面体。
+  const chip = x => [x,0,0, x+0.01,0,0, x,0.01,0];
+  const verts = [...chip(0), ...chip(15.99), 7.35,7.5,7.5, 7.65,7.5,7.5, 7.5,7.6,7.5, 7.5,7.5,7.6];
+  const source = makeMesh({ verts, tris: [0,1,2, 3,4,5, 6,8,7, 6,7,9, 7,8,9, 8,6,9] });
+  const result = voxelRemesh(source, { res: 16 });
+  assert.equal(result.earlyExit, 'unresolved');
+  assert.equal(result.tris, 6);
+  assert.equal(hashMesh(result.mesh), hashMesh(source));
+  assert.notEqual(result.mesh.verts, source.verts);
+});
+
+test('没被任何面引用的孤点不把共面的模型判成立体', () => {
+  const flat = plane(4);
+  const out = voxelRemesh(makeMesh({ verts: [...flat.verts, 0.5, 0.5, 9], tris: flat.tris.slice() }));
+  assert.equal(out.earlyExit, 'planar');
+});

@@ -2,8 +2,10 @@
 //   voxelRemesh(mesh, {res = 64, maxCells = 4_500_000}?) 接受 RawMesh、最长边分辨率与格点预算。
 //   返回 {mesh, res, h, grid, cells, tris, watertight, selfIntersections, rollback, earlyExit}。
 //   h 为米，grid 数格点；新网格只携带位置、索引和输入已有的材质。
-//   早退（空、全退化、共面）不建格，格点数为零，交回输入的完整副本，全部通道都在。
-//   比格距二十分之一还小的零件在这个分辨率下不存在，不进输出；所有面都这么小时按全退化早退。
+//   早退（empty 空、degenerate 全退化、planar 共面、unresolved 格点没采到表面）交回输入的完整副本，
+//   全部通道都在；前三种不建格，格点数为零。厚度不到包围盒对角线百万分之一的按共面算。
+//   比格距二十分之一还小的零件在这个分辨率下不存在，不进输出；比一格还小的零件不保证采得到。
+//   结果只由几何决定：顶点怎么编号、面怎么排、每个面从哪个顶点写起都不影响输出。
 import { clamp } from '../core/math.js';
 import { buildBvh, closestPoint, closestPtOnTri, countSelfIntersections, makeMesh,
   meshBounds, meshStats, selfIntersectingTris } from './bvh.js';
@@ -31,16 +33,31 @@ function classify({ verts, tris }, bounds, h) {
   }
   if (largest === 0) return 'degenerate';
   const limit = 1e-6 * (bounds.diag / h) * largest;
-  for (let i = 0; i < verts.length; i += 3) {
-    const d = (verts[i]-origin[0])/h * normal[0] + (verts[i+1]-origin[1])/h * normal[1]
+  // 只看面用到的顶点：没被引用的孤点不该把共面的模型判成立体。
+  for (const v of tris) {
+    const i = 3*v, d = (verts[i]-origin[0])/h * normal[0] + (verts[i+1]-origin[1])/h * normal[1]
       + (verts[i+2]-origin[2])/h * normal[2];
     if (Math.abs(d) > limit) return null;
   }
   return 'planar';
 }
 
+// 焊接按顶点号先到先得、补洞按面的先后走；先把顶点按坐标、面按顶点号排好，结果才只由几何决定。
+function canonical({ verts, tris }) {
+  const n = verts.length/3, order = Array.from({ length: n }, (_, i) => i);
+  order.sort((a, b) => verts[3*a]-verts[3*b] || verts[3*a+1]-verts[3*b+1] || verts[3*a+2]-verts[3*b+2]);
+  const rank = new Uint32Array(n), sorted = new Float64Array(verts.length), faces = [];
+  order.forEach((v, r) => { rank[v] = r; sorted.set(verts.subarray(3*v, 3*v+3), 3*r); });
+  for (let t = 0; t < tris.length; t += 3) {
+    const f = [rank[tris[t]], rank[tris[t+1]], rank[tris[t+2]]], k = f.indexOf(Math.min(...f));
+    faces.push([f[k], f[(k+1)%3], f[(k+2)%3]]);
+  }
+  faces.sort((a, b) => a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);
+  return makeMesh({ verts: sorted, tris: faces.flat() });
+}
+
 function seal(mesh) {
-  const welded = weld(mesh, { eps: 0.05, preserveParts: false }).mesh;
+  const welded = weld(canonical(mesh), { eps: 0.05, preserveParts: false }).mesh;
   return fillHoles(fixNormals(welded).mesh, { maxEdges: 1024 }).mesh;
 }
 
@@ -279,7 +296,9 @@ export function voxelRemesh(mesh, { res = 64, maxCells = 4_500_000 } = {}) {
   const sealed = seal(work);
   if (!sealed.tris.length) return early('degenerate');
   const field = exteriorField(distanceBand(sealed, grid, cells), grid);
-  const out = extract(field, grid), base = out.verts.slice(), stars = vertexStars(out);
+  const out = extract(field, grid);
+  if (!out.tris.length) return early('unresolved');
+  const base = out.verts.slice(), stars = vertexStars(out);
   smooth(out, stars);
   project(out, stars, sealed);
   const rollback = restore(out, stars, base);
