@@ -1,7 +1,7 @@
 # packages/forma：beiming-forma 并入本仓库的许可与边界
 
-> **状态**：已落地（`feat/merge-forma` 分支）。
-> **权利人**：用户（项目所有者）与 cuiyucheng —— 两个仓库的作者是同一组人，forma 的开发初衷就是为 beiming-engine 服务，无第三方权属。
+> **状态**：已落地。
+> **权利人**：项目所有者 —— 两个仓库的作者是同一组人，forma 的开发初衷就是为 beiming-engine 服务，无第三方权属。
 > **结论**：许可无冲突，可以并入；但**不合并许可证文本**，两套许可在一个仓库里各自生效。
 
 ## 1. 为什么并、怎么并
@@ -10,18 +10,8 @@
 为 beiming-engine 提供 3D 建模与几何能力。两个仓库分治的代价是：跨仓库改接口要开两个 PR、
 版本对不齐、agent 要读两份 AGENTS.md。
 
-并入方式：**monorepo 子树并入，forma 落到 `packages/forma/`**。
-
-```bash
-git remote add forma <forma 仓库路径>
-git fetch forma main
-git merge -s ours --no-commit --allow-unrelated-histories forma/main
-git read-tree --prefix=packages/forma/ -u forma/main
-git commit
-```
-
-`-s ours` + `read-tree --prefix` 保住了 forma 全部 245 个文件的提交历史
-（`git log --follow packages/forma/crates/...` 能一直追到 forma 的初始提交）。
+并入方式：**forma 主干的文件树整体放进 `packages/forma/`**，在本仓库里是一个普通提交。
+forma 原仓库的提交历史没有带进来，`packages/forma/` 下的历史从这次并入开始。
 
 两套构建系统**互不污染**：
 
@@ -97,7 +87,7 @@ forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商
 | **MCP** | `crates/beiming-forma-mcp`（4 tools：`eval`/`inspect`/`tx`/`export`） | agent 侧挂 MCP server | 需要 |
 
 **engine 的主力通道是 WASM**：零依赖、毫秒级、不需要 Rust，`tests/forma/smoke.mjs` 已验证。资产卡 `asset.forma`
-（`beiming/cards/asset/forma/`）走的也是这条；`tests/render/forma-glb.test.mjs` 把卡导出的 GLB 装进真实渲染页面，核对画出了可见帧。
+（`beiming/cards/asset/forma/`）走的也是这条，它登记在 `bake` 落点（在 Node 进程里出文件，不进页面宿主）；`tests/render/forma-glb.test.mjs` 把卡导出的 GLB 装进真实渲染页面，核对画出了可见帧。
 
 根 `package.json` 的转发脚本：
 
