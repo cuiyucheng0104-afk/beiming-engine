@@ -13,6 +13,11 @@
 //   auditUvHealth(mesh, {grid}?) → {missing, degenerate, outside, overlap, healthy, problems}，按世界面积和格心覆盖检查自带 UV。
 //   partitionAuthoredCharts(mesh, {maxAnisotropy, grid}?) → {pinned, chartOf, charts, preservedCharts, unwrappedCharts, preservedSurface}，逐片筛查畸变与重叠。
 //   unwrapPreservingSeams(mesh, opts?) → {mesh, pinned, islands, preservedCharts, unwrappedCharts, preservedSurface, gain, coverage}，只重展未保留的面，再按统一密度装箱。
+//   joinRectStrips(mesh, {maxSize}?) → {mesh, before, islands, strips, joined}，沿共边拼接同密度的矩形片。
+//   repackWeightedUv(mesh, {weight, seen, unseenScale, padding, resolution, rotate, rule}?) → {mesh, vertexSource, triIsland, islands, islandScale, gain}，按可见性分片后分配密度。
+//   splitOversizedIslands(mesh, {limit, pages, share, normals}) → {mesh, normals, triSource, triPiece, cut, pieces, limit}，逐格裁剪并插值顶点属性。
+//   packMultiPageUv(mesh, {pages, cls, padding, resolution, rotate, rule}?) → {mesh, vertexSource, triIsland, islands, pages, grid, gain, fill, triPage, fingerprint}，均衡分页并统一缩放。
+//   layoutFingerprint(mesh) → 八位十六进制字符串，按三角形角序记录量化后的贴图布局。
 import { DEG } from '../core/math.js';
 import { buildAdjacency, makeMesh } from './bvh.js';
 
@@ -1006,4 +1011,314 @@ export function unwrapPreservingSeams(mesh, opts = {}) {
   let coverage = 0;
   for (let t = 0; t < pinned.length; t++) coverage += Math.abs(turn(...uvTriangle(packed.mesh,t)))/2;
   return { mesh: packed.mesh, pinned, islands: islands.count, preservedCharts, unwrappedCharts, preservedSurface, gain: packed.gain, coverage };
+}
+
+function requireUv(mesh) {
+  if (!mesh || typeof mesh !== 'object' || !mesh.uvs) throw new RangeError('需要贴图坐标');
+}
+
+function checkFaceValues(values, count, name, valid) {
+  if (values === undefined) return;
+  if ((!Array.isArray(values) && !ArrayBuffer.isView(values)) || values.length !== count)
+    throw new RangeError(name+' 长度不正确');
+  for (const x of values) if (!valid(x)) throw new RangeError(name+' 含有无效值');
+}
+
+function islandBounds(mesh, { of, count }) {
+  const boxes = Array.from({ length: count }, (_,id) => ({
+    id, minU: Infinity, minV: Infinity, maxU: -Infinity, maxV: -Infinity,
+  }));
+  of.forEach((id,t) => {
+    const b = boxes[id];
+    b.part = mesh.triPart?.[t] ?? 0;
+    for (let h = 3*t; h < 3*t+3; h++) {
+      const i = 2*mesh.tris[h], u = mesh.uvs[i], v = mesh.uvs[i+1];
+      b.minU = Math.min(b.minU,u); b.minV = Math.min(b.minV,v);
+      b.maxU = Math.max(b.maxU,u); b.maxV = Math.max(b.maxV,v);
+    }
+  });
+  for (const b of boxes) { b.w = b.maxU-b.minU; b.h = b.maxV-b.minV; }
+  return boxes;
+}
+
+const difference = (a,b) => [a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const magnitude = a => Math.sqrt(dot(a,a));
+
+function stripRectangle(mesh, box, faces) {
+  let area = 0, largest = 0, face;
+  for (const t of faces) {
+    const size = Math.abs(turn(...uvTriangle(mesh,t)))/2;
+    area += size;
+    if (size > largest) { largest = size; face = t; }
+  }
+  if (face === undefined || !box.w || !box.h || area < 0.998*box.w*box.h) return null;
+  const [a,b,c] = uvTriangle(mesh,face), det = turn(a,b,c);
+  if (Math.abs(det) < 1e-14) return null;
+  const i = mesh.tris[3*face], origin = mesh.verts.subarray(3*i,3*i+3);
+  const ab = delta(mesh.verts,i,mesh.tris[3*face+1]), ac = delta(mesh.verts,i,mesh.tris[3*face+2]);
+  const du = ab.map((x,j) => (x*(c[1]-a[1])-ac[j]*(b[1]-a[1]))/det);
+  const dv = ab.map((x,j) => (ac[j]*(b[0]-a[0])-x*(c[0]-a[0]))/det);
+  const lu = magnitude(du), lv = magnitude(dv);
+  if (!lu || Math.abs(lu-lv) > 0.02*Math.max(lu,lv) || Math.abs(dot(du,dv)) > 0.02*lu*lv) return null;
+  const at = (u,v) => du.map((x,j) => origin[j]+x*(u-a[0])+dv[j]*(v-a[1]));
+  for (const t of faces) for (let h = 3*t; h < 3*t+3; h++) {
+    const v = mesh.tris[h], p = at(mesh.uvs[2*v],mesh.uvs[2*v+1]);
+    if (magnitude(difference(p,mesh.verts.subarray(3*v,3*v+3))) > 0.002) return null;
+  }
+  const { minU, minV, maxU, maxV } = box;
+  const corners = [at(minU,minV),at(maxU,minV),at(maxU,maxV),at(minU,maxV)];
+  const points = corners.map(p => p.map(x => Math.round(x*1000)).join(','));
+  const edges = points.map((x,j) => {
+    const y = points[(j+1)%4];
+    return x < y ? x+'|'+y : y+'|'+x;
+  });
+  return { ...box, w: box.w*lu, h: box.h*lv, scale: 1/lu, faces, corners, edges };
+}
+
+function growStrip(seed, exit, edges, used, cap) {
+  const across = (r,j) => j%2 ? r.w : r.h;
+  const chain = [{ rect: seed, entry: (exit+2)%4 }], members = new Set([seed]);
+  let extent = across(seed,exit);
+  for (const forward of [true,false]) {
+    for (;;) {
+      const { rect, entry } = forward ? chain.at(-1) : chain[0];
+      const edge = rect.edges[forward ? (entry+2)%4 : entry];
+      const next = edges.get(edge).find(({ rect: r }) => !members.has(r) && !used.has(r) &&
+        r.part === seed.part && Math.abs(r.scale-seed.scale) <= 0.02*seed.scale);
+      if (!next) break;
+      const extra = across(next.rect,next.entry);
+      if ((extent+extra)*seed.scale > cap) break;
+      extent += extra; members.add(next.rect);
+      if (forward) chain.push(next);
+      else chain.unshift({ rect: next.rect, entry: (next.entry+2)%4 });
+    }
+  }
+  return chain;
+}
+
+function writeStrip(mesh, uvs, chain, seed) {
+  let from, offset = 0;
+  for (const { rect, entry: j } of chain) {
+    const c = rect.corners, swap = from && magnitude(difference(c[j],from)) > 0.002;
+    const ea = c[swap ? (j+1)%4 : j], eb = c[swap ? j : (j+1)%4], fa = c[(j+(swap ? 2 : 3))%4];
+    const edge = difference(eb,ea), across = difference(fa,ea), width = magnitude(edge), depth = magnitude(across);
+    const along = edge.map(x => x/width), over = across.map(x => x/depth);
+    for (const t of rect.faces) for (let h = 3*t; h < 3*t+3; h++) {
+      const v = mesh.tris[h], d = difference(mesh.verts.subarray(3*v,3*v+3),ea);
+      uvs[2*v] = seed.minU+dot(d,along)*seed.scale;
+      uvs[2*v+1] = seed.minV+(offset+dot(d,over))*seed.scale;
+    }
+    offset += depth; from = fa;
+  }
+}
+
+export function joinRectStrips(mesh, { maxSize } = {}) {
+  requireUv(mesh);
+  if (maxSize !== undefined && !(Number.isFinite(maxSize) && maxSize > 0)) throw new RangeError('无效的条带长度上限');
+  const islands = uvIslands(mesh), groups = groupFaces(islands.of,islands.count), edges = new Map(), rects = [];
+  let longest = 0;
+  for (const b of islandBounds(mesh,islands)) {
+    longest = Math.max(longest,b.w,b.h);
+    const rect = stripRectangle(mesh,b,groups[b.id]);
+    if (!rect) continue;
+    rects.push(rect);
+    rect.edges.forEach((key,entry) => {
+      if (!edges.has(key)) edges.set(key,[]);
+      edges.get(key).push({ rect, entry });
+    });
+  }
+  rects.sort((a,b) => Math.max(b.w,b.h)-Math.max(a.w,a.h) || a.id-b.id);
+  const used = new Set(), uvs = mesh.uvs.slice();
+  let strips = 0;
+  for (const r of rects) {
+    if (used.has(r)) continue;
+    for (const exit of r.w >= r.h ? [2,1] : [1,2]) {
+      const chain = growStrip(r,exit,edges,used,maxSize ?? longest);
+      if (chain.length < 2) continue;
+      writeStrip(mesh,uvs,chain,r);
+      for (const { rect } of chain) used.add(rect);
+      strips++;
+      break;
+    }
+  }
+  const result = makeMesh({ verts: mesh.verts.slice(), tris: mesh.tris.slice(), uvs, colors: mesh.colors?.slice(),
+    triMat: mesh.triMat?.slice(), triPart: mesh.triPart?.slice(), partNames: mesh.partNames?.slice() });
+  return { mesh: result, before: islands.count, islands: islands.count-used.size+strips, strips, joined: used.size };
+}
+
+export function repackWeightedUv(mesh, { weight, seen, unseenScale = 0.3, ...packing } = {}) {
+  requireUv(mesh);
+  const n = mesh.tris.length/3;
+  checkFaceValues(weight,n,'weight',x => Number.isFinite(x) && x > 0);
+  checkFaceValues(seen,n,'seen',x => x === 0 || x === 1);
+  if (!(Number.isFinite(unseenScale) && unseenScale > 0 && unseenScale <= 1)) throw new RangeError('无效的看不见片缩放');
+  const islands = uvIslands(mesh,seen), scale = new Float64Array(islands.count).fill(1);
+  const weighted = new Float64Array(islands.count), surface = new Float64Array(islands.count);
+  islands.of.forEach((id,t) => {
+    if (seen?.[t] === 0) scale[id] = unseenScale;
+    else if (weight) {
+      const area = worldArea(mesh,t)+1e-12;
+      surface[id] += area; weighted[id] += area*weight[t];
+    }
+  });
+  for (let id = 0; id < scale.length; id++) if (surface[id]) scale[id] = weighted[id]/surface[id];
+  // 装箱从有限的二次幂开始二分，双精度的最大二次幂为最大有限数除以其尾数。
+  const largestPower = Number.MAX_VALUE/(2-Number.EPSILON);
+  const longest = islandBounds(mesh,islands).reduce((n,b) => Math.max(n,Math.max(b.w,b.h)*scale[b.id]),0);
+  if (!Number.isFinite(longest) || (longest > 0 && longest*largestPower <= 1)) throw noRoom();
+  const { mesh: result, vertexSource, gain } = packUvPages(mesh,islands,scale,new Uint8Array(islands.count),1,packing);
+  return { mesh: result, vertexSource, triIsland: islands.of, islands: islands.count, islandScale: scale, gain };
+}
+
+function checkPages(pages) {
+  if (![1,4,16].includes(pages)) throw new RangeError('页数只能是 1、4 或 16');
+}
+
+function clipUvPolygon(poly, axis, line, sign) {
+  const clipped = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i+1)%poly.length];
+    let da = sign*(a[axis]-line), db = sign*(b[axis]-line);
+    if (Math.abs(da) <= 1e-6) da = 0;
+    if (Math.abs(db) <= 1e-6) db = 0;
+    if (da >= 0) clipped.push(a);
+    if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+      const f = da/(da-db), p = a.map((x,k) => x+(b[k]-x)*f);
+      p[axis] = line;
+      clipped.push(p);
+    }
+  }
+  return clipped;
+}
+
+function splitFaceCells(tri, box, emit) {
+  const { minU, minV, nx, ny, cw, ch, base } = box, [a,b,c] = tri;
+  const cell = (x,lo,size,n) => n === 1 ? 0 : Math.min(n-1,Math.max(0,Math.floor((x-lo)/size+1e-9)));
+  const left = cell(Math.min(a[0],b[0],c[0]),minU,cw,nx), right = cell(Math.max(a[0],b[0],c[0])-1e-12,minU,cw,nx);
+  const down = cell(Math.min(a[1],b[1],c[1]),minV,ch,ny), up = cell(Math.max(a[1],b[1],c[1])-1e-12,minV,ch,ny);
+  for (let j = down; j <= up; j++) for (let i = left; i <= right; i++) {
+    let p = tri;
+    if (i > 0) p = clipUvPolygon(p,0,minU+i*cw,1);
+    if (i+1 < nx) p = clipUvPolygon(p,0,minU+(i+1)*cw,-1);
+    if (j > 0) p = clipUvPolygon(p,1,minV+j*ch,1);
+    if (j+1 < ny) p = clipUvPolygon(p,1,minV+(j+1)*ch,-1);
+    for (let q = 1; q+1 < p.length; q++) {
+      if (Math.abs(turn(p[0],p[q],p[q+1])) >= 1e-12) emit(p[0],p[q],p[q+1],base+j*nx+i);
+    }
+  }
+}
+
+export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals } = {}) {
+  requireUv(mesh);
+  if ((limit === undefined) === (pages === undefined)) throw new RangeError('limit 与 pages 必须且只能给一个');
+  if (normals !== undefined) {
+    if (normals?.length !== mesh.verts.length) throw new RangeError('normals 长度不正确');
+    for (let i = 0; i < normals.length; i++) if (!Number.isFinite(normals[i])) throw new RangeError('normals 含有非有限数');
+  }
+  if (pages !== undefined) {
+    checkPages(pages);
+    if (!(Number.isFinite(share) && share > 0 && share <= 1)) throw new RangeError('无效的页内占比');
+  } else if (!(typeof limit === 'number' && limit > 0)) throw new RangeError('无效的岛长度上限');
+  const islands = uvIslands(mesh), boxes = islandBounds(mesh,islands);
+  if (pages !== undefined) {
+    const area = boxes.reduce((s,b) => s+b.w*b.h,0);
+    limit = area > 0 ? share*Math.sqrt(area/pages) : Infinity;
+  }
+  let base = 0, cut = 0, pieces = 0;
+  for (const b of boxes) {
+    b.nx = Math.max(1,Math.ceil(b.w/limit-1e-6)); b.ny = Math.max(1,Math.ceil(b.h/limit-1e-6));
+    b.cw = b.w/b.nx; b.ch = b.h/b.ny; b.base = base;
+    const count = b.nx*b.ny;
+    base += count;
+    // 块号从零起，最大块号必须能写进 Uint32Array。
+    if (base > 0x100000000) throw new RangeError('无效的岛长度上限');
+    if (count > 1) { cut++; pieces += count; }
+  }
+  const verts = [], tris = [], uvs = [], colors = mesh.colors ? [] : undefined, outNormals = normals ? [] : null;
+  const sources = [], pieceIds = [], reused = new Map();
+  function attributes(i) {
+    const p = [mesh.uvs[2*i],mesh.uvs[2*i+1],mesh.verts[3*i],mesh.verts[3*i+1],mesh.verts[3*i+2]];
+    if (normals) p.push(normals[3*i],normals[3*i+1],normals[3*i+2]);
+    if (colors) p.push(mesh.colors[3*i],mesh.colors[3*i+1],mesh.colors[3*i+2]);
+    return p;
+  }
+  function vertex(p,t) {
+    const id = verts.length/3;
+    uvs.push(p[0],p[1]); verts.push(p[2],p[3],p[4]);
+    if (outNormals) {
+      let n = [p[5],p[6],p[7]], len = magnitude(n);
+      if (len <= 1e-12) {
+        const a = mesh.tris[3*t];
+        n = cross(delta(mesh.verts,a,mesh.tris[3*t+1]),delta(mesh.verts,a,mesh.tris[3*t+2]));
+        len = magnitude(n);
+        if (len <= 1e-15) { n = [0,1,0]; len = 1; }
+      }
+      outNormals.push(n[0]/len,n[1]/len,n[2]/len);
+    }
+    if (colors) colors.push(p.at(-3),p.at(-2),p.at(-1));
+    return id;
+  }
+  islands.of.forEach((id,t) => {
+    const b = boxes[id];
+    if (b.nx === 1 && b.ny === 1) {
+      for (let h = 3*t; h < 3*t+3; h++) {
+        const i = mesh.tris[h];
+        if (!reused.has(i)) reused.set(i,vertex(attributes(i),t));
+        tris.push(reused.get(i));
+      }
+      sources.push(t); pieceIds.push(b.base);
+    } else {
+      const tri = [attributes(mesh.tris[3*t]),attributes(mesh.tris[3*t+1]),attributes(mesh.tris[3*t+2])];
+      splitFaceCells(tri,b,(a,b,c,piece) => {
+        tris.push(vertex(a,t),vertex(b,t),vertex(c,t));
+        sources.push(t); pieceIds.push(piece);
+      });
+    }
+  });
+  const triSource = Uint32Array.from(sources);
+  const result = makeMesh({ verts, tris, uvs, colors, triPart: mesh.triPart && Uint16Array.from(triSource,t => mesh.triPart[t]),
+    triMat: mesh.triMat && Uint16Array.from(triSource,t => mesh.triMat[t]), partNames: mesh.partNames?.slice() });
+  return { mesh: result, normals: outNormals && Float32Array.from(outNormals), triSource, triPiece: Uint32Array.from(pieceIds), cut, pieces, limit };
+}
+
+export function packMultiPageUv(mesh, { pages = 1, cls, ...packing } = {}) {
+  requireUv(mesh);
+  checkPages(pages);
+  checkFaceValues(cls,mesh.tris.length/3,'cls',x => Number.isInteger(x) && x >= 0);
+  const islands = uvIslands(mesh,cls), groups = new Map();
+  let total = 0;
+  for (const b of islandBounds(mesh,islands)) {
+    b.area = b.w*b.h;
+    if (!groups.has(b.part)) groups.set(b.part,{ part: b.part, area: 0, boxes: [] });
+    const group = groups.get(b.part);
+    group.boxes.push(b); group.area += b.area; total += b.area;
+  }
+  const load = new Float64Array(pages), pageOf = new Uint8Array(islands.count), share = total/pages;
+  function emptiest() {
+    let page = 0;
+    for (let i = 1; i < pages; i++) if (load[i] < load[page]) page = i;
+    return page;
+  }
+  for (const group of [...groups.values()].sort((a,b) => b.area-a.area || a.part-b.part)) {
+    const together = group.area <= 0.25*share, groupPage = together ? emptiest() : undefined;
+    if (!together) group.boxes.sort((a,b) => b.area-a.area || a.id-b.id);
+    for (const b of group.boxes) {
+      const page = groupPage ?? emptiest();
+      pageOf[b.id] = page; load[page] += b.area;
+    }
+  }
+  const packed = packUvPages(mesh,islands,new Float64Array(islands.count).fill(1),pageOf,pages,packing);
+  return { ...packed, triIsland: islands.of, islands: islands.count, pages, grid: Math.round(Math.sqrt(pages)),
+    triPage: Uint8Array.from(islands.of,id => pageOf[id]), fingerprint: layoutFingerprint(packed.mesh) };
+}
+
+export function layoutFingerprint(mesh) {
+  requireUv(mesh);
+  let h = 0x811c9dc5;
+  for (const v of mesh.tris) for (let axis = 0; axis < 2; axis++) {
+    const q = Math.round(mesh.uvs[2*v+axis]*4096) & 0xffff;
+    h = Math.imul(h ^ (q & 255),0x01000193);
+    h = Math.imul(h ^ (q >>> 8),0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8,'0');
 }

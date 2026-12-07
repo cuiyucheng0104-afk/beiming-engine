@@ -250,3 +250,249 @@ test('三个入口均保持输入不变，重复重展的哈希和保留标记�
     assert.deepEqual(first.mesh.colors.subarray(3*to,3*to+3),m.colors.subarray(3*from,3*from+3));
   }
 });
+
+import { joinRectStrips, repackWeightedUv, splitOversizedIslands, packMultiPageUv, layoutFingerprint } from '../../engine/form/uv.js';
+
+function bar(len = 2, partOf = () => 0, scale = 0.1) {
+  const a = 0.4, verts = [], tris = [], uvs = [], triPart = [];
+  const faces = [
+    [[a,0,0],[a,a,0],[a,a,len],[a,0,len]], [[0,a,0],[0,0,0],[0,0,len],[0,a,len]],
+    [[a,a,0],[0,a,0],[0,a,len],[a,a,len]], [[0,0,0],[a,0,0],[a,0,len],[0,0,len]],
+    [[0,0,len],[a,0,len],[a,a,len],[0,a,len]], [[0,0,0],[0,a,0],[a,a,0],[a,0,0]],
+  ];
+  for (const [i,f] of faces.entries()) {
+    const n = 4*i, u = 0.05+0.1*i, v = 0.05;
+    const length = p => Math.sqrt(p.reduce((s,x,k) => s+(x-f[0][k])*(x-f[0][k]),0));
+    const w = length(f[1])*scale, h = length(f[3])*scale;
+    verts.push(...f.flat()); tris.push(n,n+1,n+2,n,n+2,n+3); triPart.push(partOf(i),partOf(i));
+    uvs.push(u,v,u+w,v,u+w,v+h,u,v+h);
+  }
+  return makeMesh({ verts, tris, uvs, triPart });
+}
+
+function rowMesh(count, spacing, rectangle, partOf) {
+  const verts = [], tris = [], uvs = [], triPart = [];
+  for (let i = 0; i < count; i++) {
+    const x = spacing*i, n = 4*i, [u,v,w,h] = rectangle(i);
+    verts.push(x,0,0, x+1,0,0, x+1,1,0, x,1,0);
+    tris.push(n,n+1,n+2,n,n+2,n+3);
+    uvs.push(u,v,u+w,v,u+w,v+h,u,v+h);
+    if (partOf) triPart.push(partOf(i),partOf(i));
+  }
+  return makeMesh({ verts, tris, uvs, triPart: partOf && triPart });
+}
+const rowQuads = n => rowMesh(n,2,i => [0.05+0.3*i,0.05,0.2,0.2]);
+const tiles = () => rowMesh(12,3,i => [0.05+0.08*(i%6),0.05+0.3*Math.floor(i/6),
+  0.02*(1+i%4),0.02*(1+Math.floor(i/2)%3)],i => i < 9 ? 0 : 1);
+
+function longStrip() {
+  const verts = [], tris = [], uvs = [], normals = [];
+  for (let i = 0; i <= 10; i++) {
+    for (const y of [0,1]) {
+      verts.push(i,y,0); uvs.push(0.05+0.09*i,0.05+0.09*y);
+      normals.push(0,i%2,1-i%2);
+    }
+    const a = 2*i;
+    if (i < 10) tris.push(a,a+2,a+3,a,a+3,a+1);
+  }
+  const small = quad(3,[0.05,0.5,0.14,0.5,0.14,0.59,0.05,0.59]), n = verts.length/3;
+  verts.push(...small.verts); tris.push(...small.tris.map(x => x+n)); uvs.push(...small.uvs);
+  for (let i = 0; i < 4; i++) normals.push(0,0,1);
+  return { mesh: makeMesh({ verts, tris, uvs }), normals: Float32Array.from(normals) };
+}
+
+function uvBox(mesh, faces) {
+  let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+  for (const t of faces) for (let k = 0; k < 3; k++) {
+    const i = 2*mesh.tris[3*t+k], u = mesh.uvs[i], v = mesh.uvs[i+1];
+    left = Math.min(left,u); right = Math.max(right,u); bottom = Math.min(bottom,v); top = Math.max(top,v);
+  }
+  return { left, bottom, right, top, w: right-left, h: top-bottom };
+}
+const norm = a => Math.sqrt(a.reduce((s,x) => s+x*x,0));
+
+test('长盒四个侧面拼成一条，端盖与所有边的米制密度保持原样', () => {
+  const m = bar(), { mesh, before, islands, strips, joined } = joinRectStrips(m);
+  assert.deepEqual([before,islands,strips,joined],[6,3,1,4]);
+  assert.equal(joinRectStrips(mesh).before,3);
+  for (let t = 0; t < 12; t++) for (let k = 0; k < 3; k++) {
+    close(norm(edge(mesh,t,k,'uvs',2)),0.1*norm(edge(m,t,k,'verts',3)),1e-6);
+  }
+  for (const [faces,w,h] of [[[0,1,2,3,4,5,6,7],0.2,0.16],[[8,9],0.04,0.04],[[10,11],0.04,0.04]]) {
+    const box = uvBox(mesh,faces);
+    close(box.w,w,1e-6); close(box.h,h,1e-6);
+  }
+  [0.25,0.05,0.25,0.09,0.05,0.09,0.05,0.05].forEach((x,i) => close(mesh.uvs[i],x,1e-6));
+  const metrics = atlasMetrics(mesh);
+  assert.equal(metrics.overlap,0); assert.equal(metrics.flipped,0);
+});
+
+test('条带遵守部件、长度与密度限制', () => {
+  const separate = joinRectStrips(bar(2,i => i < 2 ? 0 : 1));
+  assert.deepEqual([separate.islands,separate.strips],[6,0]);
+  const short = joinRectStrips(bar(),{ maxSize: 0.1 });
+  assert.deepEqual([short.islands,short.strips,short.joined],[4,2,4]);
+  const m = bar();
+  for (let i = 4; i <= 7; i++) {
+    m.uvs[2*i] = 0.15+(m.uvs[2*i]-0.15)*2;
+    m.uvs[2*i+1] = 0.05+(m.uvs[2*i+1]-0.05)*2;
+  }
+  const different = joinRectStrips(m);
+  assert.deepEqual([different.islands,different.strips,different.joined],[4,1,3]);
+  rangeError(() => joinRectStrips(makeMesh(triangle)),'需要贴图坐标');
+  rangeError(() => joinRectStrips(m,{ maxSize: 0 }),'无效的条带长度上限');
+});
+
+test('加权重排按片放缩，先拆可见性再求平均', () => {
+  const m = rowQuads(3), weight = [1,1,1.25,1.25,0.7,0.7];
+  const r = repackWeightedUv(m,{ weight, rotate: false });
+  assert.equal(r.islands,3); assert.deepEqual(r.islandScale,Float64Array.of(1,1.25,0.7)); assert.equal(r.gain,2.196044921875);
+  for (let i = 0; i < 3; i++) {
+    const b = uvBox(r.mesh,[2*i,2*i+1]), size = 0.2*r.islandScale[i]*r.gain;
+    close(b.w,size,1e-6); close(b.h,size,1e-6);
+  }
+  assert.equal(atlasMetrics(r.mesh).overlap,0);
+  const split = repackWeightedUv(m,{ weight: [1,2,1,1,1,1], seen: [1,0,1,1,0,0], rotate: false });
+  assert.equal(split.islands,4); assert.deepEqual(split.triIsland,Uint32Array.of(0,1,2,2,3,3));
+  assert.deepEqual(split.islandScale,Float64Array.of(1,0.3,1,0.3)); assert.equal(split.gain,2.470703125);
+  assert.equal(atlasMetrics(split.mesh).overlap,0);
+  const plain = repackWeightedUv(m);
+  assert.deepEqual(plain.islandScale,Float64Array.of(1,1,1)); assert.equal(plain.gain,2.47021484375);
+  rangeError(() => repackWeightedUv(m,{ weight: [1] }),'weight 长度不正确');
+  rangeError(() => repackWeightedUv(m,{ weight: Array(6).fill(0) }),'weight 含有无效值');
+  rangeError(() => repackWeightedUv(m,{ seen: Array(6).fill(2) }),'seen 含有无效值');
+  rangeError(() => repackWeightedUv(m,{ seen: [0] }),'seen 长度不正确');
+  rangeError(() => repackWeightedUv(m,{ unseenScale: 0 }),'无效的看不见片缩放');
+  rangeError(() => repackWeightedUv(m,{ seen: Array(6).fill(0), unseenScale: 1e-320 }),'给定间距和分辨率无法容纳所有片');
+  rangeError(() => repackWeightedUv(makeMesh(triangle)),'需要贴图坐标');
+});
+
+test('逐格裁剪长条，保留面序与面积，切口属性插值后法线归一', () => {
+  const { mesh: input, normals } = longStrip();
+  input.colors = Float32Array.from(input.verts);
+  input.triMat = Uint16Array.from({ length: 22 },(_,t) => t);
+  input.triPart = Uint16Array.from(input.triMat,t => Number(t >= 20)); input.partNames = ['条','方片'];
+  const r = splitOversizedIslands(input,{ limit: 0.35, normals }), { mesh } = r;
+  assert.deepEqual([r.cut,r.pieces,r.limit,mesh.tris.length/3,mesh.verts.length/3],[1,3,0.35,30,88]);
+  assert.deepEqual(r.triSource,Uint32Array.of(0,1,2,3,4,5,6,6,6,7,7,7,8,9,10,11,12,12,12,13,13,13,14,15,16,17,18,19,20,21));
+  assert.deepEqual(r.triPiece,Uint32Array.of(0,0,0,0,0,0,0,1,1,0,0,1,1,1,1,1,1,2,2,1,1,2,2,2,2,2,2,2,3,3));
+  let world = 0, uv = 0;
+  for (let t = 0; t < 30; t++) {
+    const [x,y,z] = edge(mesh,t,0,'verts',3), [u,v,w] = edge(mesh,t,1,'verts',3);
+    world += norm([y*w-z*v,z*u-x*w,x*v-y*u])/2;
+    const [a,b] = edge(mesh,t,0,'uvs',2), [c,d] = edge(mesh,t,1,'uvs',2);
+    uv += Math.abs(a*d-b*c)/2;
+    assert.equal(mesh.triMat[t],input.triMat[r.triSource[t]]);
+    assert.equal(mesh.triPart[t],input.triPart[r.triSource[t]]);
+  }
+  close(world,11,1e-9); close(uv,0.0891,1e-7);
+  assert.deepEqual(mesh.partNames,input.partNames); assert.notEqual(mesh.partNames,input.partNames);
+  assert.deepEqual(mesh.colors,Float32Array.from(mesh.verts));
+  for (const [id,[lo,hi]] of [[0.05,0.35],[0.35,0.65],[0.65,0.95],[0.05,0.14]].entries()) {
+    const box = uvBox(mesh,[...r.triPiece.keys()].filter(t => r.triPiece[t] === id));
+    close(box.left,lo,1e-6); close(box.right,hi,1e-6);
+  }
+  assert.deepEqual(r.normals.slice(0,6),Float32Array.of(0,0,1,0,1,0));
+  let seam = 0;
+  for (let i = 0; i < mesh.verts.length/3; i++) {
+    const n = r.normals.subarray(3*i,3*i+3);
+    close(norm(n),1,1e-5);
+    if (Math.abs(mesh.uvs[2*i]-0.35) >= 1e-7) continue;
+    seam++; close(mesh.verts[3*i],10/3,1e-6);
+    [0,0.894427,0.447214].forEach((x,j) => close(n[j],x,1e-6));
+  }
+  assert.equal(seam,10);
+  normals.fill(0,0,6);
+  assert.deepEqual(splitOversizedIslands(input,{ limit: 0.35, normals }).normals.slice(0,3),Float32Array.of(0,0,1));
+});
+
+test('切块上限按页计算，未切的片复用顶点，零法线可取退化面的默认方向', () => {
+  const { mesh } = longStrip();
+  for (const [pages,limit,cut,pieces] of [[4,0.07462405625542097,2,30],[1,0.14924811251084194,1,7]]) {
+    const r = splitOversizedIslands(mesh,{ pages });
+    close(r.limit,limit,1e-12); assert.deepEqual([r.cut,r.pieces,r.normals],[cut,pieces,null]);
+  }
+  const r = splitOversizedIslands(mesh,{ limit: 1 });
+  assert.deepEqual([r.cut,r.pieces,r.mesh.verts.length/3,r.mesh.tris.length/3],[0,0,26,22]);
+  const point = makeMesh({ verts: [9,9,9,0,0,0], tris: [1,1,1], uvs: [1,1,0,0] });
+  const zero = splitOversizedIslands(point,{ pages: 1, normals: new Float32Array(6) });
+  assert.equal(zero.limit,Infinity); assert.deepEqual(zero.normals,Float32Array.of(0,1,0));
+  assert.deepEqual(zero.mesh.tris,Uint32Array.of(0,0,0));
+  rangeError(() => splitOversizedIslands(makeMesh(triangle)),'需要贴图坐标');
+  for (const opts of [{},{ pages: 1, limit: 1 }]) rangeError(() => splitOversizedIslands(mesh,opts),'limit 与 pages 必须且只能给一个');
+  rangeError(() => splitOversizedIslands(mesh,{ pages: 2 }),'页数只能是 1、4 或 16');
+  rangeError(() => splitOversizedIslands(mesh,{ pages: 4, share: 0 }),'无效的页内占比');
+  rangeError(() => splitOversizedIslands(mesh,{ limit: 0 }),'无效的岛长度上限');
+  rangeError(() => splitOversizedIslands(mesh,{ limit: Number.MIN_VALUE }),'无效的岛长度上限');
+  rangeError(() => splitOversizedIslands(mesh,{ limit: 1, normals: [0,0,0] }),'normals 长度不正确');
+  rangeError(() => splitOversizedIslands(mesh,{ limit: 1, normals: new Float32Array(mesh.verts.length).fill(NaN) }),'normals 含有非有限数');
+});
+
+test('分页按面积和部件分配，页间密度一致且保留页边距', () => {
+  const m = tiles();
+  for (const [pages,gain,pick,fingerprint] of [[1,5.46875,Array(12).fill(0),'c904fdcc'],
+    [4,8.2353515625,[0,3,2,0,2,1,3,3,1,0,2,1],'378b34dd'],[16,12.4013671875,[8,7,2,0,5,1,4,3,6,11,10,9],'05478cb7']]) {
+    const r = packMultiPageUv(m,{ pages, rotate: false }), gap = 4/1024;
+    assert.deepEqual([r.islands,r.pages,r.grid,r.gain,r.fingerprint],[12,pages,Math.sqrt(pages),gain,fingerprint]);
+    assert.equal(r.fingerprint,layoutFingerprint(r.mesh));
+    assert.deepEqual(r.triPage,Uint8Array.from(pick.flatMap(x => [x,x])));
+    if (pages === 1) close(r.fill[0],0.7178,1e-4);
+    if (pages === 4) [0.3527,0.5426,0.4883,0.2442].forEach((x,i) => close(r.fill[i],x,1e-4));
+    const metrics = atlasMetrics(r.mesh);
+    assert.equal(metrics.overlap,0); assert.equal(metrics.outOfRange,0);
+    pick.forEach((page,i) => {
+      const b = uvBox(r.mesh,[2*i,2*i+1]), x = page%r.grid, y = Math.floor(page/r.grid);
+      assert.ok(b.left*r.grid-x >= gap-1e-6 && b.right*r.grid-x <= 1-gap+1e-6);
+      assert.ok(b.bottom*r.grid-y >= gap-1e-6 && b.top*r.grid-y <= 1-gap+1e-6);
+      close(b.w*r.grid/(0.02*(1+i%4))/gain,1,2e-6);
+      close(b.h*r.grid/(0.02*(1+Math.floor(i/2)%3))/gain,1,2e-6);
+    });
+  }
+  const rotated = packMultiPageUv(m,{ pages: 4 });
+  assert.equal(rotated.gain,9.8818359375); assert.equal(atlasMetrics(rotated.mesh).overlap,0);
+  assert.equal(packMultiPageUv(m,{ pages: 4, cls: [...m.triPart.keys()] }).islands,24);
+  rangeError(() => packMultiPageUv(makeMesh(triangle)),'需要贴图坐标');
+  rangeError(() => packMultiPageUv(m,{ pages: 2 }),'页数只能是 1、4 或 16');
+  rangeError(() => packMultiPageUv(m,{ cls: [-1] }),'cls 长度不正确');
+  rangeError(() => packMultiPageUv(m,{ cls: Array(24).fill(-1) }),'cls 含有无效值');
+  rangeError(() => packMultiPageUv(m,{ padding: 600 }),'给定间距和分辨率无法容纳所有片');
+});
+
+test('指纹按角序和量化贴图坐标计算，与顶点编号无关', () => {
+  const m = makeMesh({ ...triangle, uvs: [0,0,1,0,0,1] });
+  assert.equal(layoutFingerprint(m),'37924b95');
+  m.uvs[2] = 1+1e-4; assert.equal(layoutFingerprint(m),'37924b95');
+  m.uvs[2] = 1+1/2048; assert.equal(layoutFingerprint(m),'47a93817');
+  m.uvs[2] = 1; m.tris.set([1,2,0]); assert.equal(layoutFingerprint(m),'0cb8cbd5');
+  const renumbered = makeMesh({ verts: [0,1,0,0,0,0,1,0,0], tris: [1,2,0], uvs: [0,1,0,0,1,0] });
+  assert.equal(layoutFingerprint(renumbered),'37924b95');
+  for (const mesh of [makeMesh(triangle),null]) rangeError(() => layoutFingerprint(mesh),'需要贴图坐标');
+});
+
+test('重复规划保持网格摘要、来源、块号、页号与法线逐项相同', () => {
+  const { mesh, normals } = longStrip(), originalNormals = normals.slice();
+  for (const [m,run] of [[bar(),joinRectStrips],[rowQuads(3),m => repackWeightedUv(m,{ weight: [1,1,1.25,1.25,0.7,0.7] })],
+    [mesh,m => splitOversizedIslands(m,{ limit: 0.35, normals })],[tiles(),m => packMultiPageUv(m,{ pages: 4 })]]) {
+    const original = hashMesh(m), a = run(m);
+    assert.equal(hashMesh(m),original); assert.deepEqual(normals,originalNormals);
+    const b = run(m);
+    assert.equal(hashMesh(m),original); assert.deepEqual(normals,originalNormals);
+    assert.equal(hashMesh(a.mesh),hashMesh(b.mesh));
+    for (const key of ['triSource','triPiece','triPage','normals','vertexSource','triIsland','islandScale','fingerprint']) assert.deepEqual(a[key],b[key]);
+  }
+  const original = hashMesh(mesh), fp = layoutFingerprint(mesh);
+  assert.equal(hashMesh(mesh),original); assert.equal(layoutFingerprint(mesh),fp); assert.equal(hashMesh(mesh),original);
+});
+
+test('非矩形片的最长边也参与条带上限，小部件的片在同一页', () => {
+  const m = bar(0.6), n = m.verts.length/3;
+  assert.equal(joinRectStrips(m).joined,0);
+  const withTriangle = makeMesh({ verts: [...m.verts,0,0,5,1,0,5,0,1,5], tris: [...m.tris,n,n+1,n+2],
+    uvs: [...m.uvs,0.6,0.5,0.9,0.5,0.6,0.8], triPart: [...m.triPart,1] });
+  assert.equal(joinRectStrips(withTriangle).joined,4);
+  const sizes = rowMesh(4,3,i => [0,0,i < 2 ? 1 : 0.1,1],i => Number(i >= 2));
+  const r = packMultiPageUv(sizes,{ pages: 4 });
+  assert.deepEqual(r.triPage,Uint8Array.of(0,0,1,1,2,2,3,3));
+  const small = rowMesh(4,3,i => [0,0,i < 2 ? 1 : 0.05,1],i => Number(i >= 2));
+  assert.deepEqual(packMultiPageUv(small,{ pages: 4 }).triPage,Uint8Array.of(0,0,1,1,2,2,2,2));
+});
