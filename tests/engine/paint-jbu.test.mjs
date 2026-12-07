@@ -273,8 +273,10 @@ test('零宽高、单样本、等尺寸以及任意标量类型化数组', () =>
     assert.equal(estimatePlaneTolerance(empty), Infinity);
     for (const [low, full] of [[empty, normal], [normal, empty]]) {
       for (const [fn, channels] of [[scalar, 1], [rgba, 4]]) {
+        // 输出按高分辨率一侧的尺寸分配：低分辨率为空时每个高分辨率像素都读得到「无效」。
+        const n = full.label.length;
         assert.deepEqual(fn(new Float32Array(channels * low.label.length), low, full),
-          { data: new Float32Array(0), valid: new Uint8Array(0) });
+          { data: new Float32Array(channels * n), valid: new Uint8Array(n) });
       }
     }
   }
@@ -326,4 +328,37 @@ test('几何权重很小但有效时，不透明颜色照样取到样本的颜�
   const value = scalar(Float32Array.of(0.5), low, full, { planeTolerance: Infinity });
   near(value.data[0], 0.5, 1e-6);
   assert.match(JBU_ATLAS_GLSL, /alpha >= JBU_MIN_ALPHA \* total/);
+});
+
+test('容差按数值大小取中位数，不按字典序', () => {
+  // 步长 2 和 10：按字典序排会把 10 排在 2 前面，上中位数就取错成 2。
+  const low = guide(3, 1);
+  low.pos.set([0, 0, 0, 2, 0, 0, 12, 0, 0]);
+  near(estimatePlaneTolerance(low), 10 * 0.45, 1e-12);
+});
+
+test('自动估容差只看掩码内的样本：把被屏蔽的样本挪远不改变结果', () => {
+  // 有效样本之间步长 1，容差 0.45；目标点离切平面 4，远在容差之外，应当无效。
+  // 被屏蔽的样本若参与估计，挪远后容差被撑大，目标点就会变成有效。
+  const full = guide(1, 1, () => [[0.5, 4, 0.5], up, 1]);
+  const run = far => {
+    const low = guide(3, 1);
+    low.pos.set([0, 0, 0, 1, 0, 0, far, 0, 0]);
+    return scalar(Float32Array.of(5, 5, 9), low, full, { lowMask: Uint8Array.of(1, 1, 0) });
+  };
+  const a = run(2), b = run(200);
+  assert.deepEqual(a, { data: Float32Array.of(0), valid: Uint8Array.of(0) });
+  assert.deepEqual(b, a);
+});
+
+test('位置不是有限数的低分辨率样本不参与，只剩它时输出无效', () => {
+  const full = guide(1, 1);
+  for (const bad of [NaN, Infinity]) {
+    const low = guide(1, 1);
+    low.pos[1] = bad;
+    for (const [fn, channels] of [[scalar, 1], [rgba, 4]]) {
+      const out = fn(new Float32Array(channels).fill(1), low, full);
+      assert.deepEqual(out, { data: new Float32Array(channels), valid: Uint8Array.of(0) });
+    }
+  }
 });

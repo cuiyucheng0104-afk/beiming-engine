@@ -3,8 +3,12 @@
 //   jointBilateralUpsampleScalar(lowValues, lowGuide, fullGuide, { lowMask, planeTolerance } = {}) → { data, valid }。
 //   jointBilateralUpsampleRgba(lowRgba, lowGuide, fullGuide, 同上选项) → { data, valid }，输入输出均为线性直通 RGBA。
 //   引导含 width、height、pos、nrm、label；data 为 Float32Array，valid 为 Uint8Array，0 留给下游补洞。
+//   输出一律按高分辨率引导的尺寸分配；低分辨率一侧为空时全部无效。自动估容差只看掩码内的样本；
+//   位置不是有限数的低分辨率样本不参与。
 //   JBU_ATLAS_GLSL → GLSL ES 3.00 函数字符串；jbuUpsample 读值、位置与法线纹理、UV、高分几何和容差平方倒数，
 //       写出直通 RGBA，返回是否有效。拼入使用 highp float 和 highp int 的着色器。
+//       纹理约定：位置纹理的 w 存面号，法线纹理的 w 存掩码（有效 1.0、无效 0.0，不是 0 到 255 的字节值），
+//       uv 取高分辨率像素中心。
 import { clamp } from '../core/math.js';
 import { glf } from '../shade/util.glsl.js';
 
@@ -50,18 +54,18 @@ function unitNormals(nrm) {
   return unit;
 }
 
-function planeTolerance({ width, height, pos, label }, unit) {
+function planeTolerance({ width, height, pos, label }, unit, mask) {
   if (!label.length) return Infinity;
   const steps = new Float64Array((width - 1) * height + width * (height - 1));
   let count = 0;
   function record(a, b) {
-    if (!label[a] || label[a] !== label[b]) return;
+    if (!label[a] || label[a] !== label[b] || (mask && !(mask[a] && mask[b]))) return;
     const i = 3 * a, j = 3 * b;
     const dot = unit[i] * unit[j] + unit[i + 1] * unit[j + 1] + unit[i + 2] * unit[j + 2];
     if (!(dot >= limits.normalDotMin)) return;
     const dx = pos[j] - pos[i], dy = pos[j + 1] - pos[i + 1], dz = pos[j + 2] - pos[i + 2];
     const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    if (d > 0) steps[count++] = d;
+    if (d > 0 && d < Infinity) steps[count++] = d;
   }
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -86,6 +90,7 @@ function geoWeight(low, unit, mask, i, label, x, y, z, nx, ny, nz, invTol2) {
   const c = unit[p] * nx + unit[p + 1] * ny + unit[p + 2] * nz;
   if (!(c > 0)) return 0;
   const delta = (low.pos[p] - x) * nx + (low.pos[p + 1] - y) * ny + (low.pos[p + 2] - z) * nz;
+  if (!Number.isFinite(delta)) return 0;
   const c2 = c * c, c4 = c2 * c2, c8 = c4 * c4;
   // 恰在切平面上的点深度权重为一，即便极小容差的平方倒数溢出。
   return delta === 0 || invTol2 === 0 ? c8 : Math.exp(-delta * delta * invTol2) * c8;
@@ -98,11 +103,10 @@ function upsample(values, low, full, channels, { lowMask, planeTolerance: tol })
   if (lowMask !== undefined) checkArray(lowMask, lowCount, Uint8Array, 'lowMask');
   if (tol !== undefined && !(typeof tol === 'number' && tol > 0)) throw new RangeError('planeTolerance 必须大于 0');
 
-  const count = lowCount ? fullCount : 0;
-  const data = new Float32Array(channels * count), valid = new Uint8Array(count);
-  if (!count) return { data, valid };
+  const data = new Float32Array(channels * fullCount), valid = new Uint8Array(fullCount);
+  if (!lowCount || !fullCount) return { data, valid };
   const unit = unitNormals(low.nrm);
-  if (tol === undefined) tol = planeTolerance(low, unit);
+  if (tol === undefined) tol = planeTolerance(low, unit, lowMask);
   const invTol2 = 1 / (tol * tol);
   const sx = low.width / full.width, sy = low.height / full.height;
 
