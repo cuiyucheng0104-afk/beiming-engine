@@ -217,7 +217,7 @@ async function run(ctx) {
   const runDir = createRunDir(path.join(filmDir, 'out'), now);
   const dcc = path.join(runDir.dir, 'dcc');
   const pack = buildSyncPack({
-    root: ROOT, dcc, film, runId: runDir.id, mode: live ? 'live-blender' : 'files', name, targets,
+    root: ROOT, dcc, film, runId: runDir.id, mode: 'files', name, targets,
     glb: { file: glbFile, sha256: glbSha },
     paint: {
       dir: paintDir, session: paintRun.id,
@@ -226,14 +226,21 @@ async function run(ctx) {
     },
   });
   const files = pack.files;
-  let liveDoc = null;
+  let liveDoc = null, mode = pack.doc.mode;
 
-  // ── 4. 可选：本机 Blender 无头导入
+  // ── 4. 可选：本机 Blender 无头导入。导入成功才把清单改写成 live-blender；失败时清单仍是只写文件的那份，半成品 scene.blend 删掉。
   if (live) {
-    const r = await runBlender(ctx, { bin, dcc, logs: runDir.logs, timeoutMs });
+    let r;
+    try {
+      r = await runBlender(ctx, { bin, dcc, logs: runDir.logs, timeoutMs });
+    } catch (e) {
+      fs.rmSync(path.join(dcc, 'scene.blend'), { force: true });
+      throw e;
+    }
     const blendSha = sha256(fs.readFileSync(r.blend));
     liveDoc = { target: 'blender', program: r.program, exitCode: r.exitCode, blend: { path: repoRel(ROOT, r.blend), sha256: blendSha }, result: r.result };
-    const manifest = writeJsonAtomic(path.join(dcc, 'sync.json'), { ...pack.doc, live: liveDoc });
+    mode = 'live-blender';
+    const manifest = writeJsonAtomic(path.join(dcc, 'sync.json'), { ...pack.doc, mode, live: liveDoc });
     files[0] = { file: manifest.path, sha256: manifest.sha256, kind: 'manifest' };
     files.push({ file: r.blend, sha256: blendSha, kind: 'scene' });
   }
@@ -246,7 +253,7 @@ async function run(ctx) {
   if (liveDoc) lines.push(`已用本机 Blender 导入一遍，存出 ${liveDoc.blend.path}。`);
   ctx.out(lines.join('\n'));
   return {
-    data: { runId: runDir.id, dir, mode: pack.doc.mode, targets, files: outputs.map(({ path: p, sha256: s }) => ({ path: p, sha256: s })), aigc: { contains: prov.aigc.contains }, live: liveDoc },
+    data: { runId: runDir.id, dir, mode, targets, files: outputs.map(({ path: p, sha256: s }) => ({ path: p, sha256: s })), aigc: { contains: prov.aigc.contains }, live: liveDoc },
     outputs,
   };
 }

@@ -1,7 +1,7 @@
 # 北冥引擎 · DCC 同步包 · Blender 导入脚本（由 node tools/dcc/sync.mjs 生成，除 PAYLOAD 一行外是固定模板）
 # 运行：blender -b --factory-startup --python import_blender.py -- <要存的 .blend>
 #   或在 Blender 文本编辑器里打开本文件运行（先把 .blend 存到同步包目录）。
-# 做的事：导入 GLB 进集合 → 建材质并把图集接到 Principled 的 Base Color → 赋给导入的网格
+# 做的事：导入 GLB 进集合 → 建材质并把图集接到 Principled 的 Base Color → 赋给导入的网格的每个材质槽
 #        → 含 AI 生成内容时写 beiming_aigc 自定义属性 → 按需存盘 → 打印一行 BEIMING_DCC_RESULT。
 # 节点和输入一律按类型、标识找，不按名字找：界面语言是中文时名字会变。
 import base64
@@ -68,6 +68,14 @@ def main():
     before = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=glb)
     objects = sorted((o for o in bpy.data.objects if o not in before), key=lambda o: o.name)
+    # 导入器给骨骼显示用的辅助网格（骨骼的自定义形状）不是模型的一部分：留在导入器放它的隐藏集合里，不换材质、不计数。
+    shapes = set()
+    for obj in objects:
+        if obj.type == "ARMATURE":
+            for bone in obj.pose.bones:
+                if bone.custom_shape is not None:
+                    shapes.add(bone.custom_shape)
+    objects = [o for o in objects if o not in shapes]
     if not objects:
         raise RuntimeError("GLB 里没有导入任何物体")
     for obj in objects:
@@ -91,19 +99,21 @@ def main():
     tree.links.new(tex.outputs[0], find_input(bsdf, "Base Color"))
 
     meshes = [o for o in objects if o.type == "MESH"]
+    # 绘制是整个模型共用一张图集：每个材质槽都换成绘制材质，没有槽的补一个。
     for obj in meshes:
-        if len(obj.material_slots) > 0:
-            obj.material_slots[0].material = mat
-        else:
+        if len(obj.material_slots) == 0:
             obj.data.materials.append(mat)
+        for slot in obj.material_slots:
+            slot.material = mat
 
     if label is not None:
         for target in objects + [mat, image]:
             target["beiming_aigc"] = label
 
     size = [image.size[0], image.size[1]]
+    # 存盘路径只在无头运行时认：界面里 sys.argv 是 Blender 启动时的命令行，和这次运行无关。
     argv = sys.argv
-    rest = argv[argv.index("--") + 1:] if "--" in argv else []
+    rest = argv[argv.index("--") + 1:] if bpy.app.background and "--" in argv else []
     blend = os.path.abspath(rest[0]) if len(rest) == 1 else bpy.data.filepath
     if blend:
         # 贴图路径存成相对 .blend 的写法：同步包整体拷到别的机器照样找得到贴图。

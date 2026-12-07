@@ -184,6 +184,20 @@ test('模板在软件界面里出错不关掉软件：sys.exit 只出现在「�
   assert.ok(!fs.readFileSync(path.join(TEMPLATES, 'import_unreal.py.txt'), 'utf8').includes('sys.exit('), 'Unreal 脚本出错只 raise，不调 sys.exit');
 });
 
+test('模板里的几处要紧写法还在：AI 标识写到物体、材质和图像上；每个材质槽都换；存盘路径只在无头运行时认', () => {
+  // CI 里没有 Blender 和 Unreal，模板的行为只能在真机上核对；这里守住最要紧的几行不被误删。
+  const blender = fs.readFileSync(path.join(TEMPLATES, 'import_blender.py.txt'), 'utf8');
+  for (const line of [
+    '        for target in objects + [mat, image]:\n            target["beiming_aigc"] = label\n',
+    '        for slot in obj.material_slots:\n            slot.material = mat\n',
+    '    objects = [o for o in objects if o not in shapes]\n',
+    '    rest = argv[argv.index("--") + 1:] if bpy.app.background and "--" in argv else []\n',
+  ]) assert.ok(blender.includes(line), `import_blender.py.txt 里要保留：${line.trim()}`);
+  const unreal = fs.readFileSync(path.join(TEMPLATES, 'import_unreal.py.txt'), 'utf8');
+  const tag = '        for asset in targets:\n            lib.set_metadata_tag(asset, "BeimingAIGC", label)\n';
+  assert.ok(unreal.includes(tag), `import_unreal.py.txt 里要保留：${tag.trim()}`);
+});
+
 test('AI 标识透传：溯源记录含 AI 生成时，sync.json 和载荷原样带上隐式标识', async () => {
   const implicit = implicitLabel({ producer: '北冥引擎 Beiming Engine', produceId: 'paint@test', kinds: ['visual'], tools: ['ComfyUI'] });
   const dir = copyPaint(d => {
@@ -221,6 +235,13 @@ test('拒绝：输入对不上或用法错时按约定退出，且不建运行�
     editJson(path.join(d, 'provenance.json'), doc => { doc.aigc.contains = 'false'; });
     resync(d, 'provenance.json');
   });
+  const session = copyPaint(d => {
+    editJson(path.join(d, 'provenance.json'), doc => { doc.session = doc.session.slice(0, -1) + (doc.session.endsWith('0') ? '1' : '0'); });
+    resync(d, 'provenance.json');
+  });
+  const mismatch = await sync(base(session));
+  assert.equal(mismatch.code, 4, mismatch.stderr);
+  assert.match(mismatch.envelope.error.message, /会话号/);
   const cases = [
     [base(paintDir, badGlb), 4, 'contract.dcc-mesh-mismatch'],
     [base(partial), 4, 'contract.dcc-paint-partial'],
@@ -263,21 +284,47 @@ test('--live blender 的进程路径（替身程序）', { skip: process.platfor
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const bin = path.join(tmp, 'blender');
   const stub = body => fs.writeFileSync(bin, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
-  const live = extra => sync([...base(), '--live', 'blender', ...extra], cleanEnv({ BEIMING_DCC_BLENDER_BIN: bin }));
+  // 三个不该传给 Blender 的变量：命令只把白名单里的几项环境变量交给子进程。
+  const LEAK = { DCC_TEST_SECRET: 'x', PYTHONPATH: tmp, BLENDER_USER_SCRIPTS: tmp };
+  const live = extra => sync([...base(), '--live', 'blender', ...extra], cleanEnv({ BEIMING_DCC_BLENDER_BIN: bin, ...LEAK }));
+  const outDir = path.join(workDir, 'out');
+  // 失败的一次：清单仍是只写文件的那份（mode 为 files、live 为 null），不留 scene.blend。
+  async function failed(extra, code) {
+    const before = listing(outDir);
+    const r = await live(extra);
+    assert.equal(r.code, code, r.stderr);
+    const [run] = [...listing(outDir)].filter(n => !before.has(n));
+    const dcc = path.join(outDir, run, 'dcc');
+    const doc = JSON.parse(fs.readFileSync(path.join(dcc, 'sync.json'), 'utf8'));
+    assert.equal(doc.mode, 'files');
+    assert.equal(doc.live, null);
+    assert.ok(!fs.existsSync(path.join(dcc, 'scene.blend')));
+    return r;
+  }
 
   await t.test('退出码非 0：带出 BEIMING_DCC_ERROR 那行', async () => {
     stub('echo "BEIMING_DCC_ERROR 测试失败"\nexit 1');
-    const r = await live([]);
-    assert.equal(r.code, 1);
+    const r = await failed([], 1);
     assert.equal(r.envelope.error.code, 'failure.dcc-blender');
     assert.match(r.envelope.error.message, /测试失败/);
   });
 
   await t.test('打印合法结果并存出文件：live 记下程序名和 .blend 摘要', async () => {
-    stub('for a in "$@"; do last="$a"; done\nprintf "blend" > "$last"\n' +
+    stub('printf "%s\\n" "$@" > "$0.argv"\nenv > "$0.env"\nfor a in "$@"; do last="$a"; done\nprintf "blend" > "$last"\n' +
       'echo \'BEIMING_DCC_RESULT {"objects":1,"meshes":1,"material":"m","image":[64,64],"aigc":false,"saved":true}\'');
     const r = await live([]);
     assert.equal(r.code, 0, r.stderr);
+    // 启动参数：无头、不读用户设置和插件、不跑 .blend 自带脚本，脚本和存盘路径都在这次的同步包里。
+    const args = fs.readFileSync(bin + '.argv', 'utf8').trimEnd().split('\n');
+    const pack = fs.realpathSync.native(path.join(ROOT, r.envelope.data.dir));
+    assert.deepEqual(args.slice(0, 5), ['-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1']);
+    assert.equal(args[5], '--python');
+    assert.equal(fs.realpathSync.native(args[6]), path.join(pack, 'import_blender.py'));
+    assert.equal(args[7], '--');
+    assert.equal(fs.realpathSync.native(args[8]), path.join(pack, 'scene.blend'));
+    assert.equal(args.length, 9);
+    const passed = new Set(fs.readFileSync(bin + '.env', 'utf8').split('\n').map(l => l.split('=')[0]));
+    for (const key of Object.keys(LEAK)) assert.ok(!passed.has(key), `${key} 不该传给 Blender`);
     const { data } = r.envelope;
     const { dcc, doc } = checkPack(data);
     assert.equal(doc.mode, 'live-blender');
@@ -293,14 +340,18 @@ test('--live blender 的进程路径（替身程序）', { skip: process.platfor
 
   await t.test('退出 0 但没有结果行：结果不合格', async () => {
     stub('exit 0');
-    const r = await live([]);
-    assert.equal(r.code, 1);
+    const r = await failed([], 1);
+    assert.equal(r.envelope.error.code, 'failure.dcc-blender-result');
+  });
+
+  await t.test('存出了文件但结果行不合格：半成品 scene.blend 删掉', async () => {
+    stub('for a in "$@"; do last="$a"; done\nprintf "blend" > "$last"\necho "BEIMING_DCC_RESULT 不是 JSON"');
+    const r = await failed([], 1);
     assert.equal(r.envelope.error.code, 'failure.dcc-blender-result');
   });
 
   await t.test('超时：整个进程被结束，退出 124', async () => {
     stub('sleep 30');
-    const r = await live(['--timeout-ms', '10000']);
-    assert.equal(r.code, 124);
+    await failed(['--timeout-ms', '10000'], 124);
   });
 });
