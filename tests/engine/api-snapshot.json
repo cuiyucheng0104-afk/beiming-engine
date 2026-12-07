@@ -259,6 +259,13 @@
     "weightOverlayColors"
    ]
   },
+  "engine/form/transact.js": {
+   "stability": "experimental",
+   "exports": [
+    "METRICS",
+    "transact"
+   ]
+  },
   "engine/form/uv.js": {
    "stability": "experimental",
    "exports": [
