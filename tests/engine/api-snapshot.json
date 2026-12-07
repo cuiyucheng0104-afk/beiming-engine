@@ -144,6 +144,12 @@
     "scallop"
    ]
   },
+  "engine/form/retopo.js": {
+   "stability": "experimental",
+   "exports": [
+    "localRemesh"
+   ]
+  },
   "engine/form/rock.js": {
    "stability": "stable",
    "exports": [
