@@ -351,6 +351,7 @@ test('半秒量一次需求，高清三图传完同帧切换，预算挤占先�
     upload(t) {
       const p = high.findIndex(maps => Object.values(maps).includes(t));
       checkMaps(pages[p].material, pages[p].low);
+      if (p === 1) checkReleased(high[0], 1);
       frames.upload(t);
     },
   });
@@ -373,9 +374,11 @@ test('半秒量一次需求，高清三图传完同帧切换，预算挤占先�
   const second = lod.update(.5, view([1, 4]));
   assert.ok(second instanceof Promise);
   assert.ok(Math.abs(lod.status().need[0] - 98.304) < 1e-9);
+  assert.deepEqual(lod.status().state, ['high','low','low']);
+  checkMaps(pages[0].material, high[0]);
+  await second;
   checkMaps(pages[0].material, pages[0].low);
   checkReleased(high[0], 1);
-  await second;
   assert.deepEqual(lod.status().state, ['low','high','low']);
   checkMaps(pages[1].material, high[1]);
   lod.dispose();
@@ -556,4 +559,63 @@ test('构造和逐帧量需求按规定顺序报错，预算为零仍记录命�
   assert.deepEqual(lod.status().need, Float64Array.of(0, 0, 0));
   assert.equal(lod.update(.5, view([1, 0])), null);
   assert.deepEqual(lod.status().need, Float64Array.of(0, 1200, 0));
+});
+
+test('预算满时换页先载入新页再淘汰旧页，两页共用的位图换页中不关闭', async () => {
+  const pages = [0, 1, 2].map(p => ({ material: plainMat(), low: { map: tex('m' + p + 'L') } }));
+  const high = [0, 1, 2].map(p => ({ map: tex('m' + p + 'H') }));
+  const shared = high[0].map.image, closes = () => high[0].map.userData.closes;
+  high[1].map.image = shared;
+  const seen = [];
+  const lod = createMaterialPageLod({ pages, budget: 1, load: async p => high[p], ...transfers(),
+    upload(t) { seen.push([t.name, closes()]); },
+  });
+  await lod.update(.5, view([0, 1]));
+  await lod.update(.5, view([1, .5]));
+  assert.deepEqual(lod.status().state, ['low', 'high', 'low']);
+  assert.equal(pages[1].material.map.image, shared);
+  assert.equal(closes(), 0);
+  assert.equal(high[0].map.userData.disposals, 1);
+  await lod.update(.5, { pixelsPerMetre: 6000, hits: [{ page: 2, distance: 1 }] });
+  assert.deepEqual(lod.status().state, ['low', 'low', 'high']);
+  assert.equal(closes(), 1);
+  assert.deepEqual(seen, [['m0H', 0], ['m1H', 0], ['m2H', 1]]);
+  lod.dispose();
+  assert.equal(closes(), 1);
+});
+
+test('预算满时新页载入失败，旧高清页保留且资源不释放', async () => {
+  const pages = [0, 1].map(p => ({ material: pomMat(), low: pageMaps(p, 'L') }));
+  const high = pageMaps(0, 'H');
+  const lod = createMaterialPageLod({ pages, budget: 1, ...transfers(), load: async p => {
+    if (p === 1) throw new Error('网络错误');
+    return high;
+  } });
+  await lod.update(.5, view([0, 1]));
+  await lod.update(.5, view([1, .5]));
+  assert.deepEqual(lod.status().state, ['high', 'low']);
+  assert.deepEqual(lod.status().errors, [null, '网络错误']);
+  checkMaps(pages[0].material, high);
+  checkReleased(high, 0);
+  lod.dispose();
+  checkReleased(high, 1);
+});
+
+test('上传第一张时释放，其余贴图不再上传并全部回收', async () => {
+  const page = { material: pomMat(), low: pageMaps(0, 'L') }, high = pageMaps(0, 'H');
+  const gate = Promise.withResolvers(), log = [];
+  const lod = createMaterialPageLod({ pages: [page], load: async () => high, ...transfers(log),
+    upload(t) { log.push('up:' + t.name); return gate.promise; },
+  });
+  const pending = lod.update(.5, view([0, 1]));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(log, ['up:m0H']);
+  lod.dispose();
+  gate.resolve();
+  await pending;
+  assert.deepEqual(log, ['up:m0H', 'frame']);
+  assert.deepEqual(lod.status().errors, ['已释放']);
+  checkMaps(page.material, page.low);
+  checkReleased(high, 1);
 });
