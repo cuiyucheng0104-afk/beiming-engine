@@ -1,0 +1,702 @@
+// 北冥引擎 · 三角网格的贴图分片、米制展平、方形装箱与畸变度量。
+// 覆盖率（三角形占图集的面积比）实测：硬表面与可展形状 0.65–0.84，球 0.60–0.66，圆环 0.46–0.47。
+// 片按包围矩形装箱，弧形片在自己的矩形里只占一半上下；要再高得按片的真实轮廓装。
+//   segmentCharts(mesh, {maxAngleDeg, minTris}?) → {triChart, charts}，按边生长并吸收小片。
+//   unwrapCharts(mesh, triChart, {iterations, relax}?) → {mesh, vertChart, chartArea3d, chartAreaUv}，沿片界复制顶点。
+//       顶点在片界处拆开后重新编号，输出只含被面引用的顶点；没被任何面引用的顶点重排后无从指到，不保留。
+//   packCharts(mesh, vertChart, {padding, resolution, rotate, rule}?) → {mesh, scale, rects, coverage}，间距单位为像素。
+//   buildAtlas(mesh, opts?) → {mesh, triChart, vertChart, charts, scale, rects, metrics, candidate, tried, refinement}。
+//       refinement 记录入选布局为消除折叠而拆开的父片数 splitCharts 及最大减半层数 maxDepth。
+//       search 默认按固定表选择角度倍数、splitFill 与 rule。关闭时沿用传入值，默认不切分。splitDepth 默认 3。
+//       candidate 给出 index、angleFactor、splitFill、rule。tried 按序附上 coverage、texelCv、charts；间距放不下时前两项为 null。
+//   atlasMetrics(mesh, {resolution}?) → {overlap, coverage, texelCv, stretchMax, flipped, outOfRange}，直接测量给定 UV。
+import { DEG } from '../core/math.js';
+import { buildAdjacency, makeMesh } from './bvh.js';
+
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+const sum = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const length = a => Math.hypot(...a);
+const unit = a => { const n = length(a); return n ? a.map(x => x/n) : [0, 0, 0]; };
+const nextEdge = h => h % 3 === 2 ? h - 2 : h + 1;
+
+function delta(verts, a, b) {
+  return [verts[3*b]-verts[3*a], verts[3*b+1]-verts[3*a+1], verts[3*b+2]-verts[3*a+2]];
+}
+
+function faceFrame({ verts, tris }, t, reverse = false) {
+  const a = tris[3*t], b = tris[3*t+(reverse ? 2 : 1)], c = tris[3*t+(reverse ? 1 : 2)];
+  const ab = delta(verts, a, b), ac = delta(verts, a, c);
+  const normal = cross(ab, ac), twiceArea = length(normal), base = length(ab);
+  // 保边长的局部三角形为 (0,0)、(base,0)、(x,y)，高度用叉积以避开近共线时的相减。
+  return { normal, area: twiceArea/2, base, x: base ? dot(ab, ac)/base : 0, y: base ? twiceArea/base : 0 };
+}
+
+const meshFrames = mesh => Array.from({ length: mesh.tris.length/3 }, (_, t) => faceFrame(mesh,t));
+
+function chartNeighbors(mesh) {
+  const { triNbr } = buildAdjacency(mesh), { tris, triMat, triPart } = mesh;
+  for (let h = 0; h < triNbr.length; h++) {
+    const t = Math.floor(h/3), other = triNbr[h];
+    if (other < 0) continue;
+    const a = tris[h], b = tris[nextEdge(h)];
+    let opposite = false;
+    for (let j = 3*other; j < 3*other+3; j++) {
+      if (tris[j] === b && tris[nextEdge(j)] === a) opposite = true;
+    }
+    if (!opposite || triMat?.[t] !== triMat?.[other] || triPart?.[t] !== triPart?.[other]) triNbr[h] = -1;
+  }
+  return triNbr;
+}
+
+function absorbSmall(mesh, { neighbors, order }, groups, labels, minTris, cosLimit) {
+  for (let round = 0; round < 3; round++) {
+    let changed = false;
+    for (const [id, group] of groups.entries()) {
+      if (!group.faces.length || group.faces.length >= minTris || !length(group.normal)) continue;
+      const shared = new Map();
+      for (const t of group.faces) {
+        for (let k = 3*t; k < 3*t+3; k++) {
+          const h = order[k];
+          if (neighbors[h] < 0) continue;
+          const other = labels[neighbors[h]];
+          if (other === id) continue;
+          const edge = delta(mesh.verts, mesh.tris[h], mesh.tris[nextEdge(h)]);
+          shared.set(other, (shared.get(other) ?? 0) + length(edge));
+        }
+      }
+      let best = -1, longest = 0, closest = -Infinity;
+      const source = unit(group.normal);
+      for (const [other, border] of shared) {
+        const target = groups[other].normal;
+        const alignment = dot(source,unit(target));
+        if (!length(target) || alignment < cosLimit) continue;
+        // 公共边等长时并入法线更近的片，减小合并后的投影压缩；再按片号。
+        if (border > longest || (border === longest && (alignment > closest || (alignment === closest && other < best)))) {
+          best = other; longest = border; closest = alignment;
+        }
+      }
+      if (best < 0) continue;
+      for (const t of group.faces) { labels[t] = best; groups[best].faces.push(t); }
+      groups[best].normal = sum(groups[best].normal, group.normal);
+      group.faces.length = 0;
+      changed = true;
+    }
+    if (!changed) break;
+  }
+}
+
+function growthData(mesh) {
+  const frames = meshFrames(mesh), neighbors = chartNeighbors(mesh);
+  // 邻面号固定访问顺序；保留半边号以便吸收时仍能找到正确的公共边。
+  const order = Uint32Array.from(neighbors,(_,h) => h);
+  for (let h = 0; h < order.length; h += 3)
+    order.subarray(h,h+3).sort((a,b) => neighbors[a]-neighbors[b] || a-b);
+  return { frames, dirs: frames.map(f => unit(f.normal)), neighbors, order };
+}
+
+export function segmentCharts(mesh, { maxAngleDeg = 16, minTris = 4 } = {}) {
+  return growCharts(mesh,maxAngleDeg,minTris,growthData(mesh));
+}
+
+// 标签 -1 表示此次允许生长的面。半边只从队列访问一次，叉积之和即面积加权参考方向。
+function growRegion(seed, id, cosLimit, labels, { frames, dirs, neighbors, order }) {
+  const faces = [seed];
+  let normal = frames[seed].normal, ref = dirs[seed];
+  labels[seed] = id;
+  for (let i = 0; i < faces.length; i++) {
+    for (let k = 3*faces[i]; k < 3*faces[i]+3; k++) {
+      const t = neighbors[order[k]];
+      if (t < 0 || labels[t] !== -1 || !frames[t].area || !dot(ref,ref) || dot(ref,dirs[t]) < cosLimit) continue;
+      labels[t] = id;
+      faces.push(t);
+      normal = sum(normal,frames[t].normal);
+      ref = unit(normal);
+    }
+  }
+  return { faces,normal };
+}
+
+// 三项点积与归一化各有舍入，使零度阈值也能接纳共面邻居。
+const cosineLimit = degrees => Math.cos(degrees*DEG)-8*Number.EPSILON;
+
+function growCharts(mesh, maxAngleDeg, minTris, data) {
+  if (!(maxAngleDeg >= 0 && maxAngleDeg <= 180) || !Number.isInteger(minTris) || minTris < 0)
+    throw new RangeError('无效的分片角度或最小面数');
+  const labels = new Int32Array(data.frames.length).fill(-1), groups = [], limit = cosineLimit(maxAngleDeg);
+  for (let t = 0; t < labels.length; t++) {
+    if (labels[t] === -1) groups.push(growRegion(t,groups.length,limit,labels,data));
+  }
+  if (minTris > 1) absorbSmall(mesh,data,groups,labels,minTris,cosineLimit(Math.min(180,3*maxAngleDeg)));
+  const ids = new Map();
+  const triChart = Uint32Array.from(labels, id => {
+    if (!ids.has(id)) ids.set(id, ids.size);
+    return ids.get(id);
+  });
+  return { triChart, charts: ids.size };
+}
+
+const turn = (a, b, c) => (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
+
+function convexHull(points, ids) {
+  const sorted = points.slice().sort((a, b) => a[0]-b[0] || a[1]-b[1] || ids.get(a)-ids.get(b));
+  function half(seq) {
+    const hull = [];
+    for (const p of seq) {
+      while (hull.length >= 2 && turn(hull.at(-2), hull.at(-1), p) <= 0) hull.pop();
+      hull.push(p);
+    }
+    hull.pop();
+    return hull;
+  }
+  return half(sorted).concat(half(sorted.reverse()));
+}
+
+// 包围盒点积、差与面积乘积的浮点并列按相对误差判断，容差随单位缩放。
+const tieTolerance = (a,b) => 32*Number.EPSILON*Math.max(Math.abs(a),Math.abs(b));
+
+function alignRectangle(points, corners, vertices) {
+  if (points.length === 1) return [[0, 0]];
+  const ids = new Map(points.map((p,i) => [p,vertices[i]]));
+  const hull = convexHull(points,ids), n = hull.length;
+  let best = Infinity, bestAngle = Infinity, first = Infinity, second = Infinity, axis = [1,0], supports;
+  for (let i = 0; i < n; i++) {
+    const a = hull[i], b = hull[(i+1)%n], dx = b[0]-a[0], dy = b[1]-a[1], len = Math.hypot(dx, dy);
+    if (!len) continue;
+    const x = dx/len, y = dy/len;
+    const axes = [[x,y], [-x,-y], [-y,x], [y,-x]];
+    // 凸包逆时针转一周，每个方向的支点也只沿凸包前进一周。
+    const project = (j, k) => axes[k][0]*hull[j][0] + axes[k][1]*hull[j][1];
+    if (!supports) supports = axes.map((_, k) => {
+      let s = 0;
+      for (let j = 1; j < n; j++) if (project(j, k) > project(s, k)) s = j;
+      return s;
+    });
+    const extents = supports.map((s, k) => {
+      while (project((s+1)%n, k) > project(s, k)) s = (s+1)%n;
+      supports[k] = s;
+      return project(s, k);
+    });
+    const w = extents[0]+extents[1], h = extents[2]+extents[3];
+    const square = Math.abs(w-h) <= tieTolerance(w,h);
+    const along = square ? Math.abs(x) >= Math.abs(y) : w > h;
+    const direction = along ? [x,y] : [-y,x], area = w*h;
+    const angle = Math.atan2(Math.abs(direction[1]),Math.abs(direction[0]));
+    const lo = Math.min(ids.get(a),ids.get(b)), hi = Math.max(ids.get(a),ids.get(b));
+    const sameAngle = Math.abs(angle-bestAngle) <= tieTolerance(angle,bestAngle);
+    const preferred = sameAngle ? lo < first || (lo === first && hi < second) : angle < bestAngle;
+    if (!Number.isFinite(best) || (Math.abs(area-best) <= tieTolerance(area,best) ? preferred : area < best)) {
+      best = area; bestAngle = angle; first = lo; second = hi; axis = direction;
+    }
+  }
+  const [x, y] = axis;
+  const rotated = points.map(([u,v]) => [u*x+v*y, v*x-u*y]);
+  let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+  for (const [u,v] of rotated) {
+    left = Math.min(left,u); bottom = Math.min(bottom,v); right = Math.max(right,u); top = Math.max(top,v);
+  }
+  const cx = (left+right)/2, cy = (bottom+top)/2;
+  let mx = 0, my = 0, areaSum = 0;
+  for (const [i,j,k] of corners) {
+    const a = rotated[i], b = rotated[j], c = rotated[k], weight = Math.abs(turn(a,b,c));
+    mx += weight*((a[0]-cx)+(b[0]-cx)+(c[0]-cx))/3;
+    my += weight*((a[1]-cy)+(b[1]-cy)+(c[1]-cy))/3;
+    areaSum += weight;
+  }
+  const tolX = tieTolerance(mx,areaSum*(right-left)), tolY = tieTolerance(my,areaSum*(top-bottom));
+  const flip = mx > tolX || (Math.abs(mx) <= tolX && my > tolY);
+  return rotated.map(([u,v]) => flip ? [right-u,top-v] : [u-left,v-bottom]);
+}
+
+function relaxChart(initial, faces, iterations, relax) {
+  let points = initial;
+  const weights = new Float64Array(points.length);
+  const signs = faces.map(({ ids: [a,b,c], area }) => {
+    weights[a] += area; weights[b] += area; weights[c] += area;
+    return Math.sign(turn(initial[a], initial[b], initial[c]));
+  });
+  for (let step = 0; step < iterations; step++) {
+    const targets = points.map(() => [0,0]);
+    for (const { ids, area, base, x, y } of faces) {
+      if (!area) continue;
+      const [a,b,c] = ids.map(i => points[i]);
+      const u = (a[0]+b[0]+c[0])/3, v = (a[1]+b[1]+c[1])/3;
+      const cx = (base+x)/3, cy = y/3;
+      // 去质心后，最优转角的余弦与正弦正比于对应点的点积和与叉积和。
+      const re = base*(b[0]-u) + x*(c[0]-u) + y*(c[1]-v);
+      const im = base*(b[1]-v) + x*(c[1]-v) - y*(c[0]-u);
+      const mag = Math.hypot(re, im), co = mag ? re/mag : 1, si = mag ? im/mag : 0;
+      for (let k = 0; k < 3; k++) {
+        const rx = (k === 1 ? base : k === 2 ? x : 0)-cx, ry = (k === 2 ? y : 0)-cy;
+        targets[ids[k]][0] += area*(u + co*rx - si*ry);
+        targets[ids[k]][1] += area*(v + si*rx + co*ry);
+      }
+    }
+    points = points.map((p, i) => weights[i] ? p.map((s,k) => s + relax*(targets[i][k]/weights[i]-s)) : p);
+  }
+  return faces.some(({ ids: [a,b,c] }, i) => signs[i]*turn(points[a], points[b], points[c]) < 0) ? initial : points;
+}
+
+function chartTopology(mesh, triangles) {
+  const local = new Map(), vertices = [];
+  const corners = triangles.map(t => Array.from(mesh.tris.subarray(3*t,3*t+3), v => {
+    if (!local.has(v)) { local.set(v,vertices.length); vertices.push(v); }
+    return local.get(v);
+  }));
+  return { triangles, vertices, corners };
+}
+
+function flattenChart(mesh, triangles, frames, iterations, relax) {
+  const piece = chartTopology(mesh,triangles);
+  // 用种子面的顶点号固定刚性拟合的绕向，输入反绕时只镜像一次展开平面。
+  const seed = 3*(triangles.find(t => frames[t].area) ?? triangles[0]);
+  const reverse = mesh.tris[seed+1] > mesh.tris[seed+2];
+  let normal = [0,0,0];
+  const faces = triangles.map((t,i) => {
+    const frame = reverse ? faceFrame(mesh,t,true) : frames[t], [a,b,c] = piece.corners[i];
+    normal = sum(normal,frame.normal);
+    return { ...frame, ids: reverse ? [a,c,b] : [a,b,c] };
+  });
+  const n = length(normal) ? unit(normal) : [0,0,1];
+  // 选最不平行的坐标轴，叉积归一化不会放大接近零的噪声。
+  const abs = n.map(Math.abs), axis = [0,0,0];
+  axis[abs.indexOf(Math.min(...abs))] = 1;
+  const u = unit(cross(axis, n)), v = cross(n, u);
+  const initial = piece.vertices.map(i => {
+    const d = delta(mesh.verts, piece.vertices[0], i);
+    return [dot(d,u), dot(d,v)];
+  });
+  const points = relaxChart(initial,faces,iterations,relax);
+  if (reverse) for (const p of points) p[1] = -p[1];
+  piece.points = alignRectangle(points,piece.corners,piece.vertices);
+  return piece;
+}
+
+function groupCount(labels, n) {
+  if (labels.length !== n) throw new RangeError('片号数量与网格不符');
+  let count = 0;
+  for (const id of labels) {
+    if (!Number.isInteger(id) || id < 0 || id >= n) throw new RangeError('片号越界');
+    count = Math.max(count, id+1);
+  }
+  return count;
+}
+
+export function unwrapCharts(mesh, triChart, { iterations = 8, relax = 0.65 } = {}) {
+  return unwrap(mesh,triChart,iterations,relax,meshFrames(mesh));
+}
+
+function groupFaces(triChart, charts) {
+  const groups = Array.from({ length: charts }, () => []);
+  triChart.forEach((id,t) => groups[id].push(t));
+  return groups;
+}
+
+function unwrap(mesh, triChart, iterations, relax, frames, check) {
+  if (!Number.isInteger(iterations) || iterations < 0 || !(relax >= 0 && relax <= 1))
+    throw new RangeError('无效的松弛参数');
+  const charts = groupCount(triChart, mesh.tris.length/3);
+  const pieces = groupFaces(triChart,charts).map(triangles => {
+    if (!triangles.length) throw new RangeError('片号必须连续');
+    return flattenChart(mesh,triangles,frames,iterations,relax);
+  });
+  if (check) {
+    const leaves = [], refinement = { splitCharts: 0, maxDepth: 0 };
+    const allowed = new Int32Array(frames.length); // 只有当前父片的面会被标为 -1。
+    function visit(piece, angle, depth) {
+      if (!folded(piece,frames,check.resolution)) { leaves.push(piece); return; }
+      const parent = piece.triangles;
+      let groups;
+      while (depth < 4) {
+        depth++; angle /= 2;
+        const limit = cosineLimit(angle);
+        for (const t of parent) allowed[t] = -1;
+        groups = [];
+        for (const t of parent) {
+          if (allowed[t] === -1) groups.push(growRegion(t,0,limit,allowed,check.data).faces);
+        }
+        // 成员相同则展开结果也相同，直接试下一层的角度。
+        if (groups.length > 1) break;
+      }
+      if (!groups || groups.length === 1) groups = parent.map(t => [t]);
+      refinement.splitCharts++;
+      refinement.maxDepth = Math.max(refinement.maxDepth,depth);
+      for (const group of groups) {
+        group.sort((a,b) => a-b);
+        visit(flattenChart(mesh,group,frames,iterations,relax),angle,depth);
+      }
+    }
+    for (const p of pieces) visit(p,check.angle,0);
+    return { ...numberedCharts(mesh,leaves,frames), refinement };
+  }
+  return assembleCharts(mesh,pieces,frames);
+}
+
+function folded({ triangles, points, corners }, frames, resolution) {
+  if (triangles.length === 1) return false;
+  // 以落盘单精度和片的最大边长检查，避免世界单位或最终装箱缩放掩盖小片重叠。
+  const uv = points.map(([x,y]) => [Math.fround(x),Math.fround(y)]);
+  let size = 0;
+  for (const [x,y] of uv) size = Math.max(size,x,y);
+  if (!size) return triangles.some(t => frames[t].area > 0);
+  for (const p of uv) { p[0] /= size; p[1] /= size; }
+  const faces = [];
+  for (let i = 0; i < triangles.length; i++) {
+    const [a,b,c] = corners[i], tri = [uv[a],uv[b],uv[c]], signed = turn(...tri)/2;
+    if (signed <= 0 && frames[triangles[i]].area > 0) return true;
+    if (Math.abs(signed) > 1e-12) faces.push(tri);
+  }
+  return countOverlaps(faces,resolution,true) !== 0;
+}
+
+function assembleCharts(mesh, pieces, frames) {
+  const out = { verts: [], tris: new Uint32Array(mesh.tris.length), uvs: [], vertChart: [] };
+  if (mesh.colors) out.colors = [];
+  const chartArea3d = new Float64Array(pieces.length), chartAreaUv = new Float64Array(pieces.length);
+  for (const [id,{ triangles, vertices, corners, points }] of pieces.entries()) {
+    const start = out.vertChart.length;
+    vertices.forEach((v,i) => {
+      out.verts.push(...mesh.verts.subarray(3*v,3*v+3));
+      if (mesh.colors) out.colors.push(...mesh.colors.subarray(3*v,3*v+3));
+      out.vertChart.push(id);
+      out.uvs.push(Math.fround(points[i][0]), Math.fround(points[i][1]));
+    });
+    triangles.forEach((t,i) => {
+      for (let k = 0; k < 3; k++) out.tris[3*t+k] = start+corners[i][k];
+      chartArea3d[id] += frames[t].area;
+      chartAreaUv[id] += Math.abs(turn(...uvTriangle(out,t)))/2;
+    });
+  }
+  const result = makeMesh({ ...out, triMat: mesh.triMat?.slice(), triPart: mesh.triPart?.slice(), partNames: mesh.partNames?.slice() });
+  return { mesh: result, vertChart: Uint32Array.from(out.vertChart), chartArea3d, chartAreaUv };
+}
+
+function planarPiece(mesh, triangles, align) {
+  const piece = chartTopology(mesh,triangles);
+  const points = piece.vertices.map(v => [mesh.uvs[2*v],mesh.uvs[2*v+1]]);
+  // 每次从同一米制展开图取点，递归切分不会累积旋转舍入。
+  piece.points = align ? alignRectangle(points,piece.corners,piece.vertices) : points;
+  let w = 0, h = 0;
+  for (const [u,v] of piece.points) { w = Math.max(w,u); h = Math.max(h,v); }
+  return { ...piece, w, h, boxArea: w*h };
+}
+
+function cutPiece(mesh, piece, fill, depth, leaves) {
+  const { triangles, corners, points, w, h, boxArea } = piece;
+  let best, limit = 0.86*boxArea;
+  if (depth > 0 && triangles.length >= 4 && boxArea > 0) {
+    const area = corners.reduce((s,[a,b,c]) => s+Math.abs(turn(points[a],points[b],points[c]))/2,0);
+    if (area < fill*boxArea) {
+      for (const [axis,cut] of [[0,0.35*w],[0,0.5*w],[0,0.65*w],[1,0.5*h]]) {
+        const sides = [[],[]];
+        corners.forEach(([a,b,c],i) => {
+          const centroid = (points[a][axis]+points[b][axis]+points[c][axis])/3;
+          sides[Number(centroid >= cut)].push(triangles[i]);
+        });
+        if (sides.some(side => side.length < 2)) continue;
+        const children = sides.map(side => planarPiece(mesh,side,true));
+        const combined = children[0].boxArea+children[1].boxArea;
+        // 切位依次为长轴的三处和短轴中点。节省量并列时保留在前的切位。
+        if (combined < limit && (!best || limit-combined > tieTolerance(limit,combined))) {
+          best = children; limit = combined;
+        }
+      }
+    }
+  }
+  if (best) for (const child of best) cutPiece(mesh,child,fill,depth-1,leaves);
+  else leaves.push(piece);
+}
+
+function splitCharts(flat, fill, depth, frames) {
+  if (!fill || !depth) return flat;
+  const leaves = [];
+  for (const faces of groupFaces(flat.triChart,flat.charts)) {
+    cutPiece(flat.mesh,planarPiece(flat.mesh,faces,false),fill,depth,leaves);
+  }
+  if (leaves.length === flat.charts) return flat;
+  return numberedCharts(flat.mesh,leaves,frames);
+}
+
+function numberedCharts(mesh, leaves, frames) {
+  leaves.sort((a,b) => a.triangles[0]-b.triangles[0]);
+  const triChart = new Uint32Array(frames.length);
+  leaves.forEach((leaf,id) => { for (const t of leaf.triangles) triChart[t] = id; });
+  return { ...assembleCharts(mesh,leaves,frames), triChart, charts: leaves.length };
+}
+
+function chartBoxes(uvs, vertChart, count) {
+  const boxes = Array.from({ length: count }, (_, id) => ({ id, x: Infinity, y: Infinity, right: -Infinity, top: -Infinity }));
+  vertChart.forEach((id, i) => {
+    const b = boxes[id], u = uvs[2*i], v = uvs[2*i+1];
+    b.x = Math.min(b.x,u); b.y = Math.min(b.y,v);
+    b.right = Math.max(b.right,u); b.top = Math.max(b.top,v);
+  });
+  for (const b of boxes) {
+    if (!Number.isFinite(b.x)) throw new RangeError('片号必须连续');
+    b.w = b.right-b.x; b.h = b.top-b.y;
+  }
+  return boxes.sort((a,b) => Math.max(b.w,b.h)-Math.max(a.w,a.h) || a.id-b.id);
+}
+
+function subtractRect(free, used) {
+  const [x,y,r,t] = used, pieces = [], clipped = [];
+  for (const f of free) {
+    const [l,b,right,top] = f;
+    if (x >= right || r <= l || y >= top || t <= b) { pieces.push(f); continue; }
+    const start = pieces.length;
+    if (x > l) pieces.push([l,b,x,top]);
+    if (r < right) pieces.push([r,b,right,top]);
+    if (y > b) pieces.push([l,b,right,y]);
+    if (t < top) pieces.push([l,t,right,top]);
+    for (let i = start; i < pieces.length; i++) clipped.push(i);
+  }
+  // 原表已去包含。新碎片是原矩形的子集，只有新碎片可能被包含；相同者保留较早一项。
+  for (const i of clipped) {
+    const [l,b,r,t] = pieces[i];
+    for (let j = 0; j < pieces.length; j++) {
+      const q = pieces[j];
+      if (!q || j === i || q[0] > l || q[1] > b || q[2] < r || q[3] < t) continue;
+      if (j < i || q[0] < l || q[1] < b || q[2] > r || q[3] > t) { pieces[i] = null; break; }
+    }
+  }
+  return pieces.filter(Boolean);
+}
+
+function placeRectangles(boxes, scale, gap, rotate, rule) {
+  let free = [[gap,gap,1,1]];
+  const placements = [];
+  for (const box of boxes) {
+    let best;
+    for (const [x,y,right,top] of free) {
+      for (let swap = 0; swap <= Number(rotate && box.w !== box.h); swap++) {
+        const w = scale*(swap ? box.h : box.w), h = scale*(swap ? box.w : box.h);
+        const r = x+w+gap, t = y+h+gap, dw = right-r, dh = top-t;
+        if (dw < 0 || dh < 0) continue;
+        let first = 0, second = 0; // 左下规则仅比较下面的 y、x。
+        if (rule === 'short-side') { first = Math.min(dw,dh); second = Math.max(dw,dh); }
+        if (rule === 'area') { first = (right-x)*(top-y)-(w+gap)*(h+gap); second = Math.min(dw,dh); }
+        if (!best || (first-best.first || second-best.second || y-best.y || x-best.x || swap-best.swap) < 0) {
+          best = { x, y, r, t, w, h, swap, first, second };
+        }
+      }
+    }
+    if (!best) return null;
+    placements[box.id] = best;
+    free = subtractRect(free, [best.x,best.y,best.r,best.t]);
+  }
+  return placements;
+}
+
+function uvTriangle({ uvs, tris }, t) {
+  const points = [];
+  for (let h = 3*t; h < 3*t+3; h++) points.push([uvs[2*tris[h]], uvs[2*tris[h]+1]]);
+  return points;
+}
+
+function packBoxes(mesh, vertChart, boxes, { padding = 4, resolution = 1024, rotate = true, rule = 'short-side' }) {
+  if (!Number.isFinite(resolution) || resolution <= 0 || !Number.isFinite(padding) || padding < 0)
+    throw new RangeError('无效的分辨率或间距');
+  if (!['short-side','area','bottom-left'].includes(rule)) throw new RangeError('未知的装箱规则');
+  const count = boxes.length, gap = padding/resolution;
+  let placements = placeRectangles(boxes, 0, gap, rotate, rule);
+  if (!placements) return null;
+  const longest = count ? Math.max(boxes[0].w, boxes[0].h) : 0;
+  let scale = 1;
+  if (longest > 0) {
+    // 严格大于最长边倒数的最小二次幂，二分不会给整像素矩形引入十进制舍入。
+    let lo = 0, hi = 2**(Math.floor(-Math.log2(longest))+1);
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo+hi)/2, trial = placeRectangles(boxes, mid, gap, rotate, rule);
+      if (trial) { lo = mid; placements = trial; } else hi = mid;
+    }
+    if (lo === 0) return null;
+    scale = lo;
+  }
+  const rects = new Float32Array(4*count), uvs = new Float32Array(mesh.uvs.length);
+  const byId = [];
+  for (const b of boxes) {
+    byId[b.id] = b;
+    const p = placements[b.id];
+    rects.set([p.x,p.y,p.x+p.w,p.y+p.h], 4*b.id);
+  }
+  vertChart.forEach((id,i) => {
+    const b = byId[id], p = placements[id], u = mesh.uvs[2*i]-b.x, v = mesh.uvs[2*i+1]-b.y;
+    uvs[2*i] = p.x + scale*(p.swap ? b.h-v : u);
+    uvs[2*i+1] = p.y + scale*(p.swap ? u : v);
+  });
+  return { mesh: makeMesh({ ...mesh, uvs }), scale, rects };
+}
+
+const noRoom = () => new RangeError('给定间距和分辨率无法容纳所有片');
+
+export function packCharts(mesh, vertChart, opts = {}) {
+  const boxes = chartBoxes(mesh.uvs,vertChart,groupCount(vertChart,mesh.verts.length/3));
+  const packed = packBoxes(mesh,vertChart,boxes,opts);
+  if (!packed) throw noRoom();
+  let coverage = 0;
+  for (let t = 0; t < mesh.tris.length/3; t++) coverage += Math.abs(turn(...uvTriangle(packed.mesh,t)))/2;
+  const result = makeMesh({ verts: mesh.verts.slice(), tris: mesh.tris.slice(), uvs: packed.mesh.uvs,
+    colors: mesh.colors?.slice(), triMat: mesh.triMat?.slice(), triPart: mesh.triPart?.slice(), partNames: mesh.partNames?.slice() });
+  return { ...packed, mesh: result, coverage };
+}
+
+// 用三个有向半平面裁剪三角形，逆时针与顺时针的输入走相同的内侧判定。
+function intersectionArea(polygon, boundary) {
+  const sign = Math.sign(turn(...boundary));
+  for (let i = 0; i < 3; i++) {
+    const a = boundary[i], b = boundary[(i+1)%3];
+    const side = polygon.map(p => sign*turn(a,b,p));
+    if (side.every(d => d <= 0)) return 0;
+    if (side.every(d => d >= 0)) continue;
+    const clipped = [];
+    for (let j = 0; j < polygon.length; j++) {
+      const k = (j+1)%polygon.length, p = polygon[j], q = polygon[k];
+      if (side[j] >= 0) clipped.push(p);
+      if ((side[j] < 0 && side[k] > 0) || (side[j] > 0 && side[k] < 0)) {
+        const f = side[j]/(side[j]-side[k]);
+        clipped.push([p[0]+f*(q[0]-p[0]), p[1]+f*(q[1]-p[1])]);
+      }
+    }
+    polygon = clipped;
+  }
+  let twice = 0;
+  for (let i = 2; i < polygon.length; i++) twice += turn(polygon[0],polygon[i-1],polygon[i]);
+  return Math.abs(twice)/2;
+}
+
+function countOverlaps(triangles, resolution, firstOnly = false) {
+  if (triangles.length < 2) return 0;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const bounds = triangles.map(([a,b,c]) => {
+    const l = Math.min(a[0],b[0],c[0]), r = Math.max(a[0],b[0],c[0]);
+    const d = Math.min(a[1],b[1],c[1]), t = Math.max(a[1],b[1],c[1]);
+    x0 = Math.min(x0,l); x1 = Math.max(x1,r); y0 = Math.min(y0,d); y1 = Math.max(y1,t);
+    return [l,d,r,t];
+  });
+  // 每轴约 √面数个桶，四分之一像素内的边界候选交给精确裁剪；真正的重叠按面积计。
+  const side = Math.ceil(Math.sqrt(triangles.length)), tolerance = 0.25/resolution;
+  const w = Math.max((x1-x0)/side,tolerance), h = Math.max((y1-y0)/side,tolerance);
+  const cell = (v, origin, size) => Math.min(side-1, Math.max(0, Math.floor((v-origin)/size)));
+  const buckets = new Map(), seen = new Int32Array(triangles.length).fill(-1);
+  let overlap = 0;
+  for (const [i, [l,b,r,t]] of bounds.entries()) {
+    const left = cell(l-tolerance,x0,w), right = cell(r+tolerance,x0,w);
+    const bottom = cell(b-tolerance,y0,h), top = cell(t+tolerance,y0,h);
+    for (let y = bottom; y <= top; y++) for (let x = left; x <= right; x++) {
+      const key = y*side+x;
+      let bucket = buckets.get(key);
+      if (!bucket) { bucket = []; buckets.set(key,bucket); }
+      for (const j of bucket) {
+        if (seen[j] === i) continue;
+        seen[j] = i;
+        const q = bounds[j];
+        if (r <= q[0] || t <= q[1] || l >= q[2] || b >= q[3]) continue;
+        if (intersectionArea(triangles[i],triangles[j]) > 1e-12) {
+          if (firstOnly) return 1;
+          overlap++;
+        }
+      }
+      bucket.push(i);
+    }
+  }
+  return overlap;
+}
+
+function stretch({ base, x, y }, [a,b,c], density) {
+  if (!density) return Infinity;
+  const ux = (b[0]-a[0])/base, vx = (b[1]-a[1])/base;
+  const uy = (c[0]-a[0]-x*ux)/y, vy = (c[1]-a[1]-x*vx)/y;
+  const xx = ux*ux+vx*vx, yy = uy*uy+vy*vy, xy = ux*uy+vx*vy;
+  // 最大特征值除以 |det J|，避免用两项近似相等的数相减求小奇异值。
+  return (xx+yy+Math.hypot(xx-yy,2*xy))/(2*density);
+}
+
+export function atlasMetrics(mesh, { resolution = 1024 } = {}) {
+  return measureAtlas(mesh,resolution,meshFrames(mesh));
+}
+
+function measureAtlas(mesh, resolution, frames) {
+  if (!Number.isFinite(resolution) || resolution <= 0 || !mesh.uvs) throw new RangeError('需要有效分辨率与贴图坐标');
+  let coverage = 0, positive = 0, negative = 0, outOfRange = 0, stretchMax = 1;
+  let weight = 0, mean = 0, varianceSum = 0;
+  const triangles = [];
+  for (let i = 0; i < mesh.uvs.length; i += 2) {
+    const u = mesh.uvs[i], v = mesh.uvs[i+1];
+    if (u < 0 || u > 1 || v < 0 || v > 1) outOfRange++;
+  }
+  for (let t = 0; t < mesh.tris.length/3; t++) {
+    const tri = uvTriangle(mesh,t), signed = turn(...tri)/2, areaUv = Math.abs(signed);
+    coverage += areaUv;
+    if (signed > 0) positive++;
+    if (signed < 0) negative++;
+    if (areaUv > 1e-12) triangles.push(tri);
+    const frame = frames[t];
+    if (!frame.area) continue;
+    const density = areaUv/frame.area, d = density-mean;
+    weight += frame.area;
+    mean += d*(frame.area/weight);
+    varianceSum += frame.area*d*(density-mean);
+    stretchMax = Math.max(stretchMax, stretch(frame,tri,density));
+  }
+  const texelCv = mean ? Math.sqrt(Math.max(0,varianceSum)/weight)/mean : 0;
+  return { overlap: countOverlaps(triangles,resolution), coverage, texelCv, stretchMax,
+    flipped: Math.min(positive,negative), outOfRange };
+}
+
+// 第一项保留原布局。圆环、球与高细分球的实测分别选出以下三个角度；
+// 同角度相邻以复用展开图。填充率超过 0.86 的无重叠片在面积上已经不可能省足 14%。
+const candidates = [
+  [1, 0, 'short-side'],
+  [19/16, 0.86, 'short-side'],
+  [21.5/16, 0.75, 'area'],
+  [21.5/16, 0.75, 'bottom-left'],
+  [29.5/16, 0.86, 'short-side'],
+];
+
+export function buildAtlas(mesh, opts = {}) {
+  const { search = true, maxAngleDeg = 16, minTris = 4, splitDepth = 3, splitFill = 0, rule = 'short-side',
+    iterations = 8, relax = 0.65, resolution = 1024 } = opts;
+  if (!(splitFill >= 0 && splitFill <= 1) || !Number.isInteger(splitDepth) || splitDepth < 0)
+    throw new RangeError('无效的切分阈值或深度');
+  if (!(maxAngleDeg >= 0 && maxAngleDeg <= 180)) throw new RangeError('无效的分片角度');
+  const table = search ? candidates : [[1,splitFill,rule]], tried = [];
+  const data = growthData(mesh), { frames } = data;
+  let lastAngle, flat, best, bestScore = -Infinity;
+  const layouts = new Map();
+  for (const [index,[angleFactor,fill,packingRule]] of table.entries()) {
+    const angle = Math.min(180,maxAngleDeg*angleFactor);
+    if (angle !== lastAngle) {
+      const seg = growCharts(mesh,angle,minTris,data);
+      if (!flat || flat.refinement.splitCharts || seg.charts !== flat.charts || !seg.triChart.every((c,t) => c === flat.triChart[t])) {
+        flat = unwrap(mesh,seg.triChart,iterations,relax,frames,{ angle,data,resolution });
+        layouts.clear();
+      }
+      lastAngle = angle;
+    }
+    if (!layouts.has(fill)) {
+      const cut = splitCharts(flat,fill,splitDepth,frames);
+      layouts.set(fill,{ cut, boxes: chartBoxes(cut.mesh.uvs,cut.vertChart,cut.charts) });
+    }
+    const { cut, boxes } = layouts.get(fill);
+    const candidate = { index, angleFactor, splitFill: fill, rule: packingRule };
+    const packed = packBoxes(cut.mesh,cut.vertChart,boxes,{ ...opts, rule: packingRule });
+    if (!packed) {
+      tried.push({ ...candidate, coverage: null, texelCv: null, charts: cut.charts });
+      continue;
+    }
+    const metrics = measureAtlas(packed.mesh,resolution,frames);
+    const { coverage, texelCv, overlap, flipped, outOfRange } = metrics;
+    tried.push({ ...candidate, coverage, texelCv, charts: cut.charts });
+    const score = coverage-0.08*texelCv;
+    if (!overlap && !flipped && !outOfRange && score > bestScore) {
+      best = { ...packed, triChart: cut.triChart, vertChart: cut.vertChart, charts: cut.charts, metrics, candidate,
+        refinement: flat.refinement };
+      bestScore = score;
+    }
+  }
+  if (!best) {
+    if (tried.every(row => row.coverage === null)) throw noRoom();
+    throw new Error('没有无重叠、无翻转且全部坐标在图内的候选');
+  }
+  return { ...best, tried };
+}
