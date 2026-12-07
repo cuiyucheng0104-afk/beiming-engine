@@ -102,6 +102,20 @@
     "poseEyes"
    ]
   },
+  "engine/form/hull.js": {
+   "stability": "experimental",
+   "exports": [
+    "candidateAxes",
+    "computeConvexHull",
+    "decomposeConvexHulls",
+    "decomposeConvexHullsPerPart",
+    "hullPairIntersects",
+    "hullPlanes",
+    "hullRayIntersect",
+    "hullSignedDistancePoint",
+    "splitTrisByPlane"
+   ]
+  },
   "engine/form/loft.js": {
    "stability": "stable",
    "exports": [
@@ -113,6 +127,16 @@
     "ringsAt",
     "sideAngle",
     "unwrap"
+   ]
+  },
+  "engine/form/physics.js": {
+   "stability": "experimental",
+   "exports": [
+    "MATERIAL_DENSITIES",
+    "computeBodyInertia",
+    "computePhysicsReport",
+    "inferDensityFromMaterial",
+    "stabilizePositions"
    ]
   },
   "engine/form/plants.js": {
@@ -142,6 +166,12 @@
     "petalDisc",
     "petalFan",
     "scallop"
+   ]
+  },
+  "engine/form/retopo.js": {
+   "stability": "experimental",
+   "exports": [
+    "localRemesh"
    ]
   },
   "engine/form/rock.js": {
@@ -177,6 +207,18 @@
    "stability": "experimental",
    "exports": [
     "subdivideLoop"
+   ]
+  },
+  "engine/form/surface-weights.js": {
+   "stability": "experimental",
+   "exports": [
+    "SURFACE_CLASS_NAMES",
+    "classifyFaces",
+    "computeCurvature",
+    "computeOpenness",
+    "computeStaticLight",
+    "computeSurfaceWeights",
+    "weightOverlayColors"
    ]
   },
   "engine/shade/noise.glsl.js": {
@@ -310,6 +352,14 @@
     "integratePath"
    ]
   },
+  "engine/stage/nav-graph.js": {
+   "stability": "experimental",
+   "exports": [
+    "bakeNavGraph",
+    "createWalker",
+    "simulateWalkGaze"
+   ]
+  },
   "engine/stage/outline.js": {
    "stability": "stable",
    "exports": [
@@ -357,6 +407,13 @@
    "exports": [
     "DEBUG_VIEWS",
     "createDebugView"
+   ]
+  },
+  "engine/look/diag-gbuf.js": {
+   "stability": "experimental",
+   "exports": [
+    "createDiagGbuf",
+    "readMrtAttachment"
    ]
   },
   "engine/look/fog.js": {
