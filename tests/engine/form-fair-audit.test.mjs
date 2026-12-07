@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector/promises';
-import { buildBvh, makeMesh, mergeMeshes, meshBounds } from '../../engine/form/bvh.js';
+import { buildBvh, makeMesh, mergeMeshes, meshBounds, meshStats } from '../../engine/form/bvh.js';
 import { auditGeometry, computeDihedralHygiene, computeVertexMeanCurvature, fairPositions } from '../../engine/form/fair.js';
 
 function box8(cx, cy, cz, sx, sy, sz) {
@@ -472,7 +472,7 @@ test('穿插已并岛时无需建立子 BVH', async () => {
   }
 });
 
-test('两万独立三角形格阵逐件成岛', t => {
+test('两万独立三角形格阵逐件成岛', () => {
   const verts = [], tris = [];
   for (let z = 0; z < 100; z++) {
     for (let x = 199; x >= 0; x--) {
@@ -482,11 +482,41 @@ test('两万独立三角形格阵逐件成岛', t => {
     }
   }
   const mesh = makeMesh({ verts, tris });
-  const start = performance.now();
   const report = auditGeometry(mesh, { gapTolRatio: 0.0001 });
-  t.diagnostic(`两万件格阵审计 ${(performance.now() - start).toFixed(2)} ms`);
   assert.equal(report.components, 20000);
   assert.equal(report.contactIslands, 20000);
   assert.equal(report.floating.length, 19999);
   assert.equal(report.minFloatingGap, 1 - 0.0625);
+});
+
+test('退化面自己的一对反向半边不算封闭：该件按面积占比', () => {
+  const hanging = uprightTetra(3, [2, 0, -1]);
+  const withSliver = makeMesh({ verts: hanging.verts, tris: [...hanging.tris, 1, 4, 1] });
+  const report = auditGeometry(mergeMeshes([withSliver, place(uprightTetra(3), 0, 10, 0, 0)]));
+  assert.equal(meshStats(withSliver).watertight, false);
+  assert.equal(report.components, 2);
+  // 两件面积相同：开口件按面积得 1/2，封闭件按体积得 1，归一后是 1/3 与 2/3。
+  near(report.floating[0].share, 1 / 3, 1e-12);
+  assert.equal(report.floating[0].comp, 0);
+});
+
+test('主岛由多件靠接触串成时，悬浮件的间隙取到最近的那一件', () => {
+  const row = [0, 1.0005, 2.001].map(x => box8(x, 0, 0, 1, 1, 1));
+  const report = auditGeometry(mergeMeshes([...row, box8(2.901, 0, 0, 0.2, 0.2, 0.2)]));
+  assert.equal(report.components, 4);
+  assert.equal(report.contactIslands, 2);
+  assert.equal(report.floating.length, 1);
+  assert.equal(report.floating[0].comp, 3);
+  near(report.floating[0].gap, 0.3, 1e-12);
+  near(report.minFloatingGap, 0.3, 1e-12);
+});
+
+test('整步回正会压塌面时减半再试，细长盒的体积差比整步丢弃时小', () => {
+  const sliver = makeMesh({ verts: [-20,0,-0.2, 16.4,-0.0035,0, -10,0,-0.16, 18,0,0, -10,0,0.2, 17,-0.00324,0.2,
+    -10,0.0035,0.1, 18,0,0.2], tris: unitBox().tris });
+  const result = fairPositions(sliver, { iters: 4, tau: 0.2, restore: 0, creaseDeg: 180 });
+  // 整步丢弃时体积差 28.99%；减半重试后 7.16%，并如实报在 volumeRelDelta 里。
+  near(result.volumeRelDelta, 0.071649, 1e-5);
+  const after = meshStats({ verts: result.verts, tris: sliver.tris }).volume, before = meshStats(sliver).volume;
+  near(Math.abs(after - before) / Math.abs(before), result.volumeRelDelta, 1e-9);
 });

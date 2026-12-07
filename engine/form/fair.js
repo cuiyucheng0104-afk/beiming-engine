@@ -5,6 +5,7 @@
 //       每轮光顺加体积回正，每点最多移动 maxStep；收尾回正另算一步，也受此限。体积可能有余差，以 volumeRelDelta 为准。
 //   auditGeometry(mesh, {bvh, gapTolRatio, macroShareThresh, creaseDeg, symSamples, maxPairs, seed}?)
 //       → 连通件、接触岛、悬浮间隙、件内与跨件交对、面板起伏和两个竖直镜面的采样误差。
+//       bvh 须由同一网格建成；建树后原地改过网格数组的要重建，这里查不出来。
 //       intersectionsTruncated 为真时，跨件交对可能漏计，并岛可能不全，接触岛和悬浮件可能偏多；应调大 maxPairs 重算。
 import { mulberry } from '../core/math.js';
 import { makeMesh, meshBounds, meshStats, buildBvh, closestPoint, selfIntersectingTris } from './bvh.js';
@@ -38,7 +39,7 @@ function edgeTable({ verts, tris }) {
       for (let k = start; k < end; k++) edgeOfHalf[order[k]] = edges.length;
       const paired = end - start === 2;
       edges.push({ a, b, count: end - start, first: Math.floor(h / 3),
-        opposed: paired && tris[h] !== tris[order[start + 1]],
+        opposed: paired && tris[h] !== tris[order[start + 1]] && Math.floor(h / 3) !== Math.floor(order[start + 1] / 3),
         second: paired ? Math.floor(order[start + 1] / 3) : -1 });
     }
     start = end;
@@ -342,7 +343,12 @@ export function fairPositions(mesh, { iters = 3, tau = 0.0025, restore = 0.35, c
       const scale = maxStep / length;
       for (let k = a; k < a + 3; k++) trial.verts[k] = start[k] + (trial.verts[k] - start[k]) * scale;
     }
-    return collapses(trial, trial.verts, protectedFaces, threshold) ? candidate : trial.verts;
+    // 整步回正压塌面时把修正量减半再试两次；候选与整步都在限步之内，中间的点也在。
+    for (let scale = 1; scale >= 0.25; scale /= 2) {
+      const verts = scale === 1 ? trial.verts : candidate.map((x, i) => x + scale * (trial.verts[i] - x));
+      if (!collapses(trial, verts, protectedFaces, threshold)) return verts;
+    }
+    return candidate;
   }
   const current = { verts: result.verts, tris };
   for (let round = 0; round < iters; round++) {
