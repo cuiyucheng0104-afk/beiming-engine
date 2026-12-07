@@ -88,12 +88,31 @@ function cornerFrames({ verts, tris }, cutoff) {
   return { faceNormals, areas, corners };
 }
 
-function splitLow(low, { corners }) {
+function faceTangents({ verts, uvs, tris }, areas) {
+  return Array.from(areas, (area, f) => {
+    if (!area) return null;
+    const a = tris[3*f], b = tris[3*f+1], c = tris[3*f+2];
+    const du1 = uvs[2*b] - uvs[2*a], dv1 = uvs[2*b+1] - uvs[2*a+1];
+    const du2 = uvs[2*c] - uvs[2*a], dv2 = uvs[2*c+1] - uvs[2*a+1];
+    const det = du1*dv2 - du2*dv1;
+    if (Math.abs(det) < 1e-12) return null;
+    const p = triple(verts, 3*a);
+    const e1 = plusScaled(triple(verts, 3*b), p, -1), e2 = plusScaled(triple(verts, 3*c), p, -1);
+    const tangent = unit(divide(plusScaled(times(e1, dv2), e2, -dv1), det));
+    const bitangent = unit(divide(plusScaled(times(e2, du1), e1, -du2), det));
+    const weight = Math.max(area, 1e-10);
+    return { sign: det < 0 ? -1 : 1, tangent: times(tangent, weight), bitangent: times(bitangent, weight) };
+  });
+}
+
+function splitLow(low, corners, bases) {
   const byVertex = new Array(low.verts.length / 3), originals = [], firstCorner = [];
   const tris = new Uint32Array(low.tris.length);
   for (let h = 0; h < tris.length; h++) {
     const v = low.tris[h], variants = byVertex[v] ??= [];
+    const sign = bases[Math.floor(h/3)]?.sign;
     let id = variants.find(i => {
+      if (bases[Math.floor(firstCorner[i]/3)]?.sign !== sign) return false;
       const off = 3*firstCorner[i];
       return Object.is(corners[off], corners[3*h]) && Object.is(corners[off+1], corners[3*h+1]) &&
         Object.is(corners[off+2], corners[3*h+2]);
@@ -120,33 +139,20 @@ function splitLow(low, { corners }) {
   return { mesh, normals, firstCorner };
 }
 
-function buildTangents({ verts, uvs, tris }, firstCorner, { faceNormals, areas, corners }) {
+function buildTangents({ verts, tris }, firstCorner, corners, bases) {
   const accT = new Float64Array(verts.length), accB = new Float64Array(verts.length);
-  for (let f = 0; f < areas.length; f++) {
-    const a = tris[3*f], b = tris[3*f+1], c = tris[3*f+2];
-    const du1 = uvs[2*b] - uvs[2*a], dv1 = uvs[2*b+1] - uvs[2*a+1];
-    const du2 = uvs[2*c] - uvs[2*a], dv2 = uvs[2*c+1] - uvs[2*a+1];
-    const det = du1*dv2 - du2*dv1;
-    let tangent, bitangent;
-    if (areas[f] && Math.abs(det) >= 1e-12) {
-      const e1 = plusScaled(triple(verts, 3*b), triple(verts, 3*a), -1);
-      const e2 = plusScaled(triple(verts, 3*c), triple(verts, 3*a), -1);
-      tangent = unit(divide(plusScaled(times(e1, dv2), e2, -dv1), det));
-      bitangent = unit(divide(plusScaled(times(e2, du1), e1, -du2), det));
-    } else {
-      tangent = perpendicular(faceNormals[f]);
-      bitangent = cross(faceNormals[f], tangent);
-    }
-    const weight = Math.max(areas[f], 1e-10);
-    for (const id of [a, b, c]) {
-      for (let k = 0; k < 3; k++) {
-        accT[3*id+k] += tangent[k]*weight;
-        accB[3*id+k] += bitangent[k]*weight;
-      }
+  for (let h = 0; h < tris.length; h++) {
+    const basis = bases[Math.floor(h/3)];
+    if (!basis) continue;
+    const at = 3*tris[h];
+    for (let k = 0; k < 3; k++) {
+      accT[at+k] += basis.tangent[k];
+      accB[at+k] += basis.bitangent[k];
     }
   }
   const tangents = new Float32Array(4*firstCorner.length);
   for (let i = 0; i < firstCorner.length; i++) {
+    // 无朝向顶点的两项累加均为零，得到垂线与正手性，副切线即 n × t。
     const n = triple(corners, 3*firstCorner[i]), t = tangentOf(triple(accT, 3*i), n);
     tangents.set(t, 4*i);
     tangents[4*i+3] = dot(cross(n, t), triple(accB, 3*i)) < 0 ? -1 : 1;
@@ -162,8 +168,11 @@ function rasterize({ tris, uvs }, areas, size, mask, visit) {
     const y0 = (1-uvs[2*a+1])*size, y1 = (1-uvs[2*b+1])*size, y2 = (1-uvs[2*c+1])*size;
     const d = (y1-y2)*(x0-x2) + (x2-x1)*(y0-y2);
     if (Math.abs(d) < 1e-10) continue;
-    const xmin = clamp(Math.floor(Math.min(x0,x1,x2)), 0, size-1), xmax = clamp(Math.ceil(Math.max(x0,x1,x2)), 0, size-1);
-    const ymin = clamp(Math.floor(Math.min(y0,y1,y2)), 0, size-1), ymax = clamp(Math.ceil(Math.max(y0,y1,y2)), 0, size-1);
+    const left = Math.min(x0,x1,x2), right = Math.max(x0,x1,x2);
+    const top = Math.min(y0,y1,y2), bottom = Math.max(y0,y1,y2);
+    if (right < 0.5 || left > size-0.5 || bottom < 0.5 || top > size-0.5) continue;
+    const xmin = Math.max(0, Math.floor(left)), xmax = Math.min(size-1, Math.ceil(right));
+    const ymin = Math.max(0, Math.floor(top)), ymax = Math.min(size-1, Math.ceil(bottom));
     for (let y = ymin; y <= ymax; y++) {
       for (let x = xmin; x <= xmax; x++) {
         const pixel = y*size + x;
@@ -188,11 +197,14 @@ function project(bvh, { corners, faceNormals }, d, p, n) {
     const off = 9*tri;
     return surfaceNormal(blend(corners, off, off+3, off+6, bary), faceNormals[tri]);
   }
-  const origin = plusScaled(p, n, d);
-  const hit = raycast(bvh, origin, times(n, -1), { tMax: 2*d });
-  if (hit) {
+  const origin = plusScaled(p, n, d), dir = times(n, -1), tMax = 2*d;
+  let tMin = 0;
+  for (let attempt = 0; attempt < 8 && tMin <= tMax; attempt++) {
+    const hit = raycast(bvh, origin, dir, { tMin, tMax });
+    if (!hit) break;
     const bary = [1-hit.u-hit.v, hit.u, hit.v], normal = normalAt(hit.tri, bary);
     if (dot(normal, n) > 0.05) return { point: plusScaled(origin, n, -hit.t), normal, tri: hit.tri, bary };
+    tMin = hit.t + Math.max(1e-9*d, 1e-12*hit.t);
   }
   const { point, tri, bary } = closestPoint(bvh, p);
   const normal = normalAt(tri, bary);
@@ -240,10 +252,11 @@ export function bakePbrMaps(low, high = null, {
   if (!(Number.isFinite(cage) && cage > 0 && cage <= 1)) throw new RangeError('cage 超出范围');
   checkMaterials(materials);
   const cutoff = Math.cos(creaseDeg*Math.PI/180), frames = cornerFrames(low, cutoff);
-  const { mesh, normals, firstCorner } = splitLow(low, frames);
-  const tangents = buildTangents(mesh, firstCorner, frames);
+  const bases = faceTangents(low, frames.areas);
+  const { mesh, normals, firstCorner } = splitLow(low, frames.corners, bases);
+  const tangents = buildTangents(mesh, firstCorner, frames.corners, bases);
   const highFrames = same ? null : cornerFrames(high, cutoff), bvh = same ? null : buildBvh(high);
-  const d = cage*Math.max(meshBounds(low).diag, 1e-4);
+  const d = cage*meshBounds(low).diag;
   const sdf = buildSdfGrid3D(high, { res: sdfRes });
   const count = resolution*resolution, mask = new Uint8Array(count);
   const normalRgb = rgbImage(count, 128, 128, 255), ormRgb = rgbImage(count, 255, 204, 0);
@@ -283,8 +296,10 @@ export function bakePbrMaps(low, high = null, {
     aoRadius === undefined ? undefined : { radius: aoRadius });
   let sumAo = 0;
   for (let i = 0; i < bakedTexels; i++) {
-    ormRgb[3*pixels[i]] = quantize(ao[i]);
-    sumAo += ao[i];
+    const value = ao[i];
+    if (!Number.isFinite(value)) throw new RangeError('像素 ' + pixels[i] + ' 的遮蔽值不是有限数');
+    ormRgb[3*pixels[i]] = quantize(value);
+    sumAo += value;
   }
   const maps = albedoRgb ? [normalRgb, ormRgb, albedoRgb] : [normalRgb, ormRgb];
   const dilatedTexels = dilateGutter(maps, mask, resolution, resolution, 8);

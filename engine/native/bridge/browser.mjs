@@ -7,7 +7,8 @@
 //           import(module)[export](args) → Object3D（或 { group | scene | root | object, length?, … }）
 //           → 可选：按 clip.pose 逐帧采样所有子节点的位置 / 旋转 / 缩放与 morph 权重，生成一段关键帧动画
 //           → 材质换成普通 PBR（MeshBasicMaterial 视为自发光；保留贴图、顶点色、双面、透明）→ 统一缩放 → GLB
-//           preservePbrMaps: true 时再透传法线、遮蔽、粗糙度、金属度贴图，带粗糙度/金属度贴图时对应系数置 1。
+//           preservePbrMaps: true 时再透传法线、遮蔽、粗糙度、金属度贴图，带粗糙度/金属度贴图时对应系数置 1；
+//           这四张里有压缩贴图（CompressedTexture）会报错，要先转成普通贴图。
 //     配方：{ to, recipe, … }  配方模块自己 build(ctx, asset) → { scene, clips, report }，可选 verify(ctx, bytes, 全部字节)
 import * as T from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
@@ -43,6 +44,8 @@ function standardOf(old, n, prefix, pbrMaps = false) {
   if(old.side!==undefined&&old.side!==T.FrontSide) m.side=old.side;
   if(old.transparent){m.transparent=true;m.opacity=old.opacity;}
   if(pbrMaps){
+    for(const key of ['normalMap','aoMap','roughnessMap','metalnessMap'])
+      assert(!old[key]?.isCompressedTexture,`材质 ${m.name} 的 ${key} 是压缩贴图，preservePbrMaps 导不出；先转成普通贴图再导出`);
     if(old.normalMap){
       m.normalMap=old.normalMap;
       if(old.normalScale) m.normalScale.copy(old.normalScale);

@@ -14,6 +14,11 @@ function quadMirror() {
   return makeMesh({ ...quad(), uvs: [1,0, 0,0, 0,1, 1,1] });
 }
 
+function quadLayer(low, height, material, reversed = false) {
+  return makeMesh({ verts: low.verts.map((x,i) => i%3 === 1 ? height : x),
+    tris: reversed ? [0,2,1, 0,3,2] : low.tris, triMat: [material,material] });
+}
+
 function tiltHigh(axis, deg) {
   const s = Math.sin(deg*Math.PI/180), c = Math.cos(deg*Math.PI/180);
   const e1 = axis === 'v' ? [1,0,0] : [c,-s,0], e2 = axis === 'v' ? [0,s,c] : [0,0,1];
@@ -110,6 +115,28 @@ test('斜面的绿通道朝 v 增大，镜像 u 翻转红通道与切线符号',
   }
 });
 
+test('正向与镜像图岛共用的顶点拆开，两面的每个角保留各自的手性', () => {
+  const low = { verts: [0,0,0, 1,0,0, 0,0,-1, -1,0,0, 0,0,1], tris: [0,1,2, 0,3,4],
+    uvs: [0.5,0.5, 1,0.5, 0.5,1, 1,0.5, 0.5,0] };
+  const { mesh, tangents } = bakePbrMaps(low,null,small);
+  assert.deepEqual(Array.from(mesh.tris,id => tangents[4*id+3]), [1,1,1, -1,-1,-1]);
+  assert.notEqual(mesh.tris[0],mesh.tris[3]);
+  assert.equal(mesh.verts.length/3,6);
+});
+
+test('无朝向面的切线由输出顶点的平滑法线决定', () => {
+  const box = box8(0,0,0,1,1,1);
+  const uvs = Array.from({ length: 8 }, (_,i) => [i&1, (i>>1)&1]).flat();
+  const { mesh, normals, tangents } = bakePbrMaps({ ...box, uvs },null,{ ...small, creaseDeg:100 });
+  // 仅前后四个三角形具有 UV 面积，其余八个三角形共用无朝向类。
+  for (const id of mesh.tris.subarray(12)) {
+    const [x,y,z] = pixel(normals,id);
+    const v = Math.abs(y) < 0.9 ? [z,0,-x] : [0,-z,y], len = Math.hypot(...v);
+    for (let k = 0; k < 3; k++) assert.ok(Math.abs(tangents[4*id+k] - v[k]/len) < 1e-7);
+    assert.equal(tangents[4*id+3],1);
+  }
+});
+
 test('折痕按三角形面积加权拆点，UV 片界的重复位置共享角法线', () => {
   const box = box8(0,0,0,1,1,1);
   const uvs = Array.from({ length: 8 }, (_,i) => [0.1+0.8*(i&1), 0.1+0.8*((i>>1)&1)]).flat();
@@ -117,7 +144,7 @@ test('折痕按三角形面积加权拆点，UV 片界的重复位置共享角�
   const soft = bakePbrMaps({ ...box, uvs }, null, { ...small, creaseDeg: 100 });
   assert.equal(hard.mesh.verts.length/3, 24);
   assert.deepEqual(pixel(hard.normals,0), [0,0,-1]);
-  assert.equal(soft.mesh.verts.length/3, 8);
+  assert.equal(soft.mesh.verts.length/3, 16);
   assert.deepEqual(pixel(soft.normals,0), Array(3).fill(Math.fround(-1/Math.sqrt(3))));
   for (const [k,x] of [-2/3,1/3,-2/3].entries()) assert.ok(Math.abs(soft.normals[3+k]-x) < 1e-7);
   for (const { mesh } of [hard,soft]) assert.deepEqual([...mesh.tris.subarray(0,6)], [0,1,2,2,1,3]);
@@ -126,7 +153,12 @@ test('折痕按三角形面积加权拆点，UV 片界的重复位置共享角�
   assert.equal(atlas.verts.length/3, 24);
   assert.equal(seams.mesh.verts.length/3, 24);
   const expected = new Map();
-  for (let i = 0; i < 8; i++) expected.set(pixel(soft.mesh.verts,i).join(','), pixel(soft.normals,i));
+  for (let i = 0; i < 16; i++) {
+    const key = pixel(soft.mesh.verts,i).join(','), normal = pixel(soft.normals,i);
+    if (expected.has(key)) assert.deepEqual(normal, expected.get(key));
+    expected.set(key,normal);
+  }
+  assert.equal(expected.size,8);
   for (let i = 0; i < 24; i++) assert.deepEqual(pixel(seams.normals,i), expected.get(pixel(seams.mesh.verts,i).join(',')));
 });
 
@@ -140,6 +172,7 @@ function checkSphere(result) {
   for (let h = 0; h < mesh.tris.length; h += 3) {
     const ids = [...mesh.tris.subarray(h,h+3)];
     const X = ids.map(i => mesh.uvs[2*i]*width), Y = ids.map(i => (1-mesh.uvs[2*i+1])*height);
+    if (Math.max(...X) < 0.5 || Math.min(...X) > width-0.5 || Math.max(...Y) < 0.5 || Math.min(...Y) > height-0.5) continue;
     const det = (Y[1]-Y[2])*(X[0]-X[2]) + (X[2]-X[1])*(Y[0]-Y[2]);
     if (Math.abs(det) < 1e-10) continue;
     const bound = (p, size) => Math.max(0,Math.min(size-1,p));
@@ -261,8 +294,17 @@ test('三角形图岛扩八圈，远处像素保留背景', () => {
   for (let i = 0; i < mask.length; i++) if (mask[i]) assert.deepEqual(pixel(albedoRgb,i),[255,0,0]);
 });
 
-test('图外三角形的包围框夹到边界后，仍按重心容差检查边缘像素', () => {
-  const low = { verts: [0,0,0, 1,0,0, 0,0,-1], tris: [0,1,2], uvs: [-6250,1, -0.125,1, -0.125,0] };
+test('整面落在像素中心范围外时，四条图边都不会误收像素', () => {
+  const low = { verts: [0,0,0, 1,0,0, 0,0,-1], tris: [0,1,2] };
+  const left = [[-10,1],[-0.00001,1],[-0.00001,0]];
+  for (const side of [left, left.map(([u,v]) => [1-u,v]), left.map(([u,v]) => [v,u]), left.map(([u,v]) => [v,1-u])]) {
+    assert.throws(() => bakePbrMaps({ ...low, uvs: side.flat() },null,{ resolution:512 }),RangeError);
+  }
+  assert.throws(() => bakePbrMaps({ ...low, uvs: [-6250,1, -0.125,1, -0.125,0] },null,small),RangeError);
+});
+
+test('部分在图内的大三角形仍按重心容差检查边缘像素', () => {
+  const low = { verts: [0,0,0, 1,0,0, 0,0,-1], tris: [0,1,2], uvs: [-128,1, 0.03125,1, 0.031,0] };
   const result = bakePbrMaps(low,null,small);
   assert.equal(result.bakedTexels,16);
   for (let y = 0; y < 16; y++) assert.equal(result.mask[y*16],1);
@@ -351,6 +393,32 @@ test('高模投射与最近点回退均取高模面的材质、重心及同侧�
   }
 });
 
+test('微小方板的笼距随低模对角线缩放，命中原平面', () => {
+  const low = quad();
+  low.verts = low.verts.map(x => x*1e-5);
+  const high = mergeMeshes([quadLayer(low,0,0),quadLayer(low,5e-6,1)]);
+  const { ormRgb } = bakePbrMaps(low,high,{ ...small, materials:[{roughness:0.25},{roughness:0.75}] });
+  for (let i = 0; i < 256; i++) assert.equal(ormRgb[3*i+1],64);
+});
+
+test('射线穿过反向面后接受正向面，第八次仍被拒才回退最近点', () => {
+  const low = quad(), materials = [{ roughness:0.25 },{ roughness:0.75 }];
+  for (const rejected of [1,7,8]) {
+    const layers = Array.from({ length: rejected }, (_,i) => quadLayer(low,0.005*(i+1),1,true));
+    layers.push(quadLayer(low,-0.03,0));
+    const { normalRgb, ormRgb } = bakePbrMaps(low,mergeMeshes(layers),{ ...small, materials });
+    for (let i = 0; i < 256; i++) {
+      assert.equal(ormRgb[3*i+1], rejected === 8 ? 191 : 64);
+      assert.deepEqual(pixel(normalRgb,i),[128,128,255]);
+    }
+  }
+});
+
+test('超大方板产生非有限遮蔽时抛出 RangeError', () => {
+  const low = quad();
+  assert.throws(() => bakePbrMaps({ ...low, verts:low.verts.map(x => x*1e40) },null,small),RangeError);
+});
+
 test('UV 重叠归先到的面，低模属性按重新编号复制，未引用的顶点被剔除', () => {
   const mesh = makeMesh({ verts: [0,0,0, 1,0,0, 0,0,-1, 2,0,-1], tris: [0,1,2, 0,1,2],
     uvs: [0,0,1,0,0,1,1,1], colors: [1,0,0, 0,1,0, 0,0,1, 1,1,1], triMat: [3,0], triPart: [1,0], partNames: ['a','b'] });
@@ -389,10 +457,15 @@ test('非法输入抛错，距离场与半径错误原样传出', () => {
   assert.throws(() => encodePngRgb(data,16385,1),RangeError);
 });
 
-test('退化面的三个角都用朝上的法线', () => {
+test('退化面的三个角都用朝上的法线，相邻有效面的切线逐位不变', () => {
   const q = quad();
   const degenerate = { verts: [...q.verts,0.5,0,0], tris: [...q.tris,0,1,4], uvs: [...q.uvs,0.5,0] };
   const result = bakePbrMaps(degenerate,null,small);
   assert.equal(result.bakedTexels,256);
   for (const id of result.mesh.tris.subarray(-3)) assert.deepEqual(pixel(result.normals,id),[0,1,0]);
+  const clean = bakePbrMaps(q,null,small);
+  for (let h = 0; h < q.tris.length; h++) {
+    const i = 4*result.mesh.tris[h], j = 4*clean.mesh.tris[h];
+    assert.deepEqual(bytes(result.tangents.subarray(i,i+4)),bytes(clean.tangents.subarray(j,j+4)));
+  }
 });

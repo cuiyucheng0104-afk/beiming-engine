@@ -2,7 +2,7 @@
 // 由 examples/raea/tools/export-kun-browser.mjs 抽出，算式不变；与具体生物无关的部分都在这里。
 //
 //   triangles(g)                    三角面数
-//   cleanGeometry(g)                只留 position / normal / tangent / uv / color / skinIndex / skinWeight，清掉分组
+//   cleanGeometry(g)                只留 position / normal / uv / color / skinIndex / skinWeight，清掉分组
 //   loftUV(source, ringSize)        engine/form/loft.js 的放样拓扑重新展 UV（只在接缝与封口复制顶点）
 //   stationWeights(g, stations, { spacing, scale, anchorX })
 //                                   沿 x 轴等距站点（stations[i] = 第 i 个骨骼的源坐标 x）的双骨骼线性权重：
@@ -21,7 +21,7 @@ const assert = (ok, message) => { if(!ok) throw new Error(message); };
 export const triangles = g => (g.index?.count || g.attributes.position.count)/3;
 
 export function cleanGeometry(g) {
-  for(const name of Object.keys(g.attributes)) if(!['position','normal','tangent','uv','color','skinIndex','skinWeight'].includes(name)) g.deleteAttribute(name);
+  for(const name of Object.keys(g.attributes)) if(!['position','normal','uv','color','skinIndex','skinWeight'].includes(name)) g.deleteAttribute(name);
   g.clearGroups();return g;
 }
 
