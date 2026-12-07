@@ -183,7 +183,9 @@
   "engine/form/retopo.js": {
    "stability": "experimental",
    "exports": [
-    "localRemesh"
+    "crossField",
+    "localRemesh",
+    "quadRetopo"
    ]
   },
   "engine/form/rock.js": {
