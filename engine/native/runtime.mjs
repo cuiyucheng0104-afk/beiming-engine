@@ -9,7 +9,7 @@
 //        计算当前 packages/raea 的 git tree 哈希并与锁比对；若已设 RAEA_BIN，一并输出可执行文件与 VERSION 哈希。
 //   node engine/native/runtime.mjs build [--dest <目录>] [--target-dir <目录>] [--update-lock] [--json]
 //        检查 packages/raea/Cargo.toml、cargo 与 bun → cargo build --release -p beiming-raea-cli --no-default-features →
-//        暂存到 <dest> 旁边的临时目录（bin/beiming-raea、bin/libbeiming_raea_bundle.*、share/beiming_raea/sdk/ + bun install、
+//        暂存到 <dest> 旁边的临时目录（bin/beiming-raea、bin/libbeiming_raea_bundle.*、share/beiming_raea/sdk/ + bun install --frozen-lockfile、
 //        share/beiming_raea/VERSION、.beiming-runtime.json）→ 原子替换 <dest>（默认 <缓存>/beiming/raea/<sourceTree>/<平台>/）→
 //        打印 RAEA_BIN 应设的值。--dest 已有非空内容且不是本工具构建的（缺少 .beiming-runtime.json）时拒绝覆盖（exit 2）。
 //        缓存位置：XDG_CACHE_HOME 或 ~/.cache（Windows 用 %LOCALAPPDATA%）；Cargo 构建目录可用 --target-dir 或 CARGO_TARGET_DIR 覆写。
@@ -235,6 +235,11 @@ export async function buildRuntime({
   if (bunCheck.status !== 0) {
     throw fail(EXIT.ENV, 'missing-program', `bun 不可用：${(bunCheck.stderr || bunCheck.stdout || '').trim()}`, '安装 Bun（https://bun.sh）并把 ~/.bun/bin 加进 PATH');
   }
+  // packages/raea/sdk 的 bun.lock 是 lockfileVersion 2，bun 1.4 起才能按锁原样安装（--frozen-lockfile）
+  const [bunMajor, bunMinor] = ((bunCheck.stdout || '').match(/(\d+)\.(\d+)/) || [0, 0, 0]).slice(1).map(Number);
+  if (bunMajor < 1 || (bunMajor === 1 && bunMinor < 4)) {
+    throw fail(EXIT.ENV, 'missing-program', `bun ${(bunCheck.stdout || '').trim() || '版本未知'} 太旧：packages/raea/sdk 的 bun.lock 要用 bun 1.4 或更新版本才能按锁安装`, '运行 bun upgrade 升到 1.4 或更新版本后重试');
+  }
   const sourceTree = await computeSourceTree(root, sourceDir, { run, env });
   const platKey = platformKey(platform, arch);
   const resolvedTargetDir = resolve(targetDir || env.CARGO_TARGET_DIR || join(cacheRoot(env, platform), 'raea', 'target'));
@@ -293,8 +298,8 @@ export async function buildRuntime({
       for (const sub of SDK_BUN_DIRS) {
         const pkgDir = join(stageSdkDir, sub);
         if (!existsSync(join(pkgDir, 'package.json'))) continue;
-        // 不传 --frozen-lockfile：macOS 上 bun 1.3.11 拒绝 lockfileVersion: 2，且绝不在仓内 packages/raea/ 执行 bun install
-        const bunRes = await spawnFn('bun', ['install'], {
+        // 按 bun.lock 原样安装、不改写（锁对不上就失败），SDK 依赖随源码树一起锁定；只在仓外暂存副本里装，绝不在仓内 packages/raea/ 执行
+        const bunRes = await spawnFn('bun', ['install', '--frozen-lockfile'], {
           cwd: pkgDir,
           env,
           timeoutMs: 10 * 60 * 1000,

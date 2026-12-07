@@ -13,7 +13,7 @@
 
 ## 最快上手
 
-在仓库根目录（需要 Cargo 与 Bun；macOS / Linux 用 export，Windows PowerShell 用 `$env:RAEA_BIN = '…'`；不需要 Git Bash）：
+在仓库根目录（需要 Cargo 与 Bun 1.4 或更新版本；macOS 第一次构建前先运行一次 `xcodebuild -downloadComponent MetalToolchain`，Xcode 26 默认不带 Metal 工具链；macOS / Linux 用 export，Windows PowerShell 用 `$env:RAEA_BIN = '…'`；不需要 Git Bash）：
 
 ```sh
 npm run setup                                         # node 依赖、无头 Chromium、仓库内 .venv（声音脚本的 numpy / scipy / soundfile / numba）
@@ -128,7 +128,7 @@ films/<名字>/
 
 - **仓内源码与构建产物边界（决定 D21，全文见 [docs/decisions/2026-12-07-b-route-own-runtime.md](../../docs/decisions/2026-12-07-b-route-own-runtime.md) 与 [docs/rights/fsl-boundary.md](../../docs/rights/fsl-boundary.md)）**：B 路线保留在主仓内，原生运行时源码位于 `packages/raea/`（`beiming-raea`），由 `engine/native/runtime.lock.json` 锁定 `packages/raea` 的 git 树哈希（`sourceTree`）。agent 遵守以下五条：
   1. 通过 `node engine/native/runtime.mjs build` 将 `packages/raea/` 构建到仓库外缓存目录（`<缓存>/beiming/raea/<sourceTree>/<平台>/`），并用 `RAEA_BIN` 指向其中的 `bin/beiming-raea`；绝不把编译产物、动态库、`target/` 或 `node_modules` 提交进 git。
-  2. `packages/raea/` 的 SDK 依赖仅由 `build` 在仓外暂存副本 `share/beiming_raea/sdk/` 内安装，不在仓内 `packages/raea/` 运行 `bun install`。
+  2. `packages/raea/` 的 SDK 依赖仅由 `build` 在仓外暂存副本 `share/beiming_raea/sdk/` 内按 `bun.lock` 原样安装（`bun install --frozen-lockfile`，锁对不上就失败），不在仓内 `packages/raea/` 运行 `bun install`。
   3. `engine/native/`、`routes/b-native/`、`examples/raea/` 保持纯 TS / JS / Python 编排与资产桥代码，不放 `.rs` / `.wesl` / `.wgsl` 文件；TSX 作品与组件库统一 `import … from 'beiming-raea'`（及 `'beiming-raea/*'`）。
   4. 对外命名沿用 D04，统一写「北冥原生 · BNE」，产品名不带 RTX；`packages/raea/`、`examples/raea/`、`docs/raea/` 与 `RAEA_BIN` 为兼容保留名。
   5. 修改 `packages/raea/` 源码后，必须用 `node engine/native/runtime.mjs build --update-lock` 重新构建并同步更新 `engine/native/runtime.lock.json` 的 `sourceTree`，再重跑本手册「验收」。

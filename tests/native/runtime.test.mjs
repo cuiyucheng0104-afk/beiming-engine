@@ -284,7 +284,8 @@ test('assertReplaceable 与 buildRuntime：非空非标记目录拒绝覆盖（e
     const destDir = join(work, 'out-rt');
     const bunCalls = [];
     const mockRun = (cmd, args, opts) => {
-      if (cmd === 'cargo' || cmd === 'bun') return { status: 0, stdout: `${cmd} 1.0.0\n`, stderr: '' };
+      if (cmd === 'cargo') return { status: 0, stdout: 'cargo 1.0.0\n', stderr: '' };
+      if (cmd === 'bun') return { status: 0, stdout: '1.4.5\n', stderr: '' };
       if (cmd.endsWith(binaryFileName())) return { status: 0, stdout: '0.1.0-checkout\n', stderr: '' };
       return spawnSync(cmd, args, { ...opts, encoding: 'utf8' });
     };
@@ -299,7 +300,7 @@ test('assertReplaceable 与 buildRuntime：非空非标记目录拒绝覆盖（e
         return { code: 0, signal: null, stdout: '', stderr: '' };
       }
       if (cmd === 'bun') {
-        assert.deepEqual(args, ['install'], 'bun install 不得带 --frozen-lockfile');
+        assert.deepEqual(args, ['install', '--frozen-lockfile'], 'bun install 要按 bun.lock 原样安装，不得改写锁');
         assert.equal(opts.cwd.startsWith(repo), false, '绝不能在仓内 packages/raea/ 运行 bun install');
         bunCalls.push(opts.cwd);
         mkdirSync(join(opts.cwd, 'node_modules'), { recursive: true });
@@ -307,6 +308,14 @@ test('assertReplaceable 与 buildRuntime：非空非标记目录拒绝覆盖（e
       }
       throw new Error(`unexpected spawn ${cmd}`);
     };
+
+    // bun 低于 1.4 读不了 lockfileVersion 2：构建前就拒绝（exit 3），不启动 cargo、不建目录
+    const oldBun = (cmd, args, opts) => (cmd === 'bun' ? { status: 0, stdout: '1.3.11\n', stderr: '' } : mockRun(cmd, args, opts));
+    await assert.rejects(
+      buildRuntime({ root: repo, dest: destDir, targetDir, run: oldBun, spawnFn: mockSpawn }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.missing-program' && /1\.4/.test(e.message),
+    );
+    assert.equal(existsSync(destDir), false, 'bun 太旧时不得创建安装目录');
 
     const res = await buildRuntime({
       root: repo,
