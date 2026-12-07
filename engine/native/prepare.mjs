@@ -84,6 +84,7 @@ export async function prepare(dir, { only = null, preview = false, timeout = nul
     for (const m of (N.models || []).filter(m => !isGenerated(m))) {
       if (!m.from) throw fail(EXIT.CONTRACT, 'model-entry', `models 条目要有 from（外部模型）或 module / recipe（代码生成）：${JSON.stringify(m)}`);
       if (m.lods !== undefined) throw fail(EXIT.CONTRACT, 'model-entry', `外部模型 ${m.to} 不支持 lods（多级简化只对代码生成的模型做）`);
+      if (m.ktx2 !== undefined) throw fail(EXIT.CONTRACT, 'model-entry', `外部模型 ${m.to} 不支持 ktx2（贴图只在导出代码生成的模型时换）`);
       if (m.condition !== undefined && !/\.glb$/i.test(m.to)) throw fail(EXIT.CONTRACT, 'model-entry', `外部模型 ${m.to} 的 condition 需要 .glb 目标文件`);
       const to = resolve(media, name(m.to)), from = need(resolve(dir, m.from), '模型');
       await mkdir(dirname(to), { recursive: true });

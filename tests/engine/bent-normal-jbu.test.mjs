@@ -104,6 +104,29 @@ test('开口墙的背杆不遮挡正面，檐下的弯曲法线朝下', t => {
   assert.ok(ao[1] < 0.85 && Math.abs(ao[1] - exact[1]) < 0.05 && bent[4] < -0.15);
 });
 
+test('默认半径下，没有厚度的墙和两厘米薄板在近场以外照样遮住地面', t => {
+  // 墙比距离场格距还薄：步进看不见它，要靠射线命中。离墙 0.05 在近场内，0.1 起在近场外。
+  const ground = sheet(4, 4, (u, v) => [2 * v, 0, 2 * u]);
+  for (const [name, wall] of [
+    ['开口薄片', sheet(4, 4, (u, v) => [2, 2 * v, 2 * u])],
+    ['两厘米薄板', box([2, 0, 0], [2.02, 2, 2])],
+  ]) {
+    const scene = buildBentAoScene(mergeMeshes([ground, wall]));
+    const gaps = [0.05, 0.1, 0.15, 0.2, 0.3];
+    const points = Float64Array.from(gaps.flatMap(g => [2 - g, 0, 1])), normals = repeatNormal(points, [0,1,0]);
+    const radius = 0.1 * scene.sdf.diag;
+    const { ao, bent } = evalBentAo(scene, points, normals);
+    const exact = reference(scene.bvh, points, normals, radius);
+    t.diagnostic(name + ' 半径 ' + radius.toFixed(3) + '，离墙 ' + gaps.join(' / ') + ' 的遮蔽 ' + Array.from(ao, v => v.toFixed(3)).join(' / ')
+      + '，射线参考 ' + Array.from(exact, v => v.toFixed(3)).join(' / '));
+    assert.ok(radius > 0.3 && radius < 0.4);
+    for (let i = 0; i < gaps.length; i++) assert.ok(Math.abs(ao[i] - exact[i]) < 0.05, name + ' 离墙 ' + gaps[i]);
+    for (let i = 1; i < gaps.length; i++) assert.ok(ao[i] >= ao[i - 1], name + ' 离墙越远越亮');
+    assert.ok(ao[1] < 0.93 && ao[2] < 0.97, name + ' 近场以外仍有遮蔽');
+    assert.ok(bent[3] < -0.05 && bent[4] > 0.9, name + ' 弯曲法线偏离墙');
+  }
+});
+
 test('四厘米实心板正面全开，背面看得见横杆', () => {
   const mesh = mergeMeshes([box([-0.5,0,-0.04], [0.5,1,0]), box([-0.5,0.47,-0.12], [0.5,0.53,-0.06])]);
   const coords = [];

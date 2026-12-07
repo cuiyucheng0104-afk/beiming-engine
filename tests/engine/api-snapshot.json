@@ -292,6 +292,12 @@
     "unwrapPreservingSeams"
    ]
   },
+  "engine/form/voxel.js": {
+   "stability": "experimental",
+   "exports": [
+    "voxelRemesh"
+   ]
+  },
   "engine/shade/detail-layer.js": {
    "stability": "experimental",
    "exports": [

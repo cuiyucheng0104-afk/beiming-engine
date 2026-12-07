@@ -88,12 +88,12 @@ const FIELDS = {
   pathtrace: ['preset', 'spp', 'animaticSpp', 'denoise', 'seed', 'shotSpp', 'overlay', 'note'],
   cuecheck: ['grid', 'tolMs', 'silence', 'quietDb'],
   methodRef: ['caseId', 'path', 'catalogStatus', 'borrowed', 'upstreamStyle', 'vendorPath', 'license'],
-  qa: ['intentional', 'holds', 'blackouts', 'flashes', 'safeArea', 'texts', 'visual', 'sync', 'plates', 'clearColor', 'waivers', 'note'],
+  qa: ['intentional', 'holds', 'blackouts', 'flashes', 'safeArea', 'texts', 'visual', 'sync', 'plates', 'projection', 'clearColor', 'waivers', 'note'],
   intentional: ['kind', 'from', 'to', 'in', 'out', 'reason', 'shot'],
   waiver: ['check', 'target', 'frames', 'reason', 'approvedBy', 'quote', 'source', 'date', 'status', 'note'],
 };
 /** qa 段里按档位阈值覆盖的四段：键名必须是档位里已有的（engine/production/profiles.json），否则 QA 不会读。 */
-const QA_OVERRIDES = Object.freeze(['texts', 'visual', 'sync', 'plates']);
+const QA_OVERRIDES = Object.freeze(['texts', 'visual', 'sync', 'plates', 'projection']);
 /** 各层字段白名单（与 engine/production/film.schema.json 一致，由 tests/production/schema.test.mjs 守住）。 */
 export const FILM_FIELDS = Object.freeze(Object.fromEntries(Object.entries(FIELDS).map(([k, v]) => [k, Object.freeze([...v])])));
 /**
@@ -182,7 +182,7 @@ const sideBox = v => isObj(v) && SIDES.every(k => finite(v[k]) && v[k] >= 0 && v
  * 读交付档位表并校验（schemaVersion 2：字段写法与 tools/qa/lib/profiles.mjs 的 adapt 对齐，QA 不需要兜底）。
  * 每个档位：video { width, height, fps, codec, profiles[], maxLevel, pixFmt, sar, fieldOrder, color{range,matrix,primaries,transfer} }、
  * audio { codec, aacProfile, sampleRate, channels, channelLayout, loudness{integrated,tolerance,truePeak,measure} }、
- * container、safeArea{title,action}、texts、visual、plates、sync、aigc（后几段的键与含义见 docs/quality/QA-GATE.md）。
+ * container、safeArea{title,action}、texts、visual、plates、projection、sync、aigc（后几段的键与含义见 docs/quality/QA-GATE.md）。
  */
 export function loadProfiles({ file = PROFILES_FILE, fresh = false } = {}) {
   if (profilesCache && !fresh && file === PROFILES_FILE) return profilesCache;
@@ -1006,12 +1006,12 @@ function validatePathtrace(pt, { err, known, shotById }) {
 }
 
 /**
- * 机器 QA 段 qa：{ intentional, safeArea, texts, visual, sync, plates, clearColor, waivers }（tools/qa/lib/film.mjs 的 normalizeQa 读它）。
+ * 机器 QA 段 qa：{ intentional, safeArea, texts, visual, sync, plates, projection, clearColor, waivers }（tools/qa/lib/film.mjs 的 normalizeQa 读它）。
  * intentional（以及同义的旧列表 holds / blackouts / flashes）是刻意的静帧、黑场、闪白：半开区间 [from, to) 整数帧，要写理由；
- * texts / visual / sync / plates 按键覆盖档位阈值，键名必须是档位里有的；waivers 的规则与 tools/qa/lib/waivers.mjs 一致（agent 不能批准）。
+ * texts / visual / sync / plates / projection 按键覆盖档位阈值，键名必须是档位里有的；waivers 的规则与 tools/qa/lib/waivers.mjs 一致（agent 不能批准）。
  */
 function validateQa(q, { err, warn, known, frameCount, shotById, shotsOk, profile }) {
-  if (!isObj(q)) { err('qa-invalid', 'qa', 'qa 是对象：{ intentional, safeArea, texts, visual, sync, plates, clearColor, waivers }（docs/quality/QA-GATE.md）'); return; }
+  if (!isObj(q)) { err('qa-invalid', 'qa', 'qa 是对象：{ intentional, safeArea, texts, visual, sync, plates, projection, clearColor, waivers }（docs/quality/QA-GATE.md）'); return; }
   known(q, FIELDS.qa, 'qa');
   const range = (o, p, label) => {
     const hasFT = o.from !== undefined || o.to !== undefined, hasIO = o.in !== undefined || o.out !== undefined;
@@ -1210,6 +1210,7 @@ export function qaExpectations(film, { profiles = loadProfiles() } = {}) {
       texts: { ...strip(p.texts), minHoldFrames: frames(p.texts.minHoldSec), perUnitFrames: p.texts.perUnitSec * fps, targetBaseFrames: frames(p.texts.targetBaseSec) },
       sync: { ...strip(p.sync), earlyMs: (p.sync.earlyFrames / fps) * 1000, lateMs: (p.sync.lateFrames / fps) * 1000, lipLateMs: (p.sync.lipLateFrames / fps) * 1000 },
       plates: strip(p.plates),
+      projection: strip(p.projection),
       clearColor: film.qa?.clearColor ?? '#000000',
     },
   };
