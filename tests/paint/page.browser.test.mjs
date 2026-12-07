@@ -1,8 +1,9 @@
 // 绘制页面（无头浏览器）：读模型和处理器替身一致、显卡画面几何和光线求交一致、整条命令端到端
-// （出贴图和投射质检记录、模型里的外链贴图不发请求、读不出的模型判不合格）。
+// （出贴图和投射质检记录、记录交给机器 QA 判通过、模型里的外链贴图不发请求、读不出的模型判不合格）。
 // 没有可用的无头浏览器时整组跳过（判据和测试编排用的是同一个）；有浏览器却起不来算失败，不跳过。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -125,6 +126,15 @@ test('绘制页面', { skip: !browserOk && '没有可用的无头浏览器（npm
     assert.equal(record.gate.views.length, data.views);
     assert.equal(record.critic.metrics.coverage, data.coverage);
     assert.ok(!envelope.warnings.some(w => w.code === 'paint.projection'), JSON.stringify(envelope.warnings));
+    // 写出的记录原样交给机器 QA：读得进去、四项都判了、两个硬门通过。
+    // 多视角复核是软项：64 像素的画面上能互相对上的采样偏少，记「注意」，128 像素起通过，这里不钉它。
+    const qa = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'qa', 'cli.mjs'), 'projection', '--projection', path.join(out, 'projection.json'),
+      '--out', path.join(path.dirname(out), 'qa'), '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(qa.status, 0, qa.stderr || qa.stdout);
+    const judged = Object.fromEntries(JSON.parse(qa.stdout).result.checks.map(c => [c.id, c.status]));
+    assert.deepEqual(Object.keys(judged), ['projection.bleed', 'projection.seam', 'projection.coverage', 'projection.fidelity']);
+    assert.equal(judged['projection.bleed'], 'pass');
+    assert.equal(judged['projection.coverage'], 'pass');
   });
 
   await t.test('模型里写了外链贴图：一个请求都不发出去，照常画完', async t2 => {
