@@ -10,6 +10,7 @@ import { validateArgs } from '../../lib/schema.mjs';
 import { ROOT, rel } from './repo.mjs';
 import { EXIT, FilmError, usage } from './exit.mjs';
 import { killTree } from './proc.mjs';
+import { retrySharing } from '../../remote/lib/transport.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const queued = attempt => ({ status: 'queued', pid: null, attempt, startedAt: null, endedAt: null, error: null, result: null });
@@ -50,7 +51,8 @@ const readJson = (parent, name) => JSON.parse(readInside(parent, name));
 export function writeInside(parent, name, text) {
   const tmp = path.join(parent, `${name}.${randomUUID()}.tmp`);
   fs.writeFileSync(tmp, text, { flag: 'wx' });
-  fs.renameSync(tmp, path.join(parent, name));
+  // Windows 上别的进程正开着目标文件（查询方在读状态）时改名会被拒绝；对方读完就关，等一下再换。
+  retrySharing(() => fs.renameSync(tmp, path.join(parent, name)));
 }
 
 // 工作进程把自己钉在任务目录里：进去之后按系统报的真实位置核对它正好在作品目录下三级（out/jobs/任务号），之后只用相对名字读写。
@@ -219,7 +221,9 @@ function eventLines(dir) {
 export function readJob(filmDir, jobId) {
   const dir = jobDir(filmDir, jobId);
   const { kind, createdAt } = readJson(dir, 'job.json');
-  const state = readJson(dir, 'state.json');
+  let state = readJson(dir, 'state.json');
+  // 工作进程写完终态才退出：读到「在跑」、进程却已经不在时再读一次，终态要是已经写下就以它为准。
+  if (state.status === 'running' && state.host === os.hostname() && !alive(state.pid)) state = readJson(dir, 'state.json');
   const heartbeat = fs.statSync(entry(dir, 'heartbeat'), { throwIfNoEntry: false });
   const lastBeat = heartbeat?.mtimeMs ?? Date.parse(state.startedAt);
   // 进程号只在工作进程所在的那台机器上有意义；别的机器上跑的任务只看心跳。
