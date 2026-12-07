@@ -1346,3 +1346,134 @@ test('公开摘要投影、index.mjs 导出与看板 --takeover-record 端到端
     takeoverExpectedCommit: approvedRecord.coreCommit,
   }), /矛盾/);
 });
+
+// 负责人免除：作废那次的读数是负校准 2 组只认出 1 组，其余照抄通过证据。
+const waiver = Object.freeze({ decidedBy: '负责人', decidedAt: '2024-01-02T00:00:00Z', quote: '不盲测了， 看不出也是好事。', voidReason: '负校准 2 组只认出 1 组，按预登记规则作废' });
+function waivedFixture(patch = {}) {
+  const input = fixture();
+  Object.assign(input.blind, { negativeCalibrationCaught: 1, waiver: { ...waiver } }, patch);
+  return input;
+}
+function reissue(record) {
+  record.evidenceDigests.blind = independentDigest(record.evidence.blind);
+  delete record.recordDigest; record.recordDigest = independentDigest(record);
+  return record;
+}
+
+test('负责人免除作废的盲选：记录与命令行摘要写免除不写通过，签发与复验一致，其余三门照旧须过', () => {
+  const input = waivedFixture(), record = evaluateTakeoverGate(input);
+  assert.equal(record.approved, true);
+  assert.deepEqual(record.gates.blind, { passed: false, reasons: ['负校准漏抓'], waived: true });
+  assert.deepEqual(verifyBlindGate(input.blind, pinned(prereg)), record.gates.blind);
+  assert.deepEqual(verifyTakeoverRecord(roundTrip(record), releasePins(record)), record);
+  const row = renderTakeoverMarkdown(record).split('\n').find(line => line.startsWith('| 盲选 '));
+  assert.match(row, /^\| 盲选 \| 免除（负责人决定） \|/);
+  for (const text of [waiver.quote, waiver.voidReason, waiver.decidedAt, '有效 30 对', '辨认 19', '拒绝线 20', '负校准认出 1/2', '动态片段 3 段']) {
+    assert.ok(row.includes(text), text);
+  }
+  assert.doesNotMatch(row, /通过/);
+  const odd = renderTakeoverMarkdown(evaluateTakeoverGate(waivedFixture({ waiver: { ...waiver, quote: '看不出|也好\n真的' } })));
+  assert.ok(odd.split('\n').find(line => line.startsWith('| 盲选 ')).includes('原话「看不出\\|也好 真的」'));
+  assert.equal(resolveHardSurfaceRenderer({ record, ...releasePins(record), asOf: decidedAt }).defaultSource, 'core');
+  for (const change of [f => { f.speed = speedEvidence(2.97, 6); }, f => { f.packParity.scenes[0].mismatchCount = 1; },
+    f => { f.hiddenLevel5.scenes[0].renderNegativeCaught = false; }]) {
+    const failing = waivedFixture(); change(failing);
+    const refused = evaluateTakeoverGate(failing);
+    assert.equal(refused.approved, false);
+    assert.equal(refused.gates.blind.waived, true);
+  }
+});
+
+test('免除逐项必填、只认负责人，时间须在首次看片与签发之间，推翻不了没过或已通过的盲选', () => {
+  for (const key of Object.keys(waiver)) {
+    const partial = { ...waiver }; delete partial[key];
+    assert.throws(() => evaluateTakeoverGate(waivedFixture({ waiver: partial })), new RegExp(key));
+  }
+  for (const key of ['firstViewedAt', 'preregDigest', 'preregCommit', 'correctCount', 'negativeCalibrationCaught', 'dynamicClipsPassed']) {
+    const input = waivedFixture(); delete input.blind[key];
+    assert.throws(() => evaluateTakeoverGate(input), new RegExp(key));
+  }
+  for (const bad of [null, [], 'waived', { ...waiver, extra: true }, { ...waiver, decidedBy: '代理' }, { ...waiver, quote: ' 。' },
+    { ...waiver, voidReason: '' }, { ...waiver, quote: 1 }, { ...waiver, decidedAt: '2024-01-02' }]) {
+    assert.throws(() => evaluateTakeoverGate(waivedFixture({ waiver: bad })));
+  }
+  const at = time => evaluateTakeoverGate(waivedFixture({ waiver: { ...waiver, decidedAt: time } }));
+  assert.equal(at(fixture().blind.firstViewedAt).approved, true);
+  assert.equal(at(decidedAt).approved, true);
+  assert.throws(() => at('2024-01-01T01:00:00Z'), /早于首次看片/);
+  assert.throws(() => at('2028-02-01T12:00:00.000000002Z'), /晚于签发/);
+  for (const patch of [{ negativeCalibrationCaught: 2 }, { correctCount: 20 }, { dynamicClipsPassed: false }, { firstViewedAt: '2024-01-01T00:59:59Z' }]) {
+    assert.throws(() => evaluateTakeoverGate(waivedFixture(patch)), /仅因负校准漏抓/);
+  }
+  for (const patch of [{ effectiveSampleSize: 29 }, { negativeCalibrationTotal: 1, negativeCalibrationCaught: 0 }, { dynamicClipsCount: 2 }]) {
+    const plan = { ...prereg };
+    for (const key of Object.keys(plan)) if (Object.hasOwn(patch, key)) plan[key] = patch[key];
+    const raw = { ...waivedFixture().blind, ...patch, preregDigest: independentDigest(plan) };
+    assert.throws(() => verifyBlindGate(raw, pinned(plan)), /仅因负校准漏抓/);
+  }
+  for (const claim of [{ pass: true }, { verdict: 'pass' }]) assert.throws(() => evaluateTakeoverGate(waivedFixture(claim)), /矛盾/);
+});
+
+test('改动免除记录：自洽重算也翻不掉免除标记与读数，只改原话或原因则对不上发布方固定的摘要', () => {
+  const record = evaluateTakeoverGate(waivedFixture()), pins = releasePins(record);
+  for (const edit of [r => { delete r.evidence.blind.waiver; }, r => { delete r.gates.blind.waived; }, r => { r.gates.blind.waived = false; },
+    r => { r.gates.blind.passed = true; }, r => { r.evidence.blind.negativeCalibrationCaught = 2; }, r => { r.evidence.blind.waiver.decidedBy = '代理'; },
+    r => { r.evidence.blind.waiver.decidedAt = '2028-02-02T00:00:00Z'; }, r => { r.approved = false; }]) {
+    const copy = roundTrip(record); edit(copy);
+    assert.throws(() => verifyTakeoverRecord(copy));
+    assert.throws(() => verifyTakeoverRecord(reissue(copy)));
+  }
+  for (const edit of [r => { r.evidence.blind.waiver.quote = '看得出来'; }, r => { r.evidence.blind.waiver.voidReason = '另有原因'; }]) {
+    const copy = roundTrip(record); edit(copy);
+    assert.throws(() => verifyTakeoverRecord(copy), /重算/);
+    assert.equal(verifyTakeoverRecord(reissue(copy)).approved, true);
+    assert.throws(() => verifyTakeoverRecord(copy, pins), /外部可信摘要/);
+    assert.throws(() => resolveHardSurfaceRenderer({ record: copy, ...pins, asOf: decidedAt }), /外部可信摘要/);
+  }
+});
+
+test('免除记录投影到公开摘要与看板：写免除、不带原话，删掉或伪造免除标记都拒收', () => {
+  const record = evaluateTakeoverGate(waivedFixture());
+  const trusted = { takeoverRecord: record, takeoverExpectedDigest: record.recordDigest, takeoverExpectedCommit: record.coreCommit };
+  const summary = toPublicTakeoverSummary(record, { asOf: '2028-02-01', ...releasePins(record) });
+  assert.equal(summary.approved, true);
+  assert.deepEqual([summary.gates.blind.passed, summary.gates.blind.waived], [false, true]);
+  assert.ok(!JSON.stringify(summary).includes(waiver.quote));
+  const board = buildBoard({ asOf: '2028-02-01', hardSurfaceTakeover: summary });
+  const html = renderBoardHtml(board);
+  assert.match(html, /免除（负责人决定）/);
+  assert.match(html, /已过门（默认走 core）/);
+  const reloaded = JSON.parse(JSON.stringify(board));
+  assert.equal(renderBoardHtml(reloaded, trusted), html);
+  for (const [mutate, reason] of [
+    [s => { delete s.gates.blind.waived; }, /approved 与四道门结果矛盾/],
+    [s => { s.gates.blind.waived = 'true'; }, /waived 只能写 true/],
+    [s => { s.gates.blind.waived = false; }, /waived 只能写 true/],
+    [s => { s.gates.blind.negativeCalibrationCaught = 2; s.gates.blind.passed = true; }, /仅因负校准漏抓/],
+    [s => { s.gates.blind.correctCount = 20; }, /仅因负校准漏抓/],
+  ]) {
+    const forged = structuredClone(reloaded); mutate(forged.hardSurfaceTakeover);
+    assert.throws(() => renderBoardHtml(forged, trusted), reason);
+  }
+  // 没免除的作废记录配上写着免除、已批准的落盘看板：照可信记录重算对不上
+  const voidedInput = fixture(); voidedInput.blind.negativeCalibrationCaught = 1;
+  const voided = evaluateTakeoverGate(voidedInput);
+  assert.equal(voided.approved, false);
+  assert.throws(() => renderBoardHtml(structuredClone(reloaded),
+    { takeoverRecord: voided, takeoverExpectedDigest: voided.recordDigest, takeoverExpectedCommit: voided.coreCommit }), /不一致/);
+});
+
+test('CLI 从 Git 读预登记签发免除记录：退出 0 且复验与发布方钉值都过；已通过的盲选不收免除', t => {
+  const { write, input, plan, verify, commit } = preregRepo(t);
+  const ref = commit + ':prereg.json', bound = { ...input.blind, ...plan, preregDigest: independentDigest(plan) };
+  write('blind', { ...bound, negativeCalibrationCaught: 1, waiver });
+  const run = verify(ref);
+  assert.equal(run.status, 0, run.stderr);
+  const record = JSON.parse(run.stdout).data;
+  assert.deepEqual(record.gates.blind, { passed: false, reasons: ['负校准漏抓'], waived: true });
+  assert.equal(verifyTakeoverRecord(record, releasePins(record)).approved, true);
+  write('blind', { ...bound, waiver });
+  const refused = verify(ref);
+  assert.equal(refused.status, 4);
+  assert.match(refused.stderr, /仅因负校准漏抓/);
+});
