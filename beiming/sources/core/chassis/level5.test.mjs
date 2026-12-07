@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught, lightNegativeCaughtAll } from './level5.mjs';
+import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught, lightNegativeCaughtAll, lightGroups, worldLightGroup } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -40,6 +40,16 @@ test('取值点：按（场景包, 帧）把两套归一组，同一套多行取
   fs.mkdirSync(path.join(root, 'scene-packs', 'h'), { recursive: true });
   fs.writeFileSync(path.join(root, 'scene-packs', 'h', 'pack.json'), JSON.stringify({ lights: [{ name: 'key' }, { name: 'rim_l', group: 'rim-l' }] }));
   assert.deepEqual(level5Points(root).missing.filter((m) => m.pack === 'h').map((m) => m.reason), ['参考包 refs/p0 缺层：lightgroup:rim-l', '参考包 refs/p1 缺层：lightgroup:rim-l'], '场景包里的灯缺分灯组层记漏判');
+  // 场景包写了 world.group：世界的分灯组层参考包也得有；和灯同名时不重复报；没写时不要这一层
+  const packWith = (world) => fs.writeFileSync(path.join(root, 'scene-packs', 'h', 'pack.json'), JSON.stringify({ lights: [{ name: 'key' }], world }));
+  packWith({ group: 'world' });
+  assert.deepEqual(worldLightGroup(root, 'h'), ['lightgroup:world']);
+  assert.deepEqual(lightGroups(root, 'h'), ['lightgroup:key'], '灯的分灯组里不算世界（灯功率的负对照只看灯）');
+  assert.deepEqual(level5Points(root).missing.filter((m) => m.pack === 'h').map((m) => m.reason), ['参考包 refs/p0 缺层：lightgroup:world', '参考包 refs/p1 缺层：lightgroup:world'], '世界的分灯组层缺了记漏判');
+  packWith({ group: 'key' });
+  assert.deepEqual(level5Points(root).missing.filter((m) => m.pack === 'h'), [], '世界并进灯的那一组');
+  packWith({});
+  assert.deepEqual([worldLightGroup(root, 'h'), worldLightGroup(root, 'nowhere'), level5Points(root).missing.filter((m) => m.pack === 'h')], [[], [], []]);
   assert.deepEqual(level5Points(root, 'b').points.map((g) => g.pack), ['b'], '--only 只读这一包');
   fs.writeFileSync(path.join(root, 'refs-results.jsonl'), '\n');
   assert.equal(level5Points(root).missing[0].reason, '结果表里一行都没有');

@@ -800,6 +800,8 @@ pub struct Pack {
     pub lights: Vec<Light>,
     pub world_color: [f64; 3],
     pub world_visible: bool,
+    /// 世界的分灯组名（`world.group`）；没写：世界不进任何灯组。
+    pub world_group: Option<String>,
     /// 场景包 `integrator` 的两项关焦散（Cycles 的 caustics_reflective、caustics_refractive）；没写是开着。render-pack 在请求
     /// 没给时取它们（main.rs `CyclesFilm::resolve_caustics`）
     pub caustics_reflective: bool,
@@ -968,11 +970,21 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
 
     // world
     let w = object(&top["world"], "world")?;
-    only(w, "world", &["color", "visibleToCamera", "volume", "env"])?;
+    only(w, "world", &["color", "visibleToCamera", "volume", "env", "group"])?;
     let world_color = rgb(need(w, "world", "color")?, "world.color", false)?;
     let world_visible = boolean(need(w, "world", "visibleToCamera")?, "world.visibleToCamera")?;
     let world_volume = w.get("volume").map(|v| parse_volume(v, "world.volume")).transpose()?;
     let world_env_spec = w.get("env").map(|v| parse_world_env(v, "world.env")).transpose()?;
+    let world_group = match w.get("group") {
+        None => None,
+        Some(g) => {
+            let g = string(g, "world.group")?;
+            if !group_ok(g) {
+                return Err(bad("world.group", format!("{g:?} 不合分灯组名的写法")));
+            }
+            Some(g.to_string())
+        }
+    };
 
     // integrator：可选，照 Cycles 的积分器设置（场景包契约 3.12）。现在只有两项关焦散，没写的开着
     let (caustics_reflective, caustics_refractive) = match top.get("integrator") {
@@ -1123,6 +1135,7 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         lights,
         world_color,
         world_visible,
+        world_group,
         world_volume,
         world_env_spec,
         world_env: None,
@@ -2394,15 +2407,20 @@ pub struct LightLinks {
 }
 
 impl Pack {
-    /// 分灯组：组名按它在灯清单里第一次出现的次序，下标就是灯组槽位（输出通道 `lightgroup:<名>` 也按这个次序）。
+    /// 分灯组：组名按它在灯清单里第一次出现的次序，下标就是灯组槽位（输出通道 `lightgroup:<名>` 也按这个次序）。世界写了
+    /// `world.group` 时它的组排在灯的各组之后；与某盏灯同名就并进那一组，不另占槽位。
     pub fn lightgroups(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
-        for l in &self.lights {
-            if !out.contains(&l.group) {
-                out.push(l.group.clone());
+        for g in self.lights.iter().map(|l| &l.group).chain(&self.world_group) {
+            if !out.contains(g) {
+                out.push(g.clone());
             }
         }
         out
+    }
+    /// 世界（环境、背景）的灯组槽位加 1，进 `KernelN2Ext::world_lightgroup`；没写 `world.group` 是 0（世界不进任何灯组）。
+    pub fn world_lightgroup(&self) -> u32 {
+        self.world_group.as_ref().and_then(|g| self.lightgroups().iter().position(|x| x == g)).map_or(0, |i| i as u32 + 1)
     }
     /// 第 `j` 盏灯的灯组槽位。
     pub fn lightgroup_slot(&self, j: usize) -> u32 {
@@ -2794,6 +2812,7 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         sc.cycles_volumes.push(gpu_cycles_volume(wvol));
         sc.world_volume = vol_idx;
     }
+    sc.world_lightgroup = p.world_lightgroup();
     // 节点图：值节点图进 sc.graphs，闭包组合图进 sc.closure_graphs，含透明阴影的进 sc.shadow_graphs
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
@@ -4063,6 +4082,146 @@ mod tests {
             r
         }).collect();
         p
+    }
+
+    /// 世界进灯组的测试场景：一块朝 +z 的漫反射板，板前一小片不进灯组的自发光面片，上方一盏进 key 组、朝下的矩形面光，世界是
+    /// 一张左亮右暗的 8 × 4 环境贴图（开环境的光源采样）。相机在 3 米外正对着板，板外看得到背景。`world`、`watts`、`glow`：世界的
+    /// 亮度倍数、灯的功率、面片的自发光强度（0 就是关掉这一样）；`group`：`world.group`；`glass`：多一个用不到的透射材质（内核换成
+    /// n2_closures 那一套函数）；`cloud`：板前多一个只有均质散射体积的方块（体积里对环境的直接光采样）
+    fn world_group_pack(glass: bool, cloud: bool, world: f32, watts: f32, glow: f64, group: Option<&str>) -> Pack {
+        let mut materials = vec![
+            json!({ "name": "board", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0, "roughness": 0.6 } }),
+            json!({ "name": "glow", "closure": "surface", "params": { "baseColor": [0, 0, 0], "metallic": 0, "roughness": 1, "emissionColor": [1, 0.6, 0.3], "emissionStrength": glow } }),
+        ];
+        if glass {
+            materials.push(json!({ "name": "glass", "closure": "surface", "params": { "baseColor": [1, 1, 1], "metallic": 0, "roughness": 0, "transmissionWeight": 1 } }));
+        }
+        let mut w = json!({ "color": [0, 0, 0], "visibleToCamera": true, "env": { "file": "env.f32", "size": [8, 4] } });
+        if cloud {
+            materials.push(json!({ "name": "cloud", "closure": "volume_only", "params": {}, "volume": { "kind": "scatter", "homogeneous": true, "color": [0.9, 0.9, 0.9], "density": 2.0 } }));
+        }
+        let cloud_material = materials.len() as u32 - 1;
+        let n = if cloud { 3 } else { 2 };
+        let mut meshes = vec![json!({ "name": "board", "tris": 2, "attrs": ["position", "cornerNormal"] })];
+        if cloud {
+            meshes.push(json!({ "name": "cube", "tris": 12, "attrs": ["position", "cornerNormal"] }));
+        }
+        if let Some(g) = group {
+            w["group"] = json!(g);
+        }
+        let mut p = parse_manifest(&json!({
+            "format": "scene-pack/0.1", "id": "pack:world-group@1", "units": { "meter": 1, "up": "Y", "hand": "right" },
+            "geometry": { "file": "g.glb", "meshes": meshes },
+            "instances": { "file": "i.u32", "shape": [n, 4], "names": &["board", "glow", "cloud"][..n], "class": &["part"; 3][..n] },
+            "materials": materials,
+            "lights": [{ "name": "lamp", "type": "area-rect", "size": [0.6, 0.6], "watts": 1, "color": [1, 1, 1], "visibleToCamera": true, "group": "key" }],
+            "world": w,
+            "camera": { "type": "persp", "near": 0.1, "far": 100, "sensorHeight": 0.024 },
+            "frames": { "count": 1,
+                "instances": { "file": "f/i.f32", "shape": [1, n, 16], "fields": ["mat16"] },
+                "camera": { "file": "f/c.f32", "shape": [1, 17], "fields": ["mat16", "fovY"] },
+                "lights": { "file": "f/l.f32", "shape": [1, 1, 17], "fields": ["mat16", "watts"] } },
+            "source": { "exporter": "unit@1", "blender": "5.2.3", "sha256": "0".repeat(64) }
+        })).unwrap();
+        let positions = vec![-1.0f32, -1.2, 0.0, 1.0, -1.2, 0.0, 1.0, 1.2, 0.0, -1.0, 1.2, 0.0];
+        p.geometry = vec![world::Geometry { positions: positions.into(), normals: [0.0f32, 0.0, 1.0].repeat(4), uvs: vec![], indices: vec![0u32, 1, 2, 0, 2, 3].into(), groups: vec![], colors: vec![] }];
+        p.rows = vec![[0, 0, 1, 0], [0, 1, 2, 0]];
+        let mut placed = vec![Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.5, -0.4, 0.3)) * Mat4::from_scale(Vec3::splat(0.2))];
+        if cloud {
+            // 边长 1 的方块：六个面各四个顶点，面法线朝外
+            let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+            for (k, nrm) in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z].into_iter().enumerate() {
+                let (u, v) = (Vec3::new(nrm.y, nrm.z, nrm.x), Vec3::new(nrm.z, nrm.x, nrm.y));
+                let (u, v) = if u.cross(v).dot(nrm) > 0.0 { (u, v) } else { (v, u) };
+                for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+                    positions.extend((nrm * 0.5 + u * a + v * b).to_array());
+                    normals.extend(nrm.to_array());
+                }
+                indices.extend([0u32, 1, 2, 0, 2, 3].map(|i| i + 4 * k as u32));
+            }
+            p.geometry.push(world::Geometry { positions: positions.into(), normals, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] });
+            p.rows.push([1, cloud_material, 3, 0]);
+            placed.push(Mat4::from_translation(Vec3::new(-0.3, -0.5, 0.6)) * Mat4::from_scale(Vec3::splat(0.5)));
+        }
+        p.frames_instances.data = placed.iter().flat_map(|m| m.to_cols_array()).collect();
+        let mut cam = Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)).to_cols_array().to_vec();
+        cam.push(0.8);
+        p.frames_camera.data = cam;
+        let mut lamp = Mat4::from_translation(Vec3::new(-0.4, 0.3, 0.6)).to_cols_array().to_vec();
+        lamp.push(watts);
+        p.frames_lights.data = lamp;
+        let spec = p.world_env_spec.clone().unwrap();
+        let texels: Vec<[f32; 4]> = (0..32).map(|k| { let v = world * if k % 8 < 4 { 1.5 } else { 0.25 }; [v, v * 0.8, v * 0.6, 1.0] }).collect();
+        p.world_env = Some(Arc::new(WorldEnv { brightest: texels.iter().map(|t| t[0]).fold(0.0, f32::max), spec, texels }));
+        p
+    }
+
+    /// `world.group`：世界（相机直接看到的背景、反弹后逃逸到背景的光、对环境做的直接光采样）进它自己的灯组。场景同时有环境光、
+    /// 一盏进 key 组的灯、一片不进灯组的自发光面片；普通、n2_closures、带物体均质体积三套内核各验四样：
+    /// 一、写了 `world.group` 的颜色层与没写的在浮点容差内相同；二、世界组 + key 组 + 只留自发光那一张的颜色 = 颜色；
+    /// 三、世界组那一层 = 关掉灯与自发光之后的颜色；四、key 组那一层 = 只留灯的那一张的颜色。同一个种子下各张的路径相同，
+    /// 所以二到四按逐像素比。夹取全关（夹取之后各份不可加）。要显卡，没有就跳过
+    #[test]
+    fn world_group_collects_background_and_environment_light() {
+        const SIZE: (u32, u32) = (48, 24);
+        const SPP: u32 = 64;
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let render = |p: &Pack| {
+            let mut sc = build(p, 0, SIZE, None, &presets(), None).unwrap().scene;
+            let mut prep = crate::prepare_with_seed(g.hwrt, &mut sc, &mut vec![], Some(7));
+            let mut params = prep.params;
+            apply_world_env(p.world_env.as_deref(), &mut prep, &mut params);
+            params.misc[0] = f32::MAX;
+            params.integrator.sample_clamp_direct = 0.0;
+            params.integrator.sample_clamp_indirect = 0.0;
+            params.film = crate::gpu::KernelFilm::new(p.lightgroups().len() as u32);
+            g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, SPP, false, &mut vec![]).unwrap()
+        };
+        // 两层逐像素之差的最大值，除以参照那一层的均值
+        let apart = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+            let worst = a.iter().zip(b).flat_map(|(x, y)| (0..3).map(move |c| (x[c] as f64 - y[c] as f64).abs())).fold(0.0, f64::max);
+            let mean = b.iter().flat_map(|y| y.iter().map(|v| *v as f64)).sum::<f64>() / (3 * b.len()) as f64;
+            assert!(mean > 1e-3, "参照的那一层是黑的（均值 {mean}），这一项什么都没验到");
+            worst / mean
+        };
+        for (glass, cloud) in [(false, false), (true, false), (false, true)] {
+            let tag = format!("glass={glass} cloud={cloud}");
+            let p = world_group_pack(glass, cloud, 1.0, 30.0, 4.0, Some("world"));
+            assert_eq!((p.lightgroups(), p.world_lightgroup()), (vec!["key".to_string(), "world".to_string()], 2));
+            let full = render(&p);
+            let (key, world) = (&full.lightgroups[0], &full.lightgroups[1]);
+            let plain = render(&world_group_pack(glass, cloud, 1.0, 30.0, 4.0, None));
+            assert_eq!(plain.lightgroups.len(), 1, "{tag}：没写 world.group 时只有灯的那一组");
+            let glow_only = render(&world_group_pack(glass, cloud, 0.0, 0.0, 4.0, Some("world")));
+            let world_only = render(&world_group_pack(glass, cloud, 1.0, 0.0, 0.0, Some("world")));
+            let key_only = render(&world_group_pack(glass, cloud, 0.0, 30.0, 0.0, Some("world")));
+            let sum: Vec<[f32; 3]> = (0..full.color.len()).map(|i| [0, 1, 2].map(|c| world[i][c] + key[i][c] + glow_only.color[i][c])).collect();
+            let got = [apart(&full.color, &plain.color), apart(&sum, &full.color), apart(world, &world_only.color), apart(key, &key_only.color)];
+            eprintln!("{tag}：颜色层写与不写之差 {:.3e}，三份之和与颜色之差 {:.3e}，世界组与只留世界之差 {:.3e}，key 组与只留灯之差 {:.3e}", got[0], got[1], got[2], got[3]);
+            assert!(got.iter().all(|d| *d < 1e-4), "{tag}：{got:?}");
+            // 没写 world.group 时灯的那一组与写了的逐位相同（世界没有混进别的组）
+            assert!(plain.lightgroups[0].iter().zip(key).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{tag}：key 组变了");
+        }
+    }
+
+    /// `world.group` 的解析：组名的写法同灯的 group；与灯同名就并进那一组，不同名排在灯的各组之后；没写时世界不进任何灯组
+    #[test]
+    fn world_group_takes_a_lightgroup_slot() {
+        let mut v = manifest();
+        assert_eq!(parse_manifest(&v).unwrap().world_lightgroup(), 0);
+        let groups = parse_manifest(&v).unwrap().lightgroups();
+        v["world"]["group"] = json!("env");
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!(p.lightgroups(), groups.iter().cloned().chain(["env".to_string()]).collect::<Vec<_>>());
+        assert_eq!(p.world_lightgroup() as usize, groups.len() + 1);
+        v["world"]["group"] = json!(groups[1]);
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!((p.lightgroups(), p.world_lightgroup()), (groups, 2));
+        v["world"]["group"] = json!("no space");
+        assert!(parse_manifest(&v).unwrap_err().to_string().contains("world.group"));
     }
 
     /// 12 盏本地灯（多于 RIS_EXACT：每个着色点挑一盏）功率差 100 倍时，按功率挑（灯表 x.w 是累积分布）与均匀挑（同一份灯表把 x.w

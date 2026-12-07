@@ -798,6 +798,7 @@ fn prepare_inner(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f
                     tr * tr <= 2e-10
                 })),
                 world_volume: sc.world_volume,
+                world_lightgroup: sc.world_lightgroup,
                 has_object_volumes: u32::from(has_obj_vol),
                 has_transparent_shadow: u32::from(sc.materials.iter().any(|m| {
                     let class = (m.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT;

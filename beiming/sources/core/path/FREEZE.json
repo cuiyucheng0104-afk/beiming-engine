@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.19",
-  "frozen": "2026-12-06",
+  "version": "1.2.20",
+  "frozen": "2026-12-07",
   "structures": [
     "材质记录",
     "光线负载",
@@ -54,7 +54,7 @@
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
-        "KernelN2Ext": "7deabadef21c918986f08ee0310799542037672289cc18922277fc8589f893a1",
+        "KernelN2Ext": "9e9725964c4706d34edea1f835b68177e65cefabd738d8040a2e9636ddd7112e",
         "Params": "05ef5b16892eb67d0278abe624bfbe3666b5c6211b7192c821ea61f9dc1370a8",
         "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026",
         "ToonMaterial": "e187d6f205114f6678bb54354fdb36783029670d7fbb4e3b73a9bc409f8e9803",

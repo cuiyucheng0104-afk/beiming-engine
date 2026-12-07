@@ -39,7 +39,7 @@ await s.close(); await src.stop();
 | `denoiseAlbedo`、`denoiseNormal` | 出 | 法线照 Cycles 降噪特征的相机空间；反照率照 Cycles 取相机首次命中处漫反射类闭包的反照率之和（不跟反射、不按粗糙度加权；带清漆或透射的材质还是上游口径的底色） |
 | `diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment` | 出 | 输出通道契约 3.1 的八个光路通道（R、G、B，f32），口径照 Cycles 同名渲染层；`render` 要了其中任意一个时才传 `lightPaths: true`（对应 `render-pack --light-paths`）让内核写出，细节见 [path/README.md](path/README.md)「读场景包」 |
 | `motion` | 出 | 像素每帧（原点左上、y 向下），取辅助样本的命中点，宿主一侧用双精度算：快门角为 0 是下一帧的屏幕位置减这一帧的（输出通道契约 5.6；最后一帧向后差分，只有一帧的包全 0），开着快门是快门关上那一刻的减打开那一刻的、除以快门角 ÷ 360，两个时刻的矩阵照颜色样本的快门插值。网格逐帧变形的（场景包网格的变形表）跟着命中三角形的顶点走。解析对拍见 [path/README.md](path/README.md)「读场景包」。拓扑会变的动态网格（场景包的 `dynamic`，写法待定）没接 |
-| `lightgroup:*` | 内核出，帧源还不交 | `core-render render-pack --passes` 按场景包灯清单首次出现次序写出 `lightgroup-<名>.f32`（R、G、B，文件名冒号换连字符）并记入 `passes.json`，见 [path/README.md](path/README.md)「读场景包」。帧源一侧的 `caps.mjs` 仍声明 `'lightgroup:*': false`，`render` 要了照旧报 `contract.unsupported-output` |
+| `lightgroup:*` | 内核出，帧源还不交 | `core-render render-pack --passes` 按场景包灯清单首次出现次序（场景包写了 `world.group` 时世界的组排在最后，与灯同名就并进那一组）写出 `lightgroup-<名>.f32`（R、G、B，文件名冒号换连字符）并记入 `passes.json`，见 [path/README.md](path/README.md)「读场景包」。帧源一侧的 `caps.mjs` 仍声明 `'lightgroup:*': false`，`render` 要了照旧报 `contract.unsupported-output` |
 
 ## 材质节点图
 

@@ -995,7 +995,7 @@ fn phase_direct(x: vec3<f32>, d: vec3<f32>, g: f32, rd: u32) -> vec3<f32> {
                     if (any(c > vec3<f32>(0.0))) {
                         let vis = shadow_tr_cycles_vol(P_s, l, INF, true, 1u, rng_sub(rd, 0x5002u), state.volume_stack);
                         if (any(vis > vec3<f32>(0.0))) {
-                            film_add_volume_direct(c * vis, LIGHTGROUP_NONE, 1.0);
+                            film_add_volume_direct(c * vis, world_lightgroup(), 1.0);
                         }
                     }
                 }

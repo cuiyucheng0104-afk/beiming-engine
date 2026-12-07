@@ -294,7 +294,8 @@
         "color": { "$ref": "#/$defs/rgb" },
         "visibleToCamera": { "type": "boolean" },
         "volume": { "$ref": "#/$defs/volume" },
-        "env": { "$ref": "#/$defs/worldEnv" }
+        "env": { "$ref": "#/$defs/worldEnv" },
+        "group": { "$ref": "#/$defs/groupName" }
       }
     },
     "camera": {

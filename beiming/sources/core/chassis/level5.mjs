@@ -120,7 +120,7 @@ export function level5Points(root, only = null) {
       else if (!fs.existsSync(manifest)) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包清单 refs/${g.refs[p]}/ref.json 不在` });
       else {
         const channels = JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? [];
-        const absent = [...REQUIRED, ...lightGroups(root, g.pack)].filter((c) => !channels.includes(c));
+        const absent = [...new Set([...REQUIRED, ...lightGroups(root, g.pack), ...worldLightGroup(root, g.pack)])].filter((c) => !channels.includes(c));
         if (!channels.some((c) => c.startsWith('lightgroup:'))) absent.push('分灯组');
         if (absent.length) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包 refs/${g.refs[p]} 缺层：${absent.join('、')}` });
       }
@@ -135,6 +135,13 @@ export function lightGroups(root, pack) {
   const file = path.join(root, 'scene-packs', pack, 'pack.json');
   if (!fs.existsSync(file)) return [];
   return [...new Set((JSON.parse(fs.readFileSync(file, 'utf8')).lights ?? []).map((l) => `lightgroup:${l.group ?? l.name}`))];
+}
+
+/** 场景包写了 world.group 时世界的分灯组层名（核心直接出这一层，参考包也得有才判得了）；没写、或场景包不在时返回空 */
+export function worldLightGroup(root, pack) {
+  const file = path.join(root, 'scene-packs', pack, 'pack.json');
+  const group = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).world?.group : undefined;
+  return group ? [`lightgroup:${group}`] : [];
 }
 
 /** 参考包清单里要判的层：color、光路通道、分灯组（清单 channels 的次序） */
@@ -253,7 +260,8 @@ export function deriveWorldLightgroup({ color, lampLayers, emission = null, pack
   return world;
 }
 
-/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。当参考包要求 lightgroup:world 而核心未单独落盘时，
+/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。核心出了这一层就直接读：场景包写了 world.group 时世界的分灯组也是核心直接出的，
+ *  不派生。当参考包要求 lightgroup:world 而核心未单独落盘时（没写 world.group 的旧包），
  *  仅在场景包已证明分层严格互斥（无可见灯、无自发光材质/体积、且 emission.f32 全零）时由 color - Σ(灯组分层) 精确派生，否则显式报错。 */
 export function coreLayer(dir, name, n, worldCtx = null) {
   if (name === 'color') {

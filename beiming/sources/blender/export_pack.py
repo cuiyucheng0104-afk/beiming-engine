@@ -1432,6 +1432,12 @@ def _collect_world(scene, env_size=None, dg=None, multi_frame=False):
     if env_meta is None:
         camera_visible = _world_visible_to_camera(scene, world, check_rays=any(color))
     entry = dict(color=color, visibleToCamera=camera_visible)
+    # 世界的分灯组（World > Settings > Light Group）：非空、且在当前视图层的灯组表里才写 world.group（不在表里时 Cycles 当它没进组：
+    # scene/background.cpp 查不到就是 LIGHTGROUP_NONE）；不合组名写法的照灯名那样改写
+    group = getattr(world, 'lightgroup', '')
+    view_layer = bpy.context.view_layer if bpy.context.scene == scene else scene.view_layers[0]
+    if group and group in view_layer.lightgroups:
+        entry['group'] = group if re.fullmatch(r'[a-z0-9][a-z0-9-]*', group) else re.sub('[^a-z0-9-]+', '-', group.lower()).strip('-') or 'world'
     if env_meta is not None:
         entry['env'] = env_meta
     if volume is not None:
