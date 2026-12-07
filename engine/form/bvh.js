@@ -14,6 +14,9 @@
 //   closestPoint(bvh, p, {maxDist}?) → 最近点 {dist, point, tri, bary} 或 null。
 //   selfIntersectingTris(bvh, {eps, maxPairs}?) → {pairs, within, cross, flags, truncated}。
 //   countSelfIntersections(bvh, {eps}?) → {total, within, cross}；eps 为交线长度相对于包围盒对角线的下限。
+//   buildSdfGrid3D(mesh, {res}?) → {dims, origin, h, data, signed, diag}，封闭部分内部距离为负。
+//   sampleSdf3D(sdf, x, y, z) → 三线性插值距离（米），格外加上到格子盒的距离。
+//   evalSdfAo13Tap(sdf, points, normals, {radius, weights}?) → 每点的环境开阔度 Float32Array，1 为全开。
 
 function channel(value, name, Type, length) {
   if (!Array.isArray(value) && !(ArrayBuffer.isView(value) && typeof value.length === 'number')) {
@@ -686,4 +689,214 @@ export function selfIntersectingTris(bvh, { eps = 1e-6, maxPairs = 1000000 } = {
 
 export function countSelfIntersections(bvh, { eps = 1e-6 } = {}) {
   return intersections(bvh, eps, Infinity, false);
+}
+
+function seedSdf(mesh, { dims, origin, h }, cost, feature, surface) {
+  const [nx, ny] = dims, lo = [0, 0, 0], hi = [0, 0, 0];
+  const p = [0, 0, 0], q = [0, 0, 0];
+  for (let t = 0; t < mesh.tris.length / 3; t++) {
+    const [a, b, c] = triangle(mesh, t);
+    for (let axis = 0; axis < 3; axis++) {
+      a[axis] = (a[axis] - origin[axis]) / h;
+      b[axis] = (b[axis] - origin[axis]) / h;
+      c[axis] = (c[axis] - origin[axis]) / h;
+      lo[axis] = Math.max(0, Math.ceil(Math.min(a[axis], b[axis], c[axis]) - 1));
+      hi[axis] = Math.min(dims[axis] - 1, Math.floor(Math.max(a[axis], b[axis], c[axis]) + 1));
+    }
+    for (let k = lo[2]; k <= hi[2]; k++) {
+      p[2] = k;
+      for (let j = lo[1]; j <= hi[1]; j++) {
+        p[1] = j;
+        for (let i = lo[0]; i <= hi[0]; i++) {
+          p[0] = i;
+          closestPtOnTri(p, a, b, c, q);
+          const sq = (i - q[0]) ** 2 + (j - q[1]) ** 2 + (k - q[2]) ** 2;
+          const at = (k * ny + j) * nx + i;
+          if (sq <= 1 && sq < cost[at]) {
+            cost[at] = sq;
+            feature[at] = at;
+            surface.set(q, 3 * at);
+          }
+        }
+      }
+    }
+  }
+}
+
+// 每条格线只保留下包络上的抛物线；同步保存代价与种子编号，整行即可原地写回。
+function transformSdfAxis(cost, feature, n, stride) {
+  const sites = new Int32Array(n), starts = new Float64Array(n);
+  const costs = new Float64Array(n), seeds = new Int32Array(n);
+  for (let block = 0; block < cost.length; block += stride * n) {
+    for (let offset = 0; offset < stride; offset++) {
+      const base = block + offset;
+      let top = -1;
+      for (let p = 0; p < n; p++) {
+        const at = base + p * stride, f = cost[at];
+        if (f === Infinity) continue;
+        let start = -Infinity;
+        while (top >= 0) {
+          const v = sites[top];
+          start = (f - costs[top] + (p - v) * (p + v)) / (2 * (p - v));
+          if (start > starts[top]) break;
+          top--;
+        }
+        top++;
+        starts[top] = top === 0 ? -Infinity : start;
+        sites[top] = p;
+        costs[top] = f;
+        seeds[top] = feature[at];
+      }
+      if (top < 0) continue;
+      let winner = 0;
+      for (let p = 0; p < n; p++) {
+        while (winner < top && starts[winner + 1] < p) winner++;
+        const at = base + p * stride;
+        // 其他格点至少相隔一格，不能改善一格内的精确种子。
+        if (cost[at] <= 1) continue;
+        cost[at] = costs[winner] + (p - sites[winner]) ** 2;
+        feature[at] = seeds[winner];
+      }
+    }
+  }
+}
+
+function signSdf(mesh, { dims, origin, h, data }) {
+  const { triNbr, triComp, components } = buildAdjacency(mesh);
+  const closed = new Uint8Array(components).fill(1);
+  for (let edge = 0; edge < triNbr.length; edge++) {
+    if (triNbr[edge] < 0) closed[triComp[Math.floor(edge / 3)]] = 0;
+  }
+  if (!closed.includes(1)) return false;
+
+  const bvh = buildBvh(mesh), votes = new Uint8Array(data.length);
+  const stride = [1, dims[0], dims[0] * dims[1]];
+  for (let axis = 0; axis < 3; axis++) {
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const dir = [0, 0, 0], start = [...origin];
+    dir[axis] = 1;
+    start[axis] -= h;
+    for (let j = 0; j < dims[v]; j++) {
+      start[v] = origin[v] + j * h;
+      for (let i = 0; i < dims[u]; i++) {
+        start[u] = origin[u] + i * h;
+        const base = j * stride[v] + i * stride[u];
+        let hit = raycast(bvh, start, dir), inside = 0;
+        for (let k = 0; k < dims[axis]; k++) {
+          while (hit && hit.t <= (k + 1) * h) {
+            inside ^= closed[triComp[hit.tri]];
+            hit = raycast(bvh, start, dir, { tMin: hit.t + 1e-9 * h });
+          }
+          votes[base + k * stride[axis]] += inside;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < data.length; i++) if (votes[i] >= 2) data[i] = -data[i];
+  return true;
+}
+
+export function buildSdfGrid3D(mesh, { res = 48 } = {}) {
+  if (!Number.isInteger(res) || res < 16 || res > 96) throw new RangeError('res 必须是 16 到 96 的整数');
+  const { min, size, diag } = meshBounds(mesh), longest = Math.max(...size);
+  if (!mesh.tris.length || !longest) throw new RangeError('距离场需要三角形及非零范围');
+  const pad = 0.12 * longest, h = (longest + 2 * pad) / (res - 1);
+  const origin = min.map(x => x - pad), dims = size.map(s => Math.ceil((s + 2 * pad) / h - 1e-9) + 1);
+  const [nx, ny, nz] = dims, n = nx * ny * nz;
+  const sdf = { dims, origin, h, data: new Float32Array(n), signed: false, diag };
+  const cost = new Float64Array(n).fill(Infinity), surface = new Float64Array(3 * n), feature = new Int32Array(n);
+  seedSdf(mesh, sdf, cost, feature, surface);
+  transformSdfAxis(cost, feature, nx, 1);
+  transformSdfAxis(cost, feature, ny, nx);
+  transformSdfAxis(cost, feature, nz, nx * ny);
+  for (let k = 0; k < nz; k++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        const at = (k * ny + j) * nx + i, q = 3 * feature[at];
+        sdf.data[at] = h * Math.hypot(i - surface[q], j - surface[q + 1], k - surface[q + 2]);
+      }
+    }
+  }
+  sdf.signed = signSdf(mesh, sdf);
+  return sdf;
+}
+
+function checkSdfGrid({ dims, h, data, origin }) {
+  if (dims?.length !== 3 || !Number.isFinite(h) || h <= 0 || origin?.length !== 3 ||
+      data?.length !== dims[0] * dims[1] * dims[2]) throw new TypeError('无效的距离场格子');
+  for (let axis = 0; axis < 3; axis++) {
+    if (!Number.isInteger(dims[axis]) || dims[axis] < 2 || !Number.isFinite(origin[axis])) {
+      throw new TypeError('无效的距离场格点数或原点');
+    }
+  }
+}
+
+function sdfLerp(a, b, f) {
+  return a + (b - a) * f;
+}
+
+export function sampleSdf3D(sdf, x, y, z) {
+  checkSdfGrid(sdf);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new TypeError('采样坐标必须有限');
+  const { dims: [nx, ny, nz], origin, h, data } = sdf;
+  const gx = (x - origin[0]) / h, gy = (y - origin[1]) / h, gz = (z - origin[2]) / h;
+  const cx = Math.min(nx - 1, Math.max(0, gx)), cy = Math.min(ny - 1, Math.max(0, gy));
+  const cz = Math.min(nz - 1, Math.max(0, gz));
+  const i = Math.min(Math.floor(cx), nx - 2), j = Math.min(Math.floor(cy), ny - 2), k = Math.min(Math.floor(cz), nz - 2);
+  const fx = cx - i, fy = cy - j, fz = cz - k;
+  const a = (k * ny + j) * nx + i, b = a + nx, c = a + nx * ny, d = c + nx;
+  const low = sdfLerp(sdfLerp(data[a], data[a + 1], fx), sdfLerp(data[b], data[b + 1], fx), fy);
+  const high = sdfLerp(sdfLerp(data[c], data[c + 1], fx), sdfLerp(data[d], data[d + 1], fx), fy);
+  return sdfLerp(low, high, fz) + h * Math.hypot(gx - cx, gy - cy, gz - cz);
+}
+
+const sdfAoWeights = [0.03, 0.03, 0.21, 0, 0.07, 0, 0, 0.51, 0, 0.13, 0.02, 0, 0];
+
+export function evalSdfAo13Tap(sdf, points, normals, { radius = 0.1 * sdf.diag, weights = sdfAoWeights } = {}) {
+  checkSdfGrid(sdf);
+  if (!Number.isFinite(radius) || radius <= 0) throw new RangeError('radius 必须为有限正数');
+  if (!(Array.isArray(weights) || ArrayBuffer.isView(weights)) || weights.length !== 13) {
+    throw new RangeError('weights 需要 13 个权重');
+  }
+  for (const w of weights) if (!Number.isFinite(w)) throw new RangeError('weights 必须全部有限');
+  for (const array of [points, normals]) {
+    if (!(array instanceof Float32Array || array instanceof Float64Array)) throw new TypeError('点和法线需要浮点数组');
+  }
+  if (points.length % 3 || points.length !== normals.length) throw new RangeError('点和法线需要等长的三分量坐标');
+
+  const c1 = 0.766044443118978, s1 = 0.6427876096865393, c2 = 0.42261826174069944, s2 = 0.6408563820557885;
+  const inner = 0.5 * radius, outer = 0.7 * radius;
+  // 每项为沿 N、T、B 的位移；第一项也是开阔平面的参考距离。
+  const taps = [
+    [0.15 * radius, 0, 0], [0.35 * radius, 0, 0], [0.60 * radius, 0, 0], [0.95 * radius, 0, 0],
+    [inner*c1, inner*s1, 0], [inner*c1, 0, inner*s1], [inner*c1, -inner*s1, 0], [inner*c1, 0, -inner*s1],
+    [outer*c2, outer*s2, outer*s2], [outer*c2, -outer*s2, outer*s2],
+    [outer*c2, -outer*s2, -outer*s2], [outer*c2, outer*s2, -outer*s2], [1.5 * sdf.h, 0, 0],
+  ];
+  const phi = new Float64Array(13), innerRing = phi.subarray(4, 8), outerRing = phi.subarray(8, 12);
+  const result = new Float32Array(points.length / 3);
+  for (let i = 0; i < result.length; i++) {
+    const p = 3 * i, x = points[p], y = points[p + 1], z = points[p + 2];
+    const nx = normals[p], ny = normals[p + 1], nz = normals[p + 2];
+    if (![x, y, z, nx, ny, nz].every(Number.isFinite)) throw new TypeError('点或法线含非有限数');
+    // 先除以最大分量，使有限的大法线在归一化前不会溢出。
+    const scale = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz)) || 1;
+    const len = Math.hypot(nx / scale, ny / scale, nz / scale);
+    if (scale * len < 1e-12) throw new RangeError('点 ' + i + ' 的法线过短');
+    const n = [nx / scale / len, ny / scale / len, nz / scale / len];
+    const tangent = Math.abs(n[1]) < 0.9 ? [n[2], 0, -n[0]] : [0, -n[2], n[1]];
+    const tLen = Math.hypot(...tangent), t = tangent.map(v => v / tLen), b = cross3(n, t);
+    for (let j = 0; j < taps.length; j++) {
+      const [dn, dt, db] = taps[j];
+      const dist = sampleSdf3D(sdf, x + (dn*n[0] + dt*t[0] + db*b[0]),
+        y + (dn*n[1] + dt*t[1] + db*b[1]), z + (dn*n[2] + dt*t[2] + db*b[2]));
+      phi[j] = dist <= 0 ? 0 : Math.min(1, dist / dn);
+    }
+    innerRing.sort();
+    outerRing.sort();
+    let sum = 0;
+    for (let j = 0; j < phi.length; j++) sum += weights[j] * phi[j];
+    result[i] = Math.max(0, Math.min(1, sum));
+  }
+  return result;
 }

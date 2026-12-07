@@ -65,9 +65,11 @@
    "exports": [
     "buildAdjacency",
     "buildBvh",
+    "buildSdfGrid3D",
     "closestPoint",
     "closestPtOnTri",
     "countSelfIntersections",
+    "evalSdfAo13Tap",
     "fromGeometry",
     "hashMesh",
     "makeMesh",
@@ -76,6 +78,7 @@
     "meshStats",
     "occluded",
     "raycast",
+    "sampleSdf3D",
     "selfIntersectingTris",
     "toGeometry"
    ]
