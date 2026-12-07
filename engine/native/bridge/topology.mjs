@@ -300,8 +300,10 @@ export function checkHull({ positions, indices, maxVerts = 256 }) {
   for (const v of used) for (let k = 0; k < 3; k++) unit[3 * v + k] = (positions[3 * v + k] - origin[k]) / scale;
   // 位置在文件里按 32 位浮点存，每个顶点最多被取整挪动 e（每个分量半个末位）。面的平面跟着它的三个顶点偏转，
   // 至多约 4e/h（h 为面最短的高），离面上一点 r 远的顶点因此会显得在面外 2e + 4e·r/h；这部分不算凹。
-  // 细长的面平面本来就定不准，只管得住近处的顶点；真正的凹陷远大于这个量，照样判得出。
-  // shortcut: 存储精度按世界坐标的量级估，凸包节点带大平移或位置按整数量化存时会估偏；出现误判时改成由调用方按访问器传精度。
+  // 细长的面平面本来就定不准，只管得住近处的顶点；真正的凹陷远大于这个量，照样判得出
+  // （凹陷点四周全是细长面时最迟钝：判得出的下限约为邻接面数 × e 的一半）。
+  // shortcut: 存储精度按世界坐标的量级估。文件里的坐标很大、再由节点平移拉回原点附近时会估得太紧（合格的凸包仍可能被判不凸），
+  //   位置按整数量化存时也不准；出现这类误判时改成由调用方按访问器里的坐标量级传精度。
   let reach = 0;
   for (const v of used) for (let k = 0; k < 3; k++) reach = Math.max(reach, Math.abs(positions[3 * v + k]));
   const e = Math.sqrt(3) * 2 ** -24 * reach / scale;
