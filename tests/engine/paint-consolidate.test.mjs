@@ -572,11 +572,80 @@ test('硬替换滞回只影响对照，清除处写回整块颜色', () => {
 test('补边同时接到内部和接缝时取较小透明度', () => {
   const g = plane(3, 1);
   const result = { rgba: Float32Array.of(0.25, 0, 0, 1, 0, 0, 0, 0, 0.75, 0, 0, 1),
-    chosen: Int16Array.of(0, -1, 0), bleed: { mask: Uint8Array.of(1, 0, 0) } };
+    chosen: Int16Array.of(0, -1, 0), adjacency: paint.atlasAdjacency(g), bleed: { mask: Uint8Array.of(1, 0, 0) } };
   const present = Float32Array.of(0.5, 0, 0, 1, 0, 0, 0, 0, 0.5, 0, 0, 1);
   const out = paint.consolidationWriteback(result, g, present);
   assert.deepEqual(out.color.slice(4, 8), Float32Array.of(0.5, 0, 0, 0.5));
   assert.equal(out.offset[0], -0.25); assert.equal(out.offset[8], 0.25);
   present[11] = 0;
   assert.equal(paint.consolidationWriteback(result, g, present).color[11], 1);
+});
+
+test('写回不向旧图已有颜色而本次没有观测的格补边', () => {
+  const g = plane(2, 1), seen = view(g, { x1: 1, color: () => 0.25 });
+  const r = paint.consolidateAtlasViews([seen], g);
+  assert.deepEqual(r.rgba, Float32Array.of(0.25, 0.25, 0.25, 1, 0, 0, 0, 0));
+  const present = Float32Array.of(0, 0, 0, 0, 0.75, 0.75, 0.75, 1);
+  const { color, offset } = checked(paint.consolidationWriteback, r, g, present);
+  assert.deepEqual(color, r.rgba);
+  assert.deepEqual(offset, new Float32Array(8));
+  // 旧图也为空的格照常补边；不给旧图时整张补边。
+  const wide = plane(3, 1), left = view(wide, { x1: 1, color: () => 0.25 });
+  const w = paint.consolidateAtlasViews([left], wide);
+  const kept = paint.consolidationWriteback(w, wide, Float32Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0.75, 0.75, 0.75, 1));
+  assert.deepEqual(kept.color, Float32Array.of(0.25, 0.25, 0.25, 1, 0.25, 0.25, 0.25, 1, 0, 0, 0, 0));
+  assert.deepEqual(paint.consolidationWriteback(r, g).color, Float32Array.of(0.25, 0.25, 0.25, 1, 0.25, 0.25, 0.25, 1));
+});
+
+test('同部件的硬折角两侧各取一个视角时，写回按内部处理', () => {
+  const g = plane(2, 1);
+  g.nrm.set([1, 0, 0], 3);
+  const adjacency = paint.atlasAdjacency(g);
+  assert.deepEqual(adjacency.linkX, Uint8Array.of(0, 0));
+  const rgba = Float32Array.of(0.2, 0.2, 0.2, 1, 0.6, 0.6, 0.6, 1), chosen = Int16Array.of(0, 1);
+  assert.equal(paint.measureSeams(rgba, chosen, adjacency, 2, 1).edges, 0);
+  const result = { rgba, chosen, adjacency, bleed: { mask: new Uint8Array(2) } };
+  const present = Float32Array.of(0.5, 0.5, 0.5, 1, 0.5, 0.5, 0.5, 1);
+  assert.deepEqual(paint.consolidationWriteback(result, g, present).color.filter((_, i) => i % 4 === 3), Float32Array.of(0.5, 0.5));
+  // 两格相连时才是跨视角接缝。
+  const flat = plane(2, 1);
+  const seam = paint.consolidationWriteback({ ...result, adjacency: paint.atlasAdjacency(flat) }, flat, present);
+  assert.deepEqual(seam.color.filter((_, i) => i % 4 === 3), Float32Array.of(1, 1));
+});
+
+test('可信度为正的观测里出现非有限颜色或无限可信度时拒绝', () => {
+  const g = plane(2, 1), adj = paint.atlasAdjacency(g);
+  const bad = (fn, name) => assert.throws(fn, { name: 'RangeError', message: name + ' 在可信度为正处的颜色和可信度必须是有限数' });
+  const nan = view(g, { color: () => 0.5 }); nan.rgba[1] = NaN;
+  bad(() => paint.consolidateAtlasViews([nan], g), 'views[0]');
+  bad(() => paint.chooseViewPerTexel([view(g), nan], adj, g), 'views[1]');
+  bad(() => paint.alignViewByFlow(nan, new Float64Array(6), new Float64Array(2), adj, g), 'view');
+  const inf = view(g, { color: () => 0.5 }); inf.trust[1] = Infinity;
+  bad(() => paint.consolidateAtlasViews([inf], g), 'views[0]');
+  // 可信度为零的格不看颜色。
+  nan.trust[0] = 0;
+  assert.deepEqual(paint.consolidateAtlasViews([nan], g).rgba, Float32Array.of(0, 0, 0, 0, 0.5, 0.5, 0.5, 1));
+});
+
+test('行末或末行带链接的邻接表与引导图尺寸不符，拒绝', () => {
+  const g = plane(2, 2), row = paint.atlasAdjacency(plane(4, 1)), column = paint.atlasAdjacency(plane(1, 4));
+  assert.deepEqual(row.linkX, Uint8Array.of(1, 1, 1, 0)); assert.deepEqual(column.linkY, Uint8Array.of(1, 1, 1, 0));
+  const v = view(g), rgba = new Float32Array(16), chosen = new Int16Array(4);
+  const bad = (fn, name) => assert.throws(fn, { name: 'RangeError', message: name + ' 在行末或末行带有链接，邻接表与图的尺寸不符' });
+  bad(() => paint.chooseViewPerTexel([v], row, g), 'linkX');
+  bad(() => paint.chooseViewPerTexel([v], column, g), 'linkY');
+  bad(() => paint.screenedPoissonBlend(new Float64Array(12), new Float64Array(4), new Float64Array(12), new Float64Array(12), row, g), 'linkX');
+  bad(() => paint.alignViewByFlow(v, new Float64Array(12), new Float64Array(4), column, g), 'linkY');
+  bad(() => paint.measureSeams(rgba, chosen, row, 2, 2), 'linkX');
+  bad(() => paint.consolidationWriteback({ rgba, chosen, adjacency: column, bleed: { mask: new Uint8Array(4) } }, g, rgba), 'linkY');
+});
+
+test('贴着图边的远侧轮廓也成为环的起点', () => {
+  const pair = { ...plane(2, 1), dist: Float32Array.of(1, 5) };
+  assert.deepEqual(paint.rimContinuity(pair), Float32Array.of(1, Math.fround(0.08)));
+  const column = { ...plane(1, 2), dist: Float32Array.of(5, 1) };
+  assert.deepEqual(paint.rimContinuity(column), Float32Array.of(Math.fround(0.08), 1));
+  // 行末与下一行行首不相邻。
+  const wrap = { ...plane(3, 2), dist: Float32Array.of(5, 5, 5, 1, 5, 5) };
+  assert.deepEqual(paint.rimContinuity(wrap), Float32Array.of(0.08, 0.46, 0.46, 1, 0.08, 0.46));
 });

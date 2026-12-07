@@ -18,6 +18,7 @@
 //   screenedPoissonBlend(target, targetTrust, diffX, diffY, adjacency, guide, screen?) → 贴图 RGBA。
 //   consolidateAtlasViews(views, guide, { keepRatio }?) → { rgba, winner, chosen, adjacency, bleed, flowViews, rounds, seams }。
 //   consolidationWriteback(result, guide, present?) → { color, offset }，补边后的颜色图和可选的带符号差值图。
+//       给了 present 时，旧图有颜色而本次没有观测的格保持全零，补边只写进新旧都为空的格。
 //   画面和观测颜色均为显示编码的直通 RGBA；距离以米计，数组行主序，掩码非零为真。
 import { estimatePlaneTolerance } from './jbu.js';
 
@@ -326,12 +327,13 @@ export function rimContinuity(view) {
   const band = Math.max(params.minBand, Math.round(params.rimBand * width / params.referenceSide));
   const climb = Math.max(params.climbFloor, frontGap());
   let tail = 0;
-  for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
-    const i = y * width + x, d = dist[i];
+  for (let i = 0; i < n; i++) {
+    const d = dist[i], x = i % width;
     if (!hasDepth(d)) continue;
-    for (const offset of offsets) {
-      const j = i + offset;
-      if (!hasDepth(dist[j])) continue;
+    for (let k = 0; k < 4; k++) {
+      const j = i + offsets[k];
+      // 行首没有左邻，行末没有右邻；越出首末行的下标读到 undefined，同样跳过。
+      if ((k === 0 && !x) || (k === 1 && x + 1 === width) || !hasDepth(dist[j])) continue;
       if (d - dist[j] > params.relGap * d + params.absGap || frontContour(view, i, j)) {
         ring[i] = 0; out[i] = params.contour; queue[tail++] = i;
         break;
@@ -605,7 +607,7 @@ function gapOf(rgba, p, q) {
 export function measureSeams(rgba, chosen, adjacency, width, height) {
   const n = size(width, height), { linkX, linkY } = adjacency;
   check(rgba, Float32Array, 4 * n, 'rgba'); check(chosen, Int16Array, n, 'chosen');
-  check(linkX, Uint8Array, n, 'linkX'); check(linkY, Uint8Array, n, 'linkY');
+  checkLinks(linkX, linkY, width, height);
   let across = 0, within = 0, edges = 0, neighbors = 0;
   function measure(p, step, links, coord, end) {
     const q = p + step;
@@ -693,11 +695,19 @@ const atlasParams = Object.freeze({
   right: 1, left: 2, down: 4, up: 8, // 每格用四个比特记住相连的有效邻居。
 });
 
+// 行末不能连右邻，末行不能连下邻；过了这一关，带链接的格读右邻、下邻都不会串行或越界。
+function checkLinks(linkX, linkY, width, height) {
+  const n = width * height;
+  check(linkX, Uint8Array, n, 'linkX'); check(linkY, Uint8Array, n, 'linkY');
+  if (!n) return;
+  for (let p = width - 1; p < n; p += width) if (linkX[p]) throw new RangeError('linkX 在行末或末行带有链接，邻接表与图的尺寸不符');
+  for (let p = n - width; p < n; p++) if (linkY[p]) throw new RangeError('linkY 在行末或末行带有链接，邻接表与图的尺寸不符');
+}
+
 function checkAtlasInputs(guide, adjacency) {
   estimatePlaneTolerance(guide);
   const n = guide.label.length;
-  check(adjacency.linkX, Uint8Array, n, 'linkX');
-  check(adjacency.linkY, Uint8Array, n, 'linkY');
+  checkLinks(adjacency.linkX, adjacency.linkY, guide.width, guide.height);
   let count = 0;
   for (let p = 0; p < n; p++) if (guide.label[p]) count++;
   check(adjacency.texels, Uint32Array, count, 'texels');
@@ -705,8 +715,16 @@ function checkAtlasInputs(guide, adjacency) {
 }
 
 function checkObservation(view, n, name) {
-  check(view.rgba, Float32Array, 4 * n, name + '.rgba');
-  check(view.trust, Float32Array, n, name + '.trust');
+  const { rgba, trust } = view;
+  check(rgba, Float32Array, 4 * n, name + '.rgba');
+  check(trust, Float32Array, n, name + '.trust');
+  for (let p = 0; p < n; p++) {
+    if (!(trust[p] > 0)) continue;
+    // 三个颜色分量之和有限，等价于各自有限。
+    if (trust[p] === Infinity || !Number.isFinite(rgba[4 * p] + rgba[4 * p + 1] + rgba[4 * p + 2])) {
+      throw new RangeError(name + ' 在可信度为正处的颜色和可信度必须是有限数');
+    }
+  }
 }
 
 function highPass(rgb, stride, trust, { width, height, label }) {
@@ -1120,12 +1138,13 @@ export function consolidateAtlasViews(views, guide, { keepRatio = atlasParams.ke
   return { rgba, winner, chosen, adjacency, bleed: { mask, texels, observations }, flowViews, rounds, seams: { hard, labeled, final } };
 }
 
-function padColors(image, width, height) {
+// lock 非零的格不补。
+function padColors(image, width, height, lock) {
   let old = image;
   for (let pass = 0; pass < atlasParams.paddingPasses; pass++) {
     const next = pass + 1 === atlasParams.paddingPasses ? new Float32Array(old) : new Float64Array(old);
     for (let p = 0; p < width * height; p++) {
-      if (old[4 * p + 3] > 0) continue;
+      if (old[4 * p + 3] > 0 || lock?.[p]) continue;
       const x = p % width, y = Math.floor(p / width);
       let r = 0, g = 0, b = 0, alpha = Infinity, count = 0;
       for (let yy = Math.max(0, y - 1); yy <= Math.min(height - 1, y + 1); yy++) {
@@ -1153,21 +1172,21 @@ export function consolidationWriteback(result, guide, present) {
   check(present, Float32Array, 4 * n, 'present');
   check(chosen, Int16Array, n, 'result.chosen');
   check(bleed.mask, Uint8Array, n, 'result.bleed.mask');
-  const color = rgba.slice(), offset = new Float64Array(4 * n);
+  const { linkX, linkY } = result.adjacency;
+  checkLinks(linkX, linkY, width, height);
+  const color = rgba.slice(), offset = new Float64Array(4 * n), kept = new Uint8Array(n);
+  const other = (p, q) => chosen[q] >= 0 && chosen[q] !== chosen[p];
   for (let p = 0; p < n; p++) {
     const i = 4 * p;
-    if (!(rgba[i + 3] > 0) || !(present[i + 3] > 0)) continue;
+    // 旧图有颜色而这次没有观测的格原样留着，补边也不写进来。
+    if (!(rgba[i + 3] > 0)) { if (present[i + 3] > 0) kept[p] = 1; continue; }
+    if (!(present[i + 3] > 0)) continue;
     for (let c = 0; c < 3; c++) offset[i + c] = rgba[i + c] - present[i + c];
     offset[i + 3] = 1;
-    const x = p % width, y = Math.floor(p / width);
-    let seam = bleed.mask[p] !== 0;
-    for (let k = 0; k < 4 && !seam; k++) {
-      const nx = x + params.tapX[k], ny = y + params.tapY[k];
-      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-      const q = ny * width + nx;
-      seam = chosen[q] >= 0 && chosen[q] !== chosen[p] && label[q] === label[p];
-    }
+    // 相连的两格取自不同视角才是接缝；硬折角两侧不相连。
+    const seam = bleed.mask[p] !== 0 || (linkX[p] && other(p, p + 1)) || (linkX[p - 1] && other(p, p - 1))
+      || (linkY[p] && other(p, p + width)) || (linkY[p - width] && other(p, p - width));
     color[i + 3] = seam ? 1 : atlasParams.interiorAlpha;
   }
-  return { color: padColors(color, width, height), offset: padColors(offset, width, height) };
+  return { color: padColors(color, width, height, kept), offset: padColors(offset, width, height, kept) };
 }
