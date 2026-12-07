@@ -9,11 +9,11 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import {
-  FORMAL, GATE, LogHist, MASK, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, negativeCaught, packRow, parseDeterminism,
+  FORMAL, GATE, LogHist, MASK, PERTURB_GAIN, PROBE, WINDOW, alignRequest, flickerVerdict, flipRows, formalGaps, formalSegmentProblems, frozenLead, leadKeys, negativeCaught, packRow, parseDeterminism,
   renderRequest, runLevel7, segmentFlicker, segmentFrames, segmentProblems, windowStats,
 } from './level7.mjs';
 import { MATCH } from './level3.mjs';
-import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
+import { IDENTITY, MOVING, movingPack, translate, withShutter, writePack } from './scenepack.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-level7-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -281,7 +281,7 @@ test('--determinism 的写法：段名或「段名:帧数」', () => {
   assert.throws(() => parseDeterminism('A:0'), /正整数/);
 });
 
-test('段首窗口的冻结副本：三张逐帧表的第一行换成第二行，两行本来一样时记下', () => {
+test('段首窗口的冻结副本：实例与相机表的第一行换成第二行，两行本来一样时记下', () => {
   const dir = path.join(TMP, 'lead-src');
   writePack(dir, movingPack({ count: 3, board: (k) => translate(0.1 * k, 0, 0), camera: () => translate(0, 0, 3) }));
   const frozen = frozenLead(dir, path.join(TMP, 'lead-dst'));
@@ -311,6 +311,84 @@ test('段首窗口的冻结副本：三张逐帧表的第一行换成第二行�
   const kept = fs.readFileSync(path.join(outsideDir, 'instances.f32'));
   assert.throws(() => frozenLead(dirLinked, path.join(TMP, 'lead-dirlinked-dst')), /不在副本目录里/);
   assert.deepEqual(fs.readFileSync(path.join(outsideDir, 'instances.f32')), kept);
+});
+
+test('段首窗口要冻的关键时刻：照核心的 keys 与 moment_rows，从不晚于快门打开的最后一个起到帧起点之前', () => {
+  const plain = { frames: {} }, sub = (offsets) => ({ frames: { shutter: { offsets } } });
+  assert.deepEqual(leadKeys(plain, 1, -0.25), [{ t: -1, row: 0 }]);
+  assert.deepEqual(leadKeys(plain, 0, -0.25), [], '第一行之前没有行');
+  assert.deepEqual(leadKeys(plain, 1, 0), [], '从帧起点打开');
+  assert.deepEqual(leadKeys(sub([-0.25, 0.25]), 1, -0.25), [{ t: -0.25, row: 1, j: 0 }], '窗口外的前一行与前一行的子帧行不算');
+  assert.deepEqual(leadKeys(sub([-0.25, 0.25]), 1, -0.5), [{ t: -0.75, row: 0, j: 1 }, { t: -0.25, row: 1, j: 0 }], '窗口端点夹在两个关键时刻之间');
+  assert.deepEqual(leadKeys(sub([-0.5]), 1, -1), [{ t: -1, row: 0 }, { t: -0.5, row: 1, j: 0 }], '在帧起点关上的 360 度');
+  assert.deepEqual(leadKeys(sub([-0.5, 0.5]), 1, -0.5), [{ t: -0.5, row: 1, j: 0 }], '同一刻留这一帧的');
+  // Blender 的快门是 32 位浮点：252 度的子帧偏移是 ±0.349999994，窗口端点 −0.35 差 6e-9 帧，算落在子帧行上
+  const half = Math.fround(0.7) / 2;
+  assert.deepEqual(leadKeys(sub([-half, half]), 0, -Math.fround(252) / 360 / 2), [{ t: -half, row: 0, j: 0 }]);
+});
+
+test('段首窗口的冻结副本（带快门里的子帧行）：只冻窗口在帧起点之前用到的关键时刻，子帧表的列照字段名取；窗口外的行不动、不算进 same', () => {
+  const offsets = [-0.25, 0.25], board = (t) => translate(0.1 * t, 0, 0), camera = (t) => translate(0, 0.05 * t, 3), still = () => translate(0, 0, 3);
+  const f32 = (d, f) => { const b = fs.readFileSync(path.join(d, f)); return [...new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength))]; };
+  // 整帧相机表的列可以是任意次序（场景包契约）：这里排成 mat16、focusDist、fovY、fstop，子帧相机表是 mat16、fovY
+  const reordered = (spec) => {
+    const cam = spec.manifest.frames.camera, count = cam.shape[0];
+    spec.manifest.frames.camera = { ...cam, shape: [count, 19], fields: ['mat16', 'focusDist', 'fovY', 'fstop'] };
+    spec.tables.camera = Array.from({ length: count }, (_, k) => [...spec.tables.camera.slice(17 * k, 17 * k + 16), 11, spec.tables.camera[17 * k + 16], 2.8]).flat();
+    return spec;
+  };
+  // 第 t 帧（可带小数）板与相机的状态给出整帧行（t 是整数）与子帧行（t = k + 偏移）
+  const make = (name, { b = board, c = camera, offs = offsets, shape = (x) => x } = {}) => {
+    const dir = path.join(TMP, name);
+    writePack(dir, withShutter(shape(movingPack({ count: 3, board: b, camera: c })), offs, (k, o) => [...b(k + o), ...IDENTITY], (k, o) => [...c(k + o), MOVING.fovY]));
+    return dir;
+  };
+  const manifest = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'pack.json'), 'utf8'));
+  // 第二行的整帧状态按子帧表的列排：实例两个 mat16；相机 mat16 加 fovY（不管整帧表里 fovY 在第几列）
+  const secondRow = (dir) => {
+    const { fields, shape: [, w] } = manifest(dir).frames.camera, second = f32(dir, 'frames/camera.f32').slice(w, 2 * w);
+    const col = (f) => fields.slice(0, fields.indexOf(f)).reduce((n, x) => n + (x === 'mat16' ? 16 : 1), 0);
+    return { 'frames/shutter-instances.f32': f32(dir, 'frames/instances.f32').slice(32, 64), 'frames/shutter-camera.f32': [...second.slice(col('mat16'), col('mat16') + 16), second[col('fovY')]] };
+  };
+  // 子帧行是 [帧][偏移][…]：照下标查冻了的几行换成第二行的整帧状态、别的不动；整帧表照 wholeFrozen 查第一行换没换
+  const check = (name, dir, frozen, subRows, wholeFrozen) => {
+    for (const [f, state] of Object.entries(secondRow(dir))) {
+      const [a, b] = [f32(dir, f), f32(frozen.dir, f)], width = state.length;
+      for (let j = 0; j < a.length / width; j++) {
+        if (subRows.includes(j)) assert.deepEqual(b.slice(j * width, (j + 1) * width), state, `${name} ${f} 第 ${j} 行`);
+        else assert.deepEqual(b.slice(j * width, (j + 1) * width), a.slice(j * width, (j + 1) * width), `${name} ${f} 第 ${j} 行不动`);
+      }
+    }
+    const pack = manifest(dir);
+    for (const t of ['instances', 'camera', 'lights']) {
+      const f = pack.frames[t].file, [a, b] = [f32(dir, f), f32(frozen.dir, f)], row = a.length / 3;
+      assert.deepEqual(b, wholeFrozen && t !== 'lights' ? [...a.slice(row, 2 * row), ...a.slice(row)] : a, `${name} ${t}`);
+    }
+  };
+  // 以帧为中心 180 度：帧起点之前只用到第 1 帧偏移 −0.25 那一行（下标 2）；第 0 行与第 0 帧偏移 +0.25 那一行在窗口外，不动
+  for (const [name, shape] of [['lead-sub', (x) => x], ['lead-sub-reordered', reordered]]) {
+    const dir = make(name, { shape }), frozen = frozenLead(dir, path.join(TMP, `${name}-dst`));
+    assert.equal(frozen.same, false, name);
+    assert.notDeepEqual(f32(dir, 'frames/shutter-instances.f32').slice(64, 96), secondRow(dir)['frames/shutter-instances.f32']);
+    check(name, dir, frozen, [2], false);
+  }
+  // 快门打开之前在动、窗口里帧起点之前那一段停着（第 0.75 到 1 帧不动）：窗口外的行和第 1 帧不一样，same 照样是 true
+  const pause = (t) => translate(0.1 * Math.min(t, 0.75) + 0.1 * Math.max(t - 1, 0), 0, 0);
+  assert.equal(frozenLead(make('lead-sub-pause', { b: pause, c: still }), path.join(TMP, 'lead-sub-pause-dst')).same, true);
+  // 窗口里那个子帧时刻板被隐藏（左上 3×3 全 0）：核心那一段取第 1 帧的，冻了也渲不出两样
+  const gone = (t) => (t === 0.75 ? [...Array(12).fill(0), 0.075, 0, 0, 1] : board(t));
+  assert.equal(frozenLead(make('lead-sub-gone', { b: gone, c: still }), path.join(TMP, 'lead-sub-gone-dst')).same, true);
+  // 在帧起点关上的 360 度（子帧偏移只有 −0.5）：窗口从前一行起，前一行（灯不动）与第 1 帧偏移 −0.5 那一行（下标 1）都冻
+  const end = make('lead-sub-end', { offs: [-0.5] }), endFrozen = frozenLead(end, path.join(TMP, 'lead-sub-end-dst'), 1, -1);
+  assert.equal(endFrozen.same, false);
+  check('lead-sub-end', end, endFrozen, [1], true);
+  // 从帧起点打开：窗口不伸到帧起点之前，什么都不动
+  const start = make('lead-sub-start'), startFrozen = frozenLead(start, path.join(TMP, 'lead-sub-start-dst'), 1, 0);
+  assert.equal(startFrozen.same, true);
+  check('lead-sub-start', start, startFrozen, [], false);
+  const stillPack = path.join(TMP, 'lead-sub-still');
+  writePack(stillPack, withShutter(movingPack({ count: 3, board: () => IDENTITY, camera: still }), offsets, () => [...IDENTITY, ...IDENTITY], () => [...still(), MOVING.fovY]));
+  assert.equal(frozenLead(stillPack, path.join(TMP, 'lead-sub-still-dst')).same, true);
 });
 
 // 端到端：会动的板（开快门，场景包前后各多一帧）与不动的板（不开快门，冻结一帧、每帧换种子）；参考由核心自己出（seed00 用参考的

@@ -5,13 +5,14 @@
 //     pid 已不在、或心跳过期（进程卡死、pid 被别的进程复用）→ 视为残留：先原子改名再重建，两个进程同时接管也只有一个成功；
 //     读不出内容的锁（别人刚用 'wx' 建出、还没写进去）10 秒内也算有人持有（与 slots.mjs 的 MUTEX_STALE_MS 同口径）
 //   - 释放时只删自己的锁（nonce 对得上才删），进程退出（含异常、信号）时自动释放
-//   acquireLock(target, { argv }) → release()
+//   acquireLock(target, { argv }) → release()；STALE_MS：心跳多久没刷新算过期（别处要按同一口径判断锁新不新时用）
 import fs from 'node:fs';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { RenderError } from './errors.mjs';
 
-const HEARTBEAT_MS = 30000, STALE_MS = 5 * 60 * 1000, EMPTY_GRACE_MS = 10000;
+const HEARTBEAT_MS = 30000, EMPTY_GRACE_MS = 10000;
+export const STALE_MS = 5 * 60 * 1000;
 export const lockPath = target => `${target}.lock`;
 
 export const alive = pid => {

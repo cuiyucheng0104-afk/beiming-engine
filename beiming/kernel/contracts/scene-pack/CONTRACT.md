@@ -48,6 +48,7 @@
 | 节点图 | 照 Blender 材质的节点连法写下的一张图：节点、节点之间的连线、接到材质参数上的输出。 |
 | 灯光链接 | 一盏灯只照哪些实体的名单。 |
 | 每帧状态表 | 一张 32 位浮点的二进制表，第一维是帧。 |
+| 子帧状态表 | 快门里整帧之外若干时刻的实例与相机状态，写在 `frames.shutter` 的两张每帧状态表里，见 3.8、5.2。 |
 | 列 | 每帧状态表最后一维里有名字的一段，宽度是 1 个或 16 个数。 |
 | 动态网格 | 每一帧都重建的网格，例如粒子面片。 |
 | 变形网格 | 拓扑不变、顶点逐帧变的网格，写在网格的 `deform` 表里，见 5.13。 |
@@ -67,7 +68,7 @@
 | `pack.json` | 1 | 场景包清单，见 3.2 |
 | 几何文件，`.glb` | 1 | 静态网格，见 5.3 |
 | 实例表，`.u32` | 1 | 见 3.4 |
-| 每帧状态表，`.f32` | 3 或 4 | 见 3.8 |
+| 每帧状态表，`.f32` | 3 到 6 | 见 3.8；`frames.materials` 一张、`frames.shutter` 两张是可选的 |
 | 变形表，`.f32` | 0 个或更多 | 逐帧变形的网格每个一张，见 3.3 `deform`、5.13 |
 | 等距环境贴图，`.f32` | 0 或 1 | 见 3.6 `world.env` |
 | 动态网格的文件 | 0 个或更多 | 见 3.9 |
@@ -313,13 +314,14 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | `camera` | `Table` | 无 | 是 | `fields` 必须有 `mat16`、`fovY`；`focusDist`、`fstop` 要么都有，要么都没有 | 相机每一帧的状态。没有 `focusDist`、`fstop` 表示不做景深；有这两列时 `camera.sensorHeight` 必须出现（SP16） |
 | `lights` | `Table` | 无 | 是 | `fields` 必须有 `mat16`，可以有 `watts` | 每盏灯在每一帧的状态 |
 | `materials` | `Table` | 无 | 否 | `fields` 的词汇：`待定：材质逐帧表的列` | 材质参数在每一帧的值 |
+| `shutter` | 对象 | 无 | 否 | 见下面「子帧状态表」 | 快门里整帧之外若干时刻的实例与相机状态 |
 
 `Table`：
 
 | 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
 |---|---|---|---|---|---|
 | `file` | 字符串 | 无 | 是 | 相对路径，以 `.f32` 结尾 | 这张表的文件 |
-| `shape` | 数组 | 无 | 是 | 2 个或 3 个整数，每个 ≥ 0；取值由 SP8 管 | 各维的大小，第一维是帧 |
+| `shape` | 数组 | 无 | 是 | 2 到 4 个整数，每个 ≥ 0；4 个的只有 `frames.shutter.instances`；取值由 SP8 管 | 各维的大小，第一维是帧 |
 | `fields` | 数组 | 无 | 是 | 至少 1 项，不重复 | 最后一维里依次排着哪些列 |
 
 各张表的形状：
@@ -330,18 +332,33 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | `camera` | `[count, 列宽]` | 相机 |
 | `lights` | `[count, 灯数, 列宽]` | `lights` 里的一盏灯 |
 | 网格的 `deform`（3.3） | `[count, 顶点数, 列宽]` | 几何文件里这个网格的一个顶点；顶点数是它的 `POSITION` 有几项 |
+| `shutter.instances` | `[count, offsets 的项数, 实例数, 列宽]` | 第 j 个子帧时刻实例表的一行 |
+| `shutter.camera` | `[count, offsets 的项数, 列宽]` | 第 j 个子帧时刻的相机 |
 
 列的登记表：
 
 | 列 | 宽度 | 单位 | 用在哪张表 | 值域 | 说明 |
 |---|---|---|---|---|---|
-| `mat16` | 16 | 平移分量是米，其余无单位 | `instances`、`camera`、`lights` | 第 4、8、12 个数是 0，第 16 个数是 1 | 这个东西自己的坐标到世界坐标的矩阵，列主序 |
-| `fovY` | 1 | 弧度 | `camera` | `(0, π)` | 垂直视场角 |
+| `mat16` | 16 | 平移分量是米，其余无单位 | `instances`、`camera`、`lights`、`shutter` 的两张 | 第 4、8、12 个数是 0，第 16 个数是 1 | 这个东西自己的坐标到世界坐标的矩阵，列主序 |
+| `fovY` | 1 | 弧度 | `camera`、`shutter.camera` | `(0, π)` | 垂直视场角 |
 | `focusDist` | 1 | 米 | `camera` | > 0 | 对焦距离 |
 | `fstop` | 1 | 无 | `camera` | > 0 | 光圈值 |
 | `watts` | 1 | 瓦 | `lights` | ≥ 0 | 这一帧的功率，口径见 5.5 |
 | `position` | 3 | 米 | 网格的 `deform` | | 这一帧这个顶点的位置，网格自己的坐标 |
 | `cornerNormal` | 3 | 无 | 网格的 `deform` | 长度是 1 | 这一帧这个顶点的每角法线，网格自己的坐标 |
+
+子帧状态表 `shutter`：
+
+| 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
+|---|---|---|---|---|---|
+| `offsets` | 数组 | 帧 | 是 | 至少 1 项；每项在 (−1, 1) 里、不是 0，严格升序（SP20） | 每一帧在整帧之外还写了哪些时刻：相对这一帧起点的偏移 |
+| `instances` | `Table` | 无 | 是 | `fields` 正好是 `["mat16"]` | 实例表每一行在这些时刻的矩阵 |
+| `camera` | `Table` | 无 | 是 | `fields` 正好是 `["mat16", "fovY"]` | 相机在这些时刻的矩阵与垂直视场角 |
+
+- 第 k 帧第 j 个偏移那一行是第 k 帧起点之后 `offsets[j]` 帧那一刻的状态，时间键见 5.2；相机那一行是渲第 k 帧的那台相机的（两帧之间换了相机时也是它）。正好落在整帧上的时刻（偏移是 −1、0、1）就是整帧那一行，不另写，所以第 k 帧的窗口一端落在相邻一帧上、那一帧又换了相机时，这一段表示不了。
+- 导出器照渲染时运动模糊取状态的时刻写。Blender 的 Cycles 在物体运动步数为 1 时，于快门打开、正中、关上三刻各求一次实例与相机，快门正中在哪由快门位置定：以帧为中心、快门 0.5 帧时偏移是 `[−0.25, 0.25]`，从帧起点打开时是 `[0.25, 0.5]`，在帧起点关上时是 `[−0.5, −0.25]`。
+- 只有实例与相机有子帧行。灯、材质、对焦距离与光圈值只在整帧那一行：Cycles 渲一帧时这几样只取一次，不随快门里的时刻变。网格带 `deform` 的包不得有这一段（SP20），变形网格的子帧状态还没定。
+- 没有这一段的包，快门里的时刻在相邻两个整帧行之间插值，读法不变。
 
 ### 3.9 `dynamic[]`
 
@@ -398,13 +415,13 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 字段 | 类型 | 单位 | 必填 | 值域 | 来历 | 说明 |
 |---|---|---|---|---|---|---|
 | `instances` | 数组 | 无 | 否 | 每项是 4 个整数，每个 ≥ 0 | `量的` | 实例表的全部行，次序同文件；行数必须等于实例数，由 SP8 管 |
-| `frameInstances` | 数组 | 无 | 否；出现时 `instances` 必须出现 | 每项 `{ frame, row, mat16 }` | `量的` | 从 `frames.instances` 里抽出的若干行。抽哪一帧哪一行是测试工具自己挑的，`mat16` 是它从表文件里解出来的。`frame` 是帧号，整数帧，在 `[0, count)` 内；`row` 是实例表的行号，整数，必须小于实例数，由 SP18 管；`mat16` 是 16 个双精度，单位同列登记表 |
+| `frameInstances` | 数组 | 无 | 否；出现时 `instances` 必须出现 | 每项 `{ frame, row, mat16 }` | `量的` | 从 `frames.instances` 或 `frames.shutter.instances` 里抽出的若干行（子帧那一行的 `frame` 记它所属的帧）。抽哪一帧哪一行是测试工具自己挑的，`mat16` 是它从表文件里解出来的。`frame` 是帧号，整数帧，在 `[0, count)` 内；`row` 是实例表的行号，整数，必须小于实例数，由 SP18 管；`mat16` 是 16 个双精度，单位同列登记表 |
 
 `reads[]`：测试工具自己打开包里的表文件，把某张表某一帧的那一行读一次。读的是文件，不经过读入方：读入方读到了什么，这一段看不到。
 
 | 字段 | 类型 | 单位 | 必填 | 值域 | 来历 | 说明 |
 |---|---|---|---|---|---|---|
-| `table` | 字符串 | 无 | 是 | `instances`、`camera`、`lights`、`materials` | `请求` | 哪张表 |
+| `table` | 字符串 | 无 | 是 | `instances`、`camera`、`lights`、`materials`、`shutter.instances`、`shutter.camera` | `请求` | 哪张表；最后两个是 `frames.shutter` 的两张 |
 | `frame` | 整数 | 帧 | 是 | `[0, count)` | `请求` | 帧号 |
 | `mode` | 字符串 | 无 | 是 | `single`、`shuffled`、`sequential`、`repeat` | `请求` | 读的方式，见 5.8 |
 | `digest` | 字符串 | 无 | 是 | `sha256:` 加 64 位小写十六进制 | `量的` | 读到的那一帧全部字节的 SHA-256 |
@@ -454,14 +471,14 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 
 | 编号 | 条文 | 怎么查 | 反例文件 |
 |---|---|---|---|
-| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.3 的每个网格的 `deform.file`（出现时）、3.4 的 `instances.file`、3.6 的 `world.env.file`（出现时）、3.8 的 `frames` 里出现的每张表的 `file`。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
+| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.3 的每个网格的 `deform.file`（出现时）、3.4 的 `instances.file`、3.6 的 `world.env.file`（出现时）、3.8 的 `frames` 里出现的每张表的 `file`（含 `frames.shutter` 的两张）。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
 | SP2 | `units` 必须正好是 `{ "meter": 1, "up": "Y", "hand": "right" }`，导出器不得换算功率。 | `pack.units` 的三个键逐个比；`exportLights` 每一项的 `packWatts` 必须等于 `sourceWatts`，没有容差 | `SP2-z-up.json` |
-| SP3 | 矩阵左上 3×3 的行列式不等于 0 的每一帧：实例表第四列是 1 的实例行列式必须为负，第四列是 0 的实例行列式必须为正；行列式等于 0 的那一帧不判。 | `tables.frameInstances` 每一项：照 5.4 算行列式，小于 0 时 `tables.instances[row]` 的第四个数必须是 1，大于 0 时必须是 0，等于 0 时这一项不判。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP3-mirror-not-flagged.json`、`SP3-flag-without-mirror.json` |
+| SP3 | 矩阵左上 3×3 的行列式不等于 0 的每一帧：实例表第四列是 1 的实例行列式必须为负，第四列是 0 的实例行列式必须为正；行列式等于 0 的那一帧不判。`frames.shutter.instances` 的子帧行同样要求。 | `tables.frameInstances` 每一项：照 5.4 算行列式，小于 0 时 `tables.instances[row]` 的第四个数必须是 1，大于 0 时必须是 0，等于 0 时这一项不判。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP3-mirror-not-flagged.json`、`SP3-flag-without-mirror.json` |
 | SP4 | 每帧状态必须只从表里读，同一个帧号读到的那一行必须逐位相同，与读的次序和次数无关。 | `reads` 里 `table` 和 `frame` 都相同的项，`digest` 必须逐位相同。`reads` 是测试工具自己读表文件得到的（3.11、5.8），所以这里判的是包：同一个帧号的那一行不论怎么读都是同一段字节。读入方照不照做这里不判，见第 6 节 | `SP4-row-drifts.json` |
 | SP5 | 导出器写出的场景包清单里，图案节点的 `node` 必须是 3.5 节点登记表里的词。 | 只看场景包清单：每个 `pattern[].node` 必须在登记表里。`loads` 至少有 1 项的核对记录不判这一条，归 SP17 | `SP5-unknown-node-dropped.json`、`SP5-unknown-node-empty-loads.json` |
 | SP6 | 包哈希必须只由包里各文件的路径和内容决定：同一个包读入再写出，包哈希必须逐位相同，锁文件里记的包哈希必须等于它。 | `roundTrip.after` 必须等于 `roundTrip.before`；`roundTrip.locked` 出现时必须等于 `roundTrip.before` | `SP6-hash-changes-on-rewrite.json` |
 | SP7 | 读入方对实例表第四列是 1 的实例必须把由顶点绕序算出的几何法线取反，对第四列是 0 的实例不得取反。 | `normalProbes` 每一项：`tables.instances[row]` 的第四个数是 1 时 `used` 和 `raw` 的点积必须小于 0，是 0 时必须大于 0。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP7-mirror-normal-not-flipped.json` |
-| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表与网格的 `deform` 的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，`deform` 的第二维等于几何文件里这个网格的顶点数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.3、3.4、3.8 逐张表比 `shape`（`deform` 的第二维要读几何文件，场景包清单里没有顶点数，判定函数不比，由读入方读几何文件时对）；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4，`world.env` 出现时其文件的 `bytes` 必须等于 `size[0] × size[1] × 3 × 4`；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json` |
+| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表与网格的 `deform` 的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，`deform` 的第二维等于几何文件里这个网格的顶点数，`frames.shutter` 两张表的第二维等于 `offsets` 的项数、`shutter.instances` 的第三维等于实例数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.3、3.4、3.8 逐张表比 `shape`（`deform` 的第二维要读几何文件，场景包清单里没有顶点数，判定函数不比，由读入方读几何文件时对）；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4，`world.env` 出现时其文件的 `bytes` 必须等于 `size[0] × size[1] × 3 × 4`；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json`、`SP8-shutter-wrong-count.json` |
 | SP9 | 实例表每一行的网格下标必须小于网格数，材质下标必须小于材质数，实体编号必须不小于 1，第四列必须是 0 或 1。 | `tables.instances` 每一行的四个数，依次和 `geometry.meshes` 的项数、`materials` 的项数、1、`{0, 1}` 比 | `SP9-material-index-out-of-range.json`、`SP9-flag-not-0-or-1.json` |
 | SP10 | 实例表里的实体编号和叶子实体的名字必须一一对应：编号相同的行实体名必须相同，编号不同的行实体名必须不同。 | 把 `tables.instances` 第 i 行的第三个数和 `instances.names[i]` 配成对，同一个编号只能配一个名字，同一个名字只能配一个编号；只配两个数组都有的下标，行数对不上归 SP8 | `SP10-two-ids-one-name.json` |
 | SP11 | 每个网格的 `attrs` 必须同时有 `position` 和 `cornerNormal`。 | `geometry.meshes` 每一项的 `attrs` 里这两个词都要出现 | `SP11-mesh-without-corner-normal.json` |
@@ -473,6 +490,7 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | SP17 | 读入方读到 3.5 节点登记表之外的 `node` 必须报错，错误码必须是 `contract.unknown-node`，不得丢掉这个节点接着读。 | 只看核对记录：`pack` 里有登记表之外的 `pattern[].node` 时，`loads` 每一项的 `status` 必须是 `error`，`code` 必须是 `contract.unknown-node`。清单本身不在这一条里判 | `SP17-unknown-node-dropped.json`、`SP17-wrong-error-code.json` |
 | SP18 | 核对记录里 `tables.frameInstances[].row` 和 `normalProbes[].row` 必须小于实例数。 | 这两个数组每一项的 `row` 和 `pack.instances.shape` 的第一个数比，必须小于它 | `SP18-frame-row-out-of-range.json`、`SP18-probe-row-out-of-range.json` |
 | SP19 | `instances.names` 的每一项必须是合法的实体名，`lights[].link` 的每一项必须是合法的实体名或带通配的实体名。 | `instances.names` 每一项必须匹配 `^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$`（镜头契约 5.2）；`lights[].link` 每一项必须匹配 `^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*(\.\*)?$`（F 契约 5.5） | `SP19-name-with-hyphen.json`、`SP19-link-bad-wildcard.json` |
+| SP20 | `frames.shutter` 出现时，`offsets` 的每一项必须在 (−1, 1) 里、不等于 0，整个数组严格升序；网格带 `deform` 的包不得有 `frames.shutter`。 | 只看场景包清单：`frames.shutter.offsets` 逐项和 −1、1、0 与前一项比；`frames.shutter` 出现时 `geometry.meshes[].deform` 一项都不得出现 | `SP20-offset-on-whole-frame.json`、`SP20-shutter-with-deform.json` |
 
 ## 5. 口径
 
@@ -489,6 +507,8 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 - 多维的表按行主序排：最后一维变得最快。文件里只有数，没有文件头，所以文件的字节数等于 `shape` 各项之积乘以 4。
 - 表里不得出现 `NaN` 和无穷。
 - 每帧状态表第一维的下标 k 就是镜头局部帧号 k，这一行是 `{ frame: k, sub: 0 }` 这一时刻的状态。
+- 子帧状态表（`frames.shutter`）第 k 帧第 j 个偏移那一行是第 k 帧起点之后 `offsets[j]` 帧那一刻：偏移为正时时间键是 `{ frame: k, sub: offsets[j] }`，为负时是 `{ frame: k − 1, sub: 1 + offsets[j] }`。
+- 渲第 k 帧要快门里某一刻的状态时，取夹住它的两个时刻插值：可取的时刻是第 k − 1、k、k + 1 帧的整帧行，加上落在这一帧前后一帧之内的子帧行；相邻帧的子帧行和第 k 帧自己的落在同一刻时，取第 k 帧自己的。没有子帧状态表的包，夹住它的就是相邻两个整帧行。
 
 ### 5.3 几何文件
 
@@ -589,7 +609,7 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 
 | 项 | 现在怎么写 | 等什么 |
 |---|---|---|
-| 每帧状态表的行和时间键的对应，`frames.count`，`reads[].frame`、`tables.frameInstances[].frame`、`normalProbes[].frame` | 第 k 行是 `{ frame: k, sub: 0 }` 的状态；`sub` 不是 0 的时刻怎么得到（在两行之间插值，还是另加行）不定 | 按倾向定，合作者不同意时再改 |
+| 每帧状态表的行和时间键的对应，`frames.count`，`reads[].frame`、`tables.frameInstances[].frame`、`normalProbes[].frame` | 第 k 行是 `{ frame: k, sub: 0 }` 的状态；`sub` 不是 0 的时刻另加行，写在子帧状态表 `frames.shutter` 里（3.8、5.2），没写的时刻在夹住它的两行之间插值 | 已定：另加行 |
 | 功率换算之后两个帧源的亮度差 | 留空 | `待探针：同一盏矩形面光、同一个功率下核心帧源和 Cycles 的画面亮度比` |
 | `frames.materials` 的列 | 字段留着，列的词汇空着，形状也不定 | `待定：材质逐帧表的列` |
 | `dynamic[].files` 的写法，动态网格用哪个材质、属于哪个实体，带 `dynamic` 的包 SP1 的文件集合怎么数 | 字段留着，写法空着 | `待定：动态网格的文件命名` |
@@ -652,3 +672,4 @@ Blender 为核心烘焙全景贴图时，宽和高均须至少为 4 像素。核
 | 2026-12-04 | 2、3.1、3.3 新增网格的可选字段 `deform`（逐帧变形：每一帧每个顶点的位置与每角法线），3.8 列登记表加 `position`、`cornerNormal` 与「各张表的形状」一行，新增 5.13；SP1 的「怎么查」把 `deform.file` 算进引用，SP8 的条文与「怎么查」把 `deform` 的形状算进去，5.4 `raw` 的算法补一句变形的网格取这一帧的顶点；结构定义与例子（`deform.json`、`check-deform.json`）、反例 `SP8-deform-wrong-count.json` 同步。不变量数目与格式标识不变，版本不升 | 网格逐帧变形（骨骼、形状键）要进场景包，运动模糊与 motion 层要跟着三角形的顶点走；拓扑不变的变形与 `dynamic[]`（拓扑会变、写法待定）分开写。照契约写法约定第 6 节，加可选字段不算破坏，不带 `deform` 的包读法不变 |
 | 2026-12-04 | 3.5 参数登记表加 `toon` 闭包的 15 个参数（`shade1Color`、`shade2Color`、`step1`、`feather1`、`step2`、`feather2`、`shadowDepth`、`castShade`、`rimColor`、`rimAmt`、`rimPower`、`rimInside`、`rimDirK`、`indirectGain`、`proxyAlbedo`）与表后的写法，`graph`、`volume` 两行写明 `toon` 不得带；3.6 灯表加可选字段 `toonRole`；新加 5.14；第 6 节删掉「`toon` 闭包用哪些参数」一行；结构定义 `params` 加这 15 个键（`surface` 不收它们），`toon` 的条件分支，灯加 `toonRole`（至多一盏 `key`）；加例子 `toon.json`。不变量、判定函数、格式标识没动，版本不升 | 卡通材质与写实材质要在同一帧里互相投影、反射、溢色；`toon` 枚举早就收着，只差参数登记。照契约写法约定第 6 节，加可选字段不算破坏，不写这几项的包读法不变 |
 | 2026-12-06 | 3.2 加可选字段 `integrator`，新加 3.12：两项关焦散 `causticsReflective`、`causticsRefractive` | 帧源要能照 Cycles 关反射焦散、关折射焦散（第 7 级运动镜头的参考是关着焦散渲的）；加可选字段不算破坏，不写 `integrator` 的包读法不变 |
+| 2026-12-07 | 第 2 节加「子帧状态表」；3.1、3.8 加可选字段 `frames.shutter`（`offsets` 与 `instances`、`camera` 两张表）、`Table.shape` 放到 4 维、列登记表与「各张表的形状」跟着加；3.11 `tables.frameInstances` 可以抽子帧行、`reads[].table` 加两个值；SP1 的「怎么查」、SP3 与 SP8 的条文把子帧状态表算进去，SP8 加反例 `SP8-shutter-wrong-count.json`；新加 SP20 与两个反例；5.2 加两条；第 6 节第一行定成另加行。结构定义、判定函数与例子（`shutter.json`、`check-shutter.json`）同步。格式标识不变，版本不升 | 快门里带加速度的运动和变焦，只在整帧之间插值对不上 Cycles 在快门里求的那几刻；加可选字段不算破坏，不带 `frames.shutter` 的包读法不变 |
