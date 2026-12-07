@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 北冥仓库 · 多视角投射算法计时与对拍：在固定合成场景上计时放行判定、综合打分、多视角复核，
-// 可选地和另一份仓库的同名算法交错计时，并逐字节比对输出。
+// 可选地和另一份仓库的同名算法交错计时，并逐元素比对输出（按数值比：不区分正负零，也不区分数组类型）。
 //   node tools/eval/bench-kernels.mjs [--size 128] [--reps 5] [--baseline <目录>] [--json]
 // 导出：command（命令声明）、diff(a, b)（第一处不同的路径或 null）、digest(value)（规范 JSON 的 sha256）、scenes(size)（合成场景）。
 import { createHash } from 'node:crypto';
@@ -73,7 +73,8 @@ export function scenes(size) {
 // ── 规范 JSON 与比对 ──
 const isList = v => Array.isArray(v) || ArrayBuffer.isView(v);
 // 规范 JSON：类型化数组当普通数组写，对象键按字典序，其余照 JSON.stringify（NaN 写成 null，值为 undefined 的键不写）。
-// 边长 1024 时输出有上亿个数，整份放不进一个字符串：分段喂给哈希，摘要与一次写出整份的相同。
+// 边长 1024 时输出有几千万个数，整份放不进一个字符串：分段喂给哈希，摘要与一次写出整份的相同。
+// 摘要只供快速比对：规范 JSON 不区分的差别（NaN 与 null、值为 undefined 的键与没有这个键）它看不出来，是否相同以 diff 为准。
 export function digest(value) {
   const hash = createHash('sha256');
   (function put(v) {
@@ -144,13 +145,13 @@ function timed(fn) {
 
 export const command = defineCommand({
   name: 'bench-kernels',
-  summary: '在固定合成场景上计时放行判定、综合打分、多视角复核，并可逐字节对拍另一份仓库',
+  summary: '在固定合成场景上计时放行判定、综合打分、多视角复核，并可逐元素对拍另一份仓库',
   usage: ['node tools/eval/bench-kernels.mjs [--size <整数>] [--reps <整数>] [--baseline <目录>] [--json]'],
   exitCodes: { 0: '成功（给了对拍目录时三个算法的输出都相同）', 2: '用法错误', 4: '有算法的输出与对拍仓库不同' },
   options: {
     size: { type: 'integer', arg: '<整数>', default: 128, min: 16, max: 1024, describe: '贴图边长（16–1024）' },
     reps: { type: 'integer', arg: '<整数>', default: 5, min: 1, max: 50, describe: '计时轮数，取最快一轮（1–50）' },
-    baseline: { type: 'string', arg: '<目录>', describe: '另一份仓库的根目录，交错计时并逐字节对拍输出' },
+    baseline: { type: 'string', arg: '<目录>', describe: '另一份仓库的根目录，交错计时并逐元素对拍输出' },
   },
   run: async ctx => {
     const { size, reps } = ctx.opts;
