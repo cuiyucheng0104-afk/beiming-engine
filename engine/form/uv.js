@@ -10,6 +10,9 @@
 //       search 默认按固定表选择角度倍数、splitFill 与 rule。关闭时沿用传入值，默认不切分。splitDepth 默认 3。
 //       candidate 给出 index、angleFactor、splitFill、rule。tried 按序附上 coverage、texelCv、charts；间距放不下时前两项为 null。
 //   atlasMetrics(mesh, {resolution}?) → {overlap, coverage, texelCv, stretchMax, flipped, outOfRange}，直接测量给定 UV。
+//   auditUvHealth(mesh, {grid}?) → {missing, degenerate, outside, overlap, healthy, problems}，按世界面积和格心覆盖检查自带 UV。
+//   partitionAuthoredCharts(mesh, {maxAnisotropy, grid}?) → {pinned, chartOf, charts, preservedCharts, unwrappedCharts, preservedSurface}，逐片筛查畸变与重叠。
+//   unwrapPreservingSeams(mesh, opts?) → {mesh, pinned, islands, preservedCharts, unwrappedCharts, preservedSurface, gain, coverage}，只重展未保留的面，再按统一密度装箱。
 import { DEG } from '../core/math.js';
 import { buildAdjacency, makeMesh } from './bvh.js';
 
@@ -699,4 +702,308 @@ export function buildAtlas(mesh, opts = {}) {
     throw new Error('没有无重叠、无翻转且全部坐标在图内的候选');
   }
   return { ...best, tried };
+}
+
+function uvIslands({ verts, tris, uvs, triPart }, cls) {
+  const parent = Uint32Array.from({ length: tris.length/3 }, (_, t) => t);
+  function root(t) {
+    while (parent[t] !== t) { parent[t] = parent[parent[t]]; t = parent[t]; }
+    return t;
+  }
+  const first = new Map();
+  for (let t = 0; t < parent.length; t++) {
+    const prefix = (triPart?.[t] ?? 0) + ':' + (cls?.[t] ?? 0) + '|';
+    for (let h = 3*t; h < 3*t+3; h++) {
+      const i = tris[h], p = 3*i, u = 2*i;
+      const key = prefix + Math.round(verts[p]*1000) + ',' + Math.round(verts[p+1]*1000) + ',' +
+        Math.round(verts[p+2]*1000) + '|' + Math.round(uvs[u]*100000) + ',' + Math.round(uvs[u+1]*100000);
+      const other = first.get(key);
+      if (other === undefined) first.set(key,t);
+      else parent[root(t)] = root(other);
+    }
+  }
+  const ids = new Map();
+  const of = Uint32Array.from(parent, (_, t) => {
+    const id = root(t);
+    if (!ids.has(id)) ids.set(id,ids.size);
+    return ids.get(id);
+  });
+  return { of, count: ids.size };
+}
+
+function worldArea({ verts, tris }, t) {
+  const a = tris[3*t], n = cross(delta(verts,a,tris[3*t+1]),delta(verts,a,tris[3*t+2]));
+  return Math.sqrt(dot(n,n))/2;
+}
+
+function checkGrid(grid) {
+  if (!Number.isInteger(grid) || grid < 1 || grid > 4096) throw new RangeError('无效的检查格数');
+}
+
+const outsideUnit = tri => tri.some(([u,v]) => u < -1e-4 || u > 1+1e-4 || v < -1e-4 || v > 1+1e-4);
+
+function rasterUvCells([[u0,v0],[u1,v1],[u2,v2]], grid, visit) {
+  const x0 = u0*grid, y0 = v0*grid, x1 = u1*grid, y1 = v1*grid, x2 = u2*grid, y2 = v2*grid;
+  const dx1 = x1-x0, dy1 = y1-y0, dx2 = x2-x0, dy2 = y2-y0;
+  const det = dx1*dy2-dx2*dy1, d = Math.abs(det);
+  if (d < 1e-12) return;
+  const sign = det < 0 ? -1 : 1;
+  const left = Math.max(0,Math.floor(Math.min(x0,x1,x2))), right = Math.min(grid-1,Math.ceil(Math.max(x0,x1,x2)));
+  const bottom = Math.max(0,Math.floor(Math.min(y0,y1,y2))), top = Math.min(grid-1,Math.ceil(Math.max(y0,y1,y2)));
+  for (let j = bottom; j <= top; j++) {
+    const y = j+0.5-y0;
+    for (let i = left; i <= right; i++) {
+      const x = i+0.5-x0, a = sign*(x*dy2-dx2*y), b = sign*(dx1*y-x*dy1);
+      if (a > 0 && b > 0 && a+b < d) visit(j*grid+i);
+    }
+  }
+}
+
+export function auditUvHealth(mesh, { grid = 512 } = {}) {
+  checkGrid(grid);
+  const missing = { missing: true, degenerate: 1, outside: 0, overlap: 0, healthy: false, problems: ['没有贴图坐标'] };
+  if (!mesh.uvs || !mesh.tris.length) return missing;
+  const hits = new Uint8Array(grid*grid);
+  let covered = 0, repeated = 0;
+  function hit(cell) {
+    if (hits[cell] === 0) { hits[cell] = 1; covered++; }
+    else if (hits[cell] === 1) { hits[cell] = 2; repeated++; }
+  }
+  let total = 0, degenerateArea = 0, outsideArea = 0;
+  let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
+  for (let t = 0; t < mesh.tris.length/3; t++) {
+    const area = worldArea(mesh,t), tri = uvTriangle(mesh,t);
+    for (const [u,v] of tri) {
+      left = Math.min(left,u); right = Math.max(right,u);
+      bottom = Math.min(bottom,v); top = Math.max(top,v);
+    }
+    total += area;
+    if (area === 0) continue;
+    if (Math.abs(turn(...tri))/2 < 1e-11) degenerateArea += area;
+    if (outsideUnit(tri)) outsideArea += area;
+    else rasterUvCells(tri,grid,hit);
+  }
+  if (total <= 0 || (right-left < 1e-9 && top-bottom < 1e-9)) return missing;
+  const degenerate = degenerateArea/total, outside = outsideArea/total, overlap = covered ? repeated/covered : 0;
+  const problems = [];
+  if (degenerate > 0.02) problems.push('贴图坐标退化的表面占 '+(100*degenerate).toFixed(1)+'%');
+  if (outside > 0.02) problems.push('贴图坐标超出单位方格的表面占 '+(100*outside).toFixed(1)+'%');
+  if (overlap > 0.02) problems.push('被两个以上三角形同时占用的格子占 '+(100*overlap).toFixed(1)+'%');
+  return { missing: false, degenerate, outside, overlap, healthy: !problems.length, problems };
+}
+
+function uvAnisotropy({ verts, tris }, t, [[u,v],[u1,v1],[u2,v2]], det) {
+  const a = tris[3*t], e1 = delta(verts,a,tris[3*t+1]), e2 = delta(verts,a,tris[3*t+2]);
+  const su = e1.map((x,i) => (x*(v2-v)-e2[i]*(v1-v))/det);
+  const sv = e1.map((x,i) => (e2[i]*(u1-u)-x*(u2-u))/det);
+  const p = dot(su,su), q = dot(su,sv), r = dot(sv,sv), n = cross(su,sv);
+  const big = (p+r+Math.sqrt((p-r)*(p-r)+4*q*q))/2, small = Math.max(1e-18,dot(n,n)/big);
+  return Math.min(50,Math.sqrt(big/small));
+}
+
+function rejectUvOverlaps(mesh, charts, grid) {
+  const last = new Uint32Array(grid*grid), hits = new Uint8Array(grid*grid);
+  function scan(chart, visit) {
+    const stamp = chart.id+1;
+    const mark = cell => {
+      const first = last[cell] !== stamp;
+      last[cell] = stamp;
+      visit(cell,first);
+    };
+    for (const t of chart.faces) rasterUvCells(uvTriangle(mesh,t),grid,mark);
+  }
+  const parts = new Map();
+  for (const chart of charts) {
+    if (!chart.keep) continue;
+    let repeated = 0;
+    scan(chart,(cell,first) => {
+      if (first) { chart.covered++; hits[cell] = 1; }
+      else if (hits[cell] === 1) { repeated++; hits[cell] = 2; }
+    });
+    if (chart.covered && repeated/chart.covered > 0.02) { chart.keep = false; continue; }
+    if (!parts.has(chart.part)) parts.set(chart.part,[]);
+    parts.get(chart.part).push(chart);
+  }
+  for (const part of [...parts.keys()].sort((a,b) => a-b)) {
+    const remaining = parts.get(part);
+    while (remaining.length > 1) {
+      last.fill(0); hits.fill(0);
+      for (const chart of remaining) scan(chart,(cell,first) => {
+        if (first && hits[cell] < 2) hits[cell]++;
+      });
+      last.fill(0);
+      let loser, worst = 0.02;
+      for (const chart of remaining) {
+        let collided = 0;
+        scan(chart,(cell,first) => { if (first && hits[cell] === 2) collided++; });
+        const ratio = chart.covered ? collided/chart.covered : 0;
+        if (ratio > worst || (ratio === worst && loser &&
+          (chart.world < loser.world || (chart.world === loser.world && chart.id > loser.id)))) {
+          loser = chart; worst = ratio;
+        }
+      }
+      if (!loser) break;
+      loser.keep = false;
+      remaining.splice(remaining.indexOf(loser),1);
+    }
+  }
+}
+
+export function partitionAuthoredCharts(mesh, { maxAnisotropy = 2.5, grid = 256 } = {}) {
+  if (!mesh.uvs) throw new RangeError('需要贴图坐标');
+  if (!Number.isFinite(maxAnisotropy) || maxAnisotropy < 1 || maxAnisotropy > 50) throw new RangeError('无效的各向异性上限');
+  checkGrid(grid);
+  const { of: chartOf, count } = uvIslands(mesh);
+  const charts = Array.from({ length: count }, (_,id) => ({ id, faces: [], world: 0, outside: 0, degenerate: 0,
+    positive: 0, negative: 0, anisotropy: 0, covered: 0 }));
+  const areas = new Float64Array(chartOf.length);
+  let total = 0;
+  for (let t = 0; t < chartOf.length; t++) {
+    const chart = charts[chartOf[t]], tri = uvTriangle(mesh,t), det = turn(...tri), area = worldArea(mesh,t);
+    areas[t] = area; total += area; chart.world += area;
+    chart.part = mesh.triPart?.[t] ?? 0;
+    if (outsideUnit(tri)) chart.outside += area;
+    else if (area > 0) chart.faces.push(t);
+    if (area > 0 && Math.abs(det)/2 < 1e-11) { chart.degenerate += area; continue; }
+    if (det > 0) chart.positive += area;
+    if (det < 0) chart.negative += area;
+    if (area > 1e-10 && Math.abs(det) > 1e-12) chart.anisotropy += area*uvAnisotropy(mesh,t,tri,det);
+  }
+  for (const c of charts) {
+    c.keep = c.world > 1e-10 && c.degenerate/c.world <= 0.02 && c.outside/c.world <= 0.02 &&
+      Math.min(c.positive,c.negative)/c.world <= 0.02 && c.anisotropy/c.world <= maxAnisotropy;
+  }
+  rejectUvOverlaps(mesh,charts,grid);
+  let preservedArea = 0, preservedCharts = 0, unwrappedCharts = 0;
+  for (const c of charts) {
+    if (c.keep) preservedCharts++;
+    else if (c.world > 0) unwrappedCharts++;
+  }
+  const pinned = Uint8Array.from(chartOf,(id,t) => {
+    if (charts[id].keep) preservedArea += areas[t];
+    return Number(charts[id].keep);
+  });
+  return { pinned, chartOf, charts: count, preservedCharts, unwrappedCharts, preservedSurface: total ? preservedArea/total : 0 };
+}
+
+function checkPagePacking(padding, resolution, rule) {
+  if (!Number.isFinite(resolution) || resolution <= 0 || !Number.isFinite(padding) || padding < 0)
+    throw new RangeError('无效的分辨率或间距');
+  if (!['short-side','area','bottom-left'].includes(rule)) throw new RangeError('未知的装箱规则');
+}
+
+function packUvPages(mesh, { of, count }, scale, pageOf, pages,
+  { padding = 4, resolution = 1024, rotate = true, rule = 'short-side' } = {}) {
+  checkPagePacking(padding,resolution,rule);
+  const side = Math.round(Math.sqrt(pages)), gap = padding/resolution;
+  const boxes = Array.from({ length: count }, (_,id) => ({
+    id, left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity, vertices: new Map(),
+  }));
+  for (let t = 0; t < of.length; t++) {
+    const b = boxes[of[t]];
+    for (let j = 3*t; j < 3*t+3; j++) {
+      const i = 2*mesh.tris[j], u = mesh.uvs[i], v = mesh.uvs[i+1];
+      b.left = Math.min(b.left,u); b.right = Math.max(b.right,u);
+      b.bottom = Math.min(b.bottom,v); b.top = Math.max(b.top,v);
+    }
+  }
+  const lists = Array.from({ length: pages }, () => []);
+  let longest = 0;
+  for (const b of boxes) {
+    b.w = (b.right-b.left)*scale[b.id]; b.h = (b.top-b.bottom)*scale[b.id];
+    longest = Math.max(longest,b.w,b.h);
+    lists[pageOf[b.id]].push(b);
+  }
+  for (const list of lists) list.sort((a,b) => Math.max(b.w,b.h)-Math.max(a.w,a.h) || a.id-b.id);
+  function place(gain) {
+    const result = [];
+    for (const list of lists) {
+      const page = placeRectangles(list,gain,gap,rotate,rule);
+      if (!page) return null;
+      result.push(page);
+    }
+    return result;
+  }
+  let placements = place(0), gain = 1;
+  if (!placements) throw noRoom();
+  if (longest > 0) {
+    let lo = 0, hi = 1;
+    while (hi*longest <= 1) hi *= 2;
+    while (hi/2*longest > 1) hi /= 2;
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo+hi)/2, trial = place(mid);
+      if (trial) { lo = mid; placements = trial; } else hi = mid;
+    }
+    if (!lo) throw noRoom();
+    gain = lo;
+  }
+  const fill = new Float64Array(pages);
+  for (const b of boxes) fill[pageOf[b.id]] += b.w*gain*b.h*gain;
+  const verts = [], tris = new Uint32Array(mesh.tris.length), uvs = [], colors = mesh.colors ? [] : undefined, sources = [];
+  for (let t = 0; t < of.length; t++) {
+    const id = of[t], b = boxes[id], page = pageOf[id], p = placements[page][id];
+    for (let j = 3*t; j < 3*t+3; j++) {
+      const i = mesh.tris[j];
+      let v = b.vertices.get(i);
+      if (v === undefined) {
+        v = sources.length; sources.push(i); b.vertices.set(i,v);
+        verts.push(mesh.verts[3*i],mesh.verts[3*i+1],mesh.verts[3*i+2]);
+        if (colors) colors.push(mesh.colors[3*i],mesh.colors[3*i+1],mesh.colors[3*i+2]);
+        const du = (mesh.uvs[2*i]-b.left)*scale[id], dv = (mesh.uvs[2*i+1]-b.bottom)*scale[id];
+        uvs.push((page%side+p.x+gain*(p.swap ? b.h-dv : du))/side,
+          (Math.floor(page/side)+p.y+gain*(p.swap ? du : dv))/side);
+      }
+      tris[j] = v;
+    }
+  }
+  const packed = makeMesh({ verts, tris, uvs, colors, triMat: mesh.triMat?.slice(),
+    triPart: mesh.triPart?.slice(), partNames: mesh.partNames?.slice() });
+  return { mesh: packed, vertexSource: Uint32Array.from(sources), gain, fill };
+}
+
+function withRebuiltFaces(mesh, pinned, options) {
+  const faces = [];
+  for (let t = 0; t < pinned.length; t++) if (!pinned[t]) faces.push(t);
+  if (!faces.length) return mesh;
+  const tris = new Uint32Array(3*faces.length);
+  faces.forEach((t,i) => tris.set(mesh.tris.subarray(3*t,3*t+3),3*i));
+  const sub = makeMesh({ verts: mesh.verts, colors: mesh.colors, tris, partNames: mesh.partNames,
+    triMat: mesh.triMat && Uint16Array.from(faces,t => mesh.triMat[t]),
+    triPart: mesh.triPart && Uint16Array.from(faces,t => mesh.triPart[t]) });
+  const rebuilt = buildAtlas(sub,options).mesh;
+  const offset = mesh.verts.length/3, combined = mesh.tris.slice();
+  faces.forEach((t,i) => {
+    for (let k = 0; k < 3; k++) combined[3*t+k] = offset+rebuilt.tris[3*i+k];
+  });
+  function append(a,b) {
+    const result = new a.constructor(a.length+b.length);
+    result.set(a); result.set(b,a.length);
+    return result;
+  }
+  return makeMesh({ ...mesh, tris: combined, verts: append(mesh.verts,rebuilt.verts),
+    uvs: append(mesh.uvs ?? new Float32Array(2*offset),rebuilt.uvs),
+    colors: mesh.colors && append(mesh.colors,rebuilt.colors) });
+}
+
+export function unwrapPreservingSeams(mesh, opts = {}) {
+  const { maxAnisotropy = 2.5, grid = 256, maxAngleDeg = 16, minTris = 4, iterations = 8, relax = 0.65,
+    padding = 4, resolution = 1024, rotate = true, rule = 'short-side' } = opts;
+  checkPagePacking(padding,resolution,rule);
+  if (!mesh.tris.length) throw new RangeError('网格没有三角形');
+  const { pinned, preservedCharts, unwrappedCharts, preservedSurface } = mesh.uvs && !auditUvHealth(mesh).missing ?
+    partitionAuthoredCharts(mesh,{ maxAnisotropy, grid }) :
+    { pinned: new Uint8Array(mesh.tris.length/3), preservedCharts: 0, unwrappedCharts: 0, preservedSurface: 0 };
+  const packing = { padding, resolution, rotate, rule };
+  const combined = withRebuiltFaces(mesh,pinned,{ ...packing, search: false, maxAngleDeg, minTris, iterations, relax });
+  const islands = uvIslands(combined,pinned);
+  const world = new Float64Array(islands.count), uv = new Float64Array(islands.count);
+  islands.of.forEach((id,t) => {
+    world[id] += worldArea(combined,t);
+    uv[id] += Math.abs(turn(...uvTriangle(combined,t)))/2;
+  });
+  const scale = world.map((w,id) => w > 1e-12 && uv[id] > 1e-12 ? Math.sqrt(w/uv[id]) : 1);
+  const packed = packUvPages(combined,islands,scale,new Uint32Array(islands.count),1,packing);
+  let coverage = 0;
+  for (let t = 0; t < pinned.length; t++) coverage += Math.abs(turn(...uvTriangle(packed.mesh,t)))/2;
+  return { mesh: packed.mesh, pinned, islands: islands.count, preservedCharts, unwrappedCharts, preservedSurface, gain: packed.gain, coverage };
 }
