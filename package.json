@@ -25,6 +25,7 @@
     "site:serve": "node engine/render/serve.mjs --root out/site --port 8090",
     "site:qa": "node tools/site-qa.mjs",
     "native:bridge": "node engine/native/bridge/export.mjs",
+    "native:batch": "node engine/native/bridge/batch.mjs",
     "native:sequence": "node engine/native/sequence.mjs",
     "new": "node tools/new-film.mjs",
     "check:repo": "node tools/repo-check.mjs",
