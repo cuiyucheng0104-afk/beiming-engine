@@ -2377,7 +2377,7 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
 /// 包里没有的几样照 Blender 的默认取：normalize 开、面光不聚拢（spread 180°）、点光半径 0；平行光的张角没写时见 `SUN_ANGLE_DEG`。
 /// 上面的式子有前提：Blender 一侧同步给 Cycles 的 strength = 灯色 × energy × 2^exposure（开色温时还乘色温色），所以这里
 /// 假定灯的曝光为 0、不开色温、normalize 开、面光是矩形（不是圆、椭圆）、灯矩阵不带缩放（Cycles 的面积会乘缩放）。
-/// 这些前提由导出器保证，读入器不查。
+/// 这些前提由导出器保证（export_pack.py 的 `_light_refuse_unsupported`：离了默认值的灯报错、不导出），读入器不查。
 /// 平行光的张角（全角，度）：场景包没写 `lights[].angle` 时取 Blender 新建灯的默认值（DNA_light_types.h 的
 /// `sun_angle = DEG2RADF(0.526f)`）；写了就照包里的（弧度）。张角进内核之后的锥内均匀采样、概率密度与多重重要性采样照 Cycles
 /// （scene.rs 的 `sun_cy`、area_light.wgsl 的 `sun_light_sample`、light.wgsl 的 `sun_disks`）；张角 0 是没有面积的平行光。

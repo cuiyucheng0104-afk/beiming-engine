@@ -1449,8 +1449,39 @@ def world_entry(scene, env_size=None, dg=None):
     return _collect_world(scene, env_size=env_size, dg=dg)[0]
 
 
+def _light_refuse_unsupported(obj, evaluated):
+    """Cycles 认、场景包与核心还没有的灯参数：离了默认值就报错，不静默丢掉（默认值就是核心照着渲的那一种）"""
+    data, cy = evaluated.data, evaluated.data.cycles
+    checks = [
+        ('不投影（use_shadow 关）', not data.use_shadow),
+        ('曝光（exposure）不是 0', data.exposure != 0),
+        ('不按面积归一（normalize 关）', not data.normalize),
+        ('色温（use_temperature 开）', data.use_temperature),
+        ('最大反弹次数（cycles.max_bounces）不是 1024', cy.max_bounces != 1024),
+        ('不做多重重要性采样（cycles.use_multiple_importance_sampling 关）', not cy.use_multiple_importance_sampling),
+        ('阴影焦散（cycles.is_caustics_light 开）', cy.is_caustics_light),
+        *((f'对{label}射线不可见（{attr} 关）', not getattr(evaluated, attr)) for label, attr in (
+            ('漫反射', 'visible_diffuse'), ('光泽', 'visible_glossy'), ('透射', 'visible_transmission'), ('体积散射', 'visible_volume_scatter'))),
+    ]
+    if data.type == 'POINT':
+        # 半径大于 0 时 Cycles 按球光（soft falloff 开）或朝着色点的圆盘渲并做多重重要性采样，核心只有半径 0 的点光
+        checks.append(('半径（shadow_soft_size）不是 0', data.shadow_soft_size != 0))
+    if data.type == 'AREA':
+        checks.append(('聚拢（spread）不是 180°', abs(data.spread - math.pi) > 1e-6))
+        checks.append(('入口光（cycles.is_portal 开）', cy.is_portal))
+    tree = data.node_tree if data.use_nodes else None
+    for node in (tree.nodes if tree else ()):
+        if node.type == 'EMISSION':
+            strength, color = node.inputs['Strength'], node.inputs['Color']
+            checks.append(('灯的节点图改了强度或颜色', strength.is_linked or color.is_linked or strength.default_value != 1 or tuple(color.default_value)[:3] != (1, 1, 1)))
+    for what, hit in checks:
+        if hit:
+            raise ValueError(f'灯 {obj.name} 的{what}：核心暂不支持这个参数，改回默认值再导出')
+
+
 def light_entry(obj, evaluated, owners):
     data = evaluated.data
+    _light_refuse_unsupported(obj, evaluated)
     if data.type == 'POINT':
         light = dict(name=obj.name, type='point', watts=data.energy)
     elif data.type == 'AREA' and data.shape in ('SQUARE', 'RECTANGLE'):

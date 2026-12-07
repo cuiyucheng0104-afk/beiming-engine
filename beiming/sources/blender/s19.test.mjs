@@ -300,6 +300,59 @@ print('S19JSON' + json.dumps([entry(math.radians(2)), entry(None), entry(0.0)]))
   assert.equal(zero.angle, 0);
 });
 
+test('S19 核心还没有的灯参数：默认值照常导出，离了默认值报错，写明哪盏灯、哪个参数', { skip: SKIP }, () => {
+  const code = `
+import json, math, sys
+sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('.', import.meta.url)))})
+import bpy, export_pack
+def entry(kind, change=None):
+    d = bpy.data.lights.new('lamp', kind)
+    o = bpy.data.objects.new('lamp', d)
+    bpy.context.scene.collection.objects.link(o)
+    if change:
+        change(d, o)
+    dg = bpy.context.evaluated_depsgraph_get()
+    try:
+        return export_pack.light_entry(o, o.evaluated_get(dg), {})['type']
+    except ValueError as err:
+        return str(err)
+def set_(target, name, value):
+    return lambda d, o: setattr({'data': d, 'object': o, 'cycles': d.cycles}[target], name, value)
+def emission(d, o):
+    d.use_nodes = True
+    next(n for n in d.node_tree.nodes if n.type == 'EMISSION').inputs['Strength'].default_value = 2
+cases = [
+    ('POINT', None), ('AREA', None), ('SUN', None),
+    ('POINT', set_('data', 'shadow_soft_size', 0.1)),
+    ('AREA', set_('data', 'spread', math.radians(60))),
+    ('AREA', set_('cycles', 'is_portal', True)),
+    ('SUN', set_('data', 'use_shadow', False)),
+    ('POINT', set_('data', 'exposure', 1.0)),
+    ('AREA', set_('data', 'normalize', False)),
+    ('SUN', set_('data', 'use_temperature', True)),
+    ('POINT', set_('cycles', 'max_bounces', 2)),
+    ('SUN', set_('cycles', 'use_multiple_importance_sampling', False)),
+    ('POINT', set_('cycles', 'is_caustics_light', True)),
+    ('AREA', set_('object', 'visible_diffuse', False)),
+    ('AREA', set_('object', 'visible_glossy', False)),
+    ('AREA', set_('object', 'visible_transmission', False)),
+    ('AREA', set_('object', 'visible_volume_scatter', False)),
+    ('POINT', emission),
+]
+print('S19JSON' + json.dumps([entry(*c) for c in cases]))
+`;
+  const out = execFileSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  const got = JSON.parse(out.split('\n').find((l) => l.startsWith('S19JSON')).slice(7));
+  assert.deepEqual(got.slice(0, 3), ['point', 'area-rect', 'sun'], '默认值照常导出');
+  const params = ['shadow_soft_size', 'spread', 'is_portal', 'use_shadow', 'exposure', 'normalize', 'use_temperature', 'max_bounces', 'use_multiple_importance_sampling',
+    'is_caustics_light', 'visible_diffuse', 'visible_glossy', 'visible_transmission', 'visible_volume_scatter', '节点图'];
+  assert.equal(got.length, 3 + params.length);
+  params.forEach((name, i) => {
+    assert.match(got[3 + i], /^灯 lamp(\.\d+)? 的/, name);
+    assert.ok(got[3 + i].includes(name) && got[3 + i].includes('核心暂不支持'), `${name}：${got[3 + i]}`);
+  });
+});
+
 test('S19 cards-data：默认导出全镜头，轨道相机与 render 的世界矩阵一致', { skip: SKIP }, async (t) => {
   const root = await temporary(t), cards = ['cards/camera/spline'];
   const library = await loadCards(cards), assets = await loadAssets();
