@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { makeMesh } from '../../engine/form/bvh.js';
 import { layoutFingerprint } from '../../engine/form/uv.js';
+import { checkCoverage } from '../../tools/plates/uv-plan.mjs';
 
 const root = path.resolve(import.meta.dirname,'../..');
 function run(args) {
@@ -147,14 +148,54 @@ test('试算无写入，重复写入须显式覆盖，独立两次输出逐字�
   assert.deepEqual(fs.readdirSync(out),['uv-plan.json']);
 });
 
-test('切块后有原面面积不守恒时退出 4，写明原面编号且不写文件', t => {
-  const { input, out, write } = fixture(t);
-  // 第 2 面在贴图上退化成线段，三维面积占不到 1%，体检判为健康；它所在的片会被切开。
-  write({ verts: [0,0,0, 1,0,0, 1,0.5,0, 0,0.5,0, 0.5,0,0.01], tris: [0,1,2, 0,2,3, 0,4,1],
-    uvs: [0,0, 1,0, 1,0.5, 0,0.5, 0.5,0] });
-  const { error } = json([input,'--out',out],4);
-  assert.equal(error.code,'contract.uv-coverage'); assert.match(error.message,/第 2 个三角形/);
-  assert.equal(fs.existsSync(out),false);
+test('贴图共线的面切块后原样保留，材质号随面写出', t => {
+  const { input, out, file, write } = fixture(t);
+  // 第 2 面在贴图上退化成线段，所在的片会被切开；三维面积为零时也不能丢。
+  const verts = [0,0,0, 1,0,0, 1,0.5,0, 0,0.5,0, 0.5,0,0.01], tris = [0,1,2, 0,2,3, 0,4,1];
+  const uvs = [0,0, 1,0, 1,0.5, 0,0.5, 0.5,0];
+  for (const [z,dir] of [[0.01,out],[0,out+'-flat']]) {
+    verts[14] = z; write({ verts, tris, uvs, triMat: [0,0,7] });
+    json([input,'--out',dir]);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir,'uv-plan.json'),'utf8'));
+    assert.equal(saved.triSource.filter(s => s === 2).length,1);
+    assert.equal(saved.triMat[saved.triSource.indexOf(2)],7);
+  }
+  assert.ok(fs.existsSync(file));
+});
+
+test('覆盖核对要求每个原面都有来源，零面积面也查', () => {
+  const input = makeMesh({ verts: [0,0,0, 1,0,0, 0,1,0, 2,0,0], tris: [0,1,2, 0,1,3] });
+  assert.doesNotThrow(() => checkCoverage(input,input,[0,1]));
+  for (const [output,source] of [[makeMesh({ verts: input.verts, tris: [0,1,2] }),[0]],
+    [makeMesh({ verts: input.verts, tris: [0,1,2, 0,1,2] }),[0,1]]]) {
+    assert.throws(() => checkCoverage(input,output,source),err => err.code === 'contract.uv-coverage' && /第 1 个三角形/.test(err.message));
+  }
+});
+
+test('远离原点的细小面按坐标量级容许舍入误差', t => {
+  const { input, write } = fixture(t);
+  write({ verts: [100000,100000,0, 100001,100001,0, 100000.3,100000.30001,0], tris: [0,1,2], uvs: [0,0, 1,0, 0.2,1] });
+  json([input,'--pages','16','--dry-run']);
+});
+
+test('输入文件就是输出目标时按用法错误拒绝，强制覆盖也不改输入', t => {
+  const { dir, body } = fixture(t), input = path.join(dir,'uv-plan.json');
+  const text = JSON.stringify({ ...body, weight: Array(12).fill(1), seen: Array(12).fill(1) });
+  fs.writeFileSync(input,text);
+  for (const extra of [[],['--force']]) {
+    assert.equal(json([input,'--out',dir,...extra],2).error.code,'usage.out-is-input');
+    assert.equal(fs.readFileSync(input,'utf8'),text);
+    assert.deepEqual(fs.readdirSync(dir).sort(),['mesh.json','uv-plan.json']);
+  }
+});
+
+test('大小写不敏感的文件系统上只差大小写的输入也算同一个文件', t => {
+  const { dir, body } = fixture(t), input = path.join(dir,'UV-PLAN.json'), text = JSON.stringify(body);
+  fs.writeFileSync(input,text);
+  if (!fs.existsSync(path.join(dir,'uv-plan.json'))) return t.skip('文件系统区分大小写');
+  assert.equal(json([input,'--out',dir,'--force'],2).error.code,'usage.out-is-input');
+  assert.equal(fs.readFileSync(input,'utf8'),text);
+  assert.deepEqual(fs.readdirSync(dir).sort(),['UV-PLAN.json','mesh.json']);
 });
 
 test('输出目录含符号链接和 .. 时按文件系统语义解析', { skip: process.platform === 'win32' && '需要符号链接' }, t => {

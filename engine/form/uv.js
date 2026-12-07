@@ -1229,6 +1229,7 @@ function splitFaceCells(tri, [left,right,down,up], box, emit) {
   const { minU, minV, nx, ny, cw, ch, base } = box, det = turn(...tri), sign = Math.sign(det);
   // 贴线容差与退化门槛都按格和原面的尺度取，极扁的面切开后不会整块判成退化；绕向反了的碎片只是舍入噪声。
   const floor = 1e-9*Math.min(Math.abs(det),cw*ch), tu = 1e-6*cw, tv = 1e-6*ch;
+  let emitted = false;
   for (let j = down; j <= up; j++) for (let i = left; i <= right; i++) {
     let p = tri;
     if (i > 0) p = clipUvPolygon(p,0,minU+i*cw,1,tu);
@@ -1236,12 +1237,18 @@ function splitFaceCells(tri, [left,right,down,up], box, emit) {
     if (j > 0) p = clipUvPolygon(p,1,minV+j*ch,1,tv);
     if (j+1 < ny) p = clipUvPolygon(p,1,minV+(j+1)*ch,-1,tv);
     for (let q = 1; q+1 < p.length; q++) {
-      if (sign*turn(p[0],p[q],p[q+1]) > floor) emit(p[0],p[q],p[q+1],base+j*nx+i);
+      if (sign*turn(p[0],p[q],p[q+1]) > floor) { emit(p[0],p[q],p[q+1],base+j*nx+i); emitted = true; }
     }
+  }
+  // 贴图面积为零的面裁不出碎片，整面按重心归格原样输出，不能从结果里消失。
+  if (!emitted) {
+    const cell = (x,lo,size,a,b) => Math.min(b,Math.max(a,Math.floor((x-lo)/size)));
+    const i = cell((tri[0][0]+tri[1][0]+tri[2][0])/3,minU,cw,left,right), j = cell((tri[0][1]+tri[1][1]+tri[2][1])/3,minV,ch,down,up);
+    emit(...tri,base+j*nx+i);
   }
 }
 
-export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals } = {}) {
+export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals, maxCells = MAX_SPLIT_CELLS } = {}) {
   requireUv(mesh);
   if ((limit === undefined) === (pages === undefined)) throw new RangeError('limit 与 pages 必须且只能给一个');
   if (normals !== undefined) {
@@ -1270,11 +1277,11 @@ export function splitOversizedIslands(mesh, { limit, pages, share = 0.5, normals
   let candidates = 0;
   islands.of.forEach((id,t) => {
     const b = boxes[id];
-    if (b.nx === 1 && b.ny === 1) { candidates++; return; }
+    if (b.nx === 1 && b.ny === 1) return;
     const [left,right,down,up] = faceCells(mesh,t,b);
     candidates += (right-left+1)*(up-down+1);
   });
-  if (candidates > MAX_SPLIT_CELLS) throw new RangeError(`切块需要遍历 ${candidates} 个候选格，超过上限 ${MAX_SPLIT_CELLS}`);
+  if (candidates > maxCells) throw new RangeError(`切块需要遍历 ${candidates} 个候选格，超过上限 ${maxCells}`);
   const verts = [], tris = [], uvs = [], colors = mesh.colors ? [] : undefined, outNormals = normals ? [] : null;
   const sources = [], pieceIds = [], reused = new Map();
   function attributes(i) {

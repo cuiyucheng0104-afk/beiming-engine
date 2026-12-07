@@ -428,6 +428,25 @@ test('切块上限按页计算，未切的片复用顶点，零法线可取退�
   rangeError(() => splitOversizedIslands(mesh,{ limit: 1, normals: new Float32Array(mesh.verts.length).fill(NaN) }),'normals 含有非有限数');
 });
 
+test('贴图共线的面切块时整面归到重心所在格，原样输出', () => {
+  for (const z of [0.01,0]) {
+    const input = makeMesh({ verts: [0,0,0, 1,0,0, 1,0.5,0, 0,0.5,0, 0.5,0,z], tris: [0,1,2, 0,2,3, 0,4,1],
+      uvs: [0,0, 1,0, 1,0.5, 0,0.5, 0.5,0], triMat: [0,0,7] });
+    const r = splitOversizedIslands(input,{ pages: 1 }), t = r.triSource.indexOf(2);
+    assert.ok(r.cut > 0); assert.equal(r.triSource.filter(s => s === 2).length,1);
+    assert.equal(r.mesh.triMat[t],7);
+    const [lo,hi] = [0,1].map(k => r.mesh.uvs[2*r.mesh.tris[3*t+k]]);
+    assert.deepEqual([lo,hi],[0,0.5]);
+  }
+});
+
+test('候选格上限只统计需要切块的面', () => {
+  const { mesh } = longStrip();
+  assert.equal(splitOversizedIslands(mesh,{ limit: 1, maxCells: 1 }).cut,0);
+  assert.equal(splitOversizedIslands(mesh,{ limit: 0.35, maxCells: 24 }).cut,1);
+  rangeError(() => splitOversizedIslands(mesh,{ limit: 0.35, maxCells: 23 }),'切块需要遍历 24 个候选格，超过上限 23');
+});
+
 test('分页按面积和部件分配，页间密度一致且保留页边距', () => {
   const m = tiles();
   for (const [pages,gain,pick,fingerprint] of [[1,5.46875,Array(12).fill(0),'c904fdcc'],

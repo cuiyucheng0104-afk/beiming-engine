@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 规划网格贴图布局，校验通过后写出普通数组和每个三角形的来源。
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { makeMesh } from '../../engine/form/bvh.js';
 import { atlasMetrics, auditUvHealth, joinRectStrips, packMultiPageUv, repackWeightedUv,
@@ -29,18 +29,27 @@ function faceArea({ verts, tris }, t) {
   return Math.hypot(e[1]*f[2]-e[2]*f[1],e[2]*f[0]-e[0]*f[2],e[0]*f[1]-e[1]*f[0])/2;
 }
 
+// 切点坐标按双精度舍入，误差随坐标量级和周长增长，远离原点的细小面不能只按相对面积判。
+function coverageTolerance({ verts, tris }, t, area) {
+  const p = k => verts.subarray(3*tris[3*t+k],3*tris[3*t+k]+3), q = [p(0),p(1),p(2)];
+  const reach = Math.max(...q.flatMap(v => [...v].map(Math.abs)));
+  const perimeter = q.reduce((s,v,k) => s+Math.hypot(...v.map((x,i) => x-q[(k+1)%3][i])),0);
+  return Math.max(1e-6*area,64*Number.EPSILON*reach*perimeter);
+}
+
 // 各步都保持面序，triSource 指回输入面；切块丢面或重复出面都会让某个原面的面积对不上。
-function checkCoverage(input, output, triSource) {
-  const sums = new Float64Array(input.tris.length/3);
-  triSource.forEach((t,i) => { sums[t] += faceArea(output,i); });
+export function checkCoverage(input, output, triSource) {
+  const n = input.tris.length/3, sums = new Float64Array(n), counts = new Uint32Array(n);
+  triSource.forEach((t,i) => { sums[t] += faceArea(output,i); counts[t]++; });
   const bad = [];
   sums.forEach((sum,t) => {
     const area = faceArea(input,t);
-    if (area > 0 && Math.abs(sum-area) > 1e-6*area) bad.push(t);
+    if (!counts[t] || Math.abs(sum-area) > coverageTolerance(input,t,area)) bad.push(t);
   });
-  if (bad.length) throw new CliError('contract.uv-coverage',
-    `第 ${bad[0]} 个三角形切块后的面积为原面的 ${+(sums[bad[0]]/faceArea(input,bad[0])).toPrecision(6)} 倍，共 ${bad.length} 个原面不守恒`,
-    '检查该面的贴图坐标是否退化');
+  if (!bad.length) return;
+  const t = bad[0], area = faceArea(input,t);
+  const what = !counts[t] ? '切块后没有对应的输出面' : area > 0 ? `切块后的面积为原面的 ${+(sums[t]/area).toPrecision(6)} 倍` : `面积为零，切块后的面积却为 ${+sums[t].toPrecision(6)}`;
+  throw new CliError('contract.uv-coverage',`第 ${t} 个三角形${what}，共 ${bad.length} 个原面不守恒`,'检查该面的贴图坐标是否退化');
 }
 
 function plan({ mesh, weight, seen }, pages, mode) {
@@ -76,7 +85,7 @@ function plan({ mesh, weight, seen }, pages, mode) {
     split: { limit: split.limit, cut: split.cut, pieces: split.pieces }, pages, grid, islands, gain, fill: Array.from(fill), fingerprint, metrics } };
 }
 
-function writePlan(out, { mesh, triSource, data }, force) {
+function writePlan(input, out, { mesh, triSource, data }, force) {
   const body = {};
   for (const key of ['verts','tris','uvs','colors','triMat','triPart','partNames']) {
     if (mesh[key] !== undefined) body[key] = Array.from(mesh[key]);
@@ -85,6 +94,12 @@ function writePlan(out, { mesh, triSource, data }, force) {
   // 先按文件系统语义解析原样的输出目录，符号链接后的 .. 不能被字符串拼接提前消掉。
   mkdirSync(out,{ recursive: true });
   const file = join(realpathSync.native(out),'uv-plan.json');
+  // 目标就是输入本身时，覆盖会丢掉输入里的权重等字段，传了 --force 也拒绝。
+  let target = null;
+  try { target = statSync(file,{ bigint: true }); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+  const source = statSync(input,{ bigint: true });
+  if (target && target.dev === source.dev && target.ino === source.ino)
+    throw new CliError('usage.out-is-input','输出的 uv-plan.json 就是输入文件','更换输出目录，或给输入文件改名');
   let tmp, fd;
   for (let i = 0; fd === undefined; i++) {
     tmp = file+'.'+process.pid+'.'+i+'.tmp';
@@ -127,7 +142,7 @@ export const command = defineCommand({
     const result = plan(readInput(ctx.args.input),Number(o.pages),o.unwrap), { data } = result;
     const outputs = [];
     if (!o['dry-run']) {
-      try { outputs.push(writePlan(o.out,result,o.force)); } catch (err) {
+      try { outputs.push(writePlan(ctx.args.input,o.out,result,o.force)); } catch (err) {
         if (err instanceof CliError || !err.code) throw err;
         throw new CliError('failure.io','写入 uv-plan.json 失败（'+err.code+'）','检查输出目录的权限、文件系统与可用空间');
       }
