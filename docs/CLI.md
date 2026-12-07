@@ -130,7 +130,7 @@
 | `fonts:fetch`、`fonts:subset` | `tools/fonts/fetch.mjs`、`subset.mjs` | A 路线 | 已接入；A 作品出片前先 `fonts:subset films/<名字>` |
 | `plates:check`、`plates:bleed`、`lookdev:sweep` | `tools/plates/check.mjs`、`bleed.mjs`、`tools/lookdev/sweep.mjs` | A 路线 | 已接入 |
 | `b:preflight`、`b:render`、`b:prepare`、`b:runtime`、`b:rt`、`b:cond` | `engine/render/native.mjs --check-only`、`native.mjs`、`engine/native/prepare.mjs`、`runtime.mjs`、`rt.mjs`、`cond-cli.mjs` | B 路线 | 已接入（`b:rt` 是光追外部后端，`b:cond` 是外置网格整备工具，都是实验）；例片可传 `examples/raea` 作为作品目录 |
-| `native:bridge`、`native:sequence` | `engine/native/bridge/export.mjs`、`engine/native/sequence.mjs` | B 路线 | 已接入 |
+| `native:bridge`、`native:batch`、`native:sequence` | `engine/native/bridge/export.mjs`、`engine/native/bridge/batch.mjs`、`engine/native/sequence.mjs` | B 路线 | 已接入（`native:batch` 对已有的 GLB 批量做多级简化、顶点量化和结构检查） |
 | `c:styles`、`c:styles:check` | `tools/c-styles.mjs` | C 路线 | 已接入 |
 | `c:setup`、`c:runtime`、`c:fonts:check` | `tools/c-runtime.mjs setup`、`c-runtime.mjs`、`routes/c-style/fonts/fetch.mjs --check` | C 路线 | 已接入 |
 | `test`、`check`、`lint` | `tools/run-tests.mjs`、`tools/check-all.mjs` | 测试与 CI | 已接入；旧名 `test:routes`、`test:engine`、`test:audio`、`test:cases` 是 `tools/run-tests.mjs --only <域>` 的别名 |
