@@ -893,9 +893,9 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     // 快门窗口：快门角 ÷ 360 帧长，打开的时刻照快门位置（时间键契约 5.5）；窗口要的行包里没有的，渲之前就报错。窗口里动的实例
     // 照 Cycles 不把法线烘进世界空间（`Pack::in_motion`），快门里各个时刻的场景只差实例在哪
     let window = shutter.map(|(angle, _, position)| (f64::from(angle) / 360.0, position));
-    if let Some((_, position)) = window {
-        pack::check_shutter_window(&p, frame, position)?;
-        p.in_motion = pack::rows_in_motion(&p, frame, position);
+    if let Some((w, position)) = window {
+        pack::check_shutter_window(&p, frame, w, position)?;
+        p.in_motion = pack::rows_in_motion(&p, frame, w, position);
     }
     let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
     let motion = pack::motion_step(&p, frame, size, &b, window)?;
@@ -927,7 +927,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         light_paths: args.light_paths,
     };
     // 运动模糊：快门窗口是 [打开, 打开 + 快门时长)，打开的时刻照快门位置（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
-    // `pack::build_at` 从相邻两行状态插值出来
+    // `pack::build_at` 从相邻两个关键时刻（整帧行与快门里的子帧行）的状态插值出来
     let (open, length) = window.map_or((0.0, 0.0), |(w, position)| (position.open(w), w));
     let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, open + u * length, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
     let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps, _)| Shutter { steps, scene_at: &mut scene_at }))?;

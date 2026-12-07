@@ -208,5 +208,26 @@
       "SP8"
     ],
     "why": "布料网格的变形表只有 23 帧，包是 24 帧：变形表的第一维必须等于 frames.count"
+  },
+  {
+    "file": "SP8-shutter-wrong-count.json",
+    "violates": [
+      "SP8"
+    ],
+    "why": "子帧状态表的实例表第二维写成 3，offsets 只有 2 项"
+  },
+  {
+    "file": "SP20-offset-on-whole-frame.json",
+    "violates": [
+      "SP20"
+    ],
+    "why": "offsets 里有 0：整帧那一刻就是整帧行，不另写"
+  },
+  {
+    "file": "SP20-shutter-with-deform.json",
+    "violates": [
+      "SP20"
+    ],
+    "why": "网格带 deform 的包又写了 frames.shutter，变形网格的子帧状态还没定"
   }
 ]
