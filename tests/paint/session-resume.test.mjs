@@ -268,9 +268,10 @@ test('已有会话时，只能替换登记过的产物，保留名一律拒绝',
   s = f.open();
   assert.throws(() => writeOutput(s, 'atlas.png', png(0)), { code: 'contract.paint-session', exitCode: 4, message: /atlas\.png/ });
   assert.equal(fs.readFileSync(path.join(f.dir, 'atlas.png'), 'utf8'), '用户的图');
-  for (const name of [RUN_FILE, RUN_FILE + '.lock', './' + RUN_FILE]) {
+  for (const name of [RUN_FILE, RUN_FILE + '.lock', './' + RUN_FILE, RUN_FILE + '/', 'a//b.png', 'note.json/']) {
     assert.throws(() => writeOutput(s, name, '{}'), { code: 'contract.paint-session' });
   }
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.dir, RUN_FILE), 'utf8')).outputs, []);
   finishSession(s, [writeOutput(s, 'note.json', '{}')]);
   assert.deepEqual(writeOutput(s, 'note.json', '[]'), { path: 'note.json', sha256: sha256('[]') });
 });
@@ -285,6 +286,17 @@ test('写完产物、没来得及收尾就中断，续跑能重写同名产物',
   assert.equal(sessionDone(s), false);
   finishSession(s, [{ path: 'atlas.png', sha256: sha256(png(1)) }]);
   assert.equal(sessionDone(s), true);
+});
+
+test('已完成的会话再添产物、没收尾就中断，续跑不算完成', t => {
+  const f = fixture(t);
+  let s = f.open();
+  finishSession(s, [writeOutput(s, 'atlas.png', png(0))]);
+  assert.equal(sessionDone(s), true);
+  writeOutput(s, 'extra.json', '{}');
+  s.release();
+  s = f.open();
+  assert.equal(sessionDone(s), false);
 });
 
 test('续跑时没登记的同名视角图当作残留，允许重画', t => {

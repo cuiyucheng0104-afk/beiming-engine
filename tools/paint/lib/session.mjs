@@ -55,7 +55,9 @@ function recordError(message) {
   return new CliError('contract.paint-session', message, { hint: '删掉这个输出目录重跑' });
 }
 
-const relative = rel => typeof rel === 'string' && rel && !path.win32.parse(rel).root && !rel.includes('\\') && !rel.split('/').includes('..');
+// 空段、. 和 .. 都不收：同一个文件只有一种写法，保留名和登记名才能按字面比。
+const relative = rel => typeof rel === 'string' && !path.win32.parse(rel).root && !rel.includes('\\') &&
+  rel.split('/').every(part => part && part !== '.' && part !== '..');
 
 // 从输出根目录往下逐段检查，任一段是符号链接就拒绝，读写不会被引到目录外；不存在的段不算错。
 function inside(root, rel) {
@@ -201,10 +203,10 @@ export function readView(s, id) {
 }
 
 function put(s, rel, data, replaceable, claim) {
-  if (relative(rel) && [RUN_FILE, LOCK_FILE].includes(path.posix.normalize(rel))) {
+  const file = outputPath(s.dir, rel);
+  if ([RUN_FILE, LOCK_FILE].includes(rel)) {
     throw new CliError('contract.paint-session', `产物不能叫 ${rel}：这个名字留给会话自己`, { hint: '换一个产物名' });
   }
-  const file = outputPath(s.dir, rel);
   if (!replaceable) {
     if (fs.existsSync(file)) {
       throw new CliError('contract.paint-session', `输出目录里已有 ${rel}，它不是这次会话登记过的产物，不覆盖`, {
@@ -221,7 +223,7 @@ export function writeOutput(s, rel, data) {
   const outputs = Array.isArray(s.data.outputs) ? s.data.outputs : [];
   // 先记账再写：写完产物、没来得及收尾就中断时，续跑认得这是会话自己的文件。
   return put(s, rel, data, outputs.some(output => output?.path === rel),
-    () => save(s, { outputs: [...outputs, { path: rel, sha256: sha256(data) }] }));
+    () => save(s, { outputs: [...outputs, { path: rel, sha256: sha256(data) }], partial: true }));
 }
 
 export function finishSession(s, outputs) {
