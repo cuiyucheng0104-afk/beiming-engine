@@ -113,7 +113,7 @@ function verifySpecDigest(spec, expected, field) {
 const PREREG_FIELDS = ['preregCommit', 'preregCommittedAt', 'pairManifestDigest', 'preregisteredAt',
   'effectiveSampleSize', 'kCritFailAtOrAbove', 'negativeCalibrationTotal', 'dynamicClipsCount'];
 function blindGate(b, prereg, expectedPreregDigest) {
-  fields(b, [...PREREG_FIELDS, 'firstViewedAt', 'correctCount', 'negativeCalibrationCaught', 'dynamicClipsPassed', 'preregDigest'], ['verdict', 'pass', 'ok', 'passed']);
+  fields(b, [...PREREG_FIELDS, 'firstViewedAt', 'correctCount', 'negativeCalibrationCaught', 'dynamicClipsPassed', 'preregDigest'], ['verdict', 'pass', 'ok', 'passed', 'waiver']);
   fields(prereg, PREREG_FIELDS);
   matches(expectedPreregDigest, SHA, 'expectedPreregDigest');
   if (expectedPreregDigest !== digest(prereg) || expectedPreregDigest !== b.preregDigest ||
@@ -150,7 +150,17 @@ function blindGate(b, prereg, expectedPreregDigest) {
       (Object.hasOwn(b, 'verdict') && b.verdict !== passed && b.verdict !== (passed ? 'pass' : 'fail'))) {
     reject('盲选自报结论与重算结果矛盾');
   }
-  return { passed, reasons };
+  if (!Object.hasOwn(b, 'waiver')) return { passed, reasons };
+  // 负责人免除只顶替按预登记规则因负校准漏抓作废、别的读数都没触线的那一次，推翻不了真没过的盲选。
+  const w = b.waiver;
+  fields(w, ['decidedBy', 'decidedAt', 'quote', 'voidReason']);
+  if (w.decidedBy !== '负责人') reject('盲选只能由负责人决定免除');
+  for (const key of ['quote', 'voidReason']) {
+    if (typeof w[key] !== 'string' || !/[\p{L}\p{N}]/u.test(w[key])) reject(`免除的 ${key} 不能为空`);
+  }
+  if (parseIsoTimestamp(w.decidedAt, 'waiver.decidedAt').epochNs < viewed.epochNs) reject('免除决定早于首次看片');
+  if (reasons.join() !== '负校准漏抓') reject('免除只适用于仅因负校准漏抓而作废的盲选');
+  return { passed, reasons, waived: true };
 }
 
 function boundCommit(value, coreCommit) {
@@ -401,7 +411,8 @@ function issue({ filmType, decidedAt, coreCommit, blindPrereg, expectedPreregDig
   if (viewed <= parseIsoTimestamp(blindPrereg.preregisteredAt, 'preregisteredAt').epochNs || decision < viewed) {
     reject('签发要求预登记早于首次看片，首次看片不晚于签发');
   }
-  const approved = gateNames.every(name => gates[name].passed);
+  if (gates.blind.waived && decision < parseIsoTimestamp(evidence.blind.waiver.decidedAt, 'waiver.decidedAt').epochNs) reject('免除决定晚于签发');
+  const approved = gateNames.every(name => gates[name].passed || (name === 'blind' && gates.blind.waived === true));
   const body = { format: FORMAT, filmType, decidedAt, coreCommit, blindPrereg, expectedPreregDigest, packParitySpec, expectedPackParitySpecDigest,
     hiddenSpec, expectedHiddenSpecDigest, evidence, evidenceDigests, gates, approved };
   return frozen({ ...body, recordDigest: digest(body) });
@@ -508,6 +519,7 @@ export function toPublicTakeoverSummary(raw, options = {}) {
     gates: {
       blind: {
         passed: verified.gates.blind.passed,
+        ...(verified.gates.blind.waived ? { waived: true } : {}),
         effectiveSampleSize: verified.evidence.blind.effectiveSampleSize,
         correctCount: verified.evidence.blind.correctCount,
         kCritFailAtOrAbove: verified.evidence.blind.kCritFailAtOrAbove,
@@ -559,10 +571,15 @@ export function renderTakeoverMarkdown(raw) {
     });
     return `${h.sceneId}：${readings.join('；')}。渲染负对照${h.renderNegativeCaught ? '已抓到' : '漏抓'}，灯光负对照${h.lightNegativeCaught ? '已抓到' : '漏抓'}`;
   });
+  // 免除这一行只写作废那次的原始计数，不出现「通过」。原话和原因里的换行、竖线不能拆坏表格。
+  const w = b.waiver, cell = text => text.replace(/\s+/g, ' ').replaceAll('|', '\\|');
+  const blindRow = w
+    ? `| 盲选 | 免除（${w.decidedBy}决定） | ${w.decidedAt} 原话「${cell(w.quote)}」；作废的那次：${cell(w.voidReason)}（有效 ${b.effectiveSampleSize} 对，辨认 ${b.correctCount}，拒绝线 ${b.kCritFailAtOrAbove}，负校准认出 ${b.negativeCalibrationCaught}/${b.negativeCalibrationTotal}，动态片段 ${b.dynamicClipsCount} 段） |`
+    : `| 盲选 | ${status(gates.blind)} | 有效 ${b.effectiveSampleSize} 对（最低 ${limits.blindMinEffectivePairs}），辨认 ${b.correctCount}（距拒绝线 ${b.kCritFailAtOrAbove - b.correctCount}），负校准 ${b.negativeCalibrationCaught}/${b.negativeCalibrationTotal}，动态片段 ${b.dynamicClipsCount} 段（${b.dynamicClipsPassed ? '通过' : '未通过'}） |`;
   return [
     '# 硬表面核心接管', '', `总判定：${approved ? '批准' : '未批准'}。签发时间：${decidedAt}`, '',
     '| 门禁 | 判定 | 读数与余量 |', '| --- | --- | --- |',
-    `| 盲选 | ${status(gates.blind)} | 有效 ${b.effectiveSampleSize} 对（最低 ${limits.blindMinEffectivePairs}），辨认 ${b.correctCount}（距拒绝线 ${b.kCritFailAtOrAbove - b.correctCount}），负校准 ${b.negativeCalibrationCaught}/${b.negativeCalibrationTotal}，动态片段 ${b.dynamicClipsCount} 段（${b.dynamicClipsPassed ? '通过' : '未通过'}） |`,
+    blindRow,
     `| 速度 | ${status(gates.speed)} | ${s.run1.sceneId} 第 ${s.run1.frame} 帧，${s.run1.platform}，${s.run1.backend}，${s.run1.device}，${s.width}×${s.height}，${s.spp} spp，稳态 ${s.steadySecPerFrame} 秒/帧（余 ${margin(limits.speedMaxSteadySecPerFrame, s.steadySecPerFrame)}），打包 ${s.packSecPerFrame} 秒/帧（余 ${margin(limits.speedMaxPackSecPerFrame, s.packSecPerFrame)}），工程目标 ${limits.speedTargetSteadySecPerFrame} 秒/帧${gates.speed.withinEngineeringTarget ? '已达到' : '未达到'} |`,
     `| 帧包 | ${status(gates.packParity)} | ${packs.join('<br>')} |`,
     `| 隐藏场景 | ${status(gates.hiddenLevel5)} | ${hidden.join('<br>')} |`,

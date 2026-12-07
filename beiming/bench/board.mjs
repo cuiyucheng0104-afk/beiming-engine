@@ -1297,10 +1297,13 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   const g = only(obj(t.gates, `${at}/gates`), ['blind', 'speed', 'packParity', 'hiddenLevel5'], `${at}/gates`);
   const blind = only(
     obj(g.blind, `${at}/gates/blind`),
-    ['passed', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove', 'negativeCalibrationCaught', 'negativeCalibrationTotal', 'dynamicClipsCount', 'dynamicClipsPassed', 'preregBeforeViewing'],
+    ['passed', 'waived', 'effectiveSampleSize', 'correctCount', 'kCritFailAtOrAbove', 'negativeCalibrationCaught', 'negativeCalibrationTotal', 'dynamicClipsCount', 'dynamicClipsPassed', 'preregBeforeViewing'],
     `${at}/gates/blind`,
   );
   if (typeof blind.passed !== 'boolean') bad(`${at}/gates/blind/passed 必须是布尔值`);
+  // 只认公开摘要的唯一写法：免除写 true，没免除不写这个键。
+  if (blind.waived !== undefined && blind.waived !== true) bad(`${at}/gates/blind/waived 只能写 true，没免除就不写`);
+  const waived = blind.waived === true;
   if (typeof blind.preregBeforeViewing !== 'boolean') bad(`${at}/gates/blind/preregBeforeViewing 必须是布尔值`);
   const effectiveSampleSize = count(blind.effectiveSampleSize, `${at}/gates/blind/effectiveSampleSize`);
   if (effectiveSampleSize < 1 || effectiveSampleSize > TAKEOVER_THRESHOLDS.blindMaxEffectivePairs) bad(`${at}/gates/blind/effectiveSampleSize 超出范围`, RangeError);
@@ -1319,15 +1322,19 @@ function readHardSurfaceTakeover(raw, asOf, at) {
   if (!(tail(kCritFailAtOrAbove) <= TAKEOVER_THRESHOLDS.blindAlpha && tail(kCritFailAtOrAbove - 1) > TAKEOVER_THRESHOLDS.blindAlpha)) {
     bad(`${at}/gates/blind/kCritFailAtOrAbove 与精确二项拒绝线不符`, RangeError);
   }
-  const expectedBlindPassed = blind.preregBeforeViewing
+  const otherBlindChecks = blind.preregBeforeViewing
     && effectiveSampleSize >= TAKEOVER_THRESHOLDS.blindMinEffectivePairs
     && correctCount < kCritFailAtOrAbove
     && negativeCalibrationTotal >= TAKEOVER_THRESHOLDS.blindMinNegCalPairs
-    && negativeCalibrationCaught === negativeCalibrationTotal
     && dynamicClipsCount >= 3
     && blind.dynamicClipsPassed;
+  const expectedBlindPassed = otherBlindChecks && negativeCalibrationCaught === negativeCalibrationTotal;
   if (blind.passed !== expectedBlindPassed) {
     bad(`${at}/gates/blind/passed 与盲选读数矛盾`, RangeError);
+  }
+  // 与 takeover.mjs 的盲选门同一判法：免除只顶替仅因负校准漏抓而作废的那一次。
+  if (waived && !(otherBlindChecks && negativeCalibrationCaught < negativeCalibrationTotal)) {
+    bad(`${at}/gates/blind/waived 只适用于仅因负校准漏抓而作废的盲选`, RangeError);
   }
 
   const speed = only(
@@ -1387,7 +1394,7 @@ function readHardSurfaceTakeover(raw, asOf, at) {
     bad(`${at}/gates/hiddenLevel5/passed 与通过场次或负对照计数矛盾`, RangeError);
   }
 
-  const expectedApproved = blind.passed && speed.passed && packParity.passed && hiddenLevel5.passed;
+  const expectedApproved = (blind.passed || waived) && speed.passed && packParity.passed && hiddenLevel5.passed;
   if (t.approved !== expectedApproved) bad(`${at}/approved 与四道门结果矛盾`, RangeError);
 
   const remaining = expectedApproved ? Math.max(0, TAKEOVER_THRESHOLDS.parallelComparisonDays - Number(elapsed / DAY_NS)) : 0;
@@ -1418,6 +1425,7 @@ function readHardSurfaceTakeover(raw, asOf, at) {
     gates: {
       blind: {
         passed: blind.passed,
+        ...(waived ? { waived: true } : {}),
         effectiveSampleSize,
         correctCount,
         kCritFailAtOrAbove,
@@ -1980,7 +1988,7 @@ ${repeatHtml}
       ['四周并行对照剩余天数', takeover.routing.takeoverActive ? `${fmt(takeover.routing.comparisonDaysRemaining, 0)} 天` : '—'],
     ])}</article>
 <article><h3>四道硬门汇总</h3>${facts([
-      ['第 8 级盲选', `${takeover.gates.blind.passed ? '通过' : '未通过'}（辨认 ${fmt(takeover.gates.blind.correctCount, 0)} / ${fmt(takeover.gates.blind.effectiveSampleSize, 0)}，拒绝线 ≥ ${fmt(takeover.gates.blind.kCritFailAtOrAbove, 0)}）`],
+      ['第 8 级盲选', `${takeover.gates.blind.waived ? '免除（负责人决定），作废那次' : takeover.gates.blind.passed ? '通过' : '未通过'}（辨认 ${fmt(takeover.gates.blind.correctCount, 0)} / ${fmt(takeover.gates.blind.effectiveSampleSize, 0)}，拒绝线 ≥ ${fmt(takeover.gates.blind.kCritFailAtOrAbove, 0)}）`],
       ['速度门', `${takeover.gates.speed.passed ? '通过' : '未通过'}（稳态 ${fmt(takeover.gates.speed.steadySecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitSteadySec, 2)}s，打包 ${fmt(takeover.gates.speed.packSecPerFrame, 2)}s ≤ ${fmt(takeover.gates.speed.limitPackSec, 2)}s）`],
       ['场景包对拍', `${takeover.gates.packParity.passed ? '通过' : '未通过'}（${fmt(takeover.gates.packParity.sceneCount, 0)} 场景，最大通道差 ${fmt(takeover.gates.packParity.maxChannelDiff, 6)} ≤ ${fmt(takeover.gates.packParity.limitDiff, 4)}）`],
       ['隐藏场景第 5 级', `${takeover.gates.hiddenLevel5.passed ? '通过' : '未通过'}（${fmt(takeover.gates.hiddenLevel5.passedSceneCount, 0)} / ${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)} 场通过，负对照 ${fmt(takeover.gates.hiddenLevel5.negativeControlsCaughtCount, 0)} / ${fmt(takeover.gates.hiddenLevel5.sceneCount, 0)}，场景名已隐去）`],
