@@ -353,6 +353,13 @@
     "createDebugView"
    ]
   },
+  "engine/look/diag-gbuf.js": {
+   "stability": "experimental",
+   "exports": [
+    "createDiagGbuf",
+    "readMrtAttachment"
+   ]
+  },
   "engine/look/fog.js": {
    "stability": "stable",
    "exports": [
