@@ -988,9 +988,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let lum = luminance(c);
                 if (lum > clamp_v) { c *= clamp_v / lum; }
             }
+            // （相机直接看到的背景与反弹后逃逸到背景的光都进世界的灯组：light.wgsl 的 world_lightgroup）
             @if(sample_clamp) c = film_clamp_contribution(c, i32(depth) - 1);
             if (depth == 0u) { e0 += c; }
-            // （相机直接看到的背景与反弹后逃逸到背景的光都进世界的灯组：light.wgsl 的 world_lightgroup）
             film_add_light(c, depth, world_lightgroup());
             @if(light_passes) film_lp_forward(c, true);
             break;
