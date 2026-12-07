@@ -1,5 +1,6 @@
 // 北冥引擎 · 联合双边上采样：按世界坐标切平面、法线和面号，将图集中的低分辨率值放大。
-//   estimatePlaneTolerance(lowGuide) → 相邻同面样本的中位步长 × 比例（米），无可比样本返回 Infinity。
+//   estimatePlaneTolerance(lowGuide, { lowMask }?) → 相邻同面样本的中位步长 × 比例（米），无可比样本返回 Infinity。
+//       着色器的 invTol2 = 1 / 容差²；容差要用和 CPU 同一份掩码来估，两边才一致。
 //   jointBilateralUpsampleScalar(lowValues, lowGuide, fullGuide, { lowMask, planeTolerance } = {}) → { data, valid }。
 //   jointBilateralUpsampleRgba(lowRgba, lowGuide, fullGuide, 同上选项) → { data, valid }，输入输出均为线性直通 RGBA。
 //   引导含 width、height、pos、nrm、label；data 为 Float32Array，valid 为 Uint8Array，0 留给下游补洞。
@@ -79,9 +80,10 @@ function planeTolerance({ width, height, pos, label }, unit, mask) {
   return limits.tolFactor * steps[Math.floor(count / 2)];
 }
 
-export function estimatePlaneTolerance(lowGuide) {
-  checkGuide(lowGuide);
-  return planeTolerance(lowGuide, unitNormals(lowGuide.nrm));
+export function estimatePlaneTolerance(lowGuide, { lowMask } = {}) {
+  const count = checkGuide(lowGuide);
+  if (lowMask !== undefined) checkArray(lowMask, count, Uint8Array, 'lowMask');
+  return planeTolerance(lowGuide, unitNormals(lowGuide.nrm), lowMask);
 }
 
 function geoWeight(low, unit, mask, i, label, x, y, z, nx, ny, nz, invTol2) {

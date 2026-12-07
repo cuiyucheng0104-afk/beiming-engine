@@ -349,6 +349,15 @@ test('自动估容差只看掩码内的样本：把被屏蔽的样本挪远不�
   const a = run(2), b = run(200);
   assert.deepEqual(a, { data: Float32Array.of(0), valid: Uint8Array.of(0) });
   assert.deepEqual(b, a);
+  // 镜像一遍：被屏蔽的是一对样本里靠前的那个。
+  const mirrored = guide(3, 1);
+  mirrored.pos.set([200, 0, 0, 1, 0, 0, 0, 0, 0]);
+  const mask = Uint8Array.of(0, 1, 1);
+  assert.deepEqual(scalar(Float32Array.of(9, 5, 5), mirrored, full, { lowMask: mask }), a);
+  // 公开的估计函数收同一份掩码，给着色器算容差时两边一致。
+  near(estimatePlaneTolerance(mirrored, { lowMask: mask }), 0.45, 1e-12);
+  near(estimatePlaneTolerance(mirrored), 199 * 0.45, 1e-9);
+  assert.throws(() => estimatePlaneTolerance(mirrored, { lowMask: Uint8Array.of(1) }), RangeError);
 });
 
 test('位置不是有限数的低分辨率样本不参与，只剩它时输出无效', () => {
@@ -361,4 +370,10 @@ test('位置不是有限数的低分辨率样本不参与，只剩它时输出�
       assert.deepEqual(out, { data: new Float32Array(channels), valid: Uint8Array.of(0) });
     }
   }
+});
+
+test('相邻样本间的步长为无穷大时不计入容差的中位数', () => {
+  const low = guide(3, 1);
+  low.pos.set([0, 0, 0, 1, 0, 0, Infinity, 0, 0]);
+  near(estimatePlaneTolerance(low), 0.45, 1e-12);
 });
