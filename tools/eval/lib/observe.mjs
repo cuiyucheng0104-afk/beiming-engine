@@ -163,6 +163,7 @@ function projectionCritic(filmDir) {
   if (!run) return null;
   try {
     const j = JSON.parse(fs.readFileSync(path.join(run, 'work', 'projection.json'), 'utf8'));
+    if (j.version !== 1) return null;
     return { decision: j.gate.decision, score: j.critic.score, verdict: j.critic.verdict };
   } catch {
     return null;

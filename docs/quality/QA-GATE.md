@@ -21,7 +21,7 @@
 | 列档位 | `node tools/qa/cli.mjs profiles` | 交付档位、来源与关键数值 |
 | 校验报告结构 | `node tools/qa/cli.mjs validate <qa/report.json>` | 附录 C8 的报告是否合格；P05 的 `validate-result` 判 `technicalAcceptance.evidence` 用同一个函数 |
 
-每个子命令都有 `--help`（只打印用法，不读文件、不起进程）。常用参数：`--film <作品目录或 film.json>`、`--profile <档位>`、`--json`、`--out <目录>`、`--waivers <文件>`、`--timeout <秒>`；页面类加 `--page`、`--step`、`--ready-timeout`、`--size`；几何类加 `--geometry`；`report` 另有 `--skip delivery,visual,texts,plates,sync,layer-a,sweep` 与 `--no-sheet`。
+每个子命令都有 `--help`（只打印用法，不读文件、不起进程）。常用参数：`--film <作品目录或 film.json>`、`--profile <档位>`、`--json`、`--out <目录>`、`--waivers <文件>`、`--timeout <秒>`；页面类加 `--page`、`--step`、`--ready-timeout`、`--size`；几何类加 `--geometry`，投射类加 `--projection`；`report` 另有 `--skip delivery,visual,texts,plates,projection,sync,layer-a,sweep` 与 `--no-sheet`。
 
 **作品描述自动查找**：不给 `--film` 时，从成片所在目录往上找最近的 `film.json`（`films/<名>/out/<run-id>/master.mp4` → `films/<名>/film.json`）；《北冥》样片的 `out/beiming/<run-id>/` 与旧产物 `out/beiming*.mp4` 对应 `films/beiming-10s/film.json`。没有作品描述也能跑，但帧数、切点、AIGC 标识只能报「注意」。
 
@@ -182,11 +182,11 @@
 
 ### 4.8 projection：多视角投射绘制
 
-不看成片，只看绘制贴图时写下的**投射质检记录** `projection.json`（格式是 `engine/look/proj-critic.js` 的 `projectionRecord`）：`qa report` 默认读运行目录里的 `work/projection.json`，也可以用 `--projection <文件>` 指定，或单独跑 `node tools/qa/cli.mjs projection --projection <文件>`。**没有这份记录时整组不执行**，报告的 `skipped` 里写明原因，不假装通过。阈值在档位的 `projection` 段，作品可在 film.json 的 `qa.projection` 里按键覆盖。
+不看成片，只看绘制贴图时写下的**投射质检记录** `projection.json`（格式是 `engine/look/proj-critic.js` 的 `projectionRecord`）：`qa report` 默认读运行目录里的 `work/projection.json`，也可以用 `--projection <文件>` 指定，或单独跑 `node tools/qa/cli.mjs projection --projection <文件>`。**没有这份记录时整组不执行**，报告的 `skipped` 里写明原因，不假装通过；记录读不出、版本不对、缺字段或判定要用的数不合理（缺失、不是数、溢色数比观测数还多、已绘制比例不在 0 到 1 之间）时按用法错误退出 2，不拿去判。阈值在档位的 `projection` 段，作品可在 film.json 的 `qa.projection` 里按键覆盖。
 
 | 检查 | 级别 | 判据 | 不通过怎么修 |
 |---|---|---|---|
-| `projection.bleed` | 硬门 | 各视角里被判为轮廓溢色、清除掉的观测占全部观测的比例；任何一个视角超过 `maxBleedShare`（默认 0.05）即不通过，逐视角列出 | 检查那个视角的画面几何与出的图是否对齐（尺寸、裁切、有没有被缩放过），把那个视角重画 |
+| `projection.bleed` | 硬门 | 各视角里被判为轮廓溢色、清除掉的观测占全部观测的比例；任何一个视角超过 `maxBleedShare`（默认 0.05）即不通过，逐视角列出；报告里的值是占比最高的那个视角的占比 | 检查那个视角的画面几何与出的图是否对齐（尺寸、裁切、有没有被缩放过），把那个视角重画 |
 | `projection.seam` | 软项 | 贴图接缝两侧的色差与同侧相邻色差之比超过 `maxSeamContrast`（默认 1.35）记注意；接缝边少于 `minSeamEdges`（默认 20）条时不判 | 换视角顺序，或重跑接缝整合 |
 | `projection.coverage` | 硬门 | 模型表面已绘制的比例低于 `minCoverage`（默认 0.88）即不通过 | 按记录里的补画建议加视角 |
 | `projection.fidelity` | 软项 | 各视角互相投过去比颜色：能对上的比例低于 `minSupport`（默认 0.25），或某个部件的平均差（0–255）超过 `maxMae`（默认 24）记注意，逐部件列出；记录里没有多视角复核结果时记为没执行 | 看是哪个部件、哪个视角对不上，单独重画 |

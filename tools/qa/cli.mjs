@@ -158,15 +158,21 @@ async function runGroups(sub, opts, input) {
   const run = opts.runDir ? path.resolve(opts.runDir) : input && ['master.mp4', 'animatic.mp4'].includes(path.basename(input)) ? path.dirname(path.resolve(input)) : null;
   const recordVideo = input || (run && ['master.mp4', 'animatic.mp4'].map(name => path.join(run, name)).find(file => fs.existsSync(file)));
   const ctx = context(opts, recordVideo || (run && path.join(run, 'master.mp4')));
+  // 读进来的每一份文件都记下来：写输出前要核对输出文件不是其中任何一份（撞名会把它覆盖掉）
+  const reads = [];
+  const RECORDS = { geometry: '几何记录', projection: '投射质检记录', texts: '文字采样表', plates: '底板投影表', telemetry: '画面遥测' };
   function recordFile(name) {
+    let file;
     if (opts[name]) {
-      const file = path.resolve(opts[name]);
+      file = path.resolve(opts[name]);
       checkInput(file);
-      return file;
+    } else {
+      file = run && path.join(run, 'work', name + '.json');
+      // 几何、投射记录是断开的链接时也算有记录：留给读取去报记录不合规，硬门不能因此悄悄跳过
+      if (!file || !(['geometry', 'projection'].includes(name) ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file))) return null;
     }
-    const file = run && path.join(run, 'work', name + '.json');
-    // 几何记录是断开的链接时也算有记录：留给读取去报记录不合规，硬门不能因此悄悄跳过
-    return file && (name === 'geometry' ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file)) ? file : null;
+    if (!reads.some(([f]) => f === file)) reads.push([file, RECORDS[name] ?? name + ' 记录']);
+    return file;
   }
   const ALL = ['delivery', 'visual', 'texts', 'plates', 'projection', 'sync', 'layer-a', 'sweep'];
   const GEOMETRY = ['layer-a', 'sweep'];
@@ -291,6 +297,7 @@ async function runGroups(sub, opts, input) {
           evFile = path.join(ctx.film.dir, 'events.json');
           warnings.push(`作品描述没有 events，声画同步改用 ${rel(evFile)}`);
         }
+        if (evFile) reads.push([evFile, '事件表']);
         const events = evFile ? loadEvents(evFile, ctx.film?.fps || null) : (ctx.film?.events || []);
         if (!events.some(e => e.needsSound)) {
           const why = opts.events ? `${opts.events} 里没有要求有声的事件` : '作品描述没有要求有声的事件（events[].audio / sfx / cue）';
@@ -333,7 +340,7 @@ async function runGroups(sub, opts, input) {
     profile: ctx.profile, checks, groups: groups.filter(g => !skipped.some(s => s.group === g)), skipped, warnings,
     env: { ffmpeg: env.ffmpeg ?? null, node: env.node, platform: env.platform }, extra: { ...extra, facts: facts || null, framesOfInterest: foi },
   });
-  return { report, errors, ctx, probe, foi, geometryFile: geometry?.file ?? null };
+  return { report, errors, ctx, probe, foi, reads };
 }
 
 // 同一个文件按文件标识比：只差大小写的名字、硬链接、符号链接都认得出；输出还不存在时不可能覆盖谁
@@ -430,7 +437,7 @@ async function main(argv) {
 
   const input = spec.pos ? positionals[0] : null;
   if (input) checkInput(input);
-  const { report, errors, ctx, probe, foi, geometryFile } = await runGroups(sub, opts, input);
+  const { report, errors, ctx, probe, foi, reads } = await runGroups(sub, opts, input);
   if (sub === 'report' && !report.checks.length) {
     throw usageError(`没有执行任何检查，不写报告：${report.skipped.map(x => `${x.group}（${x.reason}）`).join('、') || '全部检查组都被 --skip 跳过'}`, '少跳过几组，或给出几何记录（--geometry / 运行目录的 work/geometry.json）');
   }
@@ -438,7 +445,9 @@ async function main(argv) {
   let outDir = opts.out ? path.resolve(opts.out) : null;
   if (sub === 'report') outDir = outDir || defaultOutDir(input);
   const outNames = sub === 'report' ? ['report.json', 'report.md', 'contact.jpg'] : outDir ? [`${sub}.json`] : [];
-  for (const [read, what] of [[geometryFile, '几何记录'], [ctx.filmFile, '作品描述']]) {
+  const inputs = [...reads, [ctx.filmFile, '作品描述'], [input, '成片'], [opts.profilesFile, '档位表'],
+    ...(opts.waivers || []).map(f => [f, '豁免文件']), ...(opts.images || []).map(f => [f, '输入图片'])];
+  for (const [read, what] of inputs) {
     const hit = read && outNames.map(n => path.join(outDir, n)).find(f => sameFile(f, read));
     if (hit) throw usageError(`输出文件 ${rel(hit)} 就是读取的${what}，写报告会覆盖${what}`, `把 --out 换到别的目录，或把${what}换个文件名`);
   }
