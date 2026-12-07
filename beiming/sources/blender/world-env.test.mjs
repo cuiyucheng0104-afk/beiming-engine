@@ -581,11 +581,14 @@ try:
 except Exception as e:
     caus['caus-key1-20'] = str(e)
 print('CAUS ' + json.dumps(caus, sort_keys=True, ensure_ascii=False))
-# 世界的分灯组（World 的 lightgroup）：空的不写 world.group，非空的写上，不合组名写法的照灯名那样改写；常量世界与要烘焙的世界一样
+# 世界的分灯组（World 的 lightgroup）：空的不写 world.group；非空、且在视图层灯组表里的写上，不合组名写法的照灯名那样改写；
+# 不在表里的（第 3 个）不写，Cycles 也当它没进组；常量世界与要烘焙的世界一样
 grp = {}
 for procedural in (False, True):
-    for k, name in enumerate(('', 'world', 'Sky Dome')):
+    for k, name in enumerate(('', 'world', 'Sky Dome', 'ghost')):
         scene = build(procedural, False)
+        for known in ('world', 'Sky Dome'):
+            scene.view_layers[0].lightgroups.add(name=known)
         scene.world.lightgroup = name
         tag = f"grp-{'proc' if procedural else 'const'}-{k}"
         export(scene, tag, [1], noop_pose)
@@ -604,7 +607,7 @@ print('SEEN ' + json.dumps(seen, sort_keys=True))
   const caus = JSON.parse(stdout.split('\n').find((l) => l.startsWith('CAUS ')).slice(5));
   assert.match(caus['caus-key1-20'] ?? '没拒收', /第 20 帧关焦散的设置变化/);
   const grp = JSON.parse(stdout.split('\n').find((l) => l.startsWith('GRP ')).slice(4));
-  assert.deepEqual(grp, { 'grp-const-0': null, 'grp-const-1': 'world', 'grp-const-2': 'sky-dome', 'grp-proc-0': null, 'grp-proc-1': 'world', 'grp-proc-2': 'sky-dome' });
+  assert.deepEqual(grp, { 'grp-const-0': null, 'grp-const-1': 'world', 'grp-const-2': 'sky-dome', 'grp-const-3': null, 'grp-proc-0': null, 'grp-proc-1': 'world', 'grp-proc-2': 'sky-dome', 'grp-proc-3': null });
   delete caus['caus-key1-20'];
   assert.deepEqual(caus, { 'caus-11': null, 'caus-01': { causticsReflective: false }, 'caus-10': { causticsRefractive: false }, 'caus-00': { causticsReflective: false, causticsRefractive: false }, 'caus-key20': { causticsReflective: false } });
 });
