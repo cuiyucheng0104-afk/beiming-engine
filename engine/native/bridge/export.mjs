@@ -10,11 +10,12 @@
 // runtime 记录 three 版本、Playwright 与 Chromium 版本和实际参数，不写死。
 //
 // 用法
-//   node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--json]
+//   node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--json]
 //        读 <作品目录>/film.json 的 native.models 里由代码生成的条目（有 module 或 recipe 的），写进 <作品目录>/media/
 //   node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args '<JSON>'] [--length 米 | --scale 倍]
-//        [--clip '{"name":"Idle","pose":"pose","duration":4,"fps":30}'] [--prefix 名] --out <输出.glb>
+//        [--clip '{"name":"Idle","pose":"pose","duration":4,"fps":30}'] [--prefix 名] --out <输出.glb> [--jobs <1-16>]
 //        临时导出一个对象（模块路径相对当前目录，须在仓库内）
+//   --jobs <1-16> 控制多级简化的线程数，默认 1。
 //   退出码：0 · 1 导出 / 回读失败 · 2 用法 · 3 缺浏览器或依赖 · 4 结构检查不通过 · 124 超时（--timeout 秒，默认 900）
 //
 // models 条目（film.json，路径相对作品目录）
@@ -27,18 +28,21 @@
 //     "clip": { "name": "Idle", "pose": "pose", "duration": 4, "fps": 30, "loop": true },
 //                                           逐帧调用返回值（或模块）上的 pose(t) 采样子节点 TRS 与 morph 权重
 //     "validate": { "animated": true, "clip": "Idle", … },  见 validate.mjs
+//     "lods": [0.5, 0.25],                  按面数比例在同目录另写 <名>.lod1.glb、<名>.lod2.glb，保留节点、材质和动画，
+//                                           过同样的结构检查，报告记入 lods（faces 是按网格数据算的简化前、目标、简化后面数；硬边、接缝和边界多的模型减不到目标）。配方的 lod 字段仍由配方解释。
 //     "report": "ferry-report.json" }       报告文件名
 //   { "to": "kun.glb", "recipe": "tools/export-kun-browser.mjs", "lod": 0.5, … }
 //        复杂生物（GPU 形变要换成骨骼、反照率烘焙）写配方：模块导出 build(ctx, asset) 与可选 verify(ctx, bytes, all)
 //   { "to": "x.glb", "from": "path/to/x.glb" }   外部模型：由 prepare.mjs 复制并检查，这里跳过
 import { createServer } from 'node:http';
-import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, open, rename, rm, lstat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve, relative, extname, sep, basename } from 'node:path';
+import { dirname, resolve, relative, extname, sep, basename, posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CliError, EXIT, bind, exitWith, fail, log, onCleanup, offCleanup } from '../cli.mjs';
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
 import { readFilmDocumentAsync } from '../../../tools/lib/film-json.mjs';
+import { lodFaces, lodName, lodNote, runBatch } from './batch.mjs';
 import { validateGLB } from './validate.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -46,20 +50,59 @@ const MIME = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.json': 'ap
 const sha = buf => createHash('sha256').update(buf).digest('hex');
 const inRepo = p => { const r = relative(ROOT, p); if (r.startsWith('..') || resolve(ROOT, r) !== p) throw fail(EXIT.USAGE, 'path', `路径不在仓库内：${p}`, '资产桥只服务仓库里的文件；把模块放进仓库（作品目录或 engine/）'); return r.split(sep).join('/'); };
 export const isGenerated = m => Boolean(m.module || m.recipe);
+const reportName = a => a.report || String(a.to).replace(/\.glb$/i, '-report.json');
+
+// 作品全部条目的产物（模型、各级简化、报告、预览）两两不重名。按实际落盘的路径比：./x、x/、a/../x 和 x 是同一个文件，
+// 只差大小写也算重（大小写不敏感的文件系统上是同一个文件）。.part 结尾留给导出时的暂存文件，产物不许用。
+export function checkProductNames(models) {
+  const names = new Set();
+  for (const m of models) {
+    const extra = isGenerated(m) ? [...(Array.isArray(m.lods) ? m.lods.map((_, i) => lodName(m.to, i+1)) : []), reportName(m), ...(m.preview ? [m.preview] : [])] : [];
+    for (const n of [m.to, ...extra]) {
+      const key = posix.normalize(String(n).replaceAll('\\', '/')).replace(/\/+$/, '').toLowerCase();
+      if (key.endsWith('.part')) throw fail(EXIT.CONTRACT, 'asset-name', '产物名不能以 .part 结尾：' + n, '这个后缀是导出时暂存文件用的，换个名字');
+      if (names.has(key)) throw fail(EXIT.CONTRACT, 'asset-name', '产物名重复：' + n, '改 to、report、preview，或去掉 lods');
+      names.add(key);
+    }
+  }
+}
 
 // models：条目数组；baseDir：条目里相对路径的基准；outDir：输出目录
-export async function exportModels(models, { baseDir, outDir, preview = false, log: say = log, timeoutMs = 900000 } = {}) {
+export async function exportModels(models, { baseDir, outDir, preview = false, log: say = log, timeoutMs = 900000, jobs = 1 } = {}) {
+  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 16) throw fail(EXIT.USAGE, 'bad-value', 'jobs 要是 1～16 的整数：' + jobs);
   const assets = models.map(m => {
     const a = { ...m };
     for (const k of ['module', 'recipe']) if (m[k]) { const abs = resolve(baseDir, m[k]); a[k + 'Rel'] = inRepo(abs); a[k] = '/repo/' + a[k + 'Rel']; }
     if (basename(m.to) !== m.to || !/\.glb$/i.test(m.to)) throw fail(EXIT.CONTRACT, 'asset-name', `输出名只能是 media/ 下的 .glb 文件名：${m.to}`);
+    if (m.lods !== undefined && (!Array.isArray(m.lods) || !m.lods.length || m.lods.length > 4 ||
+        !Array.from(m.lods).every((r,i) => Number.isFinite(r) && r > 0 && r < 1 && (!i || r < m.lods[i-1])))) {
+      throw fail(EXIT.CONTRACT, 'model-entry', `${m.to} 的 lods 要是 1～4 个从大到小、都在 0 和 1 之间的比例：${JSON.stringify(m.lods)}`);
+    }
     return a;
   });
   if (!assets.length) return {};
+  const levels = assets.flatMap(a => (a.lods ?? []).map((ratio,i) => ({ asset: a, ratio, to: lodName(a.to, i+1) })));
+  checkProductNames(assets);
   await mkdir(outDir, { recursive: true });
+  // 正式位置上有同名目录时，改名要到换掉一部分文件之后才失败；动任何文件前先看一遍
+  for (const n of [...assets.flatMap(a => [a.to, reportName(a)]), ...levels.map(l => l.to)]) {
+    if ((await lstat(resolve(outDir, n)).catch(() => null))?.isDirectory()) {
+      throw fail(EXIT.FAIL, 'target-is-dir', `输出位置已有同名目录：${resolve(outDir, n)}`, '把这个目录挪走，或改产物名后重跑；已有的文件没有被改动');
+    }
+  }
   const writes = new Set(assets.map(a => a.to));
   const served = new Map();                 // 浏览器实际请求过的仓库文件 → sha256（报告的依赖记录）
   const part = n => resolve(outDir, `${n}.part`);
+  // 临时文件独占新建：已有的（上次中断留下的、链接）不覆盖也不删，清理只删本次建的
+  const created = new Set();
+  let partError = null;
+  async function putPart(n, bytes) {
+    let file;
+    try { file = await open(part(n), 'wx'); }
+    catch (e) { throw e.code === 'EEXIST' ? fail(EXIT.FAIL, 'part-exists', `临时文件已存在：${part(n)}`, '可能是上次中断留下的，确认没用后自己删掉再重跑') : e; }
+    created.add(part(n));
+    try { await file.writeFile(bytes); } finally { await file.close(); }
+  }
   const server = createServer(async (req, res) => {
     try {
       const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
@@ -68,7 +111,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
         if (!writes.has(n)) throw new Error('Output not allowed');
         const chunks = []; let size = 0;
         for await (const chunk of req) { size += chunk.length; if (size >= 64_000_000) throw new Error('64 MB budget exceeded'); chunks.push(chunk); }
-        await writeFile(part(n), Buffer.concat(chunks));
+        await putPart(n, Buffer.concat(chunks)).catch(e => { partError ??= e; throw e; });
         res.end('ok'); return;
       }
       if (path === '/') {
@@ -93,7 +136,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
   const shutdown = onCleanup(async () => {
     await browser?.close().catch(() => {});
     await new Promise(r => server.close(r));
-    if (!done) for (const a of assets) await rm(part(a.to), { force: true });
+    if (!done) for (const p of created) await rm(p, { force: true });
   });
   try {
     say(`资产桥：${assets.map(a => a.to).join('、')}（临时回环端口 ${port}）`);
@@ -111,6 +154,7 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       reports = await Promise.race([page.evaluate(() => window.task), timer]);
     } catch (e) {
       if (e instanceof CliError) throw e;
+      if (partError) throw partError;
       throw fail(EXIT.FAIL, 'bridge', `浏览器端导出失败：${String(e.message || e).replace(/^page\.evaluate: /, '').split('\n')[0]}`, pageErrors.length ? `页面报错：${pageErrors[0]}` : '常见原因：配方或模块的 import 路径不对、three 版本不符、回读断言失败');
     }
     if (!reports || typeof reports !== 'object') throw fail(EXIT.FAIL, 'bridge', '浏览器端没有返回报告对象', pageErrors[0] || '');
@@ -133,11 +177,28 @@ export async function exportModels(models, { baseDir, outDir, preview = false, l
       r.sourceHashes = repo;
       r.packageHashes = packages;
     }
+    if (levels.length) {
+      const tasks = [];
+      for (const a of assets) if (a.lods) {
+        const bytes = await readFile(part(a.to));
+        reports[a.to].lods = [];
+        for (const ratio of a.lods) tasks.push({ bytes, ratio, validate: a.validate || {} });
+      }
+      const results = await runBatch(tasks, { jobs, timeoutMs });
+      for (const [i, { asset, ratio, to }] of levels.entries()) {
+        const result = results[i];
+        if (!result.ok) throw fail(result.error.exitCode, 'lod', to + ' 生成失败：' + result.error.message, '换个比例，或去掉 lods');
+        const { glb, triangles, lod } = result.value;
+        await putPart(to, glb);
+        reports[asset.to].lods.push({ to, ratio, triangles, faces: lodFaces(lod), sha256: sha(glb) });
+        say(`${to}：${triangles} 三角面` + lodNote(lod));
+      }
+    }
     for (const a of assets) {
       await rename(part(a.to), resolve(outDir, a.to));
       const r = reports[a.to];
-      const reportName = a.report || a.to.replace(/\.glb$/i, '-report.json');
-      await writeFile(resolve(outDir, reportName), JSON.stringify(r, null, 2) + '\n');
+      if (a.lods) for (const level of r.lods) await rename(part(level.to), resolve(outDir, level.to));
+      await writeFile(resolve(outDir, reportName(a)), JSON.stringify(r, null, 2) + '\n');
       say(JSON.stringify({ asset: a.to, bytes: r.bytes, sha256: r.sha256, triangles: r.structuralValidation.sceneTriangles, clips: r.structuralValidation.animations.map(({ name, duration, channels, paths, maxLoopError }) => ({ name, duration, channels, paths, maxLoopError })) }));
     }
     done = true;
@@ -156,8 +217,8 @@ export const command = defineCommand({
   name: 'native:bridge',
   summary: '通用资产桥：浏览器里用 engine 搭的 three.js 对象 → GLB（可带骨骼 / morph 动作），回读与结构检查通过才落盘',
   usage: [
-    'node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--json]',
-    'node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args <JSON>] [--length <米> | --scale <倍>] [--clip <JSON>] [--prefix <名>] --out <输出.glb>',
+    'node engine/native/bridge/export.mjs <作品目录> [--only a.glb,b.glb] [--preview] [--jobs <1-16>] [--json]',
+    'node engine/native/bridge/export.mjs --module <模块.js> --export <函数名> [--args <JSON>] [--length <米> | --scale <倍>] [--clip <JSON>] [--prefix <名>] --out <输出.glb> [--jobs <1-16>]',
   ],
   description: [
     '第一种读 <作品目录>/film.json 的 native.models 里由代码生成的条目（带 module 或 recipe），写进 <作品目录>/media/；',
@@ -166,6 +227,7 @@ export const command = defineCommand({
   ],
   positionals: [{ name: 'film', label: '<作品目录>', describe: 'B 路线作品目录（用 --module 时不给）', required: false }],
   options: {
+    jobs: { type: 'integer', arg: '<1-16>', min: 1, max: 16, describe: '多级简化的并行线程数（默认 1）' },
     only: { type: 'list', split: ',', arg: '<a.glb,…>', describe: '只导这几个产物' },
     preview: { type: 'boolean', describe: '另存一张回读预览图（条目的 preview 字段）' },
     module: { type: 'string', arg: '<模块.js>', describe: '临时导出：模块路径' },
@@ -193,7 +255,7 @@ export const command = defineCommand({
       if (a.length !== null) entry.length = a.length;
       if (a.scale !== null) entry.scale = a.scale;
       if (a.clip) { entry.clip = json('clip'); entry.validate = { animated: true, clip: entry.clip.name || 'Idle', loop: entry.clip.loop !== false }; }
-      await exportModels([entry], { baseDir: process.cwd(), outDir: dirname(out), preview: a.preview, timeoutMs });
+      await exportModels([entry], { baseDir: process.cwd(), outDir: dirname(out), preview: a.preview, timeoutMs, jobs: ctx.opts.jobs ?? 1 });
       return { outputs: [{ path: repoPath(out), sha256: sha(await readFile(out)), kind: 'glb' }] };
     }
     if (!ctx.args.film) throw fail(EXIT.USAGE, 'missing-argument', '要给一个作品目录，或用 --module 临时导出', '例：node engine/native/bridge/export.mjs films/my-film');
@@ -201,10 +263,12 @@ export const command = defineCommand({
     let film;
     try { film = (await readFilmDocumentAsync(resolve(dir, 'film.json'))).value; } catch { throw fail(EXIT.USAGE, 'no-film', `${dir} 下没有可读的 film.json`, '参数要给作品目录（例如 films/<名字>）'); }
     const only = a.only.length ? a.only : null;
+    checkProductNames(film.native?.models || []);
     const models = (film.native?.models || []).filter(isGenerated).filter(x => !only || only.includes(x.to));
     if (!models.length) throw fail(EXIT.USAGE, 'nothing-to-do', 'film.json 里没有要由代码生成的模型（native.models 中带 module / recipe 的条目）', only ? `--only 给的是 ${only.join('、')}，核对产物名` : null);
-    const reports = await exportModels(models, { baseDir: dir, outDir: resolve(dir, 'media'), preview: a.preview, timeoutMs });
-    return { outputs: models.map(x => ({ path: repoPath(resolve(dir, 'media', x.to)), sha256: reports[x.to].sha256, kind: 'glb' })) };
+    const reports = await exportModels(models, { baseDir: dir, outDir: resolve(dir, 'media'), preview: a.preview, timeoutMs, jobs: ctx.opts.jobs ?? 1 });
+    return { outputs: models.flatMap(x => [{ to: x.to, sha256: reports[x.to].sha256 }, ...(x.lods ? reports[x.to].lods : [])]
+      .map(({ to, sha256 }) => ({ path: repoPath(resolve(dir, 'media', to)), sha256, kind: 'glb' }))) };
   },
 });
 // 信封里的路径：仓库内写仓库相对路径（正斜杠），仓库外只写文件名

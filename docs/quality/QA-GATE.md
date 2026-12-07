@@ -2,7 +2,7 @@
 
 读者｜出片的 agent、审片人、写编排与渲染器的维护者　状态｜生效（2026-11-10）　实现｜`tools/qa/`　测试｜`node --test "tests/qa/*.test.mjs"`
 
-成片做完、交给人审之前，先过这道门：交付规格、画面异常、文字、底板、声画同步，凡是机器能判的，都由 `tools/qa` 判，硬门不通过就非零退出。
+成片做完、交给人审之前，先过这道门：交付规格、画面异常、文字、底板、声画同步，以及作品交了几何记录时的道具几何，凡是机器能判的，都由 `tools/qa` 判，硬门不通过就非零退出。
 **通过只说明「代理检查通过」**。画面好不好、声音对不对味，由用户或指定审片人全速带声看完后判断并记录原话（D08）；报告不能写成「已交付」「用户已认可」。评分口径见 [RUBRIC.md](RUBRIC.md)。
 
 ## 1. 什么时候跑、跑什么
@@ -16,10 +16,11 @@
 | 只看底板 | `node tools/qa/cli.mjs plates --film films/<名> [--size 3840x2160]` | 直线淡出露边、贴图密度；`--size` 按 4K 查密度 |
 | 素材入库前查边 | `node tools/qa/cli.mjs plates <图片…>` | 只做静态找边，不需要页面 |
 | 只看声画同步 | `node tools/qa/cli.mjs sync <成片> --film films/<名>` | 事件帧 vs 最终 AAC 的起音 |
+| 只看道具几何 | `node tools/qa/cli.mjs layer-a --run-dir <运行目录>`、`node tools/qa/cli.mjs sweep --run-dir <运行目录>`（或 `--geometry <文件>`） | 悬空大件、自相交、稳不稳、表面起伏；运动中凸包互相穿入。只读几何记录，不需要成片和 FFmpeg（见 4.7） |
 | 列档位 | `node tools/qa/cli.mjs profiles` | 交付档位、来源与关键数值 |
 | 校验报告结构 | `node tools/qa/cli.mjs validate <qa/report.json>` | 附录 C8 的报告是否合格；P05 的 `validate-result` 判 `technicalAcceptance.evidence` 用同一个函数 |
 
-每个子命令都有 `--help`（只打印用法，不读文件、不起进程）。常用参数：`--film <作品目录或 film.json>`、`--profile <档位>`、`--json`、`--out <目录>`、`--waivers <文件>`、`--timeout <秒>`；页面类加 `--page`、`--step`、`--ready-timeout`、`--size`；`report` 另有 `--skip delivery,visual,texts,plates,sync` 与 `--no-sheet`。
+每个子命令都有 `--help`（只打印用法，不读文件、不起进程）。常用参数：`--film <作品目录或 film.json>`、`--profile <档位>`、`--json`、`--out <目录>`、`--waivers <文件>`、`--timeout <秒>`；页面类加 `--page`、`--step`、`--ready-timeout`、`--size`；几何类加 `--geometry`；`report` 另有 `--skip delivery,visual,texts,plates,sync,layer-a,sweep` 与 `--no-sheet`。
 
 **作品描述自动查找**：不给 `--film` 时，从成片所在目录往上找最近的 `film.json`（`films/<名>/out/<run-id>/master.mp4` → `films/<名>/film.json`）；《北冥》样片的 `out/beiming/<run-id>/` 与旧产物 `out/beiming*.mp4` 对应 `films/beiming-10s/film.json`。没有作品描述也能跑，但帧数、切点、AIGC 标识只能报「注意」。
 
@@ -145,6 +146,39 @@
 |---|---|---|
 | `known-issues.open` | 硬门 | `report` 时，本作品在 [known-issues.json](known-issues.json) 里没有未关闭（`status: "open"`）的 P0 / P1；P2、P3 只记注意 |
 
+### 4.7 几何（layer-a、sweep）
+
+不看画面，只看作品交上来的**几何记录**：运行目录里的 `work/geometry.json`（与 `work/texts.json`、`work/plates.json` 同一个取法），或命令行 `--geometry <文件>` 指定。本期由作品自己在出片前把它写进运行目录，四条路线的出片链都还不会自动生成；**没有几何记录时这两组不执行**，`report` 把它们记在「未执行」里（理由「作品没有几何记录 work/geometry.json」），不算失败，其余各组照常。单独跑 `layer-a`、`sweep` 而没有记录是用法错误（exit 2）。两组都不需要成片文件、不需要 FFmpeg、不开浏览器。
+
+几何记录的形状（长度单位米，右手系、Y 向上）：
+
+```json
+{
+  "format": "beiming.qa.geometry/1",
+  "ground": 0,
+  "frameCount": 48,
+  "props": [
+    { "name": "ferryman",
+      "mesh": { "verts": [x,y,z, …], "tris": [a,b,c, …], "triPart": [0,0,1, …], "partNames": ["body","pole"] },
+      "standing": true, "material": "wood", "contact": ["boat"],
+      "frames": [x,y,z, qx,qy,qz,qw, s, …] }
+  ]
+}
+```
+
+- `ground` 地面高度，缺省 0（写 `null` 不算缺省，是不合规）。`frameCount` 只要有一个道具带 `frames` 就必填（正整数）；有作品描述时必须等于作品帧数；全是静止道具、又省略 `frameCount` 时按作品帧数算帧区间。
+- `props[].name` 必填、互不重复；`mesh` 必填，按 `engine/form/bvh.js` 的 `makeMesh` 校验（`triPart`、`partNames` 可省）。`standing`（缺省 false）：立在地上的才查稳不稳。`material`：按 `engine/form/physics.js` 的 `inferDensityFromMaterial` 查密度（中英文材料名，查不到按 1000 kg/m³）。`contact`：允许和它互相接触或穿入的其他道具名，单向写、双向生效。`frames`：每帧 8 个数（位置、单位四元数、等比缩放），长度 `8 × frameCount`；没有就是静止，网格坐标就是世界坐标。
+- 记录不合规（格式名不对、缺字段、长度不对、不是有限数、四元数不是单位长度、缩放不大于 0、名字重复、`contact` 写了不存在的名字）是用法错误（exit 2，错误码 `usage.bad-geometry`），报错写明哪个道具的哪个字段、应该是什么。出片编排（`film build`、`film qa`）遇到这个错误码按 QA 不通过处理并回写运行记录，之前的技术验收结论随之失效。
+- `--out` 指向的报告文件就是读取的几何记录时是用法错误（exit 2），什么都不写；`report` 把其余组都跳过、又没有几何记录，一项检查都没跑时也是用法错误，不写报告。
+
+| 检查 | 级别 | 判据 | 不通过怎么修 |
+|---|---|---|---|
+| `layer-a.contact-islands` | 硬门 | 每个道具跑 `auditGeometry`（`engine/form/fair.js`）：有宏观不连通件（占全件体积 0.5% 以上、又不和主体接触的大件）即不通过，写道具名、几件、最小悬空间隙（米）；只有微小悬浮碎件记注意。互相穿插的两块算接触。`auditGeometry` 只量顶点到对方表面的距离，所以判悬空前再按三角形间距复核：和其余件有一对三角形相距不超过容差（道具包围盒对角线的 0.4%）就算接触，面贴面、棱对棱都算。开口件（网格不闭合）没有体积，按面积占比参与这个权重 | 把悬空的件挪到和主体接触，或拆成单独的道具 |
+| `layer-a.self-intersection` | 硬门 | 同一连通件（连成一块的网格）内有三角形互相穿过即不通过，写道具名与对数；分开的几块之间互相穿插只记在 evidence 里、不判；相交对数太多被截断时记注意，提示结果可能不全；截断后件内自相交可能漏计（跨件穿插由悬空复核的三角形间距补上） | 去掉重叠或折回的面 |
+| `layer-a.stability` | 软项 | 只查 `standing` 的道具：先按第 0 帧姿态变到世界坐标（没有 `frames` 用原坐标），`computePhysicsReport` 算重心与支撑面；重心落在支撑面外记注意，写余量与倾覆角；网格不闭合算不了体积，也记注意并写原因，不让整组出错 | 加宽底座、降低重心，或靠在别的道具上并写进 `contact` |
+| `layer-a.surface-hygiene` | 软项 | 面板折角均方根（相邻小面法线夹角按边长加权的均方根，硬棱不计）超过 4° 记注意，写实测值与阈值。依据：`tests/engine` 光顺与审计用的造型在同一细分级别下实测，光滑球 2.52°、带 3% 波纹的球 4.93°、盒子 0°。这个量随网格疏密变化，很粗的光滑网格也会超过，所以是软项 | 加密网格或做一次光顺（`fairPositions`） |
+| `sweep.hull-clearance` | 软项 | 每个道具求一次凸包（`engine/form/hull.js`，至多 64 个顶点），逐帧按姿态变到世界；没有互相声明 `contact` 的两个道具凸包相交（`hullPairIntersects`）就记下，同一对连续相交的帧合成一条注意，带帧区间 `[a, b)`。粗筛：每个道具每帧一个包围球，两球不相交就不做精确判定；两个都静止的只判一次，evidence 里记粗筛与精确判定的次数。凸包把凹处填平，比真实形状大，所以只是近似、是软项：按帧号逐帧看。凸包至多 64 个顶点，细密的圆面会被削掉一点，轻微的真实穿入也可能漏报。扁平、求不出凸包的道具记注意，不参与扫掠。记录里不到两个道具时这一组不执行 | 真穿进去了就改动画；本来就该接触的在记录里写 `contact` |
+
 ## 5. 豁免
 
 一条豁免按 `check`、`target`（文字 id、事件 id、底板名）和可选的帧段（`frames: [起, 止)`，匹配有重叠的帧段）放行对应发现：建议尽量缩到具体对象与帧段；需要放行整项或整组时，`target` 可写 `"*"` 或省略（匹配该项全部发现），`check` 支持 `<组>.*` 前缀通配。字段：
@@ -200,6 +234,7 @@
 | P04 渲染器 | run.json 的 `technicalAcceptance` 只写 not-run，由 QA 判；页面约定的 `TEXTS` 带 `alpha`；QA 上线后，render.mjs、native.mjs、build.mjs 里各自的帧数与尺寸核对改为调 `qa delivery` |
 | P11 声音 | `sync` 以 film.json 的 events 为准；混音的真峰值留余量，最终响度以 `delivery.loudness` 为准 |
 | P12 / P14 / P15 路线模版 | 模版的 film.json 写 `output.profile`、`events`、`aigc`，刻意停顿写 `qa.intentional`；片名用的字进字体子集 |
+| 出片链 / 作品（几何记录） | 出片前把道具网格与逐帧姿态写进运行目录 `work/geometry.json`（形状见 4.7），`report` 自动多跑 `layer-a`、`sweep` 两组；不写就记为未执行 |
 | P02 仓库规范检查 | `tools/repo-check/rules/qa/` 的规则：检查项都写进本页、台账与豁免文件合格、内置档位与 D07 一致 |
 
 ## 10. 出处

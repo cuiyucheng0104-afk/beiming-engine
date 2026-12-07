@@ -205,6 +205,20 @@
     "scallop"
    ]
   },
+  "engine/form/repair.js": {
+   "stability": "experimental",
+   "exports": [
+    "alignPrincipal",
+    "fillHoles",
+    "fixNormals",
+    "flattenBase",
+    "pruneComponents",
+    "repairNonManifold",
+    "simplifyPlanar",
+    "topologyStats",
+    "weld"
+   ]
+  },
   "engine/form/retopo.js": {
    "stability": "experimental",
    "exports": [
@@ -264,10 +278,28 @@
    "stability": "experimental",
    "exports": [
     "atlasMetrics",
+    "auditUvHealth",
     "buildAtlas",
+    "joinRectStrips",
+    "layoutFingerprint",
     "packCharts",
+    "packMultiPageUv",
+    "partitionAuthoredCharts",
+    "repackWeightedUv",
     "segmentCharts",
-    "unwrapCharts"
+    "splitOversizedIslands",
+    "unwrapCharts",
+    "unwrapPreservingSeams"
+   ]
+  },
+  "engine/shade/detail-layer.js": {
+   "stability": "experimental",
+   "exports": [
+    "detailCoarseLod",
+    "detailField",
+    "detailLayer",
+    "detailMix",
+    "detailNormalHooks"
    ]
   },
   "engine/shade/noise.glsl.js": {
@@ -292,6 +324,17 @@
     "quantizeShadow",
     "strHash",
     "vec3Of"
+   ]
+  },
+  "engine/shade/pom.js": {
+   "stability": "experimental",
+   "exports": [
+    "attachPom",
+    "buildIslandAtlas",
+    "createMaterialPageLod",
+    "featherIslandAtlas",
+    "markConvexEdges",
+    "setPomHeight"
    ]
   },
   "engine/shade/surface.js": {
@@ -383,6 +426,13 @@
     "domePlate"
    ]
   },
+  "engine/stage/env-dome.js": {
+   "stability": "experimental",
+   "exports": [
+    "envDomeImage",
+    "skyGradient"
+   ]
+  },
   "engine/stage/film.js": {
    "stability": "stable",
    "exports": [
@@ -413,6 +463,15 @@
    "stability": "stable",
    "exports": [
     "wireOutlines"
+   ]
+  },
+  "engine/stage/pin-notes.js": {
+   "stability": "experimental",
+   "exports": [
+    "anchorNotes",
+    "blendNoteRegion",
+    "placeLabel",
+    "visibleNotes"
    ]
   },
   "engine/stage/plates.js": {
@@ -562,6 +621,36 @@
     "renderTarget"
    ]
   },
+  "engine/look/proj-critic.js": {
+   "stability": "experimental",
+   "exports": [
+    "DEFAULT_THRESHOLDS",
+    "PROJECTION_RECORD_VERSION",
+    "bakedShading",
+    "critiqueProjection",
+    "frameArtifacts",
+    "multiViewConsistency",
+    "projectionRecord",
+    "repairBoxes",
+    "surfaceDetail"
+   ]
+  },
+  "engine/look/proj-gate.js": {
+   "stability": "experimental",
+   "exports": [
+    "applyGateWeights",
+    "detectViewPartConsensusOutliers",
+    "fitSurfelShConsistency",
+    "gateProjection"
+   ]
+  },
+  "engine/look/proj-validate.js": {
+   "stability": "experimental",
+   "exports": [
+    "crossViewAgreement",
+    "surfaceLowPass"
+   ]
+  },
   "engine/look/stage.js": {
    "stability": "experimental",
    "exports": [
@@ -643,6 +732,17 @@
     "pointAt",
     "project",
     "spanPoints"
+   ]
+  },
+  "engine/paint/ground-tile.js": {
+   "stability": "experimental",
+   "exports": [
+    "balanceTiles",
+    "paintedGroundTone",
+    "standingFloorY",
+    "tileDirectionality",
+    "tileGround",
+    "wallNearness"
    ]
   },
   "engine/paint/ink.js": {

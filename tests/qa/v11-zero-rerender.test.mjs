@@ -108,15 +108,16 @@ async function pageRecords(fix, bad = false) {
 
 function assert38(r) {
   const report = r.env.result;
-  assert.deepEqual(report.skipped, []);
-  assert.deepEqual(report.checks.map(c => c.id).sort(), Object.keys(CHECKS).sort());
+  // 夹具没有几何记录：layer-a、sweep 两组记为未执行，其余各组全部执行
+  assert.deepEqual(report.skipped, ['layer-a', 'sweep'].map(group => ({ group, reason: '作品没有几何记录 work/geometry.json' })));
+  assert.deepEqual(report.checks.map(c => c.id).sort(), Object.keys(CHECKS).filter(id => !['layer-a', 'sweep'].includes(CHECKS[id].group)).sort());
   assert.equal(report.checks.length, 38);
   assert.deepEqual(report.checks.filter(c => c.evidence?.notRun || c.findings?.some(f => f.key === 'not-run')).map(c => c.id), []);
   assert.equal(check(r.env, 'sync.events').evidence.events[0].id, 'tone');
   assert.deepEqual(r.calls, noCalls);
 }
 
-test('V11：自动发现三份记录；38 项全部执行；显式覆盖不会吞掉越界、短字、缺字、低对比与过低贴图密度', { skip }, async () => {
+test('V11：自动发现三份记录；原有 38 项全部执行（没有几何记录的两组记未执行）；显式覆盖不会吞掉越界、短字、缺字、低对比与过低贴图密度', { skip }, async () => {
   const fx = fixture();
   clip(fx.mp4, { size: `${width}x${height}`, rate: fps, dur: frameCount/fps, audio: "aevalsrc='0.125*sin(2*PI*440*t)*gte(t,0.5)':s=48000:d=2" });
   const telemetry = await visualRecord(fx.mp4);

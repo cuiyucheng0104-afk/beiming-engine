@@ -245,8 +245,11 @@ out = col × uExposure + 自发光                                          toon
 | 斑块 | `patchLayer({ rust:'color'\|'tint', core, algaeK })`（`surface.js:14-69`） | `patchScale`、`rust*`、`algae*`、`spot*`、`dab*` |
 | 绘画感 | `paintLayer`（`surface.js:71-162`） | 上面全部 + `patchStretch`、`rustBreak/Pool/Spatter/Dapple`、`spotCluster`、`dabWarm`、`stroke*`、`grain*` |
 | 壁画风化 | `muralLayer`（`surface.js:164-217`） | `muralAmt/Scale/Ground`、`fleck*`、`chip*`、`fadeAmt`、`stainAmt`、`dotAmt` |
+| 近处细节（可选） | `detailLayer({ keep })` 加 `detailNormalHooks()`（`engine/shade/detail-layer.js`） | `detailMap`、`detailAmount`、`detailMetres`、`detailTexelMetres`、`detailFadeStart/End`、`detailDepth`、`detailBumpScale`、`detailSlopeCap`、`detailKeepMap` |
 
 高频部分按"一个像素覆盖多少物体单位"自动淡出（`surface.js:103`、`surface.js:108`、`surface.js:120`、`surface.js:126`、`surface.js:134`、`surface.js:157`）。
+
+近处细节层默认 `detailAmount: 0`，不起作用；只对朝上的面、离镜头近的地方起作用，远处自动淡出。细节图是线性数据（R 存亮度、G 存高度），要开多级缩小，两个方向都用镜像重复。保护图（`keep: true`）只在材质有 `map` 时生效，越白的地方越保持原样。离屏 TSL 版不支持这一层。
 
 ### 3.4 后期（每帧参数 `p`，默认值在 `src/look.js:22-48`）
 
