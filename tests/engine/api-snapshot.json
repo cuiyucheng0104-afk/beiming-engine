@@ -263,10 +263,18 @@
    "stability": "experimental",
    "exports": [
     "atlasMetrics",
+    "auditUvHealth",
     "buildAtlas",
+    "joinRectStrips",
+    "layoutFingerprint",
     "packCharts",
+    "packMultiPageUv",
+    "partitionAuthoredCharts",
+    "repackWeightedUv",
     "segmentCharts",
-    "unwrapCharts"
+    "splitOversizedIslands",
+    "unwrapCharts",
+    "unwrapPreservingSeams"
    ]
   },
   "engine/shade/detail-layer.js": {
