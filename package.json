@@ -50,6 +50,7 @@
     "remote": "node tools/remote/cli.mjs",
     "test:env": "node --test \"tests/env/*.test.mjs\"",
     "qa": "node tools/qa/cli.mjs",
+    "paint": "node tools/paint/cli.mjs",
     "test:qa": "node --test \"tests/qa/*.test.mjs\"",
     "comp:scan": "node tools/compliance/scan.mjs",
     "comp:rights": "node tools/compliance/rights-inventory.mjs --check",

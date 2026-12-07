@@ -23,7 +23,7 @@
 #   unit           汇总 unit-matrix 各片：都通过才绿，任一片失败、超时或被取消都失败；检查名沿用拆分前的 unit (Node 22)，分支保护只需要选它。
 #                  始终运行：文档类 PR 也跑这一项（plan 为全量）。
 #   unit-node24    Node 24、Python 3.12，轻量作业（不装浏览器、FFmpeg 与字体）：只跑不依赖浏览器与 FFmpeg 的纯单测域
-#                  （agent-layer、assets、ci、cli、governance、lab、paint、pathtrace、routes），避免在重型渲染容器里重复安装浏览器与 FFmpeg；
+#                  （agent-layer、assets、ci、cli、governance、lab、pathtrace、routes），避免在重型渲染容器里重复安装浏览器与 FFmpeg；
 #                  与 render (tests-*) 各片合起来不重不漏覆盖 Node 24 全部测试域（由 tests/ci/workflows.test.mjs 程序化扫描守卫）。
 #   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit-matrix、unit-node24 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
 #                  导演规范、语法、更新日志；eslint 与 ruff 只报告告警数、不阻塞。
@@ -324,7 +324,7 @@ jobs:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: >-
           node tools/run-tests.mjs --parallel --timeout 900 --require python
-          --only agent-layer,assets,ci,cli,governance,lab,paint,pathtrace,routes
+          --only agent-layer,assets,ci,cli,governance,lab,pathtrace,routes
           --report out/ci/unit-node24.json
       - name: 上传测试报告
         if: always()

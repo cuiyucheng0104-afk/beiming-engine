@@ -4,7 +4,8 @@
 //   encodeBentNormalMap(bent, ao) → Uint8Array，RGB 存方向，A 存开阔度。
 //   decodeBentNormalMap(rgba) → { bent, ao }，字节解成单精度；方向重新归一，无效方向为零。
 //   coneOcclusion(dir, axis, visibility, coneAngle?) → 光锥落入可见锥的比例，半角用弧度。
-// 近场以命中距离除以半径给出部分可见度，在 contactRange 处接上距离场步进，按离表面的距离软化并随射程淡出。
+// 射线打满半径。contactRange 以内的命中直接以命中距离除以半径给出部分可见度；以外接上距离场步进，
+// 按离表面的距离软化并随射程淡出，再和命中距离给出的可见度取小：比距离场格距还薄的面（开口薄片、薄板）步进时看不见，命中距离是准的。
 // 余弦加权半球上的可见锥满足 cos(半角) = sqrt(1 − ao)，供锥体遮蔽使用。
 import { buildBvh, raycast, buildSdfGrid3D, sampleSdf3D } from './bvh.js';
 
@@ -38,7 +39,7 @@ export function evalBentAo(scene, points, normals, { radius = 0.1 * scene.sdf.di
 
   const { bvh, sdf } = scene, rScale = radius / 1.12;
   const contactRange = Math.min(radius, Math.max(0.24 * rScale, 0.12 * rScale + 0.6 * (sdf.h * Math.sqrt(3))));
-  const interval = { tMin: 0, tMax: contactRange }, bias = 0.0003 * Math.max(1, rScale);
+  const interval = { tMin: 0, tMax: radius }, bias = 0.0003 * Math.max(1, rScale);
   const minStep = 0.028 * rScale, eCap = 0.025 * rScale, directions = hemisphereDirections(rays);
   const ao = new Float32Array(points.length / 3), bent = new Float32Array(points.length);
   for (let i = 0; i < ao.length; i++) {
@@ -61,7 +62,7 @@ export function evalBentAo(scene, points, normals, { radius = 0.1 * scene.sdf.di
       const wx = tx * a + bx * b + nx * c, wy = ty * a + by * b + ny * c, wz = tz * a + bz * b + nz * c;
       const hit = raycast(bvh, origin, [wx, wy, wz], interval);
       let v = 1;
-      if (hit) {
+      if (hit && hit.t <= contactRange) {
         v = hit.t / radius;
       } else {
         let s = contactRange;
@@ -73,6 +74,7 @@ export function evalBentAo(scene, points, normals, { radius = 0.1 * scene.sdf.di
           if (v < 0.01) break;
           s += Math.max(d, minStep);
         }
+        if (hit) v = Math.min(v, hit.t / radius);
       }
       vs += v; sx += wx * v; sy += wy * v; sz += wz * v;
     }
