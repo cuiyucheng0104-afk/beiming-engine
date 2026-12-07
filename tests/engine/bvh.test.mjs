@@ -650,3 +650,94 @@ test('逐个选择 13 个权重，对照带斜率的解析场和各环的升序�
   sdf.data.fill(0);
   assert.equal(evalSdfAo13Tap(sdf, p, n, { radius: Number.MIN_VALUE })[0], 0);
 });
+
+test('菱形棱柱的轮廓棱和顶点按解析内外定号', () => {
+  const base = [[0,.5], [.5,0], [1,.5], [.5,1]];
+  const verts = [0, 1].flatMap(z => base.flatMap(([x, y]) => [x, y, z]));
+  const sdf = buildSdfGrid3D(makeMesh({ verts, tris: cube().tris }), { res: 32 });
+  const outside = sampleSdf3D(sdf, 1, 1, .48);
+  assert.ok(outside > 0, String(outside));
+  eachGridPoint(sdf, ([x, y, z], d) => {
+    const side = Math.max(Math.abs(x - .5) + Math.abs(y - .5) - .5, -z, z - 1);
+    if (Math.abs(side) > 1e-9) assert.equal(Math.sign(d), Math.sign(side));
+  });
+});
+
+test('排在封闭盒之前的共面开口片不改变外部符号', () => {
+  const a = translate(cube(), [-2,0,0]), b = translate(cube(), [0,-2,0]);
+  const mesh = mergeMeshes([{ ...a, tris: a.tris.slice(12, 18) }, { ...b, tris: b.tris.slice(24, 30) }, a, b]);
+  const d = sampleSdf3D(buildSdfGrid3D(mesh), .5, .5, .5);
+  assert.ok(d > 0, String(d));
+});
+
+test('重叠盒、同向内壳和反向空腔按有向穿越累加', t => {
+  const outer = cube(), inner = scaledBox([.3,.3,.3], [.7,.7,.7]);
+  const pair = other => buildSdfGrid3D(mergeMeshes([outer, other]));
+  const overlap = pair(translate(cube(), [.4,.4,.4])), solid = pair(inner);
+  const hollow = pair({ ...inner, tris: inner.tris.slice().reverse() });
+  const values = [sampleSdf3D(overlap, .7, .7, .7), sampleSdf3D(solid, .5, .5, .5),
+    sampleSdf3D(hollow, .5, .5, .5), sampleSdf3D(hollow, .15, .5, .5)];
+  t.diagnostic('重叠、嵌套、空腔、壳间 ' + values.map(d => d.toFixed(6)).join(' / '));
+  assert.deepEqual(values.map(Math.sign), [-1, -1, 1, -1]);
+});
+
+test('局部绕序矛盾只排除所在的连通件', () => {
+  const twisted = cube();
+  [twisted.tris[0], twisted.tris[1]] = [twisted.tris[1], twisted.tris[0]];
+  const alone = buildSdfGrid3D(twisted);
+  assert.equal(alone.signed, false);
+  assert.ok(alone.data.every(d => d >= 0));
+  const mixed = buildSdfGrid3D(mergeMeshes([twisted, translate(cube(), [2,0,0])]));
+  assert.equal(mixed.signed, true);
+  assert.ok(sampleSdf3D(mixed, .5, .5, .5) > 0 && sampleSdf3D(mixed, 2.5, .5, .5) < 0);
+});
+
+test('斜三角形的种子面重算与 200 个格点的精确距离', () => {
+  const mesh = makeMesh({ verts: [0,0,0, 1,0,0, 0,1,1], tris: [0,1,2] });
+  const sdf = buildSdfGrid3D(mesh, { res: 16 }), bvh = buildBvh(mesh), random = mulberry(1701);
+  const [nx, ny] = sdf.dims, d = sdf.data[(12 * ny + 14) * nx + 2];
+  assert.ok(Math.abs(d - 0.116908) <= 1e-6, String(d));
+  for (let i = 0; i < 200; i++) {
+    const at = Math.floor(random() * sdf.data.length);
+    const p = [at % nx, Math.floor(at / nx) % ny, Math.floor(at / (nx * ny))].map((v, a) => sdf.origin[a] + v * sdf.h);
+    const exact = closestPoint(bvh, p).dist;
+    assert.ok(sdf.data[at] >= exact - 1e-9 && sdf.data[at] <= exact + sdf.h);
+  }
+});
+
+test('格距、对角线平方或单精度距离越界时报错', () => {
+  for (const edge of [1e160, 1e40, Number.MIN_VALUE]) {
+    const mesh = makeMesh({ verts: [0,0,0, edge,0,0, 0,edge,0], tris: [0,1,2] });
+    assert.throws(() => buildSdfGrid3D(mesh), RangeError, String(edge));
+  }
+});
+
+test('格外距离在米制坐标计算，极远点仍有限', () => {
+  const sdf = buildSdfGrid3D(single());
+  for (const x of [1e150, 1e308]) {
+    const boxDistance = x - (sdf.origin[0] + sdf.h * (sdf.dims[0] - 1));
+    const d = sampleSdf3D(sdf, x, 0, 0);
+    assert.ok(Number.isFinite(d) && Math.abs(d / boxDistance - 1) <= 1e-9, String(d));
+  }
+  assert.throws(() => sampleSdf3D(sdf, Infinity, 0, 0), TypeError);
+});
+
+test('恒定场的默认权重逐位稳定，相对权重归一化', () => {
+  const sdf = { dims: [5,5,5], origin: [-2,-2,-2], h: 1, diag: 10, data: new Float32Array(125).fill(.05) };
+  const p = new Float64Array(3), n = new Float32Array([0,1,0]);
+  const sample = weights => evalSdfAo13Tap(sdf, p, n, { weights })[0];
+  assert.equal(sample(), 0.1328514963388443);
+  const unit = sample(Array(13).fill(1 / 13));
+  assert.ok(unit < 1 && unit > 0);
+  for (const scale of [1, Number.MAX_VALUE, Number.MIN_VALUE]) assert.equal(sample(Array(13).fill(scale)), unit);
+  const relative = Uint16Array.from({ length: 13 }, (_, i) => i), saved = relative.slice();
+  assert.equal(sample(relative), sample(Array.from(relative, w => w / 78)));
+  assert.deepEqual(relative, saved);
+});
+
+test('负权重、全零和长度错误均抛出范围错误', () => {
+  const sdf = buildSdfGrid3D(single()), p = new Float32Array(3), n = new Float32Array([0,1,0]);
+  for (const weights of [[-1, ...Array(12).fill(1)], Array(13).fill(0), Array(12).fill(1)]) {
+    assert.throws(() => evalSdfAo13Tap(sdf, p, n, { weights }), RangeError);
+  }
+});
