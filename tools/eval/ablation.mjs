@@ -17,7 +17,7 @@
 
 import { readFile } from 'node:fs/promises';
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
-import { redactLocalPaths } from './score.mjs';
+import { redactLocalPaths } from './lib/paths.mjs';
 
 export const TRIALS_SCHEMA = 'beiming.ablation-trials/1';
 export const REPORT_SCHEMA = 'beiming.eval-ablation/1';

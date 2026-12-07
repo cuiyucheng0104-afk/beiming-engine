@@ -35,7 +35,7 @@ import { QUANT_EXT, packGlb, quantizeGlb } from '../../engine/native/bridge/quan
 import { validateGLBBuffer } from '../../engine/native/bridge/validate.mjs';
 import { resolveCond, runCond } from '../../engine/native/cond-cli.mjs';
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
-import { redactLocalPaths } from './score.mjs';
+import { redactLocalPaths } from './lib/paths.mjs';
 
 export const FAMILIES = Object.freeze(['clean', 'holes', 'flipped', 'nonmanifold', 'degenerate', 'debris', 'soup', 'selfx', 'scan']);
 export const SHAPES = Object.freeze(['box', 'sphere', 'torus', 'cylinder']);
