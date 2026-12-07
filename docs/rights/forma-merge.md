@@ -26,7 +26,7 @@ git commit
 两套构建系统**互不污染**：
 
 - forma 的 Cargo workspace 根仍是 `packages/forma/Cargo.toml`，7 个 crate 的相对路径不变；
-- engine 的 npm 构建不受影响，`npm run check` / `npm test` 的既有语义不变；
+- engine 的 npm 构建不受影响，`npm run check` 的既有语义不变；`npm test` 不进 `packages/`（forma 的测试用 `npm run forma:test` 跑）；
 - `packages/forma/.gitignore` 里的 `/target` 保证 Rust 构建产物不入库。
 
 ## 2. 许可证怎么共存
@@ -94,11 +94,12 @@ forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商
 
 | 通道 | 入口 | engine 侧用法 | 是否需要 Rust 工具链 |
 |---|---|---|---|
-| **WASM** | `packages/forma/lib/index.mjs` → `wasm/beiming-forma.wasm`（1.08 MiB） | 直接 `import`，进程内调用 | **不需要**（产物已在库里） |
+| **WASM** | `packages/forma/lib/index.mjs` → `wasm/beiming-forma.wasm`（1.08 MiB） | 按依赖包名 `import('beiming-forma-3d')`（根 `package.json` 里是 `file:packages/forma`），进程内调用 | **不需要**（产物已在库里） |
 | **CLI** | `packages/forma/bin/beiming-forma.mjs` → native 二进制 | `child_process.spawn` | 需要（`npm run forma:build`） |
 | **MCP** | `crates/beiming-forma-mcp`（4 tools：`eval`/`inspect`/`tx`/`export`） | agent 侧挂 MCP server | 需要 |
 
-**engine 的主力通道是 WASM**：零依赖、毫秒级、不需要 Rust，`tests/forma/smoke.mjs` 已验证。
+**engine 的主力通道是 WASM**：零依赖、毫秒级、不需要 Rust，`tests/forma/smoke.mjs` 已验证。资产卡 `asset.forma`
+（`beiming/cards/asset/forma/`）走的也是这条；`tests/render/forma-glb.test.mjs` 把卡导出的 GLB 装进真实渲染页面，核对画出了可见帧。
 
 根 `package.json` 的转发脚本：
 
@@ -111,8 +112,9 @@ forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商
 
 ## 5. 已知边界与待办
 
-- **本机没有 Rust 工具链**：本次合并只做"代码搬入 + 合规改造 + WASM 通道验证"，
-  forma 的 Rust 测试（`cargo test --workspace`）未在本机跑，需在 CI 或装好 cargo 的机器上验。
+- **forma 的 Rust 测试和它自带的测试不在本仓库 CI 里跑**：改 `packages/forma/` 后，要在装好 cargo 的机器上
+  在 `packages/forma/` 下跑 `cargo test --workspace --locked`，并在仓库根跑 `npm run forma:test`。
+  并入时两套都跑过：Rust 271 条、forma 自带 5 组，全部通过。
 - **`target/`**：已被 `packages/forma/.gitignore` 忽略，但根 `.gitignore` 未加对应规则，
   建议后续补一条（本次未改，因为 forma 自带的那条对 `packages/forma/` 内的路径已经生效）。
 - **forma 的大文件**（`research/rag/forma_print_kb.sqlite` 1.7 MB、`wasm/beiming-forma.wasm` 1.1 MB 等）：
@@ -130,4 +132,6 @@ forma 的 `research/` 是被收录的**公开资料原文**（3D 打印机厂商
 - `tools/compliance/allowlist.json` —— 4 条 research 目录的误报登记 + 1 条 Rust 兜底
 - `tools/repo-check/rules/agent/instruction-files.json` —— AGENTS.md / SKILL.md 登记
 - `tests/forma/smoke.mjs` —— engine↔forma WASM 通道冒烟测试
+- `beiming/cards/asset/forma/` —— 资产卡 `asset.forma`（WASM 与命令行两条通道）
+- `tests/render/forma-glb.test.mjs` —— 卡导出的 GLB 进真实渲染页面的端到端测试
 - `packages/forma/SPEC.md` —— forma 自己的开发规格（v2）

@@ -3,7 +3,7 @@
 // 定位：glb-bridge 负责「已有一份 GLB 时怎么校验并装进 three 场景」；本卡负责
 // 「从 Forma-Pipe 源码生成那份 GLB」。两者串起来就是：源码 -> 几何 -> 场景。
 //
-// 走的是 forma 的 WASM 通道（packages/forma/lib/index.mjs -> wasm/beiming-forma.wasm），
+// 走的是 forma 的 WASM 通道（依赖包 beiming-forma-3d，即 packages/forma：lib/index.mjs -> wasm/beiming-forma.wasm），
 // 因此不需要 Rust 工具链、不需要子进程、毫秒级返回。依据见 docs/rights/forma-merge.md。
 //
 // 这个文件只做「参数校验 + 调 forma + 形状归一」，几何正确性由 forma 自己保证
@@ -11,8 +11,6 @@
 //
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-
-const FORMA_URL = new URL('../../../../packages/forma/lib/index.mjs', import.meta.url).href;
 
 /** forma 支持的导出格式（与 packages/forma/lib/edge.mjs 的 exportMesh 对齐）。 */
 export const FORMA_FORMATS = Object.freeze(['glb', 'step', '3mf', 'stl', 'obj']);
@@ -33,7 +31,8 @@ function fail(message) {
 /** 懒加载 forma 的 WASM：一张片子里只用一次几何卡时，不该为主进程付加载代价。 */
 let formaPromise = null;
 function forma() {
-  formaPromise ??= import(FORMA_URL);
+  // 按 package.json 里声明的依赖包名引用（file:packages/forma），不按路径伸出 beiming/ 目录
+  formaPromise ??= import('beiming-forma-3d');
   return formaPromise;
 }
 

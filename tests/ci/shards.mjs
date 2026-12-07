@@ -127,7 +127,7 @@ export const ROUTABLE = {
   'beiming/calib/': { domains: ['beiming', 'ci'], golden: false },
   'beiming/infer/': { domains: ['beiming'], halves: ['b'], golden: false },
   'beiming/bench/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'offscreen', 'tools'], golden: false },
-  'beiming/cards/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  'beiming/cards/': { domains: [...BEIMING_CORE_DOMAINS, 'render'].sort(), golden: false },   // render：tests/render/forma-glb.test.mjs 引用 asset.forma 卡
   'beiming/sources/': { domains: BEIMING_CORE_DOMAINS, golden: false },
   'beiming/verify/': { domains: BEIMING_CORE_DOMAINS, golden: false },
   'beiming/observe/': { domains: BEIMING_CORE_DOMAINS, golden: false },

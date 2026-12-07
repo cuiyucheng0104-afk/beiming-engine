@@ -10,9 +10,10 @@
 //
 // 这条测试要盖住的是「接得上」这件事，不是几何精度（那由 forma 自己的 271 个 Rust 测试管）。
 //
-// 无 GPU / 无 Chromium 的机器上跳过，而不是假装通过。
+// 没有 Playwright 浏览器的机器上整条跳过；有浏览器时起不来就是失败，不当成跳过。
+// 放在 tests/render 而不是卡目录：它要同时用渲染器（engine/）与卡（beiming/），架构守卫不许 beiming/ 引用目录外的模块。
 //
-//   node --test beiming/cards/asset/forma/e2e.test.mjs
+//   node --test tests/render/forma-glb.test.mjs
 //
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
@@ -22,7 +23,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 
-import { exportBytes, evaluate } from './index.mjs';
+import { exportBytes, evaluate } from '../../beiming/cards/asset/forma/index.mjs';
+import { openFilm, closeServer } from '../../engine/render/page.mjs';
+import { browserOk } from '../ci/browser.mjs';
 
 /** 一段会明显改变屏幕上像素的几何：大尺寸、居中，保证渲染出来有可见轮廓。 */
 const PART = `
@@ -84,33 +87,22 @@ window.READY = true;
 `;
 
 let work;
-let openFilm;
-let closeServer;
-let canRun = true;
-let skipReason = '';
 
-before(async () => {
-  try {
-    ({ openFilm, closeServer } = await import('../../../../engine/render/page.mjs'));
-  } catch (e) {
-    canRun = false;
-    skipReason = `加载 page.mjs 失败：${e.message}`;
-    return;
-  }
+before(() => {
+  if (!browserOk) return;
   // openFilm 要求影片目录在仓库内（页面要靠仓库根的 node_modules 与引擎路径），
   // 所以临时片子建在 films/ 下，用完 after() 删掉。
-  const filmsRoot = join(dirname(fileURLToPath(import.meta.url)), '../../../../films');
+  const filmsRoot = join(dirname(fileURLToPath(import.meta.url)), '../../films');
   work = mkdtempSync(join(filmsRoot, 'forma-e2e-'));
 });
 
 after(async () => {
   if (work) rmSync(work, { recursive: true, force: true });
   // 静态服务器是 page.mjs 的模块级单例，不在 film.close() 里；不关的话进程退不出去
-  if (closeServer) await closeServer().catch(() => {});
+  await closeServer().catch(() => {});
 });
 
-test('forma 出的 GLB 能进真实渲染管线并画出可见帧', async (t) => {
-  if (!canRun) return t.skip(skipReason);
+test('forma 出的 GLB 能进真实渲染管线并画出可见帧', { skip: browserOk ? false : '没有 Playwright 浏览器（npm run setup）' }, async () => {
 
   // 一、几何先出得来（这条不过就没必要开浏览器）
   const obs = await evaluate(PART);
@@ -130,17 +122,8 @@ test('forma 出的 GLB 能进真实渲染管线并画出可见帧', async (t) =>
     events: [],
   }, null, 2));
 
-  // 三、开真浏览器：这步会起 Chromium 与 WebGL2，拿不到就跳过（不假装绿）
-  let film;
-  try {
-    film = await openFilm(work, { w: 320, h: 240, query: '' });
-  } catch (e) {
-    const msg = String(e?.message ?? e);
-    if (/Executable doesn't exist|GPU|swiftshader|ENOENT|launch/i.test(msg)) {
-      return t.skip(`本机起不了浏览器/GPU：${msg.split('\n')[0]}`);
-    }
-    throw e;
-  }
+  // 三、开真浏览器：起 Chromium 与 WebGL2（有浏览器却起不来算失败）
+  const film = await openFilm(work, { w: 320, h: 240, query: '' });
 
   try {
     // 四、等几何装进场景（最多 10 秒），拿不到就当失败而不是跳过
