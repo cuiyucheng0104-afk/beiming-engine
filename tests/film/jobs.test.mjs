@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { alive } from '../../engine/render/lib/lock.mjs';
 import { FilmError } from '../../tools/film/lib/exit.mjs';
-import { cancelJob, jobsRoot, listJobs, processStart, readEvents, readJob, resumeJob, startJob, waitJob } from '../../tools/film/lib/jobs.mjs';
+import { cancelJob, jobsRoot, listJobs, processStart, readEvents, readJob, resumeJob, startJob, waitJob, writeInside } from '../../tools/film/lib/jobs.mjs';
 import { runWorker } from '../../tools/film/lib/worker.mjs';
 import { killTree } from '../../tools/film/lib/proc.mjs';
 import { runCli } from './helpers.mjs';
@@ -243,6 +243,45 @@ test('卡死但还活着的工作进程：核对身份后结束它再续跑', as
   assert.equal(state.status, 'done');
   assert.equal(state.attempt, 2);
   assert.deepEqual(state.result, { resumed: true });
+});
+
+test('刚读到「在跑」工作进程就写完终态退出了：报终态，不报失联', t => {
+  const { film } = work(t);
+  const { jobId, dir } = plant(film, 'count', { n: 1 }, { status: 'running', pid: 2 ** 30, host: os.hostname(), startedAt: new Date().toISOString() });
+  const file = path.join(dir, 'state.json'), running = fs.readFileSync(file, 'utf8');
+  const read = fs.readFileSync;
+  let swapped = false;
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    const text = read(...args);
+    if (!swapped && text === running) {
+      swapped = true;
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(running), status: 'done', result: { count: 1 } }));
+    }
+    return text;
+  });
+  const job = readJob(film, jobId);
+  assert.equal(swapped, true);
+  assert.equal(job.status, 'done');
+  assert.equal(job.stale, false);
+  assert.deepEqual(job.result, { count: 1 });
+});
+
+test('状态文件正被别的进程开着、改名暂时被拒时，写入方等一下再换，不丢这次写入', t => {
+  const { film } = work(t);
+  fs.writeFileSync(path.join(film, 'state.json'), 'old');
+  const rename = fs.renameSync;
+  let refused = 0;
+  t.mock.method(fs, 'renameSync', (...args) => {
+    if (refused < 3) {
+      refused++;
+      throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+    }
+    return rename(...args);
+  });
+  writeInside(film, 'state.json', 'new');
+  assert.equal(refused, 3);
+  assert.equal(fs.readFileSync(path.join(film, 'state.json'), 'utf8'), 'new');
+  assert.deepEqual(fs.readdirSync(film).filter(name => name.endsWith('.tmp')), []);
 });
 
 test('排队后没人接手的任务算失联，可以续跑', async t => {
