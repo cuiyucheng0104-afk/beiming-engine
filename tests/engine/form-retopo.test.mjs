@@ -522,6 +522,43 @@ test('解缠只放开缠住的面，没缠住的邻面不翻面', () => {
   }
 });
 
+test('解缠的整步会翻面时改用小步，仍把相穿解开', () => {
+  // 中心略微抬起，上方贴着一张只盖住右半边的水平保护片；左上那张细长面没被穿到。
+  const m = makeMesh({ verts: [0,0,0.01, -1,-1,0, 4,-1,0, 4,1,0, 0.1,0.1,0, 0.1,1,0, -1,1,0,
+    0.02,-0.2,0.0099, 1,0,0.0099, 0.02,0.2,0.0099], tris: [0,1,2, 0,2,3, 0,3,4, 0,4,5, 0,5,6, 0,6,1, 7,8,9] });
+  const r = localRemesh(m, [2, 2, 2, 2, 2, 2, 0], { targetEdge: 4 });
+  assert.deepEqual([countSelfIntersections(buildBvh(m)).total, r.selfIntersections, r.rolledBack], [3, 0, null]);
+  for (let t = r.kTris; t < r.mesh.tris.length / 3; t++) {
+    const [a, b, c] = Array.from(face(r.mesh, t), v => point(r.mesh, v));
+    assert.ok((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0);
+  }
+});
+
+test('解开一处却新穿一张保护面时，自交总数没涨也退回', () => {
+  // 浅锥的尖顶穿过上片；尖顶往下收后离开上片，锥面却收进了原本罩在里面的下片。
+  const m = makeMesh({ verts: [0,0.3,0, -1,0,-1, 1,0,-1, 1,0,1, -1,0,1, -0.5,0.27,-0.5, 0.5,0.27,-0.5, 0,0.27,0.6,
+    -0.5,0.09,-0.4, 0.5,0.09,-0.4, 0,0.09,0.5], tris: [0,1,2, 0,2,3, 0,3,4, 0,4,1, 5,6,7, 8,9,10] });
+  const r = localRemesh(m, [2, 2, 2, 2, 0, 0], { iters: 1, targetEdge: 2.5, smooth: 0.5 });
+  assert.deepEqual([r.rolledBack, r.selfIntersections], ['geometry', 4]);
+  assert.deepEqual(r.mesh.verts, m.verts);
+});
+
+test('重划缩小了包围盒时，自交的长度下限仍按输入算', () => {
+  // 两张小保护片的交线只比输入的下限短万分之一；鼓包被并掉后包围盒变矮，按新包围盒算就会多数出一对。
+  const base = plane(4), verts = Array.from(base.verts), end = verts.length / 3;
+  verts[3 * 12 + 1] = 0.05;
+  const l = 1e-6 * Math.hypot(1, 0.05, 1) * (1 - 1e-4);
+  verts.push(0.09,0.03,0.09, 0.11,0.03,0.09, 0.1,0.03,0.12, 0.1 - l,0.029,0.1, 0.1 + l,0.029,0.1, 0.1,0.031,0.1);
+  const m = makeMesh({ verts, tris: [...base.tris, end,end + 1,end + 2, end + 3,end + 4,end + 5] });
+  const region = new Uint8Array(m.tris.length / 3).fill(2).fill(0, base.tris.length / 3);
+  const r = localRemesh(m, region, { targetEdge: 0.5 });
+  assert.deepEqual([r.rolledBack, r.selfIntersections], [null, 0]);
+  assert.ok(r.editedAfter < r.editedBefore);
+  let top = 0;
+  for (let v = 0; v < r.mesh.verts.length / 3; v++) top = Math.max(top, r.mesh.verts[3 * v + 1]);
+  assert.ok(top < 0.05);
+});
+
 test('对顶点固定的普通长边不拆出比原来更差的面', () => {
   const m = makeMesh({ verts: [0,0,0, 2,0,0, 0,0.25,0, 2,-0.25,0], tris: [0,1,2, 1,0,3] });
   const r = localRemesh(m, [2, 2], { iters: 1, targetEdge: 0.9, smooth: 0 });

@@ -5,13 +5,14 @@
 //   返回独立 RawMesh 和原顶点到输出的映射（删除为 −1）。自检失败时返回整块原几何与退回原因。
 //   保护面排在输出最前、次序不变，顶点按映射重新编号，坐标与属性逐位不变。
 //   分界折线的点集不变，输入拐点固定，直段点只沿硬边滑动；
-//   偏离直线不到相邻两段长度乘积百万分之一的点按直段算，滑动后离原折线的偏差也在这个量级。
+//   折角小于百万分之一弧度的点按直段算，滑动后离原折线的偏差不超过段长的百万分之一。
 //   局部质量下限取原邻域最小质量与 Q=0.2 的较小值；整块低于 min(输入最小质量, 0.05) 时退回。
-//   缠住的编辑面先解缠再重划，每轮只让其中的自由顶点作三维光顺，朝向检查只对缠住的面放开。
+//   质量优先于边长：对顶点动不了的窄带，拆开会更差的长边不拆，可以停在目标边长以上。
+//   缠住的编辑面先解缠再重划，每轮只让其中的自由顶点作三维光顺，朝向检查只对缠住的面放开，整步被拒时改用小步。
 //   同向共享的绕向冲突边及其两端固定；只共用一个顶点的几片扇面，那个顶点固定。
 //   自交计数只检测不共顶点的面相穿，相邻两面之间的对折不可见，无法据此解缠；
-//   交线短于整块包围盒对角线百万分之一的相穿不计。重划中途新出现的相穿不逐轮标记，
-//   由最后的整块自检把关：自交数多于输入就退回。
+//   交线短于输入包围盒对角线百万分之一的相穿不计，这个下限在一次调用里不变。重划中途新出现的相穿不逐轮标记，
+//   由最后的整块自检把关：自交数多于输入，或有保护面新被穿入，就退回。
 //   同一份输入的结果逐位确定；同一形状换一套顶点编号，等长边的处理次序会变，结果可以不同。
 import { makeMesh, buildAdjacency, buildBvh, closestPoint, selfIntersectingTris, countSelfIntersections } from './bvh.js';
 
@@ -416,18 +417,22 @@ function smoothVertices(patch, smooth, minArea, reference) {
       const n = unit(sum), height = dot(d, n);
       for (let k = 0; k < 3; k++) d[k] -= height * n[k];
     }
-    let q = p.map((x, k) => x + step * d[k]);
-    if (!untangle && !ridge.length) {
-      const hit = closestPoint(reference, q);
-      if (!hit) continue;
-      q = hit.point;
-    }
-    const shapes = incident.map(f => measure(...f.ids.map(w => w === v ? q : patch.points[w])));
     const floor = localFloor(incident);
-    if (!shapes.every((s, i) => s.q >= floor && s.area > minArea && ((untangle && incident[i].tangled) ||
-      dot(s.normal, incident[i].shape.normal) > 0.1 * s.area * incident[i].shape.area))) continue;
-    patch.points[v] = q;
-    for (let i = 0; i < incident.length; i++) incident[i].shape = shapes[i];
+    // 解缠的整步可能越过没缠住的邻面，被拒后改用小步。
+    for (const scale of untangle ? [1, 0.25, 0.0625] : [1]) {
+      let q = p.map((x, k) => x + scale * step * d[k]);
+      if (!untangle && !ridge.length) {
+        const hit = closestPoint(reference, q);
+        if (!hit) break;
+        q = hit.point;
+      }
+      const shapes = incident.map(f => measure(...f.ids.map(w => w === v ? q : patch.points[w])));
+      if (!shapes.every((s, i) => s.q >= floor && s.area > minArea && ((untangle && incident[i].tangled) ||
+        dot(s.normal, incident[i].shape.normal) > 0.1 * s.area * incident[i].shape.area))) continue;
+      patch.points[v] = q;
+      for (let i = 0; i < incident.length; i++) incident[i].shape = shapes[i];
+      break;
+    }
   }
 }
 
@@ -501,7 +506,7 @@ function integrity(out, seams, adjacency) {
   return seams.length ? 100 * intact / seams.length : 100;
 }
 
-function inspect(out, patch, seams, adjacency, degenerate, originalHits, minArea, minQualityBefore) {
+function inspect(out, patch, seams, adjacency, degenerate, minArea, minQualityBefore) {
   const topology = buildAdjacency(out.mesh), icPct = integrity(out, seams, topology);
   if (icPct < 100) return { rolledBack: 'interface' };
   if (['boundaryEdges', 'nonManifoldEdges', 'windingConflicts'].some(key => topology[key] > adjacency[key])) {
@@ -516,8 +521,7 @@ function inspect(out, patch, seams, adjacency, degenerate, originalHits, minArea
         f.ids.every((v, i) => v === patch.mesh.tris[3 * f.id + i]))) return { rolledBack: 'geometry' };
   }
   if (minQualityAfter < Math.min(minQualityBefore, 0.05)) return { rolledBack: 'geometry' };
-  const selfIntersections = countSelfIntersections(buildBvh(out.mesh)).total;
-  return { rolledBack: selfIntersections > originalHits ? 'geometry' : null, icPct, minQualityAfter, selfIntersections };
+  return { rolledBack: null, icPct, minQualityAfter };
 }
 
 export function localRemesh(mesh, region, { iters = 3, targetEdge = null, smooth = 0.35 } = {}) {
@@ -531,13 +535,16 @@ export function localRemesh(mesh, region, { iters = 3, targetEdge = null, smooth
       selfIntersections: countSelfIntersections(tree).total, rolledBack: null };
   }
   const patch = new Patch(mesh, labels, locked);
-  const hits = selfIntersectingTris(tree, { maxPairs: Infinity }), originalHits = hits.within + hits.cross;
+  // 交线长度的下限在一次调用里固定为输入包围盒对角线的百万分之一，不随重划后的包围盒变。
+  const { diag } = tree.bounds;
+  const crossing = bvh => selfIntersectingTris(bvh, { maxPairs: Infinity,
+    eps: bvh.bounds.diag === diag || !bvh.bounds.diag ? 1e-6 : 1e-6 * diag / bvh.bounds.diag });
+  const hits = crossing(tree), originalHits = hits.within + hits.cross;
   let tangled = markTangled(patch, hits.flags);
   const reference = tangled ? buildBvh({ verts: mesh.verts, tris: mesh.tris.filter((_, h) => !hits.flags[Math.floor(h / 3)]) }) : tree;
   function refreshTangled() {
     const current = pack(mesh, labels, kTris, patch).mesh;
-    const { flags } = selfIntersectingTris(buildBvh(current), { maxPairs: Infinity });
-    return markTangled(patch, flags, kTris);
+    return markTangled(patch, crossing(buildBvh(current)).flags, kTris);
   }
   const L = targetEdge ?? medianLength(patch, seams), minArea = 1e-12 * L * L;
   let minQualityBefore = 1;
@@ -563,8 +570,15 @@ export function localRemesh(mesh, region, { iters = 3, targetEdge = null, smooth
   }
   const stats = { editedBefore, seamEdges: seams.length, targetEdge: L, minQualityBefore };
   const out = pack(mesh, labels, kTris, patch);
-  const checked = inspect(out, patch, seams, adjacency, degenerate, originalHits, minArea, minQualityBefore);
-  if (!checked.rolledBack) return { ...out, ...stats, ...checked };
+  const checked = inspect(out, patch, seams, adjacency, degenerate, minArea, minQualityBefore);
+  if (!checked.rolledBack) {
+    const after = crossing(buildBvh(out.mesh)), selfIntersections = after.within + after.cross;
+    // 总数没涨也可能是解开一处、另穿了一张原本没事的保护面。
+    let pierced = selfIntersections > originalHits;
+    for (let t = 0, i = 0; t < labels.length; t++) if (!labels[t] && after.flags[i++] && !hits.flags[t]) pierced = true;
+    if (!pierced) return { ...out, ...stats, ...checked, selfIntersections };
+    checked.rolledBack = 'geometry';
+  }
   const copy = pack(mesh, labels, kTris, null);
   return { ...copy, ...stats, icPct: integrity(copy, seams, buildAdjacency(copy.mesh)), minQualityAfter: minQualityBefore,
     selfIntersections: countSelfIntersections(buildBvh(copy.mesh)).total, rolledBack: checked.rolledBack };
