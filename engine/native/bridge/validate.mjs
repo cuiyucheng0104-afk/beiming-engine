@@ -7,7 +7,11 @@
 // 由 examples/raea/tools/export-kun-validate.mjs 通用化而来。
 //
 //   validateGLB(path, expect) → 结构摘要 { bytes, megabytes, sceneTriangles, vertices, nodes, materials, embeddedTextures,
-//                                           skinnedMeshes, morphMeshes, jointCount, extensionsUsed, animations, meshBreakdown, accessorsChecked }
+//                                           skinnedMeshes, morphMeshes, jointCount, extensionsUsed, animations, meshBreakdown, accessorsChecked,
+//                                           topology, selfIntersections?, hulls? }
+//   topology 统计世界坐标三角面的顶点度、小边界环、零面积面和三角形质量。
+//   selfIntersections 按节点实例拆分相互穿刺的三角形对数，仅在指定上限时输出。
+//   hulls 列出通过检查的碰撞凸包名称、顶点数、面数和体积，仅在要求检查时输出。
 //   validateGLBBuffer(buf, expect)  同上，输入是字节（测试用）
 //   expect = {
 //     maxBytes = 20e6        文件上限（十进制字节）
@@ -20,12 +24,15 @@
 //     notAnimated = []       不允许有动画通道的节点名（例如不许用整体漂浮冒充形变）
 //     pbr = true             材质必须是普通 PBR（非 unlit）
 //     allowExtensions = []   允许的必需扩展名（字符串数组）
+//     maxSelfIntersections   穿刺三角形对数上限（非负有限数）
+//     checkHulls             true 或 { maxVerts }，检查 UCX_ 碰撞凸包（默认上限 256 个顶点）
 //   }
 //   命令行：node engine/native/bridge/validate.mjs <x.glb> [--expect '{"animated":true,"clip":"Swim"}'] [--json]
 //   退出码：0 通过 · 2 用法（缺参数、文件不存在、--expect 不是 JSON）· 4 结构检查不通过
 import { readFile } from 'node:fs/promises';
 import { EXIT, bind, exitWith, fail, log } from '../cli.mjs';
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
+import { topologyMetrics, countPiercingPairs, checkHull } from './topology.mjs';
 
 class GLBError extends Error {}
 const check = (ok, message) => { if (!ok) throw new GLBError(message); };
@@ -35,13 +42,161 @@ const WIDTHS = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
 const READ = { 5120: 'readInt8', 5121: 'readUInt8', 5122: 'readInt16LE', 5123: 'readUInt16LE', 5125: 'readUInt32LE', 5126: 'readFloatLE' };
 const NORM = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535 };
 
+function localMatrix(node) {
+  function components(value, count) {
+    check(Array.isArray(value) && value.length === count && value.every(Number.isFinite), `节点 ${node.name ?? ''} 的变换不合法`);
+    return value;
+  }
+  if (node.matrix !== undefined) return components(node.matrix, 16);
+  const [tx, ty, tz] = components(node.translation ?? [0, 0, 0], 3);
+  const [x, y, z, w] = components(node.rotation ?? [0, 0, 0, 1], 4);
+  const [sx, sy, sz] = components(node.scale ?? [1, 1, 1], 3);
+  return [
+    sx * (1 - 2 * (y*y + z*z)), sx * 2 * (x*y + z*w), sx * 2 * (x*z - y*w), 0,
+    sy * 2 * (x*y - z*w), sy * (1 - 2 * (x*x + z*z)), sy * 2 * (y*z + x*w), 0,
+    sz * 2 * (x*z + y*w), sz * 2 * (y*z - x*w), sz * (1 - 2 * (x*x + y*y)), 0,
+    tx, ty, tz, 1,
+  ];
+}
+
+function multiply(parent, local) {
+  const world = new Float64Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    for (let k = 0; k < 4; k++) world[4 * c + r] += parent[4 * k + r] * local[4 * c + k];
+  }
+  return world;
+}
+
+function sceneInstances(gltf, checkHulls) {
+  const nodes = gltf.nodes ?? [], meshes = [], hulls = [], otherVisible = [];
+  const scene = gltf.scenes?.[gltf.scene];
+  check(gltf.scene === undefined || scene, `默认场景 ${gltf.scene} 不存在`);
+  const activeRoots = new Set(scene?.nodes);
+  const wholeFile = !scene || checkHulls;
+  const roots = [...activeRoots];
+  if (wholeFile) {
+    const children = new Set();
+    for (const n of nodes) for (const child of n.children ?? []) children.add(child);
+    // 默认场景始终按同一顺序求和，检查文件里的凸包时再追加其余根节点。
+    for (const id of nodes.keys()) if (!children.has(id) && !activeRoots.has(id)) roots.push(id);
+  }
+  const seen = new Set();
+  const stack = roots.reverse().map(id => ({ id, active: !scene, visible: true }));
+  while (stack.length) {
+    const { id, parent, active, visible } = stack.pop(), node = nodes[id];
+    check(node && !seen.has(id), `场景节点 ${id} 不存在或被重复引用`);
+    seen.add(id);
+    const local = localMatrix(node), world = parent ? multiply(parent, local) : local;
+    const inScene = active || activeRoots.has(id);
+    const shown = visible && node.extensions?.KHR_node_visibility?.visible !== false;
+    const instance = { node, world, mesh: gltf.meshes?.[node.mesh], visible: shown };
+    if (node.name?.startsWith('UCX_')) {
+      if (checkHulls) hulls.push(instance);
+    } else if (node.mesh !== undefined) {
+      if (inScene) meshes.push(instance);
+      else if (shown) otherVisible.push(instance);
+    }
+    const children = node.children ?? [];
+    for (let i = children.length - 1; i >= 0; i--) stack.push({ id: children[i], parent: world, active: inScene, visible: shown });
+  }
+  check(!wholeFile || seen.size === nodes.length, '场景树含环');
+  return { meshes, hulls, otherVisible };
+}
+
+const emptyBox = () => [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+function includeVertices(box, positions, indices) {
+  for (const v of indices) for (let k = 0; k < 3; k++) {
+    box[k] = Math.min(box[k], positions[3 * v + k]);
+    box[k + 3] = Math.max(box[k + 3], positions[3 * v + k]);
+  }
+  return box;
+}
+
+function flatten(instances, values, trackInstances, visibleBoxes) {
+  let coords = 0, corners = 0;
+  for (const { mesh } of instances) for (const p of mesh.primitives) {
+    const size = values(p.attributes.POSITION).length;
+    coords += size;
+    corners += p.indices === undefined ? size / 3 : values(p.indices).length;
+  }
+  const positions = new Float64Array(coords), indices = new Uint32Array(corners);
+  const triInstance = trackInstances ? new Uint32Array(corners / 3) : undefined;
+  let offset = 0, corner = 0;
+  for (const [instance, { node, mesh, world: m, visible }] of instances.entries()) {
+    const start = corner;
+    for (const p of mesh.primitives) {
+      const src = values(p.attributes.POSITION), base = offset / 3;
+      for (let i = 0; i < src.length; i += 3) {
+        const x = src[i], y = src[i + 1], z = src[i + 2];
+        for (let k = 0; k < 3; k++) positions[offset++] = m[k] * x + m[4 + k] * y + m[8 + k] * z + m[12 + k];
+      }
+      if (p.indices === undefined) {
+        for (let v = 0; v < src.length / 3; v++) indices[corner++] = base + v;
+      } else {
+        for (const v of values(p.indices)) indices[corner++] = base + v;
+      }
+    }
+    triInstance?.fill(instance, start / 3, corner / 3);
+    if (visibleBoxes && visible && start < corner) {
+      const box = visibleBoxes.get(node.name) ?? emptyBox();
+      visibleBoxes.set(node.name, includeVertices(box, positions, indices.subarray(start, corner)));
+    }
+  }
+  return { positions, indices, triInstance };
+}
+
+function validateHulls(instances, values, maxVerts, visibleBoxes, gltf) {
+  check(instances.length, '缺 UCX_ 凸包节点');
+  const groups = new Map();
+  const owners = instances.map(({ node: { name } }) => {
+    const match = /^UCX_(.+)_(0[1-9]|[1-9]\d+)$/.exec(name);
+    check(match, `${name}：凸包名不合规，应为 UCX_<名>_01、_02……`);
+    const [, owner, serial] = match;
+    if (!groups.has(owner)) groups.set(owner, new Set());
+    const group = groups.get(owner);
+    check(!group.has(serial), `UCX_${owner}：序号重复 ${serial}`);
+    group.add(serial);
+    return owner;
+  });
+  for (const [owner, group] of groups) for (let i = 1; i <= group.size; i++) {
+    const serial = String(i).padStart(2, '0');
+    check(group.has(serial), `UCX_${owner}：序号缺 ${serial}`);
+  }
+  const all = emptyBox();
+  for (const box of visibleBoxes.values()) for (let k = 0; k < 3; k++) {
+    all[k] = Math.min(all[k], box[k]);
+    all[k + 3] = Math.max(all[k + 3], box[k + 3]);
+  }
+  return instances.map((instance, i) => {
+    const { node, mesh } = instance, { name } = node, owner = owners[i];
+    check(mesh?.primitives.length === 1, `${name}：凸包必须是单个三角图元`);
+    check(node.extras?.collider === true, `${name}：缺 extras.collider=true`);
+    check(node.extras?.outline === false, `${name}：缺 extras.outline=false`);
+    check(node.extensions?.KHR_node_visibility?.visible === false, `${name}：缺 extensions.KHR_node_visibility.visible=false`);
+    check(Array.isArray(gltf.extensionsUsed) && gltf.extensionsUsed.includes('KHR_node_visibility'), `${name}：缺 extensionsUsed.KHR_node_visibility`);
+    check(!gltf.extensionsRequired?.includes('KHR_node_visibility'), `${name}：KHR_node_visibility 只能列在 extensionsUsed`);
+    const { positions, indices } = flatten([instance], values);
+    let shape;
+    try { shape = checkHull({ name, positions, indices, maxVerts }); }
+    catch (e) { throw new GLBError(`${name}：${e.message}`); }
+    const box = includeVertices(emptyBox(), positions, indices), target = visibleBoxes.get(owner) ?? all;
+    const tol = Math.max(1e-6 * Math.hypot(box[3] - box[0], box[4] - box[1], box[5] - box[2]), 1e-9);
+    for (let k = 0; k < 3; k++) check(box[k] - tol <= target[k + 3] && box[k + 3] + tol >= target[k], `${name}：和 ${owner} 不挨着（单位或变换错了？）`);
+    return { name, ...shape };
+  });
+}
+
 export async function validateGLB(path, expect = {}) {
   let file;
   try { file = await readFile(path); } catch (e) { throw new GLBError(`读不了 ${path}：${e.code || e.message}`); }
   return validateGLBBuffer(file, expect);
 }
 
-export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = false, clip, duration, loop = true, nodes = [], skinnedMin = 0, skinnedNodes = [], notAnimated = [], pbr = true, allowExtensions = [] } = {}) {
+export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = false, clip, duration, loop = true, nodes = [], skinnedMin = 0, skinnedNodes = [], notAnimated = [], pbr = true, allowExtensions = [], maxSelfIntersections, checkHulls } = {}) {
+  check(maxSelfIntersections === undefined || (Number.isFinite(maxSelfIntersections) && maxSelfIntersections >= 0), 'maxSelfIntersections 必须是非负数');
+  check(checkHulls === undefined || checkHulls === true || (checkHulls !== null && typeof checkHulls === 'object' && !Array.isArray(checkHulls)
+    && Object.hasOwn(checkHulls, 'maxVerts') && Object.keys(checkHulls).length === 1
+    && Number.isInteger(checkHulls.maxVerts) && checkHulls.maxVerts >= 4), 'checkHulls 必须是 true 或 { maxVerts }');
   check(file.length < maxBytes, `文件 ${file.length} 字节，超过上限 ${maxBytes}`);
   check(file.length >= 20, '文件太短，不是 GLB');
   check(file.readUInt32LE(0) === 0x46546c67, '不是二进制 glTF（GLB 魔数不对）');
@@ -110,11 +265,20 @@ export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = fals
       const label = meshName(node, node.mesh);
       check((p.mode ?? 4) === 4, `${label}：只支持三角形图元（mode 4）`);
       check(p.attributes?.POSITION !== undefined, `${label}：缺 POSITION 属性`);
+      check(accessors[p.attributes.POSITION]?.type === 'VEC3', `${label}：POSITION 必须是 VEC3`);
       const count = accessors[p.attributes.POSITION].count;
       for (const [attr, ai] of Object.entries(p.attributes)) check(accessors[ai]?.count === count, `${label}：属性 ${attr} 的顶点数 ${accessors[ai]?.count} 与 POSITION 的 ${count} 不符`);
       vertices += count;
-      if (p.indices !== undefined) { const indices = values(p.indices); for (const ix of indices) check(ix < count, `${label}：索引 ${ix} 越界（只有 ${count} 个顶点）`); triangles += indices.length / 3; }
-      else triangles += count / 3;
+      let corners = count;
+      if (p.indices !== undefined) {
+        const a = accessors[p.indices];
+        check(a?.type === 'SCALAR' && [5121, 5123, 5125].includes(a.componentType) && !a.normalized, `${label}：索引必须是无符号整数标量`);
+        const indices = values(p.indices);
+        for (const ix of indices) check(ix < count, `${label}：索引 ${ix} 越界（只有 ${count} 个顶点）`);
+        corners = indices.length;
+      }
+      check(corners % 3 === 0, `${label}：三角图元的顶点引用数必须是 3 的倍数`);
+      triangles += corners / 3;
       if (node.skin !== undefined) {
         const skin = gltf.skins?.[node.skin];
         check(skin, `${label}：指向不存在的 skin ${node.skin}`);
@@ -174,14 +338,26 @@ export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = fals
     for (const n of skinnedNodes) check((gltf.nodes || []).some(x => x.name === n && x.skin !== undefined), `节点 ${n} 没有蒙皮`);
     for (const n of notAnimated) check(!names.includes(n), `节点 ${n} 不允许有动画通道`);
   }
-  return { bytes: file.length, megabytes: file.length / 1e6, sceneTriangles, vertices, nodes: gltf.nodes?.length || 0, materials: gltf.materials?.length || 0, embeddedTextures: gltf.images?.length || 0, skinnedMeshes, morphMeshes, jointCount: gltf.skins?.[0]?.joints.length || 0, extensionsUsed: gltf.extensionsUsed || [], animations, meshBreakdown, accessorsChecked: accessors.length };
+  const { meshes, hulls, otherVisible } = sceneInstances(gltf, checkHulls);
+  const visibleBoxes = checkHulls ? new Map() : undefined;
+  const geometry = flatten(meshes, values, maxSelfIntersections !== undefined, visibleBoxes);
+  const summary = { bytes: file.length, megabytes: file.length / 1e6, sceneTriangles, vertices, nodes: gltf.nodes?.length || 0, materials: gltf.materials?.length || 0, embeddedTextures: gltf.images?.length || 0, skinnedMeshes, morphMeshes, jointCount: gltf.skins?.[0]?.joints.length || 0, extensionsUsed: gltf.extensionsUsed || [], animations, meshBreakdown, accessorsChecked: accessors.length, topology: topologyMetrics(geometry) };
+  if (maxSelfIntersections !== undefined) {
+    summary.selfIntersections = countPiercingPairs(geometry);
+    check(summary.selfIntersections.total <= maxSelfIntersections, `自交 ${summary.selfIntersections.total} 对，超过上限 ${maxSelfIntersections}`);
+  }
+  if (checkHulls) {
+    for (const instance of otherVisible) flatten([instance], values, false, visibleBoxes);
+    summary.hulls = validateHulls(hulls, values, checkHulls.maxVerts, visibleBoxes, gltf);
+  }
+  return summary;
 }
 
 export const command = defineCommand({
   name: 'native:validate',
   summary: 'GLB 二进制结构检查（不依赖浏览器和 three）',
   usage: ["node engine/native/bridge/validate.mjs <x.glb> [--expect '<JSON>'] [--json]"],
-  description: '--expect 的字段见文件开头注释：animated、clip、duration、loop、nodes、skinnedMin、skinnedNodes、notAnimated、pbr、maxBytes。',
+  description: '--expect 支持 animated、clip、duration、loop、nodes、skinnedMin、skinnedNodes、notAnimated、pbr、maxBytes、allowExtensions、maxSelfIntersections、checkHulls。摘要含 topology 四项拓扑指标。指定自交上限时输出 selfIntersections 对数。要求检查凸包时输出 hulls 形状摘要。',
   positionals: [{ name: 'glb', label: '<x.glb>', describe: '要检查的 GLB 文件' }],
   options: { expect: { type: 'string', arg: '<JSON>', describe: '结构期望（JSON），例 \'{"animated":true,"clip":"Swim"}\'' } },
   exitCodes: { 0: '通过', 2: '用法错误（缺参数、文件不存在、--expect 不是 JSON）', 4: '结构检查不通过' },
