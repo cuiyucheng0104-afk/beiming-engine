@@ -482,6 +482,7 @@ function checkUntangling(t, m, region, opts, strict) {
   assert.ok(before > 0 && r.rolledBack === null && (strict ? after < before : after <= before), summary);
   assert.equal(r.selfIntersections, after);
   checkProtected(m, region, r);
+  return r;
 }
 
 test('穿过邻层的平面在加密时减少自交', t => {
@@ -505,7 +506,38 @@ test('立方体顶面压穿底面后仍能局部重划', t => {
 test('尖刺穿片时保留缠住面的拓扑', t => {
   const m = makeMesh({ verts: [0,1,0, -1,-1,-1, 1,-1,-1, 1,-1,1, -1,-1,1, -3,0,-2, 3,0,-2, 0,0,3],
     tris: [0,1,2, 0,2,3, 0,3,4, 0,4,1, 5,6,7] });
-  checkUntangling(t, m, [2, 2, 2, 2, 0], { targetEdge: 0.5 }, false);
+  const r = checkUntangling(t, m, [2, 2, 2, 2, 0], { targetEdge: 0.5 }, false);
+  assert.deepEqual(Array.from(r.mesh.tris.subarray(3)), Array.from(m.tris.subarray(0, 12), v => r.vertMap[v]));
+});
+
+test('解缠只放开缠住的面，没缠住的邻面不翻面', () => {
+  // 凹扇面的中心往邻点平均位置走，会越过凹角；只有右侧一张面被保护片穿过。
+  const m = makeMesh({ verts: [0,0,0, -1,-1,0, 4,-1,0, 4,1,0, 0.1,0.1,0, 0.1,1,0, -1,1,0, 3,-0.5,-1, 3,0.5,-1, 3,0,1],
+    tris: [0,1,2, 0,2,3, 0,3,4, 0,4,5, 0,5,6, 0,6,1, 7,8,9] });
+  const r = localRemesh(m, [2, 2, 2, 2, 2, 2, 0], { iters: 1, targetEdge: 4, smooth: 0.85 });
+  assert.equal(r.rolledBack, null);
+  for (let t = r.kTris; t < r.mesh.tris.length / 3; t++) {
+    const [a, b, c] = Array.from(face(r.mesh, t), v => point(r.mesh, v));
+    assert.ok((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0);
+  }
+});
+
+test('对顶点固定的普通长边不拆出比原来更差的面', () => {
+  const m = makeMesh({ verts: [0,0,0, 2,0,0, 0,0.25,0, 2,-0.25,0], tris: [0,1,2, 1,0,3] });
+  const r = localRemesh(m, [2, 2], { iters: 1, targetEdge: 0.9, smooth: 0 });
+  assert.equal(r.rolledBack, null);
+  assert.ok(r.minQualityAfter >= r.minQualityBefore);
+});
+
+test('只共用一个顶点的两片扇面不被并边拖到一起', () => {
+  // 竖直小扇面绕着平面的一个内部顶点，两片只在这一点相接，每条边各自都正常。
+  const base = plane(4), hub = 6, end = base.verts.length / 3, [x, , z] = point(base, hub), r = 0.1;
+  const m = makeMesh({ verts: [...base.verts, x + r,r,z, x - r,r,z, x - r,-r,z, x + r,-r,z],
+    tris: [...base.tris, hub,end,end + 1, hub,end + 1,end + 2, hub,end + 2,end + 3, hub,end + 3,end] });
+  const out = localRemesh(m, new Uint8Array(m.tris.length / 3).fill(2), { iters: 1, targetEdge: 0.375, smooth: 0 });
+  assert.equal(out.rolledBack, null);
+  assert.ok(out.editedAfter < out.editedBefore);
+  assert.deepEqual(point(out.mesh, out.vertMap[hub]), point(m, hub));
 });
 
 test('细分球单个反向面锁住冲突边，其余面继续重划', () => {

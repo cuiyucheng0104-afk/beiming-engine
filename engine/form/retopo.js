@@ -3,11 +3,16 @@
 //   {mesh, vertMap, kTris, bandTris, editedBefore, editedAfter, seamEdges, icPct, targetEdge,
 //    minQualityBefore, minQualityAfter, selfIntersections, rolledBack}。region 的 0/1/2 分别为保护、过渡、重做。
 //   返回独立 RawMesh 和原顶点到输出的映射（删除为 −1）。自检失败时返回整块原几何与退回原因。
-//   分界折线的点集不变，输入拐点固定，直段点只沿硬边滑动。
+//   保护面排在输出最前、次序不变，顶点按映射重新编号，坐标与属性逐位不变。
+//   分界折线的点集不变，输入拐点固定，直段点只沿硬边滑动；
+//   偏离直线不到相邻两段长度乘积百万分之一的点按直段算，滑动后离原折线的偏差也在这个量级。
 //   局部质量下限取原邻域最小质量与 Q=0.2 的较小值；整块低于 min(输入最小质量, 0.05) 时退回。
-//   缠住的编辑面先解缠再重划，每轮只让其中的自由顶点作三维光顺。
-//   同向共享的绕向冲突边及其两端固定。
-//   自交计数只检测不共顶点的面相穿，相邻两面之间的对折不可见，无法据此解缠。
+//   缠住的编辑面先解缠再重划，每轮只让其中的自由顶点作三维光顺，朝向检查只对缠住的面放开。
+//   同向共享的绕向冲突边及其两端固定；只共用一个顶点的几片扇面，那个顶点固定。
+//   自交计数只检测不共顶点的面相穿，相邻两面之间的对折不可见，无法据此解缠；
+//   交线短于整块包围盒对角线百万分之一的相穿不计。重划中途新出现的相穿不逐轮标记，
+//   由最后的整块自检把关：自交数多于输入就退回。
+//   同一份输入的结果逐位确定；同一形状换一套顶点编号，等长边的处理次序会变，结果可以不同。
 import { makeMesh, buildAdjacency, buildBvh, closestPoint, selfIntersectingTris, countSelfIntersections } from './bvh.js';
 
 const ascending = (a, b) => a - b;
@@ -151,13 +156,24 @@ class Patch {
     for (let v = 0; v < this.rings.length; v++) {
       if (!this.rings[v]) continue;
       const ridge = this.feature(v);
-      if (!ridge) { this.locked[v] = 1; continue; }
+      if (!ridge || !this.singleFan(v)) { this.locked[v] = 1; continue; }
       if (ridge.length === 2) {
         const p = this.points[v], a = this.points[ridge[0]], b = this.points[ridge[1]];
         const u = sub(a, p), w = sub(b, p);
         if (dot(u, w) >= 0 || length(areaVector(p, a, b)) > 1e-6 * length(u) * length(w)) this.locked[v] = 1;
       }
     }
+  }
+
+  // 只共用一个顶点的几片扇面逐边看都正常，并边却会把它们一起拖走。
+  singleFan(v) {
+    const [first] = this.stars[v], seen = new Set([first]), queue = [first];
+    for (const f of queue) {
+      for (const w of f.ids) {
+        if (w !== v) for (const g of this.rings[v].get(w).faces) if (!seen.has(g)) { seen.add(g); queue.push(g); }
+      }
+    }
+    return seen.size === this.stars[v].size;
   }
 
   addCrease(a, b) {
@@ -274,8 +290,8 @@ function splitLong(patch, L, cap) {
     const edge = patch.rings[a].get(b);
     if (!edge?.regular || edge.faces.some(f => used.has(f) || !f.label || f.tangled)) continue;
     const midpoint = mid(patch.points[a], patch.points[b]), hard = patch.hard(edge);
-    // 硬边中点只能沿直段滑。对顶点也受约束时，先避免拆出后续光顺无法修复的细长面。
-    if (hard && edge.faces.some(f => {
+    // 对顶点受约束时，拆出的细长面后续光顺未必修得回来，先不拆。
+    if (edge.faces.some(f => {
       const tip = f.ids.find(v => v !== a && v !== b);
       if (tip === undefined || patch.feature(tip)?.length === 0) return false;
       const p = patch.points[tip], floor = Math.min(f.shape.q, Q);
@@ -408,7 +424,7 @@ function smoothVertices(patch, smooth, minArea, reference) {
     }
     const shapes = incident.map(f => measure(...f.ids.map(w => w === v ? q : patch.points[w])));
     const floor = localFloor(incident);
-    if (!shapes.every((s, i) => s.q >= floor && s.area > minArea && (untangle ||
+    if (!shapes.every((s, i) => s.q >= floor && s.area > minArea && ((untangle && incident[i].tangled) ||
       dot(s.normal, incident[i].shape.normal) > 0.1 * s.area * incident[i].shape.area))) continue;
     patch.points[v] = q;
     for (let i = 0; i < incident.length; i++) incident[i].shape = shapes[i];
