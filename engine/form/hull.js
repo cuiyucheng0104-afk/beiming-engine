@@ -738,14 +738,15 @@ function policyTable(policy) {
 
 export function decomposeConvexHulls(mesh, { maxHulls = 8, maxVertsPerHull = 32, concavity = 0.05, name = 'mesh', policy = false } = {}) {
   const table = policy === false ? null : policyTable(policy);
-  const opts = { maxHulls: Math.floor(maxHulls), maxVertsPerHull, concavity, name };
+  // 不带策略的路径照旧只在循环里读上限，空网格时不碰它。
+  const opts = { maxHulls, maxVertsPerHull, concavity, name };
   const root = rootPiece(mesh, maxVertsPerHull);
   const heuristic = decomposeOriginal(table && root ? { ...root } : root, opts);
   if (!table) return heuristic;
   const stats = { fallbackSteps: 0, lookaheadSplits: 0 };
   let result = heuristic;
   if (root) {
-    const { pieces, hullVolume, solid, denominator } = guidedPieces(root, opts, table, null, stats);
+    const { pieces, hullVolume, solid, denominator } = guidedPieces(root, { ...opts, maxHulls: Math.floor(maxHulls) }, table, null, stats);
     result = hullResult(pieces, hullVolume, solid, denominator, name);
   }
   const accepted = result.hullVolume < heuristic.hullVolume;

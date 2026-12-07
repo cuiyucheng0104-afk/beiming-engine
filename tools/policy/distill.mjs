@@ -1,15 +1,28 @@
 import { readFileSync, writeFileSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { CliError, defineCommand, runCli, isMain, sha256 } from '../lib/cli.mjs';
+import { CliError, defineCommand, runCli, isMain } from '../lib/cli.mjs';
 import { evalInt8Mlp, encodePolicyTable, decodePolicyTable, formatPolicyTables } from '../../engine/form/policy-mlp.js';
 import { processSeed } from './hull-worker.mjs';
 import { trainMlp, forwardFp, quantizeMlp } from './train-mlp.mjs';
 
 const dims = [16, 32, 16, 1];
 const defaultTarget = fileURLToPath(new URL('../../engine/form/policy-mlp.js', import.meta.url));
+
+const entryLine = /^  ([a-z][A-Za-z0-9]*): Object\.freeze\(\{ dims: \[([\d, ]+)\], weights: '([A-Za-z0-9+/=]*)', range: '([A-Za-z0-9+/=]*)' \}\),$/;
+
+// 目标文件只当文本读，不装载执行；区间必须逐字节是运行库生成的格式，写回才不会删掉别的代码。
+function parseTables(section) {
+  const tables = {};
+  for (const line of section.split(/\r?\n/).slice(2, -3)) {
+    const m = entryLine.exec(line);
+    if (!m || Object.hasOwn(tables, m[1])) return null;
+    tables[m[1]] = { dims: m[2].split(', ').map(Number), weights: m[3], range: m[4] };
+  }
+  try { return formatPolicyTables(tables) === section.replaceAll('\r\n', '\n') ? tables : null; } catch { return null; }
+}
 
 function readTarget(path) {
   const source = readFileSync(path, 'utf8');
@@ -21,15 +34,18 @@ function readTarget(path) {
     || source[hi - 1] !== '\n' || !endLine) {
     throw new CliError('contract.policy-markers', '目标文件里找不到唯一的权重标记区间');
   }
-  return { source, lo, end: hi + end.length + endLine[0].length };
+  const stop = hi + end.length + endLine[0].length;
+  const tables = parseTables(source.slice(lo, stop));
+  if (!tables || /^(?:export\s+)?(?:const|let|var|class|function\*?)\s+POLICY_TABLES\b/m.test(source.slice(0, lo) + source.slice(stop))) {
+    throw new CliError('contract.policy-section', '权重标记区间里不是蒸馏命令生成的权重表，或区间外另有 POLICY_TABLES 声明，拒绝写回',
+      { hint: '把区间恢复成只含权重表的原样，别的代码挪到区间外' });
+  }
+  return { source, lo, end: stop, tables };
 }
 
-async function writeTable(target, entry) {
-  const { source, lo, end } = readTarget(target);
-  const url = pathToFileURL(target);
-  url.searchParams.set('sha256', sha256(source));
-  const { POLICY_TABLES } = await import(url.href);
-  const section = formatPolicyTables({ ...POLICY_TABLES, hull: entry });
+export function writeTable(target, entry) {
+  const { source, lo, end, tables } = readTarget(target);
+  const section = formatPolicyTables({ ...tables, hull: entry });
   // 同目录暂写后替换，写盘失败时保留原有权重。
   const temp = mkdtempSync(join(dirname(target), '.policy-write-'));
   try {
@@ -131,7 +147,7 @@ async function distill({ args, opts, log, out }) {
     rows: rows.x.length, groups: count, recall, concavity, rawWorst, gates, table: entry, written: false };
   const failed = gates.filter(g => !g.ok);
   if (failed.length) throw new CliError('contract.policy-gate', '蒸馏结果没有通过验收：' + failed.map(g => g.name).join('、'), { data });
-  await writeTable(target, entry);
+  writeTable(target, entry);
   data.written = true;
   log.info('蒸馏与验收耗时 ' + ((performance.now() - start) / 1000).toFixed(3) + ' 秒');
   out('已写入凸包策略，权重段 ' + table.bytes + ' 字节');

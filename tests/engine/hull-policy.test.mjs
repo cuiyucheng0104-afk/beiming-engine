@@ -147,3 +147,8 @@ test('拒绝无效策略、编码表和结构不符的解码表', () => {
       { name: 'RangeError', message: '凸包策略必须是 true 或 16→32→16→1 的已解码权重表' });
   }
 });
+
+test('不带策略时照旧只在切分循环里读上限：空网格配非数字上限仍返回空结果', () => {
+  const empty = { verts: new Float32Array(0), tris: new Uint32Array(0) };
+  assert.deepStrictEqual(decomposeConvexHulls(empty, { maxHulls: 2n }), { hulls: [], names: [], concavity: 0, hullVolume: 0 });
+});

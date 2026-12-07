@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { formatPolicyTables, POLICY_TABLES } from '../../engine/form/policy-mlp.js';
+import { writeTable } from '../../tools/policy/distill.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = join(root, 'engine', 'form', 'policy-mlp.js');
@@ -75,4 +76,32 @@ test('未知策略、损坏的标记与空训练数据给出各自的退出码',
 test('仓库内只有凸包表，权重区间符合运行库的逐字节格式', () => {
   assert.deepStrictEqual(Object.keys(POLICY_TABLES), ['hull']);
   assert.equal(readFileSync(runtime, 'utf8').match(section)[0], formatPolicyTables(POLICY_TABLES));
+});
+
+test('写回只把目标文件当文本读：不执行其中的代码，区间外的代码原样保留', async t => {
+  const target = workspaceCopy(t);
+  const extra = "\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(new URL('./ran.txt', import.meta.url), 'x');\n";
+  const before = readFileSync(target, 'utf8') + extra;
+  writeFileSync(target, before);
+  await writeTable(target, POLICY_TABLES.hull);
+  assert.equal(existsSync(join(dirname(target), 'ran.txt')), false);
+  assert.equal(readFileSync(target, 'utf8'), before);
+});
+
+test('区间里混进别的代码、区间外另有同名声明时拒绝写回，文件不变', async t => {
+  const target = workspaceCopy(t);
+  const original = readFileSync(target, 'utf8');
+  const end = '// === POLICY_WEIGHTS_END ===';
+  for (const bad of [
+    original.replace(end, 'export const keep = 1;\n' + end),
+    original.replace('  hull: Object.freeze(', '  hull: Object.freeze(/* 手改 */'),
+    original + 'const POLICY_TABLES = 1;\n',
+  ]) {
+    writeFileSync(target, bad);
+    await assert.rejects(async () => writeTable(target, POLICY_TABLES.hull), { code: 'contract.policy-section' });
+    const refused = run(...small, '--target', target);
+    assert.equal(refused.exitCode, 4);
+    assert.equal(refused.error.code, 'contract.policy-section');
+    assert.equal(readFileSync(target, 'utf8'), bad);
+  }
 });
