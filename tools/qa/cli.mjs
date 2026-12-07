@@ -115,7 +115,7 @@ function context(opts, input) {
   const { waivers, warnings: ww } = collectWaivers({ film, files: opts.waivers || [], root: ROOT });
   const warnings = [...store.warnings, ...profile.warnings, ...(film?.warnings || []).map(w => `作品描述：${w}`), ...ww];
   const timeoutMs = (opts.timeout || 600) * 1000;
-  return { store, film, profile, waivers, warnings, timeoutMs };
+  return { store, film, filmFile, profile, waivers, warnings, timeoutMs };
 }
 
 function pageSize(opts) {
@@ -161,7 +161,8 @@ async function runGroups(sub, opts, input) {
       return file;
     }
     const file = run && path.join(run, 'work', name + '.json');
-    return file && fs.existsSync(file) ? file : null;
+    // 几何记录是断开的链接时也算有记录：留给读取去报记录不合规，硬门不能因此悄悄跳过
+    return file && (name === 'geometry' ? fs.lstatSync(file, { throwIfNoEntry: false }) : fs.existsSync(file)) ? file : null;
   }
   const ALL = ['delivery', 'visual', 'texts', 'plates', 'sync', 'layer-a', 'sweep'];
   const GEOMETRY = ['layer-a', 'sweep'];
@@ -318,9 +319,12 @@ async function runGroups(sub, opts, input) {
   return { report, errors, ctx, probe, foi, geometryFile: geometry?.file ?? null };
 }
 
-// 真实路径：文件还不存在时它不可能就是已读的几何记录，按解析后的路径比
-function realOrResolved(p) {
-  try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+// 同一个文件按文件标识比：只差大小写的名字、硬链接、符号链接都认得出；输出还不存在时不可能覆盖谁
+function sameFile(a, b) {
+  try {
+    const x = fs.statSync(a, { bigint: true }), y = fs.statSync(b, { bigint: true });
+    return x.dev === y.dev && x.ino === y.ino;
+  } catch { return false; }
 }
 
 async function knownIssues(film) {
@@ -417,10 +421,9 @@ async function main(argv) {
   let outDir = opts.out ? path.resolve(opts.out) : null;
   if (sub === 'report') outDir = outDir || defaultOutDir(input);
   const outNames = sub === 'report' ? ['report.json', 'report.md', 'contact.jpg'] : outDir ? [`${sub}.json`] : [];
-  if (geometryFile) {
-    const geo = realOrResolved(geometryFile);
-    const hit = outNames.map(n => path.join(outDir, n)).find(f => realOrResolved(f) === geo);
-    if (hit) throw usageError(`输出文件 ${rel(hit)} 就是读取的几何记录，写报告会覆盖几何记录`, '把 --out 换到别的目录，或把几何记录换个文件名');
+  for (const [read, what] of [[geometryFile, '几何记录'], [ctx.filmFile, '作品描述']]) {
+    const hit = read && outNames.map(n => path.join(outDir, n)).find(f => sameFile(f, read));
+    if (hit) throw usageError(`输出文件 ${rel(hit)} 就是读取的${what}，写报告会覆盖${what}`, `把 --out 换到别的目录，或把${what}换个文件名`);
   }
   if (sub === 'report') {
     const files = [];

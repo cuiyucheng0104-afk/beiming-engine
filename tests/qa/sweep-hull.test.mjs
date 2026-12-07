@@ -164,6 +164,60 @@ test('输出文件就是几何记录本身时按用法错误退出，一个文�
   assert.deepEqual(fs.readdirSync(path.join(run, 'qa')), ['report.json']);
 });
 
+// 同一个文件的另一个名字：硬链接在所有卷上都有；只差大小写的名字只在不区分大小写的卷上是同一个文件
+const caseFolds = (() => {
+  fs.writeFileSync(path.join(dir, 'CaseProbe'), '');
+  return fs.existsSync(path.join(dir, 'caseprobe'));
+})();
+
+test('输出文件是几何记录的硬链接、或就是 --film 给的作品描述时，同样按用法错误退出、不动原文件', () => {
+  const doc = docOf([{ name: 'rock', mesh: unit() }, mover()], N);
+  const linked = path.join(dir, `same${n++}`);
+  fs.mkdirSync(linked);
+  const geo = writeJson(path.join(linked, 'geo.json'), doc), before = fs.readFileSync(geo, 'utf8');
+  fs.linkSync(geo, path.join(linked, 'layer-a.json'));
+  const a = qa(['layer-a', '--geometry', './geo.json', '--out', '.'], { cwd: linked });
+  assert.equal(a.code, 2, a.stderr);
+  assert.match(a.env.error.message, /会覆盖几何记录/);
+  assert.equal(fs.readFileSync(path.join(linked, 'layer-a.json'), 'utf8'), before);
+
+  const work = path.join(dir, `same${n++}`);
+  fs.mkdirSync(work);
+  writeJson(path.join(work, 'geometry.json'), doc);
+  const film = writeJson(path.join(work, 'layer-a.json'), {
+    schemaVersion: 2, id: 'qa-same-file', title: '同名夹具', route: 'a',
+    output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: N },
+    shots: [{ id: 'S1', in: 0, out: N }], aigc: { contains: false },
+  });
+  const kept = fs.readFileSync(film, 'utf8');
+  const b = qa(['layer-a', '--film', './layer-a.json', '--geometry', './geometry.json', '--out', '.'], { cwd: work });
+  assert.equal(b.code, 2, b.stderr);
+  assert.match(b.env.error.message, /会覆盖作品描述/);
+  assert.equal(fs.readFileSync(film, 'utf8'), kept);
+  assert.deepEqual(fs.readdirSync(work).sort(), ['geometry.json', 'layer-a.json']);
+});
+
+test('输出文件名与几何记录只差大小写时，在不区分大小写的卷上也不覆盖', { skip: !caseFolds && '这个卷区分大小写，两个名字是两个文件' }, () => {
+  const work = path.join(dir, `same${n++}`);
+  fs.mkdirSync(work);
+  const geo = writeJson(path.join(work, 'LAYER-A.JSON'), docOf([{ name: 'rock', mesh: unit() }, mover()], N)), before = fs.readFileSync(geo, 'utf8');
+  const r = qa(['layer-a', '--geometry', './LAYER-A.JSON', '--out', '.'], { cwd: work });
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.env.error.message, /会覆盖几何记录/);
+  assert.equal(fs.readFileSync(geo, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(work), ['LAYER-A.JSON']);
+});
+
+test('运行目录的几何记录是断开的链接时按记录不合规报出，不当成没有记录', { skip: process.platform === 'win32' && '建符号链接要管理员权限' }, () => {
+  const run = runDirWith(null);
+  fs.symlinkSync(path.join(run, 'moved-away.json'), path.join(run, 'work/geometry.json'));
+  for (const args of [['layer-a', '--run-dir', run], ['sweep', '--run-dir', run], ['report', path.join(run, 'master.mp4'), '--skip', OLD, '--no-sheet', '--out', path.join(run, 'qa')]]) {
+    const r = qa(args);
+    assert.equal(r.code, 2, `${args[0]}：${r.stderr}`);
+    assert.equal(r.env.error.code, 'usage.bad-geometry', args[0]);
+  }
+});
+
 test('report：没有几何记录时，其余检查组的结果与跳过两组时完全一样', { skip: haveFfmpeg ? false : '没有 FFmpeg ≥ 7（D09），跳过' }, () => {
   const run = runDirWith(null);
   clip(path.join(run, 'master.mp4'), { size: '640x360', dur: 1 });
