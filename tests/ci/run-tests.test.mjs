@@ -1,4 +1,4 @@
-// tools/run-tests.mjs：发现范围（不进 cases/、films/、fixtures/）、域的划分、Python 模块名、缺依赖的判定、按域筛选、
+// tools/run-tests.mjs：发现范围（不进 cases/、films/、packages/、fixtures/）、域的划分、Python 模块名、缺依赖的判定、按域筛选、
 // 退出码（附录 C1）、--json 信封（C2）、超时与中断的清理。夹具在临时目录里现场生成（tests/ci/helpers.mjs 的 makeRepo）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -30,6 +30,8 @@ const passRepo = () => makeRepo({
   'cases/old/test.js': BOOM,                                // 历史作品自带的测试：不跑
   'cases/old/x.test.mjs': BOOM,
   'films/demo/z.test.mjs': BOOM,
+  'packages/lib/l.test.mjs': BOOM,                           // 并入的独立包：用包自己的命令跑
+  'packages/lib/tests/test_l.py': FAIL_PY,
   'node_modules/pkg/q.test.mjs': BOOM,
 });
 
@@ -89,7 +91,7 @@ test('--json 且 GITHUB_ACTIONS=true：fail / env / skip 三种状态都触发�
   assert.match(help.stderr, /用法：node tools\/run-tests\.mjs/);
 });
 
-test('发现：跳过 cases/、films/、fixtures/、node_modules/ 与点开头的目录', async t => {
+test('发现：跳过 cases/、films/、packages/、fixtures/、node_modules/ 与点开头的目录', async t => {
   const { root, cleanup } = passRepo();
   t.after(cleanup);
   const suites = discover(root);

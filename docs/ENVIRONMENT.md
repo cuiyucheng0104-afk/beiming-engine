@@ -218,6 +218,8 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_PAINT_WORKFLOW` | 绘制贴图（tools/paint） | 绘制贴图命令用的 ComfyUI 工作流文件（「导出（API）」存的 JSON）；`--workflow` 优先 | 不设（`comfyui` 后端必需） |
 | `BEIMING_PAINT_TIMEOUT_MS` | 绘制贴图（tools/paint） | 绘制贴图命令每个视角出图的总时限（毫秒，1000–3600000）；`--timeout-ms` 优先 | `600000` |
 | `SOURCE_DATE_EPOCH` | 绘制贴图（可复现构建约定） | 十进制秒：绘制贴图命令新建会话时拿它当创建时间，同样的输入写出逐字节相同的溯源记录 | 不设（用当前时间） |
+| `BEIMING_DCC_BLENDER_BIN` | 资产同步（tools/dcc） | `dcc:sync --live blender` 用的 Blender 程序完整路径；不从 PATH 里找 | 不设（只有用 `--live blender` 时需要） |
+| `BEIMING_DCC_TIMEOUT_MS` | 资产同步（tools/dcc） | `dcc:sync --live blender` 整个 Blender 进程的时限（毫秒，10000–3600000）；`--timeout-ms` 优先 | `300000` |
 | `BNE_OUT` | B 路线 | prepare 传给作品 `sound.py` 的输出 wav 路径，不要手动设 | 由 prepare 设置 |
 | `BNE_DUR` | B 路线 | prepare 传给 `sound.py` 的片长（秒） | 由 prepare 设置 |
 | `BNE_FILM` | B 路线 | prepare 传给 `sound.py` 的作品目录 | 由 prepare 设置 |

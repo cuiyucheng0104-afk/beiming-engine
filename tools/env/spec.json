@@ -1031,6 +1031,24 @@
       "external": "可复现构建约定"
     },
     {
+      "name": "BEIMING_DCC_BLENDER_BIN",
+      "group": "资产同步（tools/dcc）",
+      "purpose": "dcc:sync --live blender 用的 Blender 程序完整路径；不从 PATH 里找",
+      "default": "不设（只有用 --live blender 时需要）",
+      "readBy": [
+        "tools/dcc/sync.mjs"
+      ]
+    },
+    {
+      "name": "BEIMING_DCC_TIMEOUT_MS",
+      "group": "资产同步（tools/dcc）",
+      "purpose": "dcc:sync --live blender 整个 Blender 进程的时限（毫秒，10000–3600000）；--timeout-ms 优先",
+      "default": "300000",
+      "readBy": [
+        "tools/dcc/sync.mjs"
+      ]
+    },
+    {
       "name": "BNE_OUT",
       "group": "B 路线（北冥原生 · BNE）",
       "purpose": "prepare 传给作品 sound.py 的输出 wav 路径（工具设置，不要手动设）",

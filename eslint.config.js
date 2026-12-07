@@ -10,6 +10,7 @@
 //             作品目录里的 tools/*.mjs（离屏对拍之类）
 //   两种都给  会把回调交给 page.evaluate 在页面里执行的 Node 脚本：engine/render、engine/native/bridge、tools/site-qa.mjs、tools/rtx、tools/offscreen/compare.mjs、tests/offscreen/glsl-reference.mjs、
 //             site/dev、examples/raea/tools、作品目录里的 tools/*.mjs，以及在测试里搭页面的 *.test.*
+//   forma 包  packages/forma/ 下的 .mjs 按 Node 端检查；lib/index.mjs 另认 Deno、Bun（它自己判断运行时）；lib/edge.mjs 给边缘与浏览器用，只给浏览器端全局
 // 不检查：cases/（第三方快照与历史归档，只读）、各类产物目录、测试夹具（里面有故意写坏的文件）、TypeScript（.ts / .tsx 由 B 路线的原生运行时自己校验）。
 import js from '@eslint/js';
 import globals from 'globals';
@@ -47,4 +48,7 @@ export default [
   { files: NODE, languageOptions: { globals: { ...globals.node } } },
   { files: DRIVES_BROWSER, languageOptions: { globals: { ...globals.node, ...globals.browser } } },
   { files: ['**/*.cjs'], languageOptions: { sourceType: 'commonjs', globals: { ...globals.node } } },
+  { files: ['packages/forma/**/*.mjs'], ignores: ['packages/forma/lib/edge.mjs'], languageOptions: { globals: { ...globals.node } } },
+  { files: ['packages/forma/lib/index.mjs'], languageOptions: { globals: { Deno: 'readonly', Bun: 'readonly' } } },
+  { files: ['packages/forma/lib/edge.mjs'], languageOptions: { globals: { ...globals.browser } } },
 ];

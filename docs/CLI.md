@@ -126,6 +126,7 @@
 | `c:events`、`c:build` | `engine/render/events.mjs`、`build.mjs` | 出片编排 | 已接入（旧入口；新作品用 `npm run film -- build`） |
 | `qa` | `tools/qa/cli.mjs` | 机器 QA | 已接入 |
 | `paint` | `tools/paint/cli.mjs` | 绘制贴图 | 已接入：`npm run paint -- <模型.glb> --backend procedural\|comfyui` 在本机逐视角给带贴图坐标的模型出图、投到贴图上并整合接缝，写出 `atlas.png`、`provenance.json`（用 AI 出图时写明 AI 生成标识）和投射质检记录 `projection.json`（画坏的视角判为离群并降权、不重画；`npm run qa -- projection --projection <文件>` 读它）；中途断了用同一条命令重跑会接着画，已完成的再跑直接返回、不要求出图服务开着；出图服务和共享显卡的查询只连本机回环地址，模型里的外链贴图不请求；投射阶段估计要用的内存超过本机七成时不开画；`--max-calls <张数>` 限定这次最多向出图后端要几张图，到了上限还有视角没画就停、已画的留着。退出码 0 / 1 / 2（含内存不够）/ 3（本机出图服务没开、没有浏览器、缺工作流）/ 4（模型读不出、没有网格、没有贴图坐标，工作流不合格，或到了 `--max-calls` 的上限还有视角没画）/ 5（同目录有人在画、渲染槽位满、共享显卡忙）/ 124 / 130 / 143 |
+| `dcc:sync` | `tools/dcc/sync.mjs` | 绘制贴图 | 已接入（实验）：把绘制好的模型和贴图整理成 Blender / Unreal 导入脚本包，写在作品的 `out/<运行>/dcc/`；缺省只写文件、不起任何外部程序，`--live blender` 用 `BEIMING_DCC_BLENDER_BIN` 指定的本机 Blender 无头导入一遍并存出 `scene.blend`（[说明](../tools/dcc/README.md)） |
 | `golden`、`determinism` | `tools/baseline/golden.mjs`、`determinism.mjs` | 金标准 | 已接入 |
 | `audio:build`、`audio:qa`、`audio:cuecheck`、`audio:voice`、`audio:music`、`audio:erb`、`audio:bne`、`audio:foundry`、`audio:samples` | `tools/audio/build.mjs`、`qa.mjs`、`cuecheck.mjs`、`voice.mjs`、`music.mjs`、`erb.mjs`、`bne.mjs`、`foundry.mjs`、`fetch-samples.mjs` | 声音 | 已接入（`audio:bne` 回放 .bne 参数拟合音效包 → 48 kHz 立体声 PCM_24（`--in` 单层 / `--tex`+`--evt` 两层，确定性，用法见 `engine/audio/bne/README.md`）；`audio:qa` 支持可选 `--kinematics` / `--video` 启用纯 CPU 运动学对冲击同步 `audio.sync`，不传时行为与退出码不变；`audio:music` 为程序化情绪导引乐谱与 ACE-Step 1.5 / Suno v6 Cover 配乐生成 `guide\|build\|probe`，acestep 读 `BEIMING_ACESTEP_URL` 或 `--endpoint` / `--ssh`，suno 读 `BEIMING_SUNO_MCP_URL`；`audio:erb` 从一段录音渲染 N 个新 take，有 nvcc 与 GPU 就整批上 GPU，否则 CPU，读 `BEIMING_NVCC`，用法见 `engine/audio/erb/README.md`；`audio:foundry` 是 L2 声源铸造厂 `gen\|serve\|probe`，按需拉起 MOSS-SoundEffect-v2.0 隔离 venv 子进程生成 48 kHz / 24 bit 干声，SHA256 缓存，过 `sfx_judge` 取证，`--strict` 只收 pass，退出码 5 为空闲显存低于 `--min-free-gib`，读 `BEIMING_AUDIO_L2_PYTHON` / `BEIMING_AUDIO_L2_MODEL_DIR` / `BEIMING_AUDIO_L2_PKG` / `BEIMING_AUDIO_L2_CACHE`，`--ssh` 在远端拉起，不装进主仓 `.venv`） |
 | `fonts:fetch`、`fonts:subset` | `tools/fonts/fetch.mjs`、`subset.mjs` | A 路线 | 已接入；A 作品出片前先 `fonts:subset films/<名字>` |
@@ -142,11 +143,13 @@
 | `eval:bank`、`eval:prepare`、`eval:drive`、`eval:reply`、`eval:finish`、`eval:status`、`eval:clean` | `tools/eval/run.mjs <子命令>` | 评测 | 已接入 |
 | `eval:gates`、`eval:score`、`eval:summary`、`eval:selftest` | `tools/eval/gates.mjs`、`tools/eval/score.mjs run`、`summary`、`--self-test` | 评测 | 已接入 |
 | `eval:bench-kernels` | `tools/eval/bench-kernels.mjs` | 评测 | 已接入（多视角投射质检三个算法在固定合成场景上的计时；`--baseline <目录>` 与另一份仓库逐元素对拍，输出不同退出 4） |
+| `policy:distill` | `tools/policy/distill.mjs hull` | 几何 | 已接入：重新蒸馏碰撞凸包的候选排序权重并写回 `engine/form/policy-mlp.js` 的权重区间；同一份代码重跑结果逐字节相同，`--target` 可改写到副本 |
 | `eval:stress`、`eval:ablation` | `tools/eval/stress.mjs`、`tools/eval/ablation.mjs` | 评测 | 已接入（`eval:stress` 按固定种子程序化生成一批带毛病的网格压测整备链，`--strict` 时有不该失败的失败退出 4，可加 `--cond-pipe` 拿外置整备工具作对照；`eval:ablation --regrade <记录.json>` 只对已有的对照试验记录复评，不调用模型） |
 | `test:env`、`test:qa`、`test:comp`、`test:eval` | `node --test "tests/<域>/*.test.mjs"` | 各域属主 | 例外（不适用）：参数由 Node 的测试运行器解释；总入口 `npm test` 已接入 |
 | `audio:sfx` | `tools/sfx_library.py` 经 `tools/env/py.mjs` | 声音 | 通用 BYO 音效库配置、扫盘建本地 FTS5 索引、检索与解析（`init-config\|scan\|status\|search\|info\|fetch\|manifest\|index`）；已用 `engine/audio/_cli` 的 `run` 与信封，经 `py.mjs` 启动的写法契约测试还认不出，帮助页缺「用法」「退出码」两段，登记为已知例外 |
 | `cases:list`、`cases:check`、`cases:restore`、`cases:index`、`cases:rights` | `tools/casebook.py` 经 `tools/env/py.mjs` | 案例库 | `casebook.py` 已接入 `cli.py`；经 `py.mjs` 启动的写法契约测试还认不出，登记为已知例外 |
 | `site:build`、`site:qa` | `tools/build-showcase.py`、`tools/site-qa.mjs` | 作品站会话 | 待改造（作品站维护）：`site:build` 会重建 `out/site`，`site:qa` 的 `--json` 信封未接入 |
+| `forma:build`、`forma:build:wasm`、`build:wasm`、`forma:test`、`forma:smoke` | `cargo build`（原生命令行程序）、`packages/forma` 的 `build:wasm` 与 `test`、`tests/forma/smoke.mjs` | forma 几何内核 | 例外（不适用）：前四个把参数交给 cargo 或 `packages/forma` 自己的 npm 脚本（`build:wasm` 与 `forma:build:wasm` 相同，供照抄 `packages/forma/CONTRIBUTING.md` 的命令），`forma:smoke` 是 node:test 测试文件；构建需要 Rust 工具链，WASM 产物已入库，日常调用不需要构建 |
 
 属主与原因以 `tests/cli/contract.test.mjs` 的 `KNOWN_EXCEPTIONS` 为准；表里没有、`package.json` 里新加的脚本会让契约测试失败。
 

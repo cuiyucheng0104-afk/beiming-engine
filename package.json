@@ -51,6 +51,7 @@
     "test:env": "node --test \"tests/env/*.test.mjs\"",
     "qa": "node tools/qa/cli.mjs",
     "paint": "node tools/paint/cli.mjs",
+    "dcc:sync": "node tools/dcc/sync.mjs",
     "test:qa": "node --test \"tests/qa/*.test.mjs\"",
     "comp:scan": "node tools/compliance/scan.mjs",
     "comp:rights": "node tools/compliance/rights-inventory.mjs --check",
@@ -69,6 +70,7 @@
     "eval:summary": "node tools/eval/score.mjs summary",
     "eval:selftest": "node tools/eval/score.mjs --self-test",
     "eval:bench-kernels": "node tools/eval/bench-kernels.mjs",
+    "policy:distill": "node tools/policy/distill.mjs",
     "eval:stress": "node tools/eval/stress.mjs",
     "eval:ablation": "node tools/eval/ablation.mjs",
     "test:eval": "node --test \"tests/eval/*.test.mjs\"",
@@ -114,9 +116,15 @@
     "tsl:index:check": "node tools/tsl-skill-index.mjs --check",
     "offscreen:compare": "node tools/offscreen/compare.mjs",
     "offscreen:bench": "node tools/offscreen/bench.mjs",
-    "offscreen:farm": "node tools/offscreen/farm.mjs"
+    "offscreen:farm": "node tools/offscreen/farm.mjs",
+    "forma:build": "cargo build --release --locked --manifest-path packages/forma/Cargo.toml -p beiming-forma-cli",
+    "forma:build:wasm": "npm --prefix packages/forma run build:wasm",
+    "forma:test": "npm --prefix packages/forma test",
+    "forma:smoke": "node tests/forma/smoke.mjs",
+    "build:wasm": "npm --prefix packages/forma run build:wasm"
   },
   "dependencies": {
+    "beiming-forma-3d": "file:packages/forma",
     "gsap": "3.15.1",
     "playwright-core": "1.63.0",
     "three": "0.170.0",
