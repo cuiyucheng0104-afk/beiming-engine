@@ -19,6 +19,7 @@
 //     skinnedNodes = []      必须带 skin 的节点名
 //     notAnimated = []       不允许有动画通道的节点名（例如不许用整体漂浮冒充形变）
 //     pbr = true             材质必须是普通 PBR（非 unlit）
+//     allowExtensions = []   允许的必需扩展名（字符串数组）
 //   }
 //   命令行：node engine/native/bridge/validate.mjs <x.glb> [--expect '{"animated":true,"clip":"Swim"}'] [--json]
 //   退出码：0 通过 · 2 用法（缺参数、文件不存在、--expect 不是 JSON）· 4 结构检查不通过
@@ -40,7 +41,7 @@ export async function validateGLB(path, expect = {}) {
   return validateGLBBuffer(file, expect);
 }
 
-export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = false, clip, duration, loop = true, nodes = [], skinnedMin = 0, skinnedNodes = [], notAnimated = [], pbr = true } = {}) {
+export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = false, clip, duration, loop = true, nodes = [], skinnedMin = 0, skinnedNodes = [], notAnimated = [], pbr = true, allowExtensions = [] } = {}) {
   check(file.length < maxBytes, `文件 ${file.length} 字节，超过上限 ${maxBytes}`);
   check(file.length >= 20, '文件太短，不是 GLB');
   check(file.readUInt32LE(0) === 0x46546c67, '不是二进制 glTF（GLB 魔数不对）');
@@ -57,7 +58,10 @@ export function validateGLBBuffer(file, { maxBytes = 20_000_000, animated = fals
     offset += length + 8;
   }
   check(gltf, '缺 JSON 分块');
-  check(!gltf.extensionsRequired?.length, `用了必需扩展 ${gltf.extensionsRequired?.join('、')}（原生端不保证支持压缩 / 厂商扩展）`);
+  check(Array.isArray(allowExtensions) && allowExtensions.every(ext => typeof ext === 'string'), 'allowExtensions 必须是扩展名的字符串数组');
+  const required = gltf.extensionsRequired;
+  const unsupported = allowExtensions.length ? required?.filter(ext => !allowExtensions.includes(ext)) : required;
+  check(!unsupported?.length, `用了必需扩展 ${unsupported?.join('、')}（原生端不保证支持压缩 / 厂商扩展）`);
   const accessors = gltf.accessors || [], views = gltf.bufferViews || [];
   check(!(gltf.buffers || []).some(b => b.uri), '有外部 buffer（GLB 应自包含）');
   const bufLen = binary?.length ?? 0;

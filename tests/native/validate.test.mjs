@@ -46,6 +46,26 @@ function triangle({ uvCount = 3, ibm = null, dropPosition = false } = {}) {
 }
 const I4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
+test('量化 POSITION 的必需扩展须逐项放行，归一化短整数仍可读取三个顶点和一个三角面', () => {
+  const ext = 'KHR_mesh_quantization', allow = { allowExtensions: [ext] };
+  // 每个 VEC3 后补一个短整数，使下一顶点按 glTF 要求四字节对齐。
+  const bin = Buffer.from(new Int16Array([-32768, 0, 0, 0, 32767, 0, 0, 0, 0, 32767, 0, 0]).buffer);
+  const json = {
+    asset: { version: '2.0' }, extensionsUsed: [ext], extensionsRequired: [ext],
+    scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }], meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [{ bufferView: 0, componentType: 5122, normalized: true, count: 3, type: 'VEC3', min: [-32768, 0, 0], max: [32767, 32767, 0] }],
+    bufferViews: [{ buffer: 0, byteLength: bin.length, byteStride: 8 }], buffers: [{ byteLength: bin.length }],
+  };
+  const file = glb(json, bin);
+  assert.throws(() => validateGLBBuffer(file), { message: `用了必需扩展 ${ext}（原生端不保证支持压缩 / 厂商扩展）` });
+  const { sceneTriangles, vertices } = validateGLBBuffer(file, allow);
+  assert.equal(sceneTriangles, 1);
+  assert.equal(vertices, 3);
+  json.extensionsRequired.push('EXT_other');
+  json.extensionsUsed.push('EXT_other');
+  assert.throws(() => validateGLBBuffer(glb(json, bin), allow), /用了必需扩展 EXT_other/);
+});
+
 test('不带 NORMAL 的模型能通过（R09：不再在 get(undefined) 上 TypeError）', () => {
   const s = validateGLBBuffer(triangle());
   assert.equal(s.sceneTriangles, 1);
