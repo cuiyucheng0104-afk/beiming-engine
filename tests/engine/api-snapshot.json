@@ -554,6 +554,15 @@
     "createInk"
    ]
   },
+  "engine/paint/jbu.js": {
+   "stability": "experimental",
+   "exports": [
+    "JBU_ATLAS_GLSL",
+    "estimatePlaneTolerance",
+    "jointBilateralUpsampleRgba",
+    "jointBilateralUpsampleScalar"
+   ]
+  },
   "engine/paint/light.js": {
    "stability": "stable",
    "exports": [
