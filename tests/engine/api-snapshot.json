@@ -537,6 +537,36 @@
     "renderTarget"
    ]
   },
+  "engine/look/proj-critic.js": {
+   "stability": "experimental",
+   "exports": [
+    "DEFAULT_THRESHOLDS",
+    "PROJECTION_RECORD_VERSION",
+    "bakedShading",
+    "critiqueProjection",
+    "frameArtifacts",
+    "multiViewConsistency",
+    "projectionRecord",
+    "repairBoxes",
+    "surfaceDetail"
+   ]
+  },
+  "engine/look/proj-gate.js": {
+   "stability": "experimental",
+   "exports": [
+    "applyGateWeights",
+    "detectViewPartConsensusOutliers",
+    "fitSurfelShConsistency",
+    "gateProjection"
+   ]
+  },
+  "engine/look/proj-validate.js": {
+   "stability": "experimental",
+   "exports": [
+    "crossViewAgreement",
+    "surfaceLowPass"
+   ]
+  },
   "engine/look/stage.js": {
    "stability": "experimental",
    "exports": [
