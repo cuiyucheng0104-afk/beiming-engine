@@ -5,6 +5,7 @@ import { mulberry } from '../../engine/core/math.js';
 import {
   makeMesh, fromGeometry, toGeometry, mergeMeshes, meshBounds, buildAdjacency, meshStats, hashMesh,
   buildBvh, raycast, occluded, closestPtOnTri, closestPoint, selfIntersectingTris, countSelfIntersections,
+  buildSdfGrid3D, sampleSdf3D, evalSdfAo13Tap,
 } from '../../engine/form/bvh.js';
 
 function cube(open = false) {
@@ -422,4 +423,321 @@ test('闭球半径可复用返回距离，零半径可命中三角形表面', ()
   const distant = raycast(b, [1e16,1e16,1e16], [-1,-1,-1]);
   assert.equal(distant.t, 1e16);
   assert.equal(Math.abs(distant.u) + Math.abs(distant.v), 0);
+});
+
+function horizontalGrid(x0, x1, z0, z1, y, cells) {
+  const verts = [], tris = [], row = cells + 1;
+  for (let j = 0; j <= cells; j++) {
+    for (let i = 0; i <= cells; i++) {
+      verts.push(x0 + (x1 - x0) * i / cells, y, z0 + (z1 - z0) * j / cells);
+      if (i < cells && j < cells) {
+        const a = j * row + i;
+        tris.push(a, a + row, a + 1, a + 1, a + row, a + row + 1);
+      }
+    }
+  }
+  return makeMesh({ verts, tris });
+}
+
+function scaledBox(min, max) {
+  const mesh = cube();
+  return translate({ ...mesh, verts: mesh.verts.map((x, i) => x * (max[i % 3] - min[i % 3])) }, min);
+}
+
+function surfaceSamples(mesh, count, boxes) {
+  const faces = referenceFaces(mesh), cumulative = [];
+  let area = 0;
+  for (const face of faces) cumulative.push(area += Math.sqrt(face.normSq) / 2);
+  const points = [], normals = [];
+  let t = 0;
+  for (let i = 0; i < count; i++) {
+    while (cumulative[t] < (i + 0.5) * area / count) t++;
+    const { a, e, f, normal, normSq } = faces[t];
+    let u = (0.5 + i * 0.7548776662) % 1, v = (0.5 + i * 0.5698402910) % 1;
+    if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    const p = a.map((x, k) => x + u * e[k] + v * f[k]), n = normal.map(x => x / Math.sqrt(normSq));
+    if (p[1] < 1e-9 && (n[1] < -0.5 || boxes.some(([lo, hi]) =>
+      p[0] >= lo[0] && p[0] <= hi[0] && p[2] >= lo[2] && p[2] <= hi[2]))) continue;
+    points.push(...p);
+    normals.push(...n);
+  }
+  return { points: new Float64Array(points), normals: new Float32Array(normals) };
+}
+
+const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+const hemisphere64 = Array.from({ length: 64 }, (_, i) => {
+  const s = (i + 0.5) / 64, angle = i * goldenAngle;
+  return [Math.sqrt(s) * Math.cos(angle), Math.sqrt(s) * Math.sin(angle), Math.sqrt(1 - s)];
+});
+
+function rayOpenness(bvh, points, normals, radius) {
+  const result = new Float64Array(points.length / 3), dir = [0, 0, 0], options = { tMax: radius };
+  for (let i = 0; i < result.length; i++) {
+    const normal = normals.subarray(3 * i, 3 * i + 3), length = Math.hypot(...normal);
+    const n = Array.from(normal, x => x / length);
+    const p = n.map((x, k) => points[3 * i + k] + 1e-4 * radius * x);
+    const axis = Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+    const tangent = cross(axis, n), len = Math.hypot(...tangent);
+    const t = tangent.map(x => x / len), b = cross(n, t);
+    let open = 0;
+    for (const [dt, db, dn] of hemisphere64) {
+      for (let k = 0; k < 3; k++) dir[k] = dt * t[k] + db * b[k] + dn * n[k];
+      if (!occluded(bvh, p, dir, options)) open++;
+    }
+    result[i] = open / 64;
+  }
+  return result;
+}
+
+function eachGridPoint({ dims: [nx, ny, nz], origin, h, data }, visit) {
+  for (let k = 0; k < nz; k++) {
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        visit([origin[0] + i * h, origin[1] + j * h, origin[2] + k * h], data[(k * ny + j) * nx + i]);
+      }
+    }
+  }
+}
+
+test('三盒、地面和双面悬板上的开阔度对照 64 条射线，重复烘焙逐字节一致', t => {
+  const floor = horizontalGrid(-2, 2, -2, 2, 0, 8), plate = horizontalGrid(0.6, 1.8, -1.6, -0.4, 0.5, 2);
+  const boxes = [[[-1, 0, -1], [-0.4, 1, -0.4]], [[0.2, 0, -0.8], [0.6, 0.6, 0.9]], [[-0.9, 0, 0.4], [0.1, 0.35, 0.7]]];
+  const mesh = mergeMeshes([floor, ...boxes.map(([lo, hi]) => scaledBox(lo, hi)), plate,
+    { ...plate, tris: plate.tris.slice().reverse() }]);
+  const before = hashMesh(mesh), bvh = buildBvh(mesh), radius = 0.4;
+  const { points, normals } = surfaceSamples(mesh, 400, boxes);
+  const savedPoints = points.slice(), savedNormals = normals.slice();
+  const sdf = buildSdfGrid3D(mesh, { res: 48 });
+  const ao = evalSdfAo13Tap(sdf, points, normals, { radius });
+  const rays = rayOpenness(bvh, points, normals, radius);
+  const mean = values => values.reduce((sum, x) => sum + x, 0) / values.length;
+  const avg = mean(ao), ref = mean(rays);
+  let absError = 0, covariance = 0, variance = 0, refVariance = 0;
+  for (let i = 0; i < ao.length; i++) {
+    assert.ok(ao[i] >= 0 && ao[i] <= 1);
+    absError += Math.abs(ao[i] - rays[i]);
+    covariance += (ao[i] - avg) * (rays[i] - ref);
+    variance += (ao[i] - avg) ** 2;
+    refVariance += (rays[i] - ref) ** 2;
+  }
+  const mae = absError / rays.length, correlation = covariance / Math.sqrt(variance * refVariance);
+  t.diagnostic(`样本 ${rays.length}，MAE ${mae.toFixed(6)}，相关系数 ${correlation.toFixed(6)}`);
+  assert.ok(mae < 0.05 && correlation >= 0.90);
+  assert.equal(sdf.signed, true);
+  eachGridPoint(sdf, (p, d) => { if (p[1] < 0) assert.ok(d > 0); });
+  assert.deepEqual(new Uint8Array(buildSdfGrid3D(mesh).data.buffer), new Uint8Array(sdf.data.buffer));
+  assert.deepEqual(evalSdfAo13Tap(sdf, points, normals, { radius }), ao);
+  assert.equal(hashMesh(mesh), before);
+  assert.deepEqual(points, savedPoints);
+  assert.deepEqual(normals, savedNormals);
+});
+
+test('半米球的连续距离、每个格点的误差界、精确种子和格外延拓', t => {
+  const mesh = sphere(5);
+  mesh.verts = mesh.verts.map(x => x / 2);
+  const sdf = buildSdfGrid3D(mesh), tree = buildBvh(mesh), { h } = sdf;
+  assert.equal(sdf.signed, true);
+  assert.deepEqual(sdf.dims, [48, 48, 48]);
+  assert.deepEqual(sdf.origin, [-0.62, -0.62, -0.62]);
+  assert.equal(h, 1.24 / 47);
+  assert.equal(sdf.diag, meshBounds(mesh).diag);
+  assert.ok(sdf.data instanceof Float32Array);
+  let sampleMax = 0, gridMax = 0, seedMax = 0;
+  for (let i = 0; i < 2000; i++) {
+    const y = 1 - 2 * (i + 0.5) / 2000, ring = Math.sqrt(1 - y * y), angle = i * goldenAngle;
+    const r = 0.05 + 0.55 * ((i * 0.7548776662) % 1);
+    const d = sampleSdf3D(sdf, r * ring * Math.cos(angle), r * y, r * ring * Math.sin(angle));
+    sampleMax = Math.max(sampleMax, Math.abs(d - (r - 0.5)));
+  }
+  assert.ok(sampleMax <= 0.5 * h);
+  eachGridPoint(sdf, (p, d) => {
+    const exact = closestPoint(tree, p).dist, error = Math.abs(d) - exact;
+    assert.ok(error >= -1e-6 && error <= 0.5 * h);
+    gridMax = Math.max(gridMax, Math.abs(error));
+    if (exact <= h) seedMax = Math.max(seedMax, Math.abs(error));
+  });
+  assert.ok(seedMax <= 1e-6);
+  const outside = sampleSdf3D(sdf, 3, 0, 0);
+  assert.ok(Math.abs(outside - 2.5) <= 0.5 * h && outside >= 2.5 - 1e-6);
+  assert.ok(Math.abs(sampleSdf3D(sdf, 4, 0, 0) - outside - 1) <= 1e-9);
+  t.diagnostic(`最大误差 / h：球面公式 ${(sampleMax / h).toFixed(6)}，逐格最近点 ${(gridMax / h).toFixed(6)}，` +
+    `种子 ${(seedMax / h).toExponential(3)}`);
+});
+
+test('开口盒无号，封闭盒只在内部为负，退化三角形仍贡献种子', () => {
+  const sdf = buildSdfGrid3D(cube()), open = buildSdfGrid3D(cube(true));
+  assert.equal(sdf.signed, true);
+  eachGridPoint(sdf, (p, d) => {
+    if (p.every(x => x > 0.05 && x < 0.95)) assert.ok(d < 0);
+    if (p.some(x => x < -0.05 || x > 1.05)) assert.ok(d > 0);
+  });
+  assert.equal(open.signed, false);
+  assert.ok(open.data.every(x => x >= 0));
+  const line = makeMesh({ verts: [2,0,0, 2,0.5,0, 2,1,0], tris: [0,1,2] });
+  const mixed = buildSdfGrid3D(mergeMeshes([cube(), line]), { res: 16 });
+  assert.equal(mixed.signed, true);
+  assert.ok(mixed.data.every(Number.isFinite));
+  assert.ok(sampleSdf3D(mixed, 2, 0.5, 0) < mixed.h);
+  for (const mesh of [makeMesh({ verts: [], tris: [] }), makeMesh({ verts: Array(9).fill(1), tris: [0,1,2] })]) {
+    assert.throws(() => buildSdfGrid3D(mesh), RangeError);
+  }
+  for (const res of [15, 97, 48.5]) assert.throws(() => buildSdfGrid3D(cube(), { res }), RangeError);
+});
+
+test('开阔地面、自定义最远探针和深槽底部的开阔度', t => {
+  const floor = horizontalGrid(-2, 2, -2, 2, 0, 8), radius = 0.4, flat = buildSdfGrid3D(floor);
+  const points = new Float32Array([-1,0,-1, 0,0,0, 1,0,1]), normals = new Float64Array([0,1,0, 0,2,0, 0,3,0]);
+  const weights = new Float32Array(13);
+  weights[3] = 1;
+  for (const opts of [{ radius }, { radius, weights }]) {
+    assert.ok(evalSdfAo13Tap(flat, points, normals, opts).every(x => x >= 1 - 1e-6));
+  }
+  const mesh = mergeMeshes([floor, scaledBox([-1, 0, -1], [-0.15, 1, 1]), scaledBox([0.15, 0, -1], [1, 1, 1])]);
+  const p = points.subarray(3, 6), n = normals.subarray(3, 6);
+  const [ao] = evalSdfAo13Tap(buildSdfGrid3D(mesh), p, n, { radius });
+  const [ref] = rayOpenness(buildBvh(mesh), p, n, radius);
+  t.diagnostic(`槽底开阔度 ${ao.toFixed(6)}，射线 ${ref.toFixed(6)}`);
+  assert.ok(ao < 0.6 && Math.abs(ao - ref) <= 0.1);
+});
+
+test('遮蔽的点、法线、半径、权重与格子结构检查覆盖空输入', () => {
+  const sdf = buildSdfGrid3D(single(), { res: 16 }), p = new Float32Array(3), n = new Float64Array([0,0,1]);
+  const empty = new Float32Array();
+  assert.deepEqual(evalSdfAo13Tap(sdf, empty, empty), empty);
+  for (const weights of [Array(12).fill(1), [...Array(12).fill(1), NaN]]) {
+    assert.throws(() => evalSdfAo13Tap(sdf, p, n, { weights }), RangeError);
+  }
+  for (const radius of [0, -1, NaN, Infinity]) assert.throws(() => evalSdfAo13Tap(sdf, p, n, { radius }), RangeError);
+  for (const bad of [new Float32Array(2), new Float32Array(6)]) {
+    assert.throws(() => evalSdfAo13Tap(sdf, bad, n), RangeError);
+  }
+  for (const bad of [new Float64Array([Infinity,0,0]), new Float32Array([0,NaN,0])]) {
+    assert.throws(() => evalSdfAo13Tap(sdf, p, bad), TypeError);
+    assert.throws(() => evalSdfAo13Tap(sdf, bad, n), TypeError);
+  }
+  assert.throws(() => evalSdfAo13Tap(sdf, p, p), RangeError);
+  assert.throws(() => evalSdfAo13Tap(sdf, new Float64Array(6), new Float64Array([1,0,0, 0,1e-13,0])),
+    err => err instanceof RangeError && err.message.includes('1'));
+  for (const fields of [{ dims: [2,2] }, { dims: [2,2,1] }, { dims: [2,2,2.5] }, { h: 0 }, { h: NaN }, { data: [] }]) {
+    assert.throws(() => evalSdfAo13Tap({ ...sdf, ...fields }, empty, empty), TypeError);
+  }
+});
+
+test('逐个选择 13 个权重，对照带斜率的解析场和各环的升序位置', () => {
+  // 二进制分数在格点上可精确存储。两条水平斜率区分环内方位，常数项区分轴向探针的远近。
+  const field = (x, y, z) => y / 2 + x / 8 + z / 16 + 1 / 64;
+  const sdf = { dims: [5, 5, 5], h: 1, origin: [-2, -2, -2], diag: 10, data: new Float32Array(125) };
+  let index = 0;
+  eachGridPoint(sdf, p => { sdf.data[index++] = field(...p); });
+  const expected = [0.15, 0.35, 0.60, 0.95].map(y => field(0, y, 0) / y);
+  for (const [t, tilt, start] of [[0.5, 40, 0], [0.7, 65, 45]]) {
+    const angle = tilt * Math.PI / 180, y = t * Math.cos(angle), ring = [];
+    for (let i = 0; i < 4; i++) {
+      const azimuth = (start + 90 * i) * Math.PI / 180, span = t * Math.sin(angle);
+      ring.push(field(span * Math.sin(azimuth), y, span * Math.cos(azimuth)) / y);
+    }
+    expected.push(...ring.sort((a, b) => a - b));
+  }
+  expected.push(field(0, 1.5, 0) / 1.5);
+  const p = new Float64Array(3), n = new Float32Array([0, 1, 0]);
+  for (let i = 0; i < 13; i++) {
+    const weights = Array(13).fill(0);
+    weights[i] = 1;
+    assert.equal(evalSdfAo13Tap(sdf, p, n, { weights })[0], Math.fround(expected[i]));
+  }
+  // 零距离处即使采样位移小到舍入为零，开阔度也应为零。
+  sdf.data.fill(0);
+  assert.equal(evalSdfAo13Tap(sdf, p, n, { radius: Number.MIN_VALUE })[0], 0);
+});
+
+test('菱形棱柱的轮廓棱和顶点按解析内外定号', () => {
+  const base = [[0,.5], [.5,0], [1,.5], [.5,1]];
+  const verts = [0, 1].flatMap(z => base.flatMap(([x, y]) => [x, y, z]));
+  const sdf = buildSdfGrid3D(makeMesh({ verts, tris: cube().tris }), { res: 32 });
+  const outside = sampleSdf3D(sdf, 1, 1, .48);
+  assert.ok(outside > 0, String(outside));
+  eachGridPoint(sdf, ([x, y, z], d) => {
+    const side = Math.max(Math.abs(x - .5) + Math.abs(y - .5) - .5, -z, z - 1);
+    if (Math.abs(side) > 1e-9) assert.equal(Math.sign(d), Math.sign(side));
+  });
+});
+
+test('排在封闭盒之前的共面开口片不改变外部符号', () => {
+  const a = translate(cube(), [-2,0,0]), b = translate(cube(), [0,-2,0]);
+  const mesh = mergeMeshes([{ ...a, tris: a.tris.slice(12, 18) }, { ...b, tris: b.tris.slice(24, 30) }, a, b]);
+  const d = sampleSdf3D(buildSdfGrid3D(mesh), .5, .5, .5);
+  assert.ok(d > 0, String(d));
+});
+
+test('重叠盒、同向内壳和反向空腔按有向穿越累加', t => {
+  const outer = cube(), inner = scaledBox([.3,.3,.3], [.7,.7,.7]);
+  const pair = other => buildSdfGrid3D(mergeMeshes([outer, other]));
+  const overlap = pair(translate(cube(), [.4,.4,.4])), solid = pair(inner);
+  const hollow = pair({ ...inner, tris: inner.tris.slice().reverse() });
+  const values = [sampleSdf3D(overlap, .7, .7, .7), sampleSdf3D(solid, .5, .5, .5),
+    sampleSdf3D(hollow, .5, .5, .5), sampleSdf3D(hollow, .15, .5, .5)];
+  t.diagnostic('重叠、嵌套、空腔、壳间 ' + values.map(d => d.toFixed(6)).join(' / '));
+  assert.deepEqual(values.map(Math.sign), [-1, -1, 1, -1]);
+});
+
+test('局部绕序矛盾只排除所在的连通件', () => {
+  const twisted = cube();
+  [twisted.tris[0], twisted.tris[1]] = [twisted.tris[1], twisted.tris[0]];
+  const alone = buildSdfGrid3D(twisted);
+  assert.equal(alone.signed, false);
+  assert.ok(alone.data.every(d => d >= 0));
+  const mixed = buildSdfGrid3D(mergeMeshes([twisted, translate(cube(), [2,0,0])]));
+  assert.equal(mixed.signed, true);
+  assert.ok(sampleSdf3D(mixed, .5, .5, .5) > 0 && sampleSdf3D(mixed, 2.5, .5, .5) < 0);
+});
+
+test('斜三角形的种子面重算与 200 个格点的精确距离', () => {
+  const mesh = makeMesh({ verts: [0,0,0, 1,0,0, 0,1,1], tris: [0,1,2] });
+  const sdf = buildSdfGrid3D(mesh, { res: 16 }), bvh = buildBvh(mesh), random = mulberry(1701);
+  const [nx, ny] = sdf.dims, d = sdf.data[(12 * ny + 14) * nx + 2];
+  assert.ok(Math.abs(d - 0.116908) <= 1e-6, String(d));
+  for (let i = 0; i < 200; i++) {
+    const at = Math.floor(random() * sdf.data.length);
+    const p = [at % nx, Math.floor(at / nx) % ny, Math.floor(at / (nx * ny))].map((v, a) => sdf.origin[a] + v * sdf.h);
+    const exact = closestPoint(bvh, p).dist;
+    assert.ok(sdf.data[at] >= exact - 1e-9 && sdf.data[at] <= exact + sdf.h);
+  }
+});
+
+test('格距、对角线平方或单精度距离越界时报错', () => {
+  for (const edge of [1e160, 1e40, Number.MIN_VALUE]) {
+    const mesh = makeMesh({ verts: [0,0,0, edge,0,0, 0,edge,0], tris: [0,1,2] });
+    assert.throws(() => buildSdfGrid3D(mesh), RangeError, String(edge));
+  }
+});
+
+test('格外距离在米制坐标计算，极远点仍有限', () => {
+  const sdf = buildSdfGrid3D(single());
+  for (const x of [1e150, 1e308]) {
+    const boxDistance = x - (sdf.origin[0] + sdf.h * (sdf.dims[0] - 1));
+    const d = sampleSdf3D(sdf, x, 0, 0);
+    assert.ok(Number.isFinite(d) && Math.abs(d / boxDistance - 1) <= 1e-9, String(d));
+  }
+  assert.throws(() => sampleSdf3D(sdf, Infinity, 0, 0), TypeError);
+});
+
+test('恒定场的默认权重逐位稳定，相对权重归一化', () => {
+  const sdf = { dims: [5,5,5], origin: [-2,-2,-2], h: 1, diag: 10, data: new Float32Array(125).fill(.05) };
+  const p = new Float64Array(3), n = new Float32Array([0,1,0]);
+  const sample = weights => evalSdfAo13Tap(sdf, p, n, { weights })[0];
+  assert.equal(sample(), 0.1328514963388443);
+  const unit = sample(Array(13).fill(1 / 13));
+  assert.ok(unit < 1 && unit > 0);
+  for (const scale of [1, Number.MAX_VALUE, Number.MIN_VALUE]) assert.equal(sample(Array(13).fill(scale)), unit);
+  const relative = Uint16Array.from({ length: 13 }, (_, i) => i), saved = relative.slice();
+  assert.equal(sample(relative), sample(Array.from(relative, w => w / 78)));
+  assert.deepEqual(relative, saved);
+});
+
+test('负权重、全零和长度错误均抛出范围错误', () => {
+  const sdf = buildSdfGrid3D(single()), p = new Float32Array(3), n = new Float32Array([0,1,0]);
+  for (const weights of [[-1, ...Array(12).fill(1)], Array(13).fill(0), Array(12).fill(1)]) {
+    assert.throws(() => evalSdfAo13Tap(sdf, p, n, { weights }), RangeError);
+  }
 });
