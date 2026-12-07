@@ -41,8 +41,17 @@ node tools/dcc/sync.mjs films/<名字> --paint <绘制输出目录> --glb <模�
 ## `--live` 的边界
 
 - 只做一件事：用 `BEIMING_DCC_BLENDER_BIN` 指定的本机 Blender **无头**跑一遍 `import_blender.py`，存出 `scene.blend`，读回结果写进 `sync.json`。
-- 程序只认 `BEIMING_DCC_BLENDER_BIN` 给的绝对路径，文件名要以 `blender` 开头；不从 PATH 里找，也不认别的启动器或配置文件。
+- 程序只认 `BEIMING_DCC_BLENDER_BIN` 给的绝对路径，文件名要以 `blender` 开头；不从 PATH 里找，也不认别的启动器或配置文件。文件名这一条只防填错，不核对它真的是 Blender：这个变量指向什么就起什么。
 - 带 `--factory-startup`（不读用户设置和插件）、`--disable-autoexec`（不跑 .blend 自带的脚本）；只传 `PATH`、`HOME`、`USERPROFILE`、`SYSTEMROOT`、`TMPDIR`、`TEMP`、`TMP`、`LANG` 几项环境变量；时限覆盖整个 Blender 进程；完整输出在运行目录的 `logs/blender.log`。
 - 不改 Blender 设置、不装插件、不连任何端口，也不提供在线同步或运行别的脚本。Unreal 只生成脚本，不运行。
+
+## 已知限制
+
+- Blender 脚本只把每个网格的第一个材质槽换成绘制材质；模型自带多个材质槽时，其余槽还是原来的材质。
+- 带骨架的模型：导入器给骨骼显示用的辅助网格会一起进目标集合，并被算进结果里的 `meshes`。
+- 同一个 .blend 里重复运行会再导入一份模型、再建一份材质，不会替换上一次的。Unreal 里重复运行会替换同名资产，但材质里每次多一个贴图采样节点；不同作品的名字去掉不合法字符后相同（例如 `a-b` 和 `a.b`）时会互相替换，这时用 `--name` 分开。
+- 在 Blender 界面里运行时，脚本同样会读启动命令行里 `--` 后面的路径；Blender 启动时带过 `-- <某个文件>` 的话，场景会另存到那个路径。
+- `--live` 失败（退出码不是 0）时，同步包里的两份脚本和 `sync.json` 仍然留着，`sync.json` 里 `live` 是 `null`；判断这次有没有成功看退出码。
+- 作品目录是指向别处的链接时，载荷里的相对路径按链接路径算：从真实路径打开脚本或把真实目录拷走会找不到文件。
 
 退出码：0 成功 · 1 Blender 跑失败或结果不对 · 2 用法错 · 3 缺 Blender 或起不来 · 4 输入核对不通过 · 124 Blender 超时。

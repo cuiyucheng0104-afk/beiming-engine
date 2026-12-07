@@ -73,7 +73,7 @@
 
 ### unit（Node 22、Python 3.12）与 unit-node24（Node 24 纯单测域）
 
-`unit (Node 22)` 是汇总门，真正跑测试的是 `unit-matrix` 的四片（检查名 `unit-shard (tests-beiming)`、`(tests-audio)`、`(tests-media)`、`(tests-rest)`），合起来跑全部域，不装浏览器和 FFmpeg（需要浏览器或 FFmpeg 的测试会自己跳过，留到 `render (tests-*)` 里跑）。分片：`--only beiming`、`--only audio`、`--only env,beiming-bench,film`，其余一片用 `--skip` 这三片的并集（新增的域自动落进它，不会漏）；任一片失败、超时或被取消，汇总门都失败；文档类 PR 也始终跑。各片上传自己的报告 `unit-node22-<片名>`，不再有单一的 `unit-node22` 产物。Node 24 的 Linux 全量测试拆成两层：不依赖浏览器与 FFmpeg 的 8 个纯单测域（`agent-layer`、`assets`、`ci`、`cli`、`dcc`、`governance`、`lab`、`pathtrace`、`routes`）在轻量作业 `unit-node24` 里跑（不装浏览器、FFmpeg、apt 依赖与字体），其余 18 个实际依赖浏览器或 FFmpeg 的媒体/渲染域在 `render (tests-*)` 八片里跑，两者合起来不重不漏覆盖全部域，并由 `smoke-render` 统一汇总。
+`unit (Node 22)` 是汇总门，真正跑测试的是 `unit-matrix` 的四片（检查名 `unit-shard (tests-beiming)`、`(tests-audio)`、`(tests-media)`、`(tests-rest)`），合起来跑全部域，不装浏览器和 FFmpeg（需要浏览器或 FFmpeg 的测试会自己跳过，留到 `render (tests-*)` 里跑）。分片：`--only beiming`、`--only audio`、`--only env,beiming-bench,film`，其余一片用 `--skip` 这三片的并集（新增的域自动落进它，不会漏）；任一片失败、超时或被取消，汇总门都失败；文档类 PR 也始终跑。各片上传自己的报告 `unit-node22-<片名>`，不再有单一的 `unit-node22` 产物。Node 24 的 Linux 全量测试拆成两层：不依赖浏览器与 FFmpeg 的 9 个纯单测域（`agent-layer`、`assets`、`ci`、`cli`、`dcc`、`governance`、`lab`、`pathtrace`、`routes`）在轻量作业 `unit-node24` 里跑（不装浏览器、FFmpeg、apt 依赖与字体），其余 18 个实际依赖浏览器或 FFmpeg 的媒体/渲染域在 `render (tests-*)` 八片里跑，两者合起来不重不漏覆盖全部域，并由 `smoke-render` 统一汇总。
 
 ```sh
 npm ci
