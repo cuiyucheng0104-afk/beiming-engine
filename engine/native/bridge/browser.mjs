@@ -3,10 +3,11 @@
 //
 //   run({ assets, preview }) → { [文件名]: 报告 }
 //   asset 两种写法（字段见 export.mjs 头注释）：
-//     通用：{ to, module, export, args, length|scale, prefix, names, meta, clip }
+//     通用：{ to, module, export, args, length|scale, prefix, names, meta, clip, preservePbrMaps }
 //           import(module)[export](args) → Object3D（或 { group | scene | root | object, length?, … }）
 //           → 可选：按 clip.pose 逐帧采样所有子节点的位置 / 旋转 / 缩放与 morph 权重，生成一段关键帧动画
 //           → 材质换成普通 PBR（MeshBasicMaterial 视为自发光；保留贴图、顶点色、双面、透明）→ 统一缩放 → GLB
+//           preservePbrMaps: true 时再透传法线、遮蔽、粗糙度、金属度贴图，带粗糙度/金属度贴图时对应系数置 1。
 //     配方：{ to, recipe, … }  配方模块自己 build(ctx, asset) → { scene, clips, report }，可选 verify(ctx, bytes, 全部字节)
 import * as T from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
@@ -30,7 +31,7 @@ async function upload(name, scene, clips=[], maxBytes=20_000_000) {
 
 // 任意材质 → 普通 PBR。只在与默认值不同时才设置额外字段，所以朴素输入的导出结果保持稳定。
 // 材质名：源材质的 name 非空时为 <前缀>-<name>，否则 <前缀>-PBR-<序号> / <前缀>-emissive-<序号>。
-function standardOf(old, n, prefix) {
+function standardOf(old, n, prefix, pbrMaps = false) {
   const emissive=old.isMeshBasicMaterial;
   const intensity=emissive?Math.max(old.color.r,old.color.g,old.color.b,1):0;
   const color=emissive?old.color.clone().multiplyScalar(1/intensity):old.color;
@@ -41,10 +42,22 @@ function standardOf(old, n, prefix) {
   if(old.vertexColors) m.vertexColors=true;
   if(old.side!==undefined&&old.side!==T.FrontSide) m.side=old.side;
   if(old.transparent){m.transparent=true;m.opacity=old.opacity;}
+  if(pbrMaps){
+    if(old.normalMap){
+      m.normalMap=old.normalMap;
+      if(old.normalScale) m.normalScale.copy(old.normalScale);
+    }
+    if(old.aoMap){
+      m.aoMap=old.aoMap;
+      if(old.aoMapIntensity!==undefined) m.aoMapIntensity=old.aoMapIntensity;
+    }
+    if(old.roughnessMap){m.roughnessMap=old.roughnessMap;m.roughness=1;}
+    if(old.metalnessMap){m.metalnessMap=old.metalnessMap;m.metalness=1;}
+  }
   return m;
 }
 
-function portable(g, scale, prefix) {
+function portable(g, scale, prefix, pbrMaps) {
   let id=0;const cache=new Map(), lights=[];
   g.traverse(obj=>{
     if(obj===g)return;
@@ -52,7 +65,7 @@ function portable(g, scale, prefix) {
     if(!obj.isMesh)return;
     obj.name ||= `${prefix}-part-`+String(id++).padStart(2,'0');
     obj.geometry=obj.geometry.clone().scale(scale,scale,scale);obj.userData={};delete obj.customDepthMaterial;
-    const convert=old=>{if(!cache.has(old))cache.set(old,standardOf(old,cache.size,prefix));return cache.get(old);};
+    const convert=old=>{if(!cache.has(old))cache.set(old,standardOf(old,cache.size,prefix,pbrMaps));return cache.get(old);};
     obj.material=Array.isArray(obj.material)?obj.material.map(convert):convert(obj.material);
     const first=Array.isArray(obj.material)?obj.material[0]:obj.material;
     if(first.emissiveIntensity>0)lights.push({name:obj.name,emissiveIntensity:first.emissiveIntensity});
@@ -101,7 +114,7 @@ async function fromModule(a) {
     g.traverse(o=>{if(o===g)return;if(!o.name||seen.has(o.name))o.name=`${prefix}-node-`+String(k++).padStart(2,'0');seen.add(o.name);});
     clips.push(capture(g,pose,a.clip,scale));
   }
-  const lights=portable(g,scale,prefix);
+  const lights=portable(g,scale,prefix,a.preservePbrMaps === true);
   g.userData={source:`beiming-engine/${a.moduleRel||a.module} ${a.export}`,sourceScale:scale,...(a.length?{nominalLength:a.length}:{}),...(a.meta||{})};
   g.updateMatrixWorld(true);
   const size=new T.Box3().setFromObject(g).getSize(new T.Vector3());
