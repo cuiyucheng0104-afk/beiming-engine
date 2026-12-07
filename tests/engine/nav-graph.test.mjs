@@ -459,23 +459,32 @@ test('逐面通量、面积分位数、可见占比与图表密度，内藏物�
 });
 
 test('墙片由两面细分为十万面后仍得到相近的密度', t => {
-  const values = [[1,1],[500,100]].map(([nx,ny]) => {
-    const wall = floor(-10,10,0,4, () => 0,nx,ny);
+  const upright = (x1, z, nx, ny) => {
+    const wall = floor(-10,x1,0,4, () => 0,nx,ny);
     for (let i = 0; i < wall.verts.length; i += 3) {
       wall.verts[i+1] = wall.verts[i+2];
-      wall.verts[i+2] = -4;
+      wall.verts[i+2] = z;
     }
-    const mesh = mergeMeshes([floor(-10,10,-4,10),wall]), triChart = Uint32Array.from(mesh.triPart);
+    return wall;
+  };
+  // 近处的半面墙通量最高、拿到封顶密度；远墙落在未封顶区间，地面可见但重要度低。
+  const values = [[1,1],[500,100]].map(([nx,ny]) => {
+    const mesh = mergeMeshes([floor(-10,10,-4,2),upright(10,-4,nx,ny),upright(0,-2,1,1)]);
+    const triChart = Uint32Array.from(mesh.triPart);
     const nav = { triCount: triChart.length, count: 1, feet: Float64Array.of(0,0,0), landmarks: Uint32Array.of(0),
       component: Uint32Array.of(0), adjStart: Uint32Array.of(0,0), adjTo: new Uint32Array(), adjCost: new Float64Array() };
     const result = simulateWalkGaze(mesh, { nav, triChart, walkers: 1, steps: 0, seed: 13 });
-    const first = triChart.indexOf(1), density = result.density[first];
-    assert.ok(result.hits.subarray(first).some(n => n > 0));
-    assert.ok(result.density.subarray(first).every(d => d === density));
+    const first = triChart.indexOf(1), last = triChart.indexOf(2), density = result.density[first];
+    assert.ok(result.hits.subarray(first,last).some(n => n > 0));
+    assert.ok(result.density.subarray(first,last).every(d => d === density));
+    assert.equal(result.density[last], 1.25);
+    assert.ok(result.importance[0] > 0 && result.importance[0] < 0.55);
+    assert.equal(result.seenShare, 1);
+    assert.ok(Math.abs(result.highShare-0.5) < 1e-12);
     return density;
   });
   t.diagnostic(`两面、十万面墙片密度 ${values}`);
-  assert.ok(values.every(d => d > 0.7) && Math.abs(values[0]-values[1]) <= 0.05);
+  assert.ok(values.every(d => d > 0.75 && d < 1.2) && Math.abs(values[0]-values[1]) <= 0.05);
 });
 
 test('建图与仿真均校验完整无符号 32 位种子范围', t => {

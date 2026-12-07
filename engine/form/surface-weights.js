@@ -326,7 +326,8 @@ export function computeSurfaceWeights(mesh, { bvh, groundY, triChart, openness, 
   if (classes !== undefined) {
     checkLength(classes?.cls, n, 'classes.cls');
     checkLength(classes?.shares, 6, 'classes.shares');
-    for (const id of classes.cls) {
+    for (let t = 0; t < n; t++) {
+      const id = classes.cls[t];
       if (!Number.isInteger(id) || id < FLOOR || id > HARD) throw new RangeError('classes.cls 的类别号须在 0 到 5 之间');
     }
   }

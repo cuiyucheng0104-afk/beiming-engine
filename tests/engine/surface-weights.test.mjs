@@ -351,6 +351,11 @@ test('预计算类别号必须是零至五的整数', () => {
     assert.throws(() => computeSurfaceWeights(mesh, { ...facts, classes: { ...facts.classes, cls } }),
       { name: 'RangeError', message: 'classes.cls 的类别号须在 0 到 5 之间' });
   }
+  // 只有下标和 length 的类数组对象也按下标读，和后面取 cls[t] 的方式一致。
+  const plain = computeSurfaceWeights(mesh, { ...facts, classes: { ...facts.classes, cls: { 0: 1, 1: 1, length: 2 } } });
+  assert.deepEqual(plain.importance, computeSurfaceWeights(mesh, facts).importance);
+  assert.throws(() => computeSurfaceWeights(mesh, { ...facts, classes: { ...facts.classes, cls: { 0: 1, 1: 9, length: 2 } } }),
+    { name: 'RangeError', message: 'classes.cls 的类别号须在 0 到 5 之间' });
 });
 
 test('合成只用提供的事实，开阔、受光、凸曲率单独上升时重要度严格增加', () => {
