@@ -14,6 +14,8 @@
 //   交线短于输入包围盒对角线百万分之一的相穿不计，这个下限在一次调用里不变。重划中途新出现的相穿不逐轮标记，
 //   由最后的整块自检把关：自交数多于输入，或有保护面新被穿入，就退回。
 //   同一份输入的结果逐位确定；同一形状换一套顶点编号，等长边的处理次序会变，结果可以不同。
+//   crossField(mesh, {creaseDeg = 30, iters = 8}?) → {dirs, locked, meanDevDeg}。按折痕角与平滑轮数求逐面四向场，
+//   返回面内单位方向、逐面标记（0 自由、1 硬边锁定、2 退化）和非硬边两侧的平均十字夹角（度）。
 import { makeMesh, buildAdjacency, buildBvh, closestPoint, selfIntersectingTris, countSelfIntersections } from './bvh.js';
 
 const ascending = (a, b) => a - b;
@@ -582,4 +584,162 @@ export function localRemesh(mesh, region, { iters = 3, targetEdge = null, smooth
   const copy = pack(mesh, labels, kTris, null);
   return { ...copy, ...stats, icPct: integrity(copy, seams, buildAdjacency(copy.mesh)), minQualityAfter: minQualityBefore,
     selfIntersections: countSelfIntersections(buildBvh(copy.mesh)).total, rolledBack: checked.rolledBack };
+}
+
+const DEG = Math.PI / 180;
+
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function transport(dir, edge, from, to) {
+  const along = dot(dir, edge), across = dot(dir, cross(from, edge)), w = cross(to, edge);
+  return [along * edge[0] + across * w[0], along * edge[1] + across * w[1], along * edge[2] + across * w[2]];
+}
+
+function rep4(d, u, n) {
+  const alpha = dot(d, u), beta = dot(d, cross(n, u));
+  if (Math.abs(alpha) >= Math.abs(beta)) return alpha >= 0 ? d : [-d[0], -d[1], -d[2]];
+  const r = cross(n, d);
+  return beta >= 0 ? [-r[0], -r[1], -r[2]] : r;
+}
+
+// 在面内基底下，由三条边的顶点法线差拟合对称二阶形式。
+function curvatureDirection(ids, vn, edges, start, n, meanLength) {
+  const e0 = unit(edges[start]), f0 = cross(n, e0);
+  let a = 0, b = 0, c = 0, d = 0, e = 0, r0 = 0, r1 = 0, r2 = 0;
+  for (let i = 0; i < 3; i++) {
+    const edge = edges[start + i], dn = sub(vn[ids[(i + 1) % 3]], vn[ids[i]]);
+    const x = dot(edge, e0), y = dot(edge, f0), du = dot(dn, e0), dv = dot(dn, f0);
+    a += x * x;
+    b += x * y;
+    c += y * y + x * x;
+    d += x * y;
+    e += y * y;
+    r0 += x * du;
+    r1 += y * du + x * dv;
+    r2 += y * dv;
+  }
+  const det = a * (c * e - d * d) - (b * b) * e;
+  if (det === 0) return null;
+  const L = (r0 * (c * e - d * d) - b * (r1 * e - d * r2)) / det;
+  const M = (a * (r1 * e - d * r2) - r0 * (b * e)) / det;
+  const N = (a * (c * r2 - r1 * d) - b * (b * r2) + r0 * (b * d)) / det;
+  if (!(Math.hypot(L - N, 2 * M) * meanLength > 1e-9)) return null;
+  const theta = 0.5 * Math.atan2(2 * M, L - N), cos = Math.cos(theta), sin = Math.sin(theta);
+  return unit(e0.map((x, k) => cos * x + sin * f0[k]));
+}
+
+function crossFieldData(mesh, creaseDeg, iters) {
+  const { verts, tris, triMat, triPart } = mesh, count = tris.length / 3;
+  const adjacency = buildAdjacency(mesh), { triNbr } = adjacency;
+  const normals = new Array(count), vn = Array.from({ length: verts.length / 3 }, () => [0, 0, 0]);
+  const edges = new Array(tris.length), lengths = new Float64Array(tris.length);
+  let totalLength = 0;
+  for (let t = 0; t < count; t++) {
+    const ids = triple(tris, t), points = ids.map(v => triple(verts, v));
+    const area = areaVector(points[0], points[1], points[2]);
+    normals[t] = area;
+    for (let i = 0; i < 3; i++) {
+      const h = 3 * t + i, sum = vn[ids[i]];
+      for (let k = 0; k < 3; k++) sum[k] += area[k];
+      edges[h] = sub(points[(i + 1) % 3], points[i]);
+      lengths[h] = length(edges[h]);
+      totalLength += lengths[h];
+    }
+  }
+  const lm = count ? totalLength / tris.length : 0, minArea = 1e-12 * lm * lm;
+  const locked = new Uint8Array(count), hard = new Uint8Array(tris.length);
+  for (let t = 0; t < count; t++) {
+    if (length(normals[t]) <= minArea) locked[t] = 2;
+    normals[t] = unit(normals[t]);
+  }
+  for (let v = 0; v < vn.length; v++) vn[v] = unit(vn[v]);
+
+  let field = new Array(count);
+  const queue = [], cosCrease = Math.cos(creaseDeg * DEG);
+  for (let t = 0; t < count; t++) {
+    const start = 3 * t, ids = triple(tris, t);
+    let longest = -1;
+    for (let i = 0; i < 3; i++) {
+      const h = start + i, o = triNbr[h];
+      if (o < 0 || locked[t] === 2 || locked[o] === 2 ||
+          corner(triple(tris, o), ids[(i + 1) % 3], ids[i]) < 0 ||
+          triMat?.[t] !== triMat?.[o] || triPart?.[t] !== triPart?.[o] || dot(normals[t], normals[o]) < cosCrease) {
+        hard[h] = 1;
+        if (longest < 0 || lengths[h] > lengths[longest]) longest = h;
+      }
+    }
+    if (longest >= 0) {
+      if (locked[t] !== 2) locked[t] = 1;
+      field[t] = lengths[longest] ? unit(edges[longest]) : [1, 0, 0];
+    } else {
+      const meanLength = (lengths[start] + lengths[start + 1] + lengths[start + 2]) / 3;
+      field[t] = curvatureDirection(ids, vn, edges, start, normals[t], meanLength);
+    }
+    if (locked[t] !== 2 && field[t]) queue.push(t);
+    // 曲率拟合用原边向量，后续各轮转平只用单位边。
+    for (let h = start; h < start + 3; h++) edges[h] = unit(edges[h]);
+  }
+
+  let head = 0, seed = 0;
+  while (true) {
+    while (head < queue.length) {
+      const t = queue[head++];
+      for (let h = 3 * t; h < 3 * t + 3; h++) {
+        const o = triNbr[h];
+        if (hard[h] || field[o]) continue;
+        field[o] = unit(transport(field[t], edges[h], normals[t], normals[o]));
+        queue.push(o);
+      }
+    }
+    // 无种子的连通片从最小面号起步，游标只向前走。
+    while (seed < count && field[seed]) seed++;
+    if (seed === count) break;
+    const n = normals[seed], axis = Math.abs(n[0]) > 0.9 ? [0, 0, 1] : [1, 0, 0];
+    const height = dot(axis, n);
+    field[seed] = unit(axis.map((x, k) => x - height * n[k]));
+    queue.push(seed);
+  }
+
+  let next = field.slice();
+  for (let round = 0; round < iters; round++) {
+    for (let t = 0; t < count; t++) {
+      if (locked[t]) continue;
+      const u = field[t], n = normals[t], sum = [0.5 * u[0], 0.5 * u[1], 0.5 * u[2]];
+      // 自由面的三条边均非硬边，都有非退化邻面。
+      for (let h = 3 * t; h < 3 * t + 3; h++) {
+        const o = triNbr[h], w = locked[o] === 1 ? 2 : 1;
+        const g = rep4(transport(field[o], edges[h], normals[o], n), u, n);
+        for (let k = 0; k < 3; k++) sum[k] += w * g[k];
+      }
+      const height = dot(sum, n), pr = sum.map((x, k) => x - height * n[k]);
+      next[t] = length(pr) > 1e-12 ? unit(pr) : u;
+    }
+    [field, next] = [next, field];
+  }
+
+  const dirs = new Float64Array(tris.length);
+  let sumDeg = 0, pairs = 0;
+  for (let t = 0; t < count; t++) {
+    const u = field[t], n = normals[t];
+    dirs.set(u, 3 * t);
+    for (let h = 3 * t; h < 3 * t + 3; h++) {
+      const o = triNbr[h];
+      if (hard[h] || o <= t) continue;
+      const g = unit(rep4(transport(field[o], edges[h], normals[o], n), u, n));
+      sumDeg += Math.acos(Math.max(-1, Math.min(1, dot(g, u)))) / DEG;
+      pairs++;
+    }
+  }
+  return { dirs, locked, meanDevDeg: pairs ? sumDeg / pairs : 0, normals, hard, adjacency, minArea };
+}
+
+export function crossField(mesh, { creaseDeg = 30, iters = 8 } = {}) {
+  if (!Number.isFinite(creaseDeg) || creaseDeg < 5 || creaseDeg > 89) {
+    throw new RangeError('creaseDeg 必须在 5 到 89 度之间');
+  }
+  if (!Number.isInteger(iters) || iters < 0 || iters > 64) throw new RangeError('iters 必须是 0 到 64 的整数');
+  const { dirs, locked, meanDevDeg } = crossFieldData(mesh, creaseDeg, iters);
+  return { dirs, locked, meanDevDeg };
 }
