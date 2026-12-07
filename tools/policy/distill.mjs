@@ -11,7 +11,7 @@ import { trainMlp, forwardFp, quantizeMlp } from './train-mlp.mjs';
 const dims = [16, 32, 16, 1];
 const defaultTarget = fileURLToPath(new URL('../../engine/form/policy-mlp.js', import.meta.url));
 
-const entryLine = /^  ([a-z][A-Za-z0-9]*): Object\.freeze\(\{ dims: \[([\d, ]+)\], weights: '([A-Za-z0-9+/=]*)', range: '([A-Za-z0-9+/=]*)' \}\),$/;
+const entryLine = /^ {2}([a-z][A-Za-z0-9]*): Object\.freeze\(\{ dims: \[([\d, ]+)\], weights: '([A-Za-z0-9+/=]*)', range: '([A-Za-z0-9+/=]*)' \}\),$/;
 
 // 目标文件只当文本读，不装载执行；区间必须逐字节是运行库生成的格式，写回才不会删掉别的代码。
 function parseTables(section) {
