@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { CliError } from '../../tools/lib/cli.mjs';
 import { encodePng, readPngInfo } from '../../tools/lib/png.mjs';
@@ -22,6 +23,11 @@ const WF = {
 };
 const input = { tag: 'bp-x-v0', screen: S, ref: null, prompt: '灰色', negative: '', seed: 7 };
 const hex = bytes => Buffer.from(bytes).toString('hex');
+const named = (prefix, width, height, data, channels) =>
+  `${prefix}-${createHash('sha256').update(encodePng({ width, height, data, channels })).digest('hex').slice(0, 16)}.png`;
+const { clay: clayImage, mask: maskImage } = buildConditioning(S);
+const CLAY = named('bp-x-v0-clay', 2, 2, clayImage, 4);
+const MASK = named('bp-x-v0-mask', 2, 2, maskImage, 1);
 const local = (localUrl, workflow = WF) => createProvider({ backend: 'comfyui', localUrl, workflow, timeoutMs: 1000 });
 
 function cliError(code, exitCode, part = '') {
@@ -181,12 +187,12 @@ test('07 上传两张条件图、排队、轮询两次并取节点 9 的图', as
   assert.deepEqual(seen.requests, ['POST /upload/image', 'POST /upload/image', 'POST /prompt', 'GET /history/p-1', 'GET /history/p-1', 'GET /view']);
   const upload = { mime: 'image/png', overwrite: 'true', type: 'input', width: 2, height: 2 };
   assert.deepEqual(seen.uploads, [
-    { ...upload, name: 'bp-x-v0-clay.png', colorType: 6 }, { ...upload, name: 'bp-x-v0-mask.png', colorType: 0 },
+    { ...upload, name: CLAY, colorType: 6 }, { ...upload, name: MASK, colorType: 0 },
   ]);
   assert.equal(seen.queued.client_id, 'beiming-paint');
-  assert.equal(seen.queued.prompt['3'].inputs.image, 'bp-x-v0-clay.png');
+  assert.equal(seen.queued.prompt['3'].inputs.image, CLAY);
   assert.equal(seen.queued.prompt['5'].inputs.seed, 7);
-  assert.deepEqual(seen.queued.prompt['6'].inputs, { ref: 'bp-x-v0-clay.png', mask: 'bp-x-v0-mask.png' });
+  assert.deepEqual(seen.queued.prompt['6'].inputs, { ref: CLAY, mask: MASK });
   assert.deepEqual(seen.views, [{ filename: 'b.png', subfolder: '', type: 'output' }]);
 });
 
@@ -194,10 +200,11 @@ test('08 参考图单独上传，工作流使用服务回传的子目录', async
   const { url, seen } = await serverFor(t, 'sub');
   const wf = { ...WF, '6': { class_type: 'LoadImage', inputs: { refs: ['{{ref}}', '{{mask}}'] } } };
   await local(url, wf).paint({ ...input, ref: { width: 2, height: 2, rgba: new Uint8Array(16) } });
-  assert.deepEqual(seen.uploads.map(file => file.name), ['bp-x-v0-clay.png', 'bp-x-v0-mask.png', 'bp-x-v0-ref.png']);
+  const REF = named('bp-x-v0-ref', 2, 2, new Uint8Array(16), 4);
+  assert.deepEqual(seen.uploads.map(file => file.name), [CLAY, MASK, REF]);
   assert.equal(seen.uploads[2].colorType, 6);
-  assert.equal(seen.queued.prompt['3'].inputs.image, 'sub/bp-x-v0-clay.png');
-  assert.deepEqual(seen.queued.prompt['6'].inputs.refs, ['sub/bp-x-v0-ref.png', 'sub/bp-x-v0-mask.png']);
+  assert.equal(seen.queued.prompt['3'].inputs.image, 'sub/' + CLAY);
+  assert.deepEqual(seen.queued.prompt['6'].inputs.refs, ['sub/' + REF, 'sub/' + MASK]);
 });
 
 test('09 出图尺寸必须与画面一致', async t => {
@@ -267,4 +274,41 @@ test('17 程序化探活直接返回，本机服务探活读取 JSON 且正文�
   assert.deepEqual(seen.requests, ['GET /system_stats']);
   const stalled = await serverFor(t, 'partial');
   await assert.rejects(local(stalled.url).probe(), cliError('timeout.paint-probe', 124));
+});
+
+test('18 进程开了环境代理时，回环请求仍直连，代理收不到请求', async t => {
+  const { url, seen } = await serverFor(t);
+  let proxied = 0;
+  const proxy = createServer((req, res) => { proxied++; res.writeHead(502).end(); });
+  proxy.on('connect', (req, socket) => { proxied++; socket.destroy(); });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const env = { ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: 'http://127.0.0.1:' + proxy.address().port };
+  for (const name of ['NO_PROXY', 'no_proxy', 'http_proxy']) delete env[name];
+  const module = new URL('../../tools/paint/lib/provider.mjs', import.meta.url).href;
+  const code = `
+    const { createProvider } = await import(${JSON.stringify(module)});
+    const wf = ${JSON.stringify(WF)};
+    const screen = { width: 2, height: 2, pos: new Float32Array(12), nrm: new Float32Array(12).fill(1), label: Uint32Array.of(1, 1, 0, 2) };
+    const p = createProvider({ backend: 'comfyui', localUrl: process.argv[1], workflow: wf, timeoutMs: 5000 });
+    await p.paint({ tag: 't', screen, ref: null, prompt: 'x', negative: '', seed: 1 });`;
+  const child = execFile(process.execPath, ['--input-type=module', '-e', code, url], { env });
+  const [exit] = await once(child, 'exit');
+  assert.equal(proxied, 0);
+  assert.equal(exit, 0);
+  assert.ok(seen.requests.includes('GET /view'));
+});
+
+test('19 上传文件名带内容摘要：同标签不同图不重名，同图同名', async t => {
+  const { url, seen } = await serverFor(t);
+  const other = { ...S, label: Uint32Array.of(1, 0, 0, 2) };
+  await local(url).paint(input);
+  await local(url).paint({ ...input, screen: other });
+  await local(url).paint(input);
+  const clay = seen.uploads.filter(file => file.name.startsWith('bp-x-v0-clay')).map(file => file.name);
+  assert.equal(clay.length, 3);
+  assert.notEqual(clay[0], clay[1]);
+  assert.equal(clay[0], clay[2]);
+  for (const name of clay) assert.match(name, /^bp-x-v0-clay-[0-9a-f]{16}\.png$/);
 });

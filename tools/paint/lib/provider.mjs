@@ -1,9 +1,11 @@
 // 北冥工具 · 逐视角绘制 RGBA，输入按从上到下的像素顺序排列。
 // 工作流用 {{image}}、{{mask}}、{{ref}} 引用条件图，用 {{prompt}}、{{negative}}、
 // {{seed}}、{{width}}、{{height}} 引用绘制参数。整个值是占位符时保留参数类型。
+import http from 'node:http';
+import { buffer } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { clamp, hashi } from '../../../engine/core/math.js';
-import { CliError } from '../../lib/cli.mjs';
+import { CliError, sha256 } from '../../lib/cli.mjs';
 import { decodePng, encodePng, PngError } from '../../lib/png.mjs';
 
 export const DEFAULT_LOCAL_URL = 'http://127.0.0.1:8188';
@@ -20,6 +22,8 @@ const settings = Object.freeze({
   pollMs: 500, probeMs: 5000, minTimeout: 1000, maxTimeout: 3600000,
   bodyChars: 200, clientId: 'beiming-paint',
 });
+// 本模块专用、不带代理选项：进程开了环境代理时，回环请求也直连，条件图和提示词不外发。
+const agent = new http.Agent();
 const sunLength = Math.hypot(...settings.sun);
 const [lx, ly, lz] = settings.sun.map(value => value / sunLength);
 
@@ -118,31 +122,38 @@ async function localOperation(url, caller, ms, phase, run) {
   const signal = caller ? AbortSignal.any([caller, timer]) : timer;
   const operation = { request, signal, id: null };
 
-  async function request(path, options = {}, format = 'json') {
-    const target = `${options.method ?? 'GET'} ${path}`;
+  async function request(path, { method = 'GET', headers = {}, body } = {}, format = 'json') {
+    const target = `${method} ${path}`;
     try {
-      const response = await fetch(url + path, { ...options, redirect: 'error', signal });
-      if (!response.ok) {
-        const excerpt = [...await response.text()].slice(0, settings.bodyChars).join('');
-        throw new CliError('failure.paint-http', `本地出图服务 ${target} 返回 HTTP ${response.status}：${excerpt}`);
+      const response = await new Promise((resolve, reject) => {
+        const length = body === undefined ? {} : { 'content-length': Buffer.byteLength(body) };
+        const req = http.request(url + path, { method, headers: { ...headers, ...length }, agent, signal }, resolve);
+        req.on('error', reject);
+        req.end(body);
+      });
+      const bytes = await buffer(response);
+      const status = response.statusCode;
+      if (status >= 300 && status < 400) {
+        throw new CliError('contract.paint-redirect', `本地出图服务 ${target} 返回了重定向，按规定不跟随`, {
+          hint: '把 --local-url 写成服务的最终地址',
+        });
       }
-      if (format === 'png') return new Uint8Array(await response.arrayBuffer());
-      return await response.json();
+      if (status < 200 || status >= 300) {
+        const excerpt = [...bytes.toString('utf8')].slice(0, settings.bodyChars).join('');
+        throw new CliError('failure.paint-http', `本地出图服务 ${target} 返回 HTTP ${status}：${excerpt}`);
+      }
+      if (format === 'png') return new Uint8Array(bytes);
+      return JSON.parse(bytes.toString('utf8'));
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof CliError) throw error;
       if (error instanceof SyntaxError) {
         throw new CliError('failure.paint-protocol', `本地出图服务 ${target} 的回应不是 JSON`);
       }
-      const { code, message } = error.cause ?? error;
+      const { code, message } = error;
       if (['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'EADDRNOTAVAIL'].includes(code)) {
         throw new CliError('env.paint-local-down', `连不上本地出图服务 ${url}（${code}）`, {
           hint: '先启动本机的 ComfyUI，或改用 --backend procedural',
-        });
-      }
-      if (/redirect/i.test(message) || /redirect/i.test(error.message)) {
-        throw new CliError('contract.paint-redirect', `本地出图服务 ${target} 返回了重定向，按规定不跟随`, {
-          hint: '把 --local-url 写成服务的最终地址',
         });
       }
       throw new CliError('failure.paint-request', `请求本地出图服务失败：${message}`);
@@ -161,18 +172,22 @@ async function localOperation(url, caller, ms, phase, run) {
   }
 }
 
-async function upload(request, filename, width, height, data, channels) {
-  const body = new FormData();
+// 文件名带内容摘要：同名必同内容，别的会话用同一标签覆盖也不会换掉排队任务要读的图。
+async function upload(request, prefix, width, height, data, channels) {
+  const form = new FormData();
   let png;
   try { png = encodePng({ width, height, data, channels }); }
   catch (error) {
     if (!(error instanceof PngError)) throw error;
     throw new CliError('contract.paint-image', `条件图不能编码为 PNG：${error.message}`);
   }
-  body.append('image', new Blob([png], { type: 'image/png' }), filename);
-  body.append('overwrite', 'true');
-  body.append('type', 'input');
-  const result = await request('/upload/image', { method: 'POST', body });
+  form.append('image', new Blob([png], { type: 'image/png' }), `${prefix}-${sha256(png).slice(0, 16)}.png`);
+  form.append('overwrite', 'true');
+  form.append('type', 'input');
+  const multipart = new Response(form);
+  const body = Buffer.from(await multipart.arrayBuffer());
+  const headers = { 'content-type': multipart.headers.get('content-type') };
+  const result = await request('/upload/image', { method: 'POST', headers, body });
   if (!nonempty(result?.name)) throw new CliError('failure.paint-protocol', '本地出图服务上传图片后没有回文件名');
   return nonempty(result.subfolder) ? result.subfolder + '/' + result.name : result.name;
 }
@@ -199,9 +214,9 @@ async function paintView(operation, workflow, { tag, screen, ref, prompt, negati
   const { request, signal } = operation;
   const { width, height } = screen;
   const { clay, mask } = buildConditioning(screen);
-  const image = await upload(request, tag + '-clay.png', width, height, clay, 4);
-  const maskName = await upload(request, tag + '-mask.png', width, height, mask, 1);
-  const refName = ref ? await upload(request, tag + '-ref.png', ref.width, ref.height, ref.rgba, 4) : image;
+  const image = await upload(request, tag + '-clay', width, height, clay, 4);
+  const maskName = await upload(request, tag + '-mask', width, height, mask, 1);
+  const refName = ref ? await upload(request, tag + '-ref', ref.width, ref.height, ref.rgba, 4) : image;
   const graph = fillWorkflow(workflow, { image, mask: maskName, ref: refName, prompt, negative, seed, width, height });
   const queued = await request('/prompt', {
     method: 'POST', headers: { 'content-type': 'application/json' },

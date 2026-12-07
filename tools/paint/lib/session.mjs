@@ -8,6 +8,7 @@ import { decodePng } from '../../lib/png.mjs';
 
 export const SESSION_SCHEMA = 'beiming-paint-session/v1';
 export const RUN_FILE = 'paint-run.json';
+const LOCK_FILE = RUN_FILE + '.lock';
 
 function compareKeys(a, b) {
   // 同一非基本平面码点占两个 UTF-16 码元，不能用默认的码元排序。
@@ -54,11 +55,28 @@ function recordError(message) {
   return new CliError('contract.paint-session', message, { hint: '删掉这个输出目录重跑' });
 }
 
-function outputPath(dir, rel) {
-  if (typeof rel !== 'string' || !rel || path.win32.parse(rel).root || rel.includes('\\') || rel.split('/').includes('..')) {
-    throw new CliError('contract.paint-session', '产物路径必须相对输出目录', { hint: '用正斜杠分隔目录' });
+const relative = rel => typeof rel === 'string' && rel && !path.win32.parse(rel).root && !rel.includes('\\') && !rel.split('/').includes('..');
+
+// 从输出根目录往下逐段检查，任一段是符号链接就拒绝，读写不会被引到目录外；不存在的段不算错。
+function inside(root, rel) {
+  const seen = [];
+  for (const part of rel.split('/')) {
+    if (!part || part === '.') continue;
+    seen.push(part);
+    let stat;
+    try { stat = fs.lstatSync(path.join(root, ...seen)); } catch { break; }
+    if (stat.isSymbolicLink()) {
+      throw new CliError('contract.paint-session', `输出目录里的 ${seen.join('/')} 是符号链接，不能跟着它读写目录外的文件`, {
+        hint: '把它换成普通目录或文件',
+      });
+    }
   }
-  return path.join(dir, rel);
+  return path.join(root, rel);
+}
+
+function outputPath(dir, rel) {
+  if (!relative(rel)) throw new CliError('contract.paint-session', '产物路径必须相对输出目录', { hint: '用正斜杠分隔目录' });
+  return inside(dir, rel);
 }
 
 function viewFile(id) {
@@ -76,12 +94,14 @@ function writeFile(file, data) {
 }
 
 function save(s, changes) {
-  writeFile(path.join(s.dir, RUN_FILE), JSON.stringify({ ...s.data, ...changes }, null, 1) + '\n');
+  writeFile(inside(s.dir, RUN_FILE), JSON.stringify({ ...s.data, ...changes }, null, 1) + '\n');
   Object.assign(s.data, changes);
 }
 
 function matches(dir, rel, digest) {
-  try { return sha256(fs.readFileSync(outputPath(dir, rel))) === digest; } catch { return false; }
+  if (!relative(rel)) return false;
+  const file = inside(dir, rel);
+  try { return sha256(fs.readFileSync(file)) === digest; } catch { return false; }
 }
 
 function loadRecord(file, inputs, mesh, createdAt) {
@@ -106,24 +126,36 @@ function loadRecord(file, inputs, mesh, createdAt) {
 
 export function openSession(dir, { inputs, mesh, createdAt }) {
   if (typeof createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(createdAt)) throw new TypeError('createdAt 必须是日期时间字符串');
-  try {
-    fs.mkdirSync(path.join(dir, 'views'), { recursive: true });
-  } catch (error) {
-    throw new CliError('failure.paint-write', `建立视角目录失败：${error.message}`, { hint: '检查输出目录权限' });
-  }
-  const file = path.join(dir, RUN_FILE);
+  const mkdir = target => {
+    try { fs.mkdirSync(target, { recursive: true }); } catch (error) {
+      throw new CliError('failure.paint-write', `建立输出目录失败：${error.message}`, { hint: '检查输出目录权限' });
+    }
+  };
+  mkdir(dir);
+  const root = fs.realpathSync(dir);
+  const file = inside(root, RUN_FILE);
+  inside(root, LOCK_FILE);
   const release = acquireLock(file);
   try {
+    if (!fs.existsSync(file)) {
+      const [other] = fs.readdirSync(root).filter(name => name !== LOCK_FILE).sort();
+      if (other !== undefined) {
+        throw new CliError('contract.paint-session', `输出目录里已有 ${other}，但没有会话记录，开新会话会盖掉它`, {
+          hint: '换一个不存在或空的输出目录',
+        });
+      }
+    }
     const data = loadRecord(file, inputs, mesh, createdAt);
     const warnings = [];
     for (const id of Object.keys(data.views).sort((a, b) => Number(a) - Number(b))) {
-      if (matches(dir, viewFile(id), data.views[id]?.sha256)) continue;
+      if (matches(root, viewFile(id), data.views[id]?.sha256)) continue;
       delete data.views[id];
       data.partial = true;
       warnings.push({ code: 'paint.view-dropped', message: `视角 ${id} 的图缺失或校验不符，会重画`, hint: null });
     }
-    const session = { dir, data, warnings, release };
+    const session = { dir: root, data, warnings, release };
     save(session, {});
+    mkdir(inside(root, 'views'));
     return session;
   } catch (error) {
     release();
@@ -149,7 +181,8 @@ export const pendingViews = s => viewOrder(s).filter(id => !Object.hasOwn(s.data
 
 export function recordView(s, id, png, { requestId, backend }) {
   const file = viewFile(id);
-  const output = writeOutput(s, file, png);
+  // 视角图是会话自定的固定名：没登记的同名图只会是上次写完图、没来得及记账的残留，允许替换；产物不享受这个例外。
+  const output = put(s, file, png, true);
   const view = { file, sha256: output.sha256, requestId, backend };
   save(s, { views: { ...s.data.views, [id]: view }, partial: true });
 }
@@ -157,7 +190,8 @@ export function recordView(s, id, png, { requestId, backend }) {
 export function readView(s, id) {
   const file = viewFile(id);
   let png;
-  try { png = fs.readFileSync(path.join(s.dir, file)); } catch { /* 缺失与摘要不符都需要续跑。 */ }
+  const full = inside(s.dir, file);
+  try { png = fs.readFileSync(full); } catch { /* 缺失与摘要不符都需要续跑。 */ }
   if (!png || sha256(png) !== s.data.views[id]?.sha256) {
     throw new CliError('contract.paint-session', `视角 ${id} 的图在本次运行中被改动`, { hint: '重跑同一命令' });
   }
@@ -166,9 +200,28 @@ export function readView(s, id) {
   }
 }
 
-export function writeOutput(s, rel, data) {
-  writeFile(outputPath(s.dir, rel), data);
+function put(s, rel, data, replaceable, claim) {
+  if (relative(rel) && [RUN_FILE, LOCK_FILE].includes(path.posix.normalize(rel))) {
+    throw new CliError('contract.paint-session', `产物不能叫 ${rel}：这个名字留给会话自己`, { hint: '换一个产物名' });
+  }
+  const file = outputPath(s.dir, rel);
+  if (!replaceable) {
+    if (fs.existsSync(file)) {
+      throw new CliError('contract.paint-session', `输出目录里已有 ${rel}，它不是这次会话登记过的产物，不覆盖`, {
+        hint: '挪走这个文件，或换一个空的输出目录',
+      });
+    }
+    claim?.();
+  }
+  writeFile(file, data);
   return { path: rel, sha256: sha256(data) };
+}
+
+export function writeOutput(s, rel, data) {
+  const outputs = Array.isArray(s.data.outputs) ? s.data.outputs : [];
+  // 先记账再写：写完产物、没来得及收尾就中断时，续跑认得这是会话自己的文件。
+  return put(s, rel, data, outputs.some(output => output?.path === rel),
+    () => save(s, { outputs: [...outputs, { path: rel, sha256: sha256(data) }] }));
 }
 
 export function finishSession(s, outputs) {

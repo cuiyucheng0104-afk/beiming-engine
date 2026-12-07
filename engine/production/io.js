@@ -68,7 +68,12 @@ const tempIn = (dir, stem) => join(dir, `.${stem}.tmp-${process.pid}-${randomByt
 function writeDurable(path, text, flag) {
   const fd = openSync(path, flag);
   try {
-    writeSync(fd, text);
+    const bytes = Buffer.from(text);
+    for (let done = 0; done < bytes.length;) {
+      const n = writeSync(fd, bytes, done);
+      if (!(n > 0)) throw new Error(`写入 ${path} 中断：只写了 ${done}/${bytes.length} 字节`);
+      done += n;
+    }
     try { fsyncSync(fd); } catch { /* 部分文件系统不支持 fsync */ }
   } finally {
     closeSync(fd);
