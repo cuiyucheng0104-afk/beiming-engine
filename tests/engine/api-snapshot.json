@@ -387,6 +387,8 @@
    "exports": [
     "computeBudgetAdvice",
     "orderAutoregressiveViews",
+    "planAdaptiveScene",
+    "planObjectViews",
     "probeViewsCpu",
     "sampleShotViews"
    ]
