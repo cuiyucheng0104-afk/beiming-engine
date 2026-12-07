@@ -56,6 +56,41 @@ test('未知参数 exit 2；--json 时 stdout 是唯一一个信封对象', asyn
   assert.equal(j.json.error.code, 'usage.unknown-option', '与 tools/lib/cli.mjs 同一套用法错误码');
 });
 
+test('--json 且 GITHUB_ACTIONS=true：fail / env / skip 三种状态都触发注解时 stdout 仍只有那一个可解析的 JSON 信封', async t => {
+  const missingNode = `import test from 'node:test';\nimport x from 'bm-not-installed-pkg';\ntest('x', () => x);\n`;
+  const { root, cleanup } = makeRepo({
+    'package.json': JSON.stringify({ name: 'x', private: true, devDependencies: { 'bm-not-installed-pkg': '1.0.0' } }),
+    'tests/fail/a.test.mjs': FAIL_NODE,
+    'tests/env/a.test.mjs': missingNode,
+    'tests/skip/suite.json': JSON.stringify({ requires: ['gpu'] }),
+    'tests/skip/g.test.mjs': BOOM,
+  });
+  t.after(cleanup);
+  const summary = path.join(root, 'step-summary.md');
+  const r = await runNode(RUN_TESTS, ['--root', root, '--json'], { env: { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary } });
+  assert.equal(r.code, 3, r.stderr);
+  assert.ok(r.json, `stdout 必须是单个 JSON：${r.stdout.slice(0, 400)}`);
+  assert.equal(r.json.error.code, 'DEPS_MISSING');
+  assert.deepEqual(r.json.suites.map(s => [s.id, s.status]).sort(), [['env:node', 'env'], ['fail:node', 'fail'], ['skip:node', 'skip']]);
+  assert.doesNotMatch(r.stdout, /::(error|notice|warning|group|endgroup)/, '注解不得写进 --json 的 stdout');
+  // 注解一个都不少，只是改走 stderr（GitHub Actions 同样识别 stderr 里的工作流命令）
+  assert.match(r.stderr, /::error title=环境缺依赖：env%3Anode::/);
+  assert.match(r.stderr, /::error [^\n]*title=测试失败：/);
+  assert.match(r.stderr, /::notice title=测试组跳过：skip%3Anode::/);
+  assert.ok(fs.existsSync(summary), '步骤汇总仍要写进 $GITHUB_STEP_SUMMARY');
+  assert.match(fs.readFileSync(summary, 'utf8'), /测试（run-tests）/);
+  // 不带 --json 时行为完全不变：注解回到 stdout
+  const plain = await runNode(RUN_TESTS, ['--root', root], { env: { GITHUB_ACTIONS: 'true' } });
+  assert.equal(plain.code, 3, plain.stderr);
+  assert.match(plain.stdout, /::error title=环境缺依赖：env%3Anode::/);
+  assert.match(plain.stdout, /::notice title=测试组跳过：skip%3Anode::/);
+  // --json --help：用法改走 stderr，stdout 仍是合法 JSON
+  const help = await runNode(RUN_TESTS, ['--help', '--json']);
+  assert.equal(help.code, 0);
+  assert.ok(help.json, `stdout 应是 JSON：${help.stdout.slice(0, 200)}`);
+  assert.match(help.stderr, /用法：node tools\/run-tests\.mjs/);
+});
+
 test('发现：跳过 cases/、films/、packages/、fixtures/、node_modules/ 与点开头的目录', async t => {
   const { root, cleanup } = passRepo();
   t.after(cleanup);

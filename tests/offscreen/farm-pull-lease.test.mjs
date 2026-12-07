@@ -503,12 +503,13 @@ test('P2 回归（受管 worker 空转）：本机受管 worker 启动参数固�
 });
 
 test('P2 回归（墙钟预算）：maxWallMs 预算定时器不可被心跳续期重置，触顶上报 timeout.budget 且零残留 timer', async (t) => {
+  // 租约 600 ms、预算 900 ms：机器一卡几百毫秒时，租约不会抢在预算定时器前过期
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 120, maxAttempts: 1 });
+  const server = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q'), casDir: path.join(dir, 'cas'), defaultLeaseMs: 600, maxAttempts: 1 });
   t.after(() => server.close());
   const enq = await server.queue.enqueue({
-    idempotencyKey: 'wall-budget-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 220, maxAttempts: 1,
+    idempotencyKey: 'wall-budget-1', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 900, maxAttempts: 1,
     payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000004', from: 0, to: 4 },
   });
   let heartbeats = 0, aborted = false, sentinelExpired = false;
@@ -516,7 +517,7 @@ test('P2 回归（墙钟预算）：maxWallMs 预算定时器不可被心跳续�
   const timeoutsBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
   const sum = await runPullLeaseWorker({
     baseUrl: server.url, authToken: server.authToken, workerId: 'node-budget',
-    leaseMs: 120, heartbeatMs: 30, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
+    leaseMs: 600, heartbeatMs: 30, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 1,
     onEvent: (ev) => {
       if (ev.type === 'heartbeat') heartbeats++;
       if (ev.type === 'failed') failedCodes.push(ev.code);

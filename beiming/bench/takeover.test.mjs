@@ -793,10 +793,10 @@ test('默认路由保留显式帧源，满四周的准确瞬间结束并行对�
   for (const label of ['批准', '盲选', '稳态 2.97', '负校准 2/2', '帧包', 'hidden-03', '28 天', '余 0']) assert.ok(report.includes(label));
 });
 
-test('CLI 从真实 Git 对象读取预登记，核对来源提交、实际提交时间与盲选摘要', t => {
+// 带预登记提交的临时仓库与 verify 的调用器：证据文件、摘要、绑定好的盲选都备齐，返回 verify(预登记引用, 额外参数)。
+function preregRepo(t, env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))) {
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'takeover-git-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const opts = { cwd: dir, encoding: 'utf8', env };
   const git = (args, input) => execFileSync('git', args, { ...opts, input }).trim();
   git(['init', '--quiet', '--template=']);
@@ -827,8 +827,12 @@ test('CLI 从真实 Git 对象读取预登记，核对来源提交、实际提�
     '--blind', 'blind', '--blind-prereg-ref', ref, ...extra], opts);
   const committedAt = '2024-01-01T00:00:00Z';
   const plan = bindBlind(commit, committedAt);
-  const originalPin = independentDigest(plan);
-  const verify = (ref, ...extra) => invoke(ref, '--expected-prereg-digest', originalPin, ...extra);
+  const pin = independentDigest(plan);
+  return { dir, opts, git, rules, storePlan, write, bindBlind, invoke, commit, blob, first, input, committedAt, plan, pin, verify: (ref, ...extra) => invoke(ref, '--expected-prereg-digest', pin, ...extra) };
+}
+
+test('CLI 从真实 Git 对象读取预登记，核对来源提交、实际提交时间与盲选摘要', t => {
+  const { storePlan, rules, write, bindBlind, invoke, commit, blob, first, input, committedAt, plan, verify } = preregRepo(t);
   write('prereg.json', { ...plan, effectiveSampleSize: 31 });
   const ref = commit + ':prereg.json';
   const noPin = invoke(ref);
@@ -869,6 +873,60 @@ test('CLI 从真实 Git 对象读取预登记，核对来源提交、实际提�
   const changed = verify(replacement.commit + ':prereg.json');
   assert.equal(changed.status, 4);
   assert.match(changed.stderr, /可信预登记/);
+});
+
+// PATH 最前面放一个 git 垫片并记录每次调用：old 模拟 Git 2.46 之前的版本（不认识 --no-lazy-fetch，退出 129），new 接受它。
+function gitShim(mode) {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'takeover-git-shim-'));
+  const log = path.join(dir, 'shim.log');
+  const real = process.env.PATH.split(path.delimiter).map(d => path.join(d, 'git')).find(f => {
+    try { fs.accessSync(f, fs.constants.X_OK); return fs.statSync(f).isFile(); } catch { return false; }
+  });
+  fs.writeFileSync(path.join(dir, 'git'), `#!/usr/bin/env node
+const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, [process.env.GIT_TERMINAL_PROMPT, process.env.GIT_ALLOW_PROTOCOL, args.join(' ')].join('|') + '\\n');
+if (${JSON.stringify(mode)} === 'old' && args.includes('--no-lazy-fetch')) { console.error('unknown option: --no-lazy-fetch'); process.exit(129); }
+const r = spawnSync(${JSON.stringify(real)}, args.filter(a => a !== '--no-lazy-fetch'), { stdio: 'inherit' });
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  return { dir, log };
+}
+
+test('预登记的 Git 读取：旧版 Git（不认识 --no-lazy-fetch）照常通过，离线环境照设，部分克隆的仓库只在不支持禁懒拉取时拒读', { skip: process.platform === 'win32' && '用 git 垫片模拟 Git 版本' }, t => {
+  const setup = mode => {
+    const { dir: shimDir, log } = gitShim(mode);
+    t.after(() => fs.rmSync(shimDir, { recursive: true, force: true }));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+    env.PATH = shimDir + path.delimiter + env.PATH;
+    return { ...preregRepo(t, env), log };
+  };
+  for (const mode of ['old', 'new']) {
+    const { commit, verify, log } = setup(mode);
+    const ref = commit + ':prereg.json';
+    const run = verify(ref);
+    assert.equal(run.status, 0, `${mode}：${run.stderr}`);
+    const reads = fs.readFileSync(log, 'utf8').split('\n').filter(line => line.includes('--no-replace-objects'));
+    assert.ok(reads.length >= 4, `${mode}：读预登记的 Git 调用要带 --no-replace-objects`);
+    for (const line of reads) {
+      assert.ok(line.startsWith('0||'), `${mode}：读预登记须设 GIT_TERMINAL_PROMPT=0 与空的 GIT_ALLOW_PROTOCOL：${line}`);
+      assert.equal(line.includes('--no-lazy-fetch'), mode === 'new', `${mode}：--no-lazy-fetch 只在 Git 支持时传：${line}`);
+    }
+  }
+  for (const [mode, status] of [['old', 4], ['new', 0]]) {
+    const { git, commit, verify, log } = setup(mode);
+    const ref = commit + ':prereg.json';
+    git(['config', 'extensions.partialClone', 'origin']);
+    git(['config', 'remote.origin.promisor', 'true']);
+    const run = verify(ref);
+    assert.equal(run.status, status, `${mode} + 部分克隆：${run.stderr}`);
+    const touched = fs.readFileSync(log, 'utf8').split('\n').some(line => /--no-replace-objects[^\n]*\b(cat-file|show)\b/.test(line));
+    assert.equal(touched, status === 0, `${mode} + 部分克隆：${status === 0 ? '照常读对象' : '拒读之前不得碰对象库'}`);
+    if (status !== 0) {
+      assert.equal(JSON.parse(run.stdout).error.code, 'contract.takeover');
+      assert.match(run.stderr, /部分克隆/);
+    }
+  }
 });
 
 test('CLI 实际读写、复验和路由，失败不覆盖原记录或回显输入路径', t => {

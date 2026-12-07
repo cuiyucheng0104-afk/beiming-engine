@@ -19,12 +19,23 @@
 //              任何曝光下都看不出来。门限（k、能量比、分位）一个都没有动；该判法变更（PR #356）与下述负对照倍率调整一并追溯登记在 beiming/verify/signoffs.json
 //     welch    只记不判（level5.recordOnly）：核心 16 个种子对参考包 16 个种子
 //   另判 color 的亮度（Rec.709）第 level5.percentiles 分位：核心 16 个种子的均值图对参考包收敛图，相对差 ≤ level5.percentileRel。
+//   参考的那一分位是 0 时（世界对相机不可见，背景全黑，低分位落在背景上）相对差没有意义：核心也是 0 算一致，否则判不过。
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
 //   负对照两条，各出 4 个种子：
 //     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
 //     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE，每一个分灯组层都必须从过变成不过：同一批种子（正式那一轮生产参考的前
-//     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。
-//   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
+//     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。参考和核心这一层没乘、
+//     乘了都全黑的（这盏灯照不到这一帧，乘了还是全黑）不计入；计入的层一层都没有时不算判出。
+//   自适应采样（--compare-adaptive）：同一（场景包, 帧）每一套另开自适应采样（render-pack --adaptive-threshold ADAPTIVE.threshold，
+//   最少样本数取参考包采样数的四分之三，见 ADAPTIVE）再出 16 个种子判一遍。开了的那一轮判这几项：每一层的能量比、color 的 HDR-FLIP
+//   对地板、亮度分位；子层（光路通道、分灯组）的 HDR-FLIP 照算、写进报告，这一层的 floor.recordOnly 为真，只记不判；不算 Welch。
+//   为什么子层只记不判见 ADAPTIVE。开与不开的判定只在这几项上比，要完全一致；不开的那一轮照旧是正式的第 5 级，全判，自己要过。
+//   另有一条负对照：生产参考那一套用过松的阈值（ADAPTIVE.negative）出 4 个种子，判法同开了的那一轮，被判的几项里至少一项要从过变成
+//   不过。逐项比同一批种子（正式那一轮的前 4 个）：不开时这一项过、负对照不过才算；能量比取这 4 个种子逐种子能量比的均值（参考全黑的层：正式
+//   那一轮全黑就算过），HDR-FLIP 两边都是种子 0，亮度分位读正式那一轮另记的前 4 个种子均值图的分位（firstSeedsPercentiles）；不开时就不过的项不算（--no-negative 时
+//   与别的负对照一起不跑）。
+//   各套记每个像素实际采了的样本数的均值（render-pack 统计的 adaptive.samplesMean，种子间取平均）与墙钟秒数。
+//   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--compare-adaptive] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
 //   color、八个光路通道之一或场景包里某盏灯的分灯组，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
 // 退出码：0 全部过；4 有一项不过或有漏判；3 缺工具链或参考包；2 用法错误。
@@ -51,6 +62,37 @@ export const REF_FILTER = ['--pixel-filter', 'box', '--filter-width', '1'];
 export const NEGATIVE_SEEDS = SEEDS.slice(0, 4);
 /** 分灯组的负对照：每盏灯的功率乘这个数（原 1.05 贴着能量比上限 1.05，4 种子随机抖动易擦边误报负对照失效；升至 1.10，floor-gate.json 中 level5.energy [0.95, 1.05] 门限不动） */
 export const LIGHT_NEGATIVE = 1.1;
+/** 自适应采样的对照（--compare-adaptive）：噪声阈值取 Cycles 界面的缺省 0.01，最少样本数取参考包采样数的 minShare（四分之三）。最少样本数
+ *  不能照 Cycles 自动取（阈值 0.01 时 64）：第 5 级拿种子 0 对参考包 seed00 的 HDR-FLIP 比参考包两个种子之间的地板，门是 k = 1.25 倍，地板是
+ *  满采样（1024）的参考定的。RTX 5090、种子 0、塑料件生产参考的 color：最少样本数自动（平均 82 个样本）是地板的 2.01 倍，最少取一半（平均 529
+ *  个）1.115 倍，头部 1.227 倍，离门太近，取四分之三。
+ *  【实测】苹果 M5 Pro、16 个种子、最少 768 个（平均 784 到 787 个样本），种子 0 的 HDR-FLIP 是地板的几倍（物理 / 生产参考，不开 → 开）：塑料件
+ *  color 0.967 / 0.968 → 1.031 / 1.036，在门内；子层里有三层超门：直接漫反射 1.134 → 1.437、直接光泽 1.099 → 1.362、环境 1.018 → 1.412 / 1.423，
+ *  其余子层在门内；开了的那一轮各层能量比 0.9975 到 1.0094，亮度分位都过。同一张（物理参考、种子 0）不开自适应、固定 784 个样本：color 1.032、
+ *  直接漫反射 1.437、直接光泽 1.362、环境 1.412，四项与开了的最大相差约 0.0011 倍地板；固定 512 个：1.093、1.526、1.467、1.901。开自适应在这个场景里平均采样数
+ *  接近固定 784 个，读数也几乎相同，差在样本预算，不在实现。Cycles 的停采判据只读合成的 color 一层和它的半份缓冲（这里照搬），光路通道与分灯组的噪声不受阈值约束；
+ *  子层的地板却是满采样的，Cycles 自己开了自适应也过不了。所以开了的那一轮子层的 HDR-FLIP 只记不判（见文件头）。头部的旧场景包（有自相交面）
+ *  不开就不过：color 1.30 / 1.34，开了 1.34 / 1.38。
+ *  负对照用过松的阈值 0.5、最少 16 个样本（第一次检查在第 32 个样本之后，几乎全部像素在那里停采），4 个种子：各层能量比 0.9965 到 1.0179，都在
+ *  门内；塑料件 color 2.78 倍，判得出；头部 color 2.58 倍，但不开时就不过、不算数，那一次没记亮度分位（前 4 个种子的与负对照的），
+ *  判没判出定不了 */
+export const ADAPTIVE = { threshold: 0.01, minShare: 0.75, negative: { threshold: 0.5, minSamples: 16 } };
+/** 开自适应采样的出图参数（接在 coreArgs 后面） */
+export const adaptiveArgs = ({ threshold, minSamples = 0 }) => ['--adaptive-threshold', String(threshold), ...(minSamples ? ['--adaptive-min-samples', String(minSamples)] : [])];
+const flipPass = (floor) => floor.status === 'pass' || floor.status === 'black';
+/** 开了自适应的那一轮判的几项上的判定（见文件头）：每一层的能量比、color 的 HDR-FLIP、亮度各分位。--compare-adaptive 拿开与不开的这一份比 */
+export const verdicts = (p) => ({
+  energy: p.channels.map((c) => [c.name, c.energyOk]),
+  flip: p.channels.filter((c) => c.name === 'color').map((c) => [c.name, flipPass(c.floor)]),
+  percentiles: p.percentiles.map((q) => [q.p, q.pass]),
+});
+/** 开与不开自适应采样的判定比：上面这几项完全一致；不开的那一轮（正式的第 5 级）全判要过，开的那一轮这几项都要过 */
+export function compareAdaptive(off, on) {
+  const a = verdicts(off), b = verdicts(on), same = JSON.stringify(a) === JSON.stringify(b);
+  const onOk = Object.values(b).every((items) => items.every(([, ok]) => ok));
+  return { same, ok: same && off.ok && onOk, off: { ok: off.ok, ...a }, on: { ok: onOk, ...b } };
+}
+
 /** 每一套参考包都必须有的层：color 与八个光路通道（另要至少一个分灯组）；缺了记漏判，不由参考包自己说判哪几层 */
 export const REQUIRED = ['color', ...LIGHT_PATHS];
 
@@ -140,7 +182,7 @@ export function renderSeed(bin, packDir, { frame: k, size: [w, h], spp, seed, ov
   const s = JSON.parse(fs.readFileSync(stats, 'utf8'));
   // 16 个种子的出层都要留到逐层判完，一张 1080p 约 560 MB：不判的层（降噪特征、辅助层、表面颜色）当场删掉
   for (const f of fs.readdirSync(path.join(dir, 'passes'))) if (/^(denoise|depth|motion|normal|objectId)|Color\.f32$/.test(f)) fs.rmSync(path.join(dir, 'passes', f));
-  return { dir, adapter: s.adapter ?? s.gpu ?? null, seconds };
+  return { dir, adapter: s.adapter ?? s.gpu ?? null, seconds, samplesMean: s.adaptive?.samplesMean ?? null };
 }
 
 /** 判定场景包是否满足「分层严格互斥」条件，允许用 color - Σ(lampGroups) 精确派生 lightgroup:world：
@@ -266,10 +308,39 @@ export function scaledLightsPack(packDir, factor, out) {
 /** 分灯组负对照的一层算不算判出：before 是正式那一轮（没乘）这一层的判定，after 是乘了之后的。同一批种子（前 count 个；HDR-FLIP 两边都用
  *  种子 0）没乘之前要过，乘了之后判不过。没乘之前就不过的层分不出是不是灯变了，不算 */
 export function lightNegativeCaught(before, after, count = NEGATIVE_SEEDS.length) {
-  const part = before?.energySeeds?.slice(0, count) ?? [];
-  const energy = part.length === count ? part.reduce((a, x) => a + x, 0) / count : null;
+  const energy = firstSeedsEnergy(before, count);
   const ok = energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1] && before.floor.status === 'pass';
   return { before: { energy, floor: before?.floor.status ?? null, ok }, caught: ok && !after.ok };
+}
+/** 这一层没乘、乘了都全黑（参考和核心都是）：这盏灯照不到这一帧，功率乘多少都还是全黑 */
+const lampDark = (c) => c.before?.floor === 'black' && c.floor === 'black';
+/** 分灯组负对照整条算不算判出：channels 是逐层的判定（brief 加 before、caught）。全黑的层不计入，其余每一层都要判出；
+ *  计入的层一层都没有，不算判出 */
+export function lightNegativeCaughtAll(channels) {
+  const counted = channels.filter((c) => !lampDark(c));
+  return counted.length > 0 && counted.every((c) => c.caught);
+}
+/** 正式那一轮这一层前 count 个种子的能量比（逐种子能量比的均值）；收敛图这一层整帧和为 0、没有逐种子能量比时为 null */
+const firstSeedsEnergy = (c, count) => { const part = c?.energySeeds?.slice(0, count) ?? []; return part.length === count ? part.reduce((a, x) => a + x, 0) / count : null; };
+
+/** 自适应采样负对照逐项比（见文件头）：被判的几项（verdicts）里，同一批种子不开时这一项过、负对照 neg 不过，这一项算判出。base 是正式那一轮
+ *  （不开）的那一套。参考全黑的层没有能量比：正式那一轮 16 个种子全黑（energyOk）时前几个种子也全黑，能量比这一项算过；不全黑时正式那一轮
+ *  已经不过，算不出。不开时就不过（before 为 false）或算不出（null，另有没记前几个种子的分位）的项不算 */
+export function adaptiveNegativeItems(base, neg, count = NEGATIVE_SEEDS.length) {
+  const layer = (name) => base.channels.find((c) => c.name === name);
+  const before = {
+    energy: (name) => {
+      const c = layer(name), e = firstSeedsEnergy(c, count);
+      if (e === null) return c?.energySeeds === null && c.energyOk ? true : null;
+      return e >= LIMITS.energy[0] && e <= LIMITS.energy[1];
+    },
+    flip: (name) => (layer(name) ? flipPass(layer(name).floor) : null),
+    percentiles: (p) => base.firstSeedsPercentiles?.find((q) => q.p === p)?.pass ?? null,
+  };
+  return Object.entries(verdicts(neg)).flatMap(([item, list]) => list.map(([name, ok]) => {
+    const b = before[item](name);
+    return { item, name, before: b, after: ok, caught: b === true && !ok };
+  }));
 }
 
 /** numpy 默认（线性插值）的分位数，p 是 0 到 100 */
@@ -278,21 +349,31 @@ export function percentile(sorted, p) {
   return i + 1 < sorted.length ? sorted[i] + f * (sorted[i + 1] - sorted[i]) : sorted[i];
 }
 
+/** color 亮度的分位：核心各种子 colors 的均值图对收敛图；种子多于 count 个时另记前 count 个种子均值图的（firstSeedsPercentiles，自适应
+ *  采样负对照的「不开时过不过」），否则为 null */
+export const colorPercentiles = (colors, converged, count = NEGATIVE_SEEDS.length) => ({
+  percentiles: lumaPercentiles(meanImage(colors), converged),
+  firstSeedsPercentiles: colors.length > count ? lumaPercentiles(meanImage(colors.slice(0, count)), converged) : null,
+});
+
 /** color 亮度的分位：核心均值图对参考包收敛图 */
 export function lumaPercentiles(core, ref) {
   const lum = (rgb) => { const n = rgb.length / 3, l = new Float64Array(n); for (let i = 0; i < n; i++) l[i] = luma(rgb, i); return l.sort(); };
   const c = lum(core), r = lum(ref);
   return LIMITS.percentiles.map((p) => {
-    const cv = percentile(c, p), rv = percentile(r, p), rel = rv > 0 ? (cv - rv) / rv : null;
+    const cv = percentile(c, p), rv = percentile(r, p);
+    // 参考这一分位是 0（背景对相机不可见时全黑）：两边都是 0 才一致，相对差记 0；核心不是 0 时没有相对差，判不过
+    const rel = rv > 0 ? (cv - rv) / rv : rv === 0 && cv === 0 ? 0 : null;
     return { p, core: cv, ref: rv, rel, pass: rel !== null && Math.abs(rel) <= LIMITS.percentileRel };
   });
 }
 
 /** 一层的判定：cores 是核心各种子，seeds 是参考包各种子，converged 是收敛图。packFloor 为真（color）时地板照清单的 floor 原样判，
  *  清单没填全就是 unset、不过（参考包契约 RP3）；为假时现算（参考包 seed00 对 seed01）。exposure 是子层用的曝光区间（color 层的，
- *  见文件头），给了就拿它判，这一层自己的曝光区间下的读数记进 floor.ownExposure、不判；不给就用这一层自己的。
+ *  见文件头），给了就拿它判，这一层自己的曝光区间下的读数记进 floor.ownExposure、不判；不给就用这一层自己的。flipRecordOnly 为真
+ *  （开了自适应采样的那一轮的子层）时 HDR-FLIP 照算，floor.recordOnly 记为真，只记不判。
  *  energySeeds 是核心逐种子的能量比（整帧和对收敛图），分灯组的负对照拿前几个种子的重算「没乘之前过不过」 */
-export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true, exposure = null }) {
+export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true, exposure = null, flipRecordOnly = false }) {
   const flip = (a, b, e) => hdrFlip(frame(w, h, a), frame(w, h, b), e ? { exposure: e } : {}).value;
   const value = flip(seeds[0], cores[0], exposure);
   const refBlack = allZero(converged) && seeds.every(allZero);
@@ -325,13 +406,15 @@ export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFlo
     const own = { value: flip(seeds[0], cores[0]), floor: flip(seeds[0], seeds[1]) };
     floor.ownExposure = { ...own, ratio: own.floor > 0 ? own.value / own.floor : null, recordOnly: true };
   }
-  const floorOk = floor.status === 'pass' || floor.status === 'black';
+  if (flipRecordOnly) floor.recordOnly = true;
+  const floorOk = floor.recordOnly || flipPass(floor);
   const welchOk = !wg || wg.recordOnly || wg.pass;
   return { name, energy, energySeeds, energyOk, floor, welch: wg, ok: energyOk && floorOk && welchOk };
 }
 
-/** 判一套参考：核心出 seeds 个种子，逐层判，color 另判亮度分位 */
-export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch = true, packDir = null, log = () => {} } = {}) {
+/** 判一套参考：核心出 seeds 个种子，逐层判，color 另判亮度分位。subLayerFlipRecordOnly 为真（开了自适应采样的那一轮）时子层的
+ *  HDR-FLIP 只记不判 */
+export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, extra = [], welch = true, subLayerFlipRecordOnly = false, packDir = null, log = () => {} } = {}) {
   const address = g.refs[profile];
   const probe = JSON.parse(fs.readFileSync(path.join(root, 'refs', address, 'ref.json'), 'utf8'));
   const names = judgedChannels(probe);
@@ -344,26 +427,27 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
   const exposure = hdrFlipExposure(frame(w, h, cyc.load(cyc.seeds[0], 'color')));
   const runs = seeds.map((seed) => {
     log(`  ${profile} 种子 ${seed}`);
-    return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: args ?? coreArgs(ref), dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
+    return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: [...(args ?? coreArgs(ref)), ...extra], dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
   });
   const packManifest = JSON.parse(fs.readFileSync(path.join(packDir, 'pack.json'), 'utf8'));
   const worldCtx = { pack: packManifest };
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
       cores: runs.map((r) => coreLayer(r.dir, name, n, worldCtx)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
-      ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure,
+      ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure, flipRecordOnly: subLayerFlipRecordOnly && name !== 'color',
     }));
-    const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));
+    const { percentiles, firstSeedsPercentiles } = colorPercentiles(runs.map((r) => coreLayer(r.dir, 'color', n)), cyc.load('converged.exr', 'color'));
     return {
-      profile, ref: address, adapter: runs[0].adapter, spp: ref.samples, size: [w, h], seeds: seeds.length, args: args ?? coreArgs(ref),
+      profile, ref: address, adapter: runs[0].adapter, spp: ref.samples, size: [w, h], seeds: seeds.length, args: [...(args ?? coreArgs(ref)), ...extra],
       subLayerExposure: { from: 'color', start: exposure.startExposure, stop: exposure.stopExposure },
-      seconds: runs.reduce((a, r) => a + r.seconds, 0), channels, percentiles,
+      seconds: runs.reduce((a, r) => a + r.seconds, 0), channels, percentiles, firstSeedsPercentiles,
+      samplesMean: runs.every((r) => r.samplesMean !== null) ? runs.reduce((a, r) => a + r.samplesMean, 0) / runs.length : null,
       ok: channels.every((c) => c.ok) && percentiles.every((p) => p.pass),
     };
   } finally { for (const r of runs) fs.rmSync(r.dir, { recursive: true, force: true }); }
 }
 
-const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
+const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null, floorRecordOnly: c.floor.recordOnly ?? false });
 
 export function lampPowerNegative(root, bin, g, base, log) {
   const control = { name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame };
@@ -374,10 +458,37 @@ export function lampPowerNegative(root, bin, g, base, log) {
   const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
     .filter((c) => lampSet.has(c.name))
     .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
-  return { ...control, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) };
+  const channels = lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught }));
+  return { ...control, caught: lightNegativeCaughtAll(channels), channels };
 }
 
-export async function runLevel5({ root, only, negative = true, log = () => {} }) {
+/** 自适应采样的对照（--compare-adaptive）：rows 是正式那一轮（不开）。每一套开了再判一遍，只判每一层的能量比、color 的 HDR-FLIP、亮度分位
+ *  （子层的 HDR-FLIP 只记不判，不算 Welch），这几项的判定要与不开的完全一致，不开的那一轮全判要过；negative 为真时另跑负对照，见文件头 */
+export function adaptiveComparison(root, bin, points, rows, lost, log, negative = true) {
+  const usable = (g, p) => g.refs[p] && !lost.some((m) => m.pack === g.pack && m.frame === g.frame && m.profile === p);
+  const compared = [], negatives = [];
+  for (const g of points) {
+    const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles;
+    for (const p of PROFILES.filter((x) => usable(g, x))) {
+      // （Blender 界面的最少样本数到 4096 为止，render-pack 照它收）
+      const minSamples = Math.min(4096, Math.floor(base[p].spp * ADAPTIVE.minShare));
+      log(`自适应采样 ${g.pack} 第 ${g.frame} 帧 ${p}：噪声阈值 ${ADAPTIVE.threshold}、最少 ${minSamples} 个样本，${SEEDS.length} 个种子`);
+      const on = judgeProfile(root, bin, g, p, { extra: adaptiveArgs({ threshold: ADAPTIVE.threshold, minSamples }), welch: false, subLayerFlipRecordOnly: true, log });
+      // 开了的那一轮要有渲染程序报的实际样本数：没有就是自适应采样没开上，判定一致也不算
+      const cmp = compareAdaptive(base[p], on);
+      compared.push({ pack: g.pack, frame: g.frame, profile: p, minSamples, ...cmp, ok: cmp.ok && on.samplesMean !== null, seconds: { off: base[p].seconds, on: on.seconds }, samplesMean: { off: base[p].samplesMean ?? base[p].spp, on: on.samplesMean }, channels: on.channels.map(brief) });
+    }
+    if (negative && usable(g, 'production')) {
+      log(`负对照：${g.pack} 生产参考开自适应采样、噪声阈值 ${ADAPTIVE.negative.threshold}、最少 ${ADAPTIVE.negative.minSamples} 个样本，${NEGATIVE_SEEDS.length} 个种子`);
+      const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, extra: adaptiveArgs(ADAPTIVE.negative), welch: false, subLayerFlipRecordOnly: true, log });
+      const items = adaptiveNegativeItems(base.production, r);
+      negatives.push({ name: `自适应采样噪声阈值 ${ADAPTIVE.negative.threshold}`, pack: g.pack, frame: g.frame, caught: items.some((x) => x.caught), samplesMean: r.samplesMean, items, channels: r.channels.map(brief), percentiles: r.percentiles });
+    }
+  }
+  return { threshold: ADAPTIVE.threshold, negative: ADAPTIVE.negative, rows: compared, negatives, ok: compared.length > 0 && compared.every((x) => x.ok) && (!negative || (negatives.length > 0 && negatives.every((x) => x.caught))) };
+}
+
+export async function runLevel5({ root, only, negative = true, compareAdaptive: adaptive = false, log = () => {} }) {
   if (!root) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）');
   const all = level5Points(root, only);
   const points = all.points.filter((g) => !only || g.pack === only), lost = all.missing.filter((m) => !only || m.pack === only);
@@ -404,29 +515,31 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       negatives.push(lampPowerNegative(root, bin, g, base, log));
     }
   }
+  const compared = adaptive && points.length ? adaptiveComparison(root, bin, points, rows, lost, log, negative) : null;
   return {
-    format: 'beiming.core.level5/2', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
+    format: 'beiming.core.level5/3', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
-    rows, negatives, missing: lost,
-    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.notApplicable || x.caught) && (!negative || negatives.length > 0) && !lost.length,
+    rows, negatives, missing: lost, ...(adaptive && { adaptive: compared }),
+    ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.notApplicable || x.caught) && (!negative || negatives.length > 0) && !lost.length && (!adaptive || !!compared?.ok),
   };
 }
 
 export const command = defineCommand({
   name: 'chassis-level5',
   summary: '对拍阶梯第 5 级：棚拍静帧逐通道。物理参考与生产参考两套，核心 16 个种子逐层判能量比与 HDR-FLIP，color 另判亮度分位',
-  usage: ['node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]'],
+  usage: ['node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--compare-adaptive] [--out 报告.json]'],
   options: {
     root: { type: 'string', arg: '<目录>', describe: '参考包根目录（refs-results.jsonl、scene-packs/、refs/）；默认读 BEIMING_CORE_LADDER_ROOT' },
     only: { type: 'string', arg: '<场景包名>', describe: '只判这一包' },
     'no-negative': { type: 'boolean', describe: '不跑负对照' },
+    'compare-adaptive': { type: 'boolean', describe: '另开自适应采样再判一遍，只判每一层的能量比、color 的 HDR-FLIP 与亮度分位（子层的 HDR-FLIP 只记不判）：这几项上开与不开的判定要完全一致，不开的那一轮全判要过，过松阈值的负对照要判得出' },
     out: { type: 'string', arg: '<文件>', describe: '报告写到哪里（默认 out/chassis/level5/report.json）' },
   },
   exitCodes: { 0: '全部过', 2: '用法错误', 3: '缺工具链或参考包', 4: '有一项不过或有漏判' },
   async run(ctx) {
     let report;
     try {
-      report = await runLevel5({ root: ctx.opts.root ?? process.env.BEIMING_CORE_LADDER_ROOT, only: ctx.opts.only, negative: !ctx.opts['no-negative'], log: (s) => ctx.log.info(s) });
+      report = await runLevel5({ root: ctx.opts.root ?? process.env.BEIMING_CORE_LADDER_ROOT, only: ctx.opts.only, negative: !ctx.opts['no-negative'], compareAdaptive: !!ctx.opts['compare-adaptive'], log: (s) => ctx.log.info(s) });
     } catch (e) {
       if (e.missing) throw new CliError('env.chassis-toolchain', `缺：${e.missing}`, '参考包由标准答案机出，不在仓库里；要 cargo 与能跑 wgpu 的显卡');
       throw e;
@@ -444,7 +557,18 @@ export const command = defineCommand({
     }
     for (const x of report.negatives) {
       if (x.notApplicable) ctx.out(`负对照 ${x.pack} ${x.name} 不适用（场景没有灯具）`);
-      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
+      else ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok && !lampDark(c)) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok && !lampDark(c)).map((c) => c.name).join('、')}` : ''}${x.channels.some(lampDark) ? `；没乘、乘了都全黑、不计入的层：${x.channels.filter(lampDark).map((c) => c.name).join('、')}` : ''}）`);
+    }
+    const item = { energy: (n) => `${n} 能量比`, flip: (n) => `${n} HDR-FLIP`, percentiles: (p) => `亮度 P${p}` };
+    for (const x of report.adaptive?.rows ?? []) {
+      ctx.out(`${x.ok ? '✓' : '✗'} 自适应采样 ${x.pack}#${x.frame} ${x.profile}：被判的几项上开与不开判定${x.same ? '一致' : '不一致'}（不开全判${x.off.ok ? '过' : '不过'}，开 ${x.on.ok ? '过' : '不过'}），每像素样本数均值 ${x.samplesMean.off} → ${x.samplesMean.on?.toFixed(1) ?? '—'}，16 次渲染墙钟 ${x.seconds.off.toFixed(1)} → ${x.seconds.on.toFixed(1)} 秒`);
+      if (!x.same) for (const k of Object.keys(item)) for (const [i, [name, ok]] of x.on[k].entries()) if (ok !== x.off[k][i]?.[1]) ctx.out(`    ${item[k](name)}：不开 ${x.off[k][i]?.[1] ? '过' : '不过'}，开 ${ok ? '过' : '不过'}`);
+      const noted = x.channels.filter((c) => c.floorRecordOnly && c.floor === 'fail');
+      if (noted.length) ctx.out(`    子层 HDR-FLIP 超门（只记不判）：${noted.map((c) => `${c.name} ${e(c.flip)}/${e(c.threshold)}`).join('  ')}`);
+    }
+    for (const x of report.adaptive?.negatives ?? []) {
+      const names = (list) => list.map((i) => item[i.item](i.name)).join('、'), moot = x.items.filter((i) => !i.after && i.before !== true);
+      ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（每像素样本数均值 ${x.samplesMean?.toFixed(1) ?? '—'}；从过变不过的项：${names(x.items.filter((i) => i.caught)) || '无'}${moot.length ? `；不开时就不过或算不出、不算数的项：${names(moot)}` : ''}）`);
     }
     for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame} ${m.profile ?? ''}：${m.reason}`);
     ctx.out(`报告：${file}`);

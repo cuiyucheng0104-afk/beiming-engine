@@ -59,6 +59,40 @@ test('全部工作流与 dependabot.yml 均为合法 YAML（真实解析器核�
   }
 });
 
+test('pages.yml：upload-pages-artifact 与 deploy-pages 分处 build / deploy 两个 job，deploy 声明 needs: build 与 environment.name == github-pages（单独重跑 deploy 不会再上传第二个 github-pages artifact）', () => {
+  const parsed = parseYaml(read('.github/workflows/pages.yml'), { strict: true, uniqueKeys: true });
+  const jobs = parsed.jobs;
+  assert.deepEqual(Object.keys(jobs).sort(), ['build', 'deploy'], 'pages.yml 必须是 build / deploy 两个 job');
+
+  const usesOf = job => (jobs[job].steps ?? []).map(s => String(s.uses ?? '')).filter(Boolean);
+  // 上传只能出现在 build；deploy 里一个上传步骤都不能有（否则重跑 deploy 会再传一个同名 artifact）
+  assert.deepEqual(usesOf('build').filter(u => u.startsWith('actions/upload-pages-artifact@')), ['actions/upload-pages-artifact@v5'], 'upload-pages-artifact@v5 必须且只能在 build job 里出现一次');
+  assert.deepEqual(usesOf('deploy').filter(u => u.startsWith('actions/upload-pages-artifact@')), [], 'deploy job 里不得再上传 artifact');
+  assert.deepEqual(usesOf('build').filter(u => u.startsWith('actions/deploy-pages@')), [], 'build job 里不得发布');
+  assert.deepEqual(usesOf('deploy').filter(u => u.startsWith('actions/deploy-pages@')), ['actions/deploy-pages@v5'], 'deploy-pages@v5 必须且只能在 deploy job 里出现一次');
+
+  // 整个工作流里上传与发布各只出现一次
+  const allUses = Object.values(jobs).flatMap(j => (j.steps ?? []).map(s => String(s.uses ?? '')));
+  assert.equal(allUses.filter(u => u.startsWith('actions/upload-pages-artifact@')).length, 1, '整个工作流只能有一个上传步骤');
+  assert.equal(allUses.filter(u => u.startsWith('actions/deploy-pages@')).length, 1, '整个工作流只能有一个发布步骤');
+
+  // 交接靠默认的 github-pages 产物名，不跨 job 传 artifact_id
+  const upload = jobs.build.steps.find(s => String(s.uses ?? '').startsWith('actions/upload-pages-artifact@'));
+  assert.equal(upload.with?.path, '_site', '上传的必须是构建出来的 _site');
+  assert.equal(upload.with?.name, undefined, '不要改名：deploy-pages 按默认的 github-pages 产物名接手');
+  const deployment = jobs.deploy.steps.find(s => String(s.uses ?? '').startsWith('actions/deploy-pages@'));
+  assert.equal(deployment.id, 'deployment', '发布步骤保留 id: deployment，供 environment.url 用');
+
+  // deploy 必须等 build 完成、必须绑到 github-pages 环境，并带上发布所需的两个权限
+  assert.equal(jobs.deploy.needs, 'build', 'deploy 必须声明 needs: build');
+  assert.equal(jobs.deploy.environment?.name, 'github-pages', 'deploy 必须部署到 github-pages 环境');
+  assert.equal(jobs.deploy.environment?.url, '${{ steps.deployment.outputs.page_url }}');
+  assert.equal(jobs.deploy.permissions?.pages, 'write', 'deploy 需要 pages: write');
+  assert.equal(jobs.deploy.permissions?.['id-token'], 'write', 'deploy 需要 id-token: write');
+  // 两个 job 都有时限
+  for (const k of ['build', 'deploy']) assert.match(String(jobs[k]['timeout-minutes']), /^\d+$/, `${k} 要有时限`);
+});
+
 test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库的可复用工作流用相对路径', () => {
   for (const f of [...WORKFLOWS, '.github/workflows/pages.yml'].filter(x => fs.existsSync(path.join(REPO, x)))) {
     if (f.endsWith('pages.yml')) continue;   // 作品站的工作流归作品站维护，这里只核对本包的两个
@@ -150,9 +184,22 @@ test('工作流里状态检查函数（cancelled / always / success / failure）
   assert.deepEqual(bad, [], `GitHub Actions 状态检查函数禁止出现在非 if: 表达式中：\n${bad.join('\n')}`);
 });
 
-test('ci.yml：十一个 job 都在（含路径过滤 filter、Node 22 分片 unit-matrix 与汇总门 unit、轻量纯单测 unit-node24 与 smoke-render、env-smoke、windows-paths 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
+test('ci.yml：十二个 job 都在（含路径过滤 filter、Node 22 分片 unit-matrix 与汇总门 unit、轻量纯单测 unit-node24 与 smoke-render、env-smoke、windows-paths 非矩阵汇总门，以及实跑 Blender 测试的独立检查 blender），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
-  assert.deepEqual(Object.keys(jobs), ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths']);
+  assert.deepEqual(Object.keys(jobs), ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths', 'blender']);
+  const ciJobs = parseYaml(text, { strict: true, uniqueKeys: true }).jobs;
+  // blender：取锁定的 Blender 实跑 beiming/sources/blender 测试；独立检查，不进四个汇总门，不跟 filter 分流；release.yml 复用时不跑
+  assert.match(jobs.blender, /node tools\/env\/fetch-blender\.mjs --dir /);
+  assert.match(jobs.blender, /key: blender-linux-x64-\$\{\{ steps\.blender-lock\.outputs\.package_sha256 \}\}/);
+  assert.match(jobs.blender, /echo "BEIMING_BLENDER=\$bin" >> "\$GITHUB_ENV"/);
+  assert.match(jobs.blender, /BLENDER_USER_RESOURCES=\$RUNNER_TEMP\//);
+  assert.match(jobs.blender, /c\?\.status !== "pass"/, 'blender.runtime 要判成通过，提示或告警都不算');
+  assert.match(jobs.blender, /node --test [^\n]*\\\n[^\n]*--test-reporter=tap[^\n]*\\\n\s*'beiming\/sources\/blender\/\*\.test\.mjs'/);
+  assert.match(jobs.blender, /\n {10}node tests\/ci\/blender-skips\.mjs "\$RUNNER_TEMP\/blender\.tap"\n/, '跳过判定交给可测试的 tests/ci/blender-skips.mjs');
+  assert.doesNotMatch(jobs.blender, /grep/, '文件读不了时 grep 放进 if 会放行，要用 Node 读回判');
+  assert.equal(ciJobs.blender.if, "toJSON(inputs.from_call) == 'null'", 'blender 只在直接触发时跑：release.yml 经 workflow_call 复用（from_call 非空，false 也算）时跳过');
+  assert.equal(ciJobs.blender.needs, undefined, 'blender 不依赖 filter、不按路径跳过');
+  for (const gate of ['unit', 'smoke-render', 'env-smoke', 'windows-paths']) assert.doesNotMatch(jobs[gate], /needs: [^\n]*\bblender\b/, `blender 不并进汇总门 ${gate}`);
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
   assert.match(jobs.filter, /fetch-depth: 0\b/);
   assert.match(jobs.filter, /CI_FULL_ONLY: \$\{\{ vars\.CI_FULL_ONLY \}\}/);
@@ -695,7 +742,7 @@ test('ci.yml：render、unit-matrix 与 windows-paths-matrix 的运行器路由�
   assert.match(jobs.render, /BEIMING_GPU: software-ok/);
   assert.match(jobs.render, /\n {4}if: needs\.filter\.outputs\.run_render == 'true'\n/);
   assert.match(jobs['smoke-render'], /needs: \[filter, unit-node24, render\]/);
-  for (const k of ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'smoke-render', 'env-smoke', 'windows-paths']) {
+  for (const k of ['filter', 'unit-matrix', 'unit', 'unit-node24', 'check', 'smoke-render', 'env-smoke', 'windows-paths', 'blender']) {
     assert.equal(parsed.jobs[k]['runs-on'], 'ubuntu-24.04', `${k} 仍固定在 GitHub 托管 ubuntu-24.04`);
   }
   assert.equal(parsed.jobs['windows-paths-matrix']['runs-on'], `\${{ ${WIN_RUNS_ON_EXPR} }}`);
@@ -2141,4 +2188,47 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   assert.match(winFfmpegStep.run, /ffprobe\.exe/, '须校验 ffprobe.exe');
   assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
   assert.match(winFfmpegStep.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, '未命中预装目录时须保留下载与 sha256 校验回退链');
+});
+
+test('conformance-5090.yml：nightly-rebuild 先补齐全量集成测试环境（仓库 .venv + 必需能力），缺任一项直接红灯，不得静默跳过', () => {
+  const parsed = parseYaml(read('.github/workflows/conformance-5090.yml'), { strict: true, uniqueKeys: true });
+  const steps = parsed.jobs['nightly-rebuild'].steps;
+  const prepEnv = steps.find(s => s.id === 'prep-integration-env');
+  assert.ok(prepEnv && typeof prepEnv.run === 'string', 'nightly-rebuild 缺 id: prep-integration-env 环境准备步骤');
+  assert.match(prepEnv.run, /^\s*set -euo pipefail\s*$/m, '环境准备步骤必须 set -euo pipefail，缺依赖时直接红灯');
+  assert.match(prepEnv.run, /^\s*npm ci\s*$/m, '环境准备步骤需先按 package-lock.json 装 Node 依赖');
+  assert.match(prepEnv.run, /node tools\/env\/setup\.mjs --skip-npm --skip-browser --no-hooks/, '需按 requirements.lock 建仓库 .venv');
+  assert.match(prepEnv.run, /--require python:numpy\+scipy\+numba\+soundfile\+soxr\+PIL\+fontTools\+brotli/, 'Python 侧必需模块要作为前置能力，缺了 exit 3');
+  assert.match(prepEnv.run, /--require ffmpeg/, 'ffmpeg / ffprobe 缺了会让 render / offscreen / film / qa 的用例静默跳过，必须前置拦截');
+  assert.match(prepEnv.run, /--require browser/);
+  assert.match(prepEnv.run, /--require sh/);
+  // style 等域的用例要演示作品的字体子集：与 ci.yml 同口径先取锁定字体、再按仓库 .venv 子集化，缺字或缺 fontTools 同样直接红灯
+  assert.deepEqual(prepEnv.run.split('\n').map(line => line.trim()).filter(line => /node tools\/fonts\//.test(line)), [
+    'node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc',
+    'node tools/fonts/subset.mjs films/wonderx-m0',
+    'node tools/fonts/subset.mjs films/wonderx',
+  ], '字体子集：先取锁定的四款原始字体，再生成 films/wonderx-m0 与 films/wonderx 的子集');
+  assert.ok(prepEnv.run.indexOf('node tools/env/setup.mjs') < prepEnv.run.indexOf('node tools/fonts/subset.mjs'), '子集化要用 setup.mjs 建好的仓库 .venv，必须排在其后');
+  assert.ok(prepEnv.run.indexOf('--require sh --list') < prepEnv.run.indexOf('node tools/fonts/'), '先核对必需能力，缺依赖按环境问题报，不落到字体子集化上');
+  const order = steps.map(s => s.id ?? s.uses ?? s.name);
+  assert.ok(order.indexOf('prep-integration-env') < order.indexOf('nightly'), '环境准备必须在 id: nightly 之前完成');
+  // 环境准备步骤不引入新的 actions，也不放宽任何时限
+  assert.equal(prepEnv.uses, undefined, '环境准备只用仓库脚本，不新增第三方 action');
+});
+
+test('tools/rtx/runner-container/Dockerfile：5090 运行器镜像要带 python3-venv 与锁定 FFmpeg，且保持 Blender-free', () => {
+  const text = read('tools/rtx/runner-container/Dockerfile');
+  assert.match(text, /^\s+python3-venv \\$/m, '没有 python3-venv，npm run setup 的 python3 -m venv 会因缺 ensurepip 失败，Python 测试组只能报 DEPS_MISSING');
+  const ci = read('.github/workflows/ci.yml');
+  const url = /FFMPEG_URL:\s*(\S+)/.exec(ci)?.[1];
+  const sha = /FFMPEG_SHA256:\s*([0-9a-f]{64})/.exec(ci)?.[1];
+  assert.ok(url && sha, 'ci.yml 需给出锁定的 FFmpeg 压缩包与 sha256');
+  assert.ok(text.includes(url), 'Dockerfile 的 FFmpeg 压缩包必须与 ci.yml 同一个锁定 URL');
+  assert.ok(text.includes(sha), 'Dockerfile 的 FFmpeg sha256 必须与 ci.yml 同一个锁定值');
+  assert.match(text, /echo "\$\{FFMPEG_SHA256\}\s+\/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c -/, 'FFmpeg 解压前必须校验 sha256');
+  assert.match(text, /ln -sf \/opt\/beiming-ffmpeg\/bin\/ffprobe \/usr\/local\/bin\/ffprobe/, 'ffprobe 也要进 PATH');
+  // Blender-free 红线不因新增依赖而松动
+  assert.match(text, /Anti-cheat build-time assertion/, '镜像构建末尾的反作弊 Blender 扫描必须保留');
+  assert.doesNotMatch(text, /^\s*blender\s*\\?$/m, '不得安装 Blender');
+  assert.doesNotMatch(text, /^\s+mesa-vulkan-drivers\s*\\?$/m, '不得装软件 Lavapipe ICD');
 });

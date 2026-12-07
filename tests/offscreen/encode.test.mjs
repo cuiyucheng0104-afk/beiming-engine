@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_MODE, H264_PROFILE, MASTER_CQ, NVENC_BUFSIZE, NVENC_MAXRATE, PRO_PIX_FMT,
-  encoderArgs, nvencArgs, probeNvencAsync, resolveEncode, resolveEncodeAsync, resolveEncoder, startEncoder,
+  encoderArgs, ffmpegFailureLines, nvencArgs, probeNvencAsync, resolveEncode, resolveEncodeAsync, resolveEncoder, startEncoder,
 } from '../../engine/offscreen/encode.mjs';
 import { COLOR, TAGS, probe } from '../../engine/render/lib/ffmpeg.mjs';
 
@@ -237,6 +237,36 @@ test('startEncoder：FFmpeg 一启动就退出 1 → write / finish 抛错，不
     const out = join(dir, 'o.mp4');
     const enc = startEncoder({ width: 64, height: 64, fps: 24, out });
     await assert.rejects((async () => { for (let i = 0; i < 400; i++) await enc.write(solid(64, 64, [0, 0, 0])); await enc.finish(); })(), /FFmpeg/);
+    assert.equal(existsSync(out), false);
+  } finally {
+    if (prev === undefined) delete process.env.FFMPEG; else process.env.FFMPEG = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FFmpeg 失败报错：根因行（CUDA_ERROR_OUT_OF_MEMORY）在前、末行（Nothing was written）在后，不只留末行', () => {
+  const oom = '[vost#0:0/h264_nvenc @ 0x55d0] CUDA_ERROR_OUT_OF_MEMORY: a CUDA error was encountered during execution';
+  const tailLine = 'Nothing was written into output file "out/o.mp4": the output file is empty';
+  assert.deepEqual(ffmpegFailureLines(`${oom}\r\n\r\n  ${tailLine}  \n`), [oom, tailLine]);
+  assert.deepEqual(ffmpegFailureLines(`${tailLine}\n${oom}\n`), [oom], '根因在末行时不重复');
+  assert.deepEqual(ffmpegFailureLines(`  ${tailLine}  `), [tailLine]);
+  assert.deepEqual(ffmpegFailureLines(`${tailLine}\n${tailLine}`), [tailLine]);
+  assert.deepEqual(ffmpegFailureLines(''), []);
+  assert.deepEqual(ffmpegFailureLines(undefined), []);
+  assert.ok(ffmpegFailureLines(`${'x'.repeat(2000)} CUDA_ERROR_OUT_OF_MEMORY`).every(line => line.length <= 300 && line.endsWith('…')), '超长行截断');
+});
+
+test('startEncoder：FFmpeg 退出 1 且 stderr 多行 → 报错带出 CUDA_ERROR_OUT_OF_MEMORY，不只剩末行；输出不留', { skip: (!posix && '需要 POSIX 可执行脚本'), timeout: 45000 }, async () => {
+  const dir = tmp(), prev = process.env.FFMPEG;
+  try {
+    const fake = join(dir, 'ffmpeg-oom');
+    writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\necho "[vost#0:0/h264_nvenc @ 0x1] CUDA_ERROR_OUT_OF_MEMORY: a CUDA error was encountered during execution" >&2\n'
+      + 'echo "Nothing was written into output file: the output file is empty" >&2\nexit 1\n', { mode: 0o755 });
+    process.env.FFMPEG = fake;
+    const out = join(dir, 'o.mp4');
+    const enc = startEncoder({ width: 64, height: 64, fps: 24, out });
+    await assert.rejects((async () => { for (let i = 0; i < 4; i++) await enc.write(solid(64, 64, [0, 0, 0])); await enc.finish(); })(),
+      e => e.code === 'failure.ffmpeg' && /CUDA_ERROR_OUT_OF_MEMORY[^；]*；Nothing was written/.test(e.message));
     assert.equal(existsSync(out), false);
   } finally {
     if (prev === undefined) delete process.env.FFMPEG; else process.env.FFMPEG = prev;
