@@ -119,7 +119,10 @@ function checked(input, options = {}) {
   assert.equal(hashMesh(mesh), hashMesh(again.mesh));
   assert.equal(again.residual, residual);
   assert.equal(again.capped, capped);
-  if (options.compensate === false) assert.deepEqual([residual, capped], [0,0]);
+  assert.deepEqual([again.reverted, again.flipped], [result.reverted, result.flipped]);
+  assert.equal(result.flipped, reversedChildren(input, result));
+  assert.ok(residual >= 0 && Number.isFinite(residual));
+  if (options.compensate === false) assert.deepEqual([capped, result.reverted], [0,0]);
   for (const [name, value] of Object.entries(input)) {
     if (name === 'partNames') assert.notEqual(mesh[name], value);
     else assert.notEqual(mesh[name].buffer, value.buffer);
@@ -305,6 +308,7 @@ test('先校验层数、面数上限与余弦门槛，报错保留完整面数',
   for (const levels of [0, 1.5, -1, Infinity, NaN]) assert.throws(() => subdivideLoop(input, { levels }), RangeError);
   for (const maxTris of [0, -1, 1.5, Infinity, NaN]) assert.throws(() => subdivideLoop(input, { maxTris }), RangeError);
   for (const creaseCos of [2, -1.5, NaN, Infinity, '0.5']) assert.throws(() => subdivideLoop(input, { creaseCos }), RangeError);
+  for (const compensate of ['false', 'true', 0, 1, null]) assert.throws(() => subdivideLoop(input, { compensate }), RangeError);
   for (const [levels, maxTris, expected] of [[10, 2_000_000, '12582912'], [1, 47, '48']]) {
     assert.throws(() => subdivideLoop(input, { levels, maxTris }),
       e => e instanceof RangeError && e.message.includes(expected) && e.message.includes(String(maxTris)));
@@ -340,7 +344,7 @@ test('非流形边与仅共顶点的两片封闭扇均固定其奇异点', () =>
   assert.deepEqual(point(b,0), [0,0,0]);
 });
 
-test('一条折痕的端头按光滑点更新，角度变缓后两段子边仍保留折痕', () => {
+test('不补偿时一条折痕的端头按光滑点更新，角度变缓后两段子边仍保留折痕', () => {
   const input = makeMesh({ verts: [0,0,0, 2,0,0, 0,1,0, 0.2,0.2,0.3],
     tris: [0,2,1, 0,1,3, 0,3,2, 1,2,3] });
   const options = { compensate: false, creaseCos: -0.8 };
@@ -422,10 +426,12 @@ test('尖刺的子面与输入父面同向，翻面时回退拓扑点', t => {
       const flips = reversedChildren(input, result);
       t.diagnostic(`尖刺 ×${scale} creaseCos=${creaseCos} 翻面=${flips} reverted=${result.reverted}`);
       assert.equal(flips, 0, `尖刺 ×${scale} creaseCos=${creaseCos} 有 ${flips} 个反向子面`);
+      assert.equal(result.flipped, 0);
       assert.ok(result.reverted > 0, `尖刺 ×${scale} creaseCos=${creaseCos} reverted=${result.reverted}`);
       const plain = subdivideLoop(input, { ...options, compensate: false });
       assert.equal(plain.reverted, 0);
       assert.equal(reversedChildren(input, plain), 0);
+      assert.equal(plain.flipped, 0);
     }
   }
 });
@@ -544,4 +550,65 @@ test('层数超界在面数预算前拒绝且信息不超过 200 字符', () => 
     assert.ok(error instanceof RangeError, `levels=${levels} 应抛 RangeError`);
     assert.ok(error.message.length <= 200, `levels=${levels} 的报错长 ${error.message.length} 字符`);
   }
+});
+
+test('开着补偿时折痕尽头的点固定不动，residual 不漏报', () => {
+  // 四个顶点各只碰到一条折痕边或是急转角；细分多少层旧点都应留在原处。
+  const pinned = makeMesh({ verts: [0,0,0, 2,0,0, 0,2,0, 0.5,1.2,0.2], tris: [0,2,1, 0,1,3, 0,3,2, 1,2,3] });
+  for (const levels of [1, 4]) {
+    const r = subdivideLoop(pinned, { levels });
+    for (let i = 0; i < 4; i++) assert.deepEqual(point(r.mesh,i), point(pinned,i), `levels=${levels} 顶点 ${i}`);
+    assert.equal(r.residual, 0);
+  }
+  // 只有边 (2,1) 是折痕：它的两头固定，另外两个光滑点照常补偿。
+  const input = makeMesh({ verts: [0,0,0, 2,0,0, 0,1,0, 0.2,0.2,0.3], tris: [0,2,1, 0,1,3, 0,3,2, 1,2,3] });
+  const r = checked(input, { levels: 3, creaseCos: -0.8 });
+  for (const end of [1, 2]) assert.deepEqual(point(r.mesh,end), point(input,end));
+  for (const smooth of [0, 3]) assert.ok(distance(point(r.mesh,smooth), point(input,smooth)) < 1e-3);
+  assert.ok(r.residual < 1e-3);
+});
+
+test('不补偿时 residual 是曲面离开原顶点的距离', t => {
+  const corner = makeMesh({ verts: [0,0,0, 1,0,0, 0,1,0], tris: [0,1,2] });
+  const flat = checked(corner, { compensate: false, creaseCos: -1 });
+  assert.ok(Math.abs(flat.residual - Math.hypot(1/3, 1/6)) < 1e-15);
+  // 独立核对：逐层细分下去，旧点的位置收敛到极限位置。
+  const input = ico(2), r = subdivideLoop(input, { levels: 4, compensate: false });
+  let shift = 0;
+  for (let i = 0; i < input.verts.length/3; i++) shift = Math.max(shift, distance(point(r.mesh,i), point(input,i)));
+  t.diagnostic(`ico2 不补偿 residual=${r.residual} 四层后旧点最大位移=${shift}`);
+  assert.ok(r.residual > 1e-3 && Math.abs(shift - r.residual) < 0.01*r.residual);
+});
+
+test('折痕的临界判定不随两个面谁先谁后变', () => {
+  const verts = [0,0,0, 1,0,0, 0,1,1, 0,-1,7], options = { creaseCos: -0.5999999999999999, compensate: false };
+  const points = tris => {
+    const { mesh } = subdivideLoop(makeMesh({ verts, tris }), options), out = [];
+    for (let i = 0; i < mesh.verts.length/3; i++) out.push(point(mesh,i).join(','));
+    return out.sort();
+  };
+  assert.deepEqual(points([1,0,3, 0,1,2]), points([0,1,2, 1,0,3]));
+});
+
+test('翻面检查看到最后一层；撤了补偿也救不了的如实报 flipped', t => {
+  // 围着顶点 0 的四面扇：第一层不翻，第二层才翻，要撤掉补偿。
+  const fan = makeMesh({ verts: [0,0,0, .08,0,0, 0,.09,0, -.5,0,0, 0,-.09,0], tris: [0,1,2, 0,2,3, 0,3,4, 0,4,1] });
+  assert.deepEqual([subdivideLoop(fan).reverted, subdivideLoop(fan).flipped], [0,0]);
+  const deep = checked(fan, { levels: 2 });
+  assert.equal(deep.flipped, 0);
+  assert.ok(deep.reverted > 0);
+  // 两片凹着拼起来的三角形：四个角都固定，公共边的新点被两个对角拉到外面，细分本身就翻。
+  const kite = makeMesh({ verts: [0,0,0, 1,0,0, -2,1,0, -2,-5,0], tris: [0,1,2, 1,0,3] });
+  for (const compensate of [true, false]) {
+    const r = checked(kite, { compensate });
+    assert.deepEqual([r.flipped, r.reverted], [1,0]);
+  }
+  // 又细又尖的四面体：细分到很深时不补偿的反向面更多，撤销没有好处，补偿原样保留。
+  const sliver = makeMesh({ verts: [0,0,0, 2,0,0, 0,1,0, 0.2,0.2,0.3], tris: [0,2,1, 0,1,3, 0,3,2, 1,2,3] });
+  const kept = checked(sliver, { levels: 5, creaseCos: -0.8 });
+  const plain = checked(sliver, { levels: 5, creaseCos: -0.8, compensate: false });
+  t.diagnostic(`细尖四面体五层 补偿 flipped=${kept.flipped} reverted=${kept.reverted} residual=${kept.residual}；不补偿 flipped=${plain.flipped}`);
+  assert.ok(kept.flipped > 0 && kept.flipped < plain.flipped);
+  assert.equal(kept.reverted, 0);
+  assert.ok(kept.residual < 1e-3);
 });

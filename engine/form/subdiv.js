@@ -3,8 +3,15 @@
 //   输入 RawMesh、细分层数、补偿开关、折痕余弦门槛和面数上限。
 //   levels 只接受 [1, 10] 内的整数，超出面数预算也会报错。
 //   输入折痕的两条出边方向点积大于 −creaseCos 时固定该角点，各层继承；−1 关闭此判定。
-//   返回 { mesh, levels, tris, residual, capped, reverted }，其中 reverted 是为避免翻面而清零补偿位移的拓扑点数。
-//   residual 是最终采用的控制点的最大极限位置误差（米），capped 是末轮限位点数。
+//   只碰到一条折痕边的点（折痕的尽头）：开着补偿时固定不动，曲面照样穿过它；不补偿时按光滑点细分。
+//   返回 { mesh, levels, tris, residual, capped, reverted, flipped }。
+//   residual 是最终采用的控制点的最大极限位置误差（米）：开着补偿时是没补上的部分，不补偿时是细分本身让曲面
+//   离开原顶点的距离（折痕尽头的点按光滑权重近似）。capped 是末轮限位点数。
+//   reverted 是为避免翻面而清零补偿位移的拓扑点数：细分到最后一层后，逐面和它在输入里的祖先面比朝向，
+//   反了就撤掉那个祖先面三个顶点的补偿重做，最多四轮，再不行全部撤掉；各轮里取反向面最少的一轮，
+//   一样少取撤得少的，所以撤了也不见好时补偿原样保留。
+//   flipped 是最终结果里仍与祖先面反向的面数；细分本身就翻面（不补偿也翻）时不为零。
+//   每层细分后按坐标重新认同一个点：两处本不相连的面细分后恰好落到同一坐标，会被当成相连。
 import { buildAdjacency, makeMesh } from './bvh.js';
 
 const next = h => h % 3 === 2 ? h - 2 : h + 1;
@@ -76,10 +83,11 @@ const CREASE = -1, ANGLE_CREASE = -2;
 function sharpTurn(verts, i, [a, b], creaseCos) {
   const x = verts[3*a]-verts[3*i], y = verts[3*a+1]-verts[3*i+1], z = verts[3*a+2]-verts[3*i+2];
   const u = verts[3*b]-verts[3*i], v = verts[3*b+1]-verts[3*i+1], w = verts[3*b+2]-verts[3*i+2];
-  return x*u + y*v + z*w > -creaseCos * Math.hypot(x,y,z) * Math.hypot(u,v,w);
+  // 两个长度先相乘，判定不随两条边谁先谁后变。
+  return x*u + y*v + z*w > -creaseCos * (Math.hypot(x,y,z) * Math.hypot(u,v,w));
 }
 
-function topology(mesh, rep, creaseCos, inherited, corners) {
+function topology(mesh, rep, creaseCos, inherited, corners, pinDarts) {
   const n = rep.length, raw = mesh.tris;
   const welded = new Uint32Array(raw.length), parent = new Uint32Array(raw.length / 3);
   const marked = new Set();
@@ -114,7 +122,8 @@ function topology(mesh, rep, creaseCos, inherited, corners) {
     if (normals && other >= 0) {
       const i = 4*t, j = 4*other;
       const dot = normals[i]*normals[j] + normals[i+1]*normals[j+1] + normals[i+2]*normals[j+2];
-      angle = dot < creaseCos * normals[i+3] * normals[j+3];
+      // 两个模长先相乘：乘法可交换，判定不随两个面谁先谁后变。
+      angle = dot < creaseCos * (normals[i+3] * normals[j+3]);
     }
     if (angle || other < 0 || mesh.triPart?.[parent[t]] !== mesh.triPart?.[parent[other]]) {
       edges.set(key, angle ? ANGLE_CREASE : CREASE);
@@ -134,7 +143,8 @@ function topology(mesh, rep, creaseCos, inherited, corners) {
     const ring = rings[i], sharp = creases[i]?.length ?? 0;
     if (!ring || singular[i] || sharp >= 3 || (!sharp && ring.length < 3)) continue;
     if (fanSize(i, start[i], tris, triNbr, visited, stack) !== incidence[i]) continue;
-    if (sharp === 2 && creaseCos > -1 && sharpTurn(mesh.verts, i, creases[i], creaseCos)) {
+    if ((sharp === 1 && pinDarts) ||
+        (sharp === 2 && creaseCos > -1 && sharpTurn(mesh.verts, i, creases[i], creaseCos))) {
       corners.push(i);
       continue;
     }
@@ -272,62 +282,72 @@ function refine(mesh, rep, topo, points, carryAngles) {
   return { mesh: makeMesh(result), inherited };
 }
 
-function refineFitted(mesh, rep, topo, points, carryAngles) {
-  const parents = faceNormals(mesh.verts, mesh.tris), normal = [0, 0, 0];
-  let reverted = 0;
-  function reset(v) {
-    const k = 3*v;
-    if (points[k] === mesh.verts[k] && points[k+1] === mesh.verts[k+1] && points[k+2] === mesh.verts[k+2]) return;
-    points.set(mesh.verts.subarray(k,k+3), k);
-    reverted++;
+// 各层细分一口气做完；第一层用给定的控制点，之后各层用上一层的结果。
+function refineAll(input, rep, topo, points, levels, creaseCos, corners) {
+  let { mesh, inherited } = refine(input, rep, topo, points, levels > 1 && creaseCos > -1);
+  for (let layer = 1; layer < levels; layer++) {
+    const r = representatives(mesh.verts), t = topology(mesh, r, -1, inherited, corners, false);
+    ({ mesh, inherited } = refine(mesh, r, t, mesh.verts, layer+1 < levels && creaseCos > -1));
   }
-  for (let round = 0; round <= 4; round++) {
-    const step = refine(mesh, rep, topo, points, carryAngles), child = step.mesh;
-    let flipped = false;
-    for (let h = 0, i = 0; h < mesh.tris.length; h += 3, i += 4) {
-      if (parents[i+3] === 0) continue;
-      for (let k = 4*h; k < 4*h+12; k += 3) {
-        areaVector(child.verts, child.tris, k, normal, 0);
-        if (parents[i]*normal[0] + parents[i+1]*normal[1] + parents[i+2]*normal[2] > 0) continue;
-        flipped = true;
-        for (let j = h; j < h+3; j++) reset(rep[mesh.tris[j]]);
-        break;
-      }
+  return mesh;
+}
+
+// 每个输入面的后代在输出里连续占 span 个面；返回有反向后代的输入面号和反向面总数。
+function flippedParents(out, parents, span) {
+  const normal = [0, 0, 0], faces = [];
+  let count = 0;
+  for (let f = 0, i = 0; i < parents.length; f++, i += 4) {
+    if (parents[i+3] === 0) continue;
+    let bad = 0;
+    for (let k = 3*f*span; k < 3*(f+1)*span; k += 3) {
+      areaVector(out.verts, out.tris, k, normal, 0);
+      if (parents[i]*normal[0] + parents[i+1]*normal[1] + parents[i+2]*normal[2] <= 0) bad++;
     }
-    if (!flipped) return { ...step, reverted };
+    if (bad) { faces.push(f); count += bad; }
   }
-  for (let v = 0; v < rep.length; v++) if (rep[v] === v) reset(v);
-  return { ...refine(mesh, rep, topo, points, carryAngles), reverted };
+  return { faces, count };
 }
 
 export function subdivideLoop(mesh, { levels = 1, compensate = true, creaseCos = 0.5, maxTris = 2_000_000 } = {}) {
   if (!Number.isInteger(levels) || levels < 1 || levels > 10) throw new RangeError('levels 必须是 [1, 10] 内的整数');
+  if (typeof compensate !== 'boolean') throw new RangeError('compensate 必须是布尔值');
   if (!Number.isInteger(maxTris) || maxTris < 1) throw new RangeError('maxTris 必须是正整数');
   if (!Number.isFinite(creaseCos) || creaseCos < -1 || creaseCos > 1) throw new RangeError('creaseCos 必须在 [-1, 1] 内');
   mesh = makeMesh(mesh);
   const count = mesh.tris.length / 3;
   if (!count) {
     const copy = Object.fromEntries(Object.entries(mesh).map(([key, values]) => [key, values.slice()]));
-    return { mesh: makeMesh(copy), levels, tris: 0, residual: 0, capped: 0, reverted: 0 };
+    return { mesh: makeMesh(copy), levels, tris: 0, residual: 0, capped: 0, reverted: 0, flipped: 0 };
   }
   const tris = count * 4 ** levels;
   if (tris > maxTris) {
     throw new RangeError('细分将生成 ' + tris + ' 个面，上限为 ' + maxTris);
   }
-  const corners = [];
-  let residual = 0, capped = 0, reverted = 0, inherited = null;
-  for (let layer = 0; layer < levels; layer++) {
-    const rep = representatives(mesh.verts);
-    const topo = topology(mesh, rep, layer === 0 ? creaseCos : -1, inherited, corners);
-    const carryAngles = layer+1 < levels && creaseCos > -1;
-    if (layer === 0 && compensate) {
-      const input = mesh.verts, fit = fitControls(input, topo);
-      capped = fit.capped;
-      ({ mesh, inherited, reverted } = refineFitted(mesh, rep, topo, fit.points, carryAngles));
-      residual = limitResidual(input, fit.points, topo.masks);
-    } else {
-      ({ mesh, inherited } = refine(mesh, rep, topo, mesh.verts, carryAngles));
+  const input = mesh.verts, rep = representatives(input), corners = [];
+  const topo = topology(mesh, rep, creaseCos, null, corners, compensate);
+  const parents = faceNormals(input, mesh.tris);
+  let points = input, capped = 0, reverted = 0, best;
+  if (compensate) ({ points, capped } = fitControls(input, topo));
+  for (let round = 0; ; round++) {
+    const out = refineAll(mesh, rep, topo, points, levels, creaseCos, corners);
+    const bad = flippedParents(out, parents, 4 ** levels);
+    // 撤了补偿反向面没变少就不采用：又细又尖的形状不补偿时曲面缩得更厉害，反向面反而更多。
+    if (!best || bad.count < best.flipped) {
+      best = { mesh: out, flipped: bad.count, reverted, points: compensate ? points.slice() : points };
     }
+    if (!compensate || !bad.count) break;
+    let changed = 0;
+    const reset = v => {
+      const k = 3*v;
+      if (points[k] === input[k] && points[k+1] === input[k+1] && points[k+2] === input[k+2]) return;
+      points.set(input.subarray(k, k+3), k);
+      changed++;
+    };
+    if (round < 4) for (const f of bad.faces) for (let h = 3*f; h < 3*f+3; h++) reset(rep[mesh.tris[h]]);
+    else for (let v = 0; v < rep.length; v++) if (rep[v] === v) reset(v);
+    if (!changed) break;
+    reverted += changed;
   }
-  return { mesh, levels, tris, residual, capped, reverted };
+  return { mesh: best.mesh, levels, tris, residual: limitResidual(input, best.points, topo.masks), capped,
+    reverted: best.reverted, flipped: best.flipped };
 }
