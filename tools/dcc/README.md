@@ -22,7 +22,7 @@ node tools/dcc/sync.mjs films/<名字> --paint <绘制输出目录> --glb <模�
 | 文件 | 内容 |
 |---|---|
 | `sync.json` | 清单：来源文件和摘要、目标软件里的名字（集合 `Beiming_<名字>`、Unreal 目录 `/Game/Beiming/<名字>`）、AI 生成标识（原样取自 `provenance.json`）、`--live` 的结果 |
-| `import_blender.py` | 在 Blender 里运行：导入模型进集合、建材质 `Beiming_<名字>_paint` 并把贴图接到 Base Color、含 AI 生成内容时在物体、材质、图像上写自定义属性 `beiming_aigc` |
+| `import_blender.py` | 在 Blender 里运行：导入模型进集合、建材质 `Beiming_<名字>_paint` 并把贴图接到 Base Color、网格的每个材质槽都换成它、含 AI 生成内容时在物体、材质、图像上写自定义属性 `beiming_aigc` |
 | `import_unreal.py` | 在 Unreal 编辑器里运行：导入模型和贴图、建材质 `M_Beiming_<名字>` 接到 BaseColor、含 AI 生成内容时写元数据 `BeimingAIGC` |
 | `scene.blend` | 只在 `--live blender` 时有：从空场景导入的模型和材质；贴图不打包，按相对 `scene.blend` 的路径引用 |
 
@@ -30,7 +30,7 @@ node tools/dcc/sync.mjs films/<名字> --paint <绘制输出目录> --glb <模�
 
 ## 在 Blender 里手动运行
 
-- 命令行：`blender -b --factory-startup --python <同步包>/import_blender.py -- <要存的 .blend>`。`--` 后不给路径就只导入、不存盘。无头运行且没有打开任何 .blend 时从空场景开始（不带 Blender 自带的方块、灯和相机）；先打开了某个 .blend 就导入到它里面。
+- 命令行：`blender -b --factory-startup --python <同步包>/import_blender.py -- <要存的 .blend>`。`--` 后不给路径就只导入、不存盘；这个路径只在无头运行（`-b`）时认。带骨架的模型，导入器给骨骼显示用的辅助网格留在它自己的隐藏集合里，不算进结果的网格数。无头运行且没有打开任何 .blend 时从空场景开始（不带 Blender 自带的方块、灯和相机）；先打开了某个 .blend 就导入到它里面。
 - 界面里：先把当前 .blend 存到同步包目录，再在文本编辑器里打开 `import_blender.py` 运行，模型导入到当前场景；没存时脚本会报「请用 --python 运行，或先把 .blend 存到同步包目录」。界面里出错只在文本编辑器里报错，不会关掉 Blender。
 - 节点和输入按类型、标识找，中文界面也能用。脚本最后打印一行 `BEIMING_DCC_RESULT {…}`，出错打印 `BEIMING_DCC_ERROR …`，无头运行时以退出码 1 结束。
 
@@ -47,11 +47,8 @@ node tools/dcc/sync.mjs films/<名字> --paint <绘制输出目录> --glb <模�
 
 ## 已知限制
 
-- Blender 脚本只把每个网格的第一个材质槽换成绘制材质；模型自带多个材质槽时，其余槽还是原来的材质。
-- 带骨架的模型：导入器给骨骼显示用的辅助网格会一起进目标集合，并被算进结果里的 `meshes`。
 - 同一个 .blend 里重复运行会再导入一份模型、再建一份材质，不会替换上一次的。Unreal 里重复运行会替换同名资产，但材质里每次多一个贴图采样节点；不同作品的名字去掉不合法字符后相同（例如 `a-b` 和 `a.b`）时会互相替换，这时用 `--name` 分开。
-- 在 Blender 界面里运行时，脚本同样会读启动命令行里 `--` 后面的路径；Blender 启动时带过 `-- <某个文件>` 的话，场景会另存到那个路径。
-- `--live` 失败（退出码不是 0）时，同步包里的两份脚本和 `sync.json` 仍然留着，`sync.json` 里 `live` 是 `null`；判断这次有没有成功看退出码。
+- `--live` 失败（退出码不是 0）时，同步包里的两份脚本和 `sync.json` 仍然留着，`sync.json` 里 `mode` 是 `files`、`live` 是 `null`，这份包照样可以手动导入；没存完的 `scene.blend` 会删掉。
 - 作品目录是指向别处的链接时，载荷里的相对路径按链接路径算：从真实路径打开脚本或把真实目录拷走会找不到文件。
 
 退出码：0 成功 · 1 Blender 跑失败或结果不对 · 2 用法错 · 3 缺 Blender 或起不来 · 4 输入核对不通过 · 124 Blender 超时。
