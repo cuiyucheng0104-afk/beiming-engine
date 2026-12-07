@@ -270,7 +270,7 @@ export function createProvider({ backend, localUrl = DEFAULT_LOCAL_URL, workflow
   }
   if (backend === 'procedural') {
     return Object.freeze({
-      backend, url: null, aigc: false,
+      backend, url: null, aigc: false, unitUsd: 0,
       probe() { return { ok: true }; },
       paint(input, signal) {
         signal?.throwIfAborted();
@@ -284,7 +284,7 @@ export function createProvider({ backend, localUrl = DEFAULT_LOCAL_URL, workflow
   }
   fillWorkflow(workflow, { image: 'x', mask: 'x', ref: 'x', prompt: 'x', negative: 'x', seed: 1, width: 1, height: 1 });
   return Object.freeze({
-    backend, url, aigc: true,
+    backend, url, aigc: true, unitUsd: 0,
     probe(signal) {
       return localOperation(url, signal, Math.min(timeoutMs, settings.probeMs), 'probe', op => op.request('/system_stats'));
     },

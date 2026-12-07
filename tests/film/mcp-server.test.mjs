@@ -32,12 +32,12 @@ test('协商版本、通知、心跳和方法错误', async () => {
   assert.equal((await rpc('tools/call', { name: 'unknown' })).error.code, -32602);
 });
 
-test('清单只包含两项工具，描述小于 3000 字节', async () => {
+test('清单只包含五项工具（不含 paint-approve），描述小于 3000 字节', async () => {
   const { result } = await rpc('tools/list');
-  assert.deepEqual(EXPOSED, ['job-status', 'job-cancel']);
+  assert.deepEqual(EXPOSED, ['job-status', 'job-cancel', 'paint-plan', 'paint-act', 'paint-status']);
   assert.deepEqual(result.tools, listTools());
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 3000);
-  assert.deepEqual(result.tools.map(tool => tool.name), ['film_job_status', 'film_job_cancel']);
+  assert.deepEqual(result.tools.map(tool => tool.name), ['film_job_status', 'film_job_cancel', 'film_paint_plan', 'film_paint_act', 'film_paint_status']);
   for (const { inputSchema } of result.tools) {
     assert.equal(inputSchema.additionalProperties, false);
     assert.equal(inputSchema.properties.filmDir.format, 'path');
@@ -47,6 +47,10 @@ test('清单只包含两项工具，描述小于 3000 字节', async () => {
   }
   assert.deepEqual(result.tools[0].inputSchema.required, ['filmDir']);
   assert.deepEqual(result.tools[1].inputSchema.required, ['filmDir', 'jobId']);
+  assert.deepEqual(result.tools[2].inputSchema.required, ['filmDir', 'model']);
+  assert.equal(result.tools[2].inputSchema.properties.model.format, 'path');
+  assert.deepEqual(result.tools[3].inputSchema.required, ['filmDir', 'planId']);
+  assert.deepEqual(result.tools[4].inputSchema.required, ['filmDir']);
 });
 
 test('参数错误返回协议错误，命令失败保留原始信封', async t => {
@@ -107,7 +111,7 @@ test('stdio 逐行响应，在关闭输入之前即可读到结果', async t => 
   assert.equal(first.result.protocolVersion, '2024-11-05');
   assert.equal(first.id, 1);
   assert.equal(second.id, 2);
-  assert.equal(second.result.tools.length, 2);
+  assert.equal(second.result.tools.length, 5);
   child.stdin.write('{\n');
   assert.equal(JSON.parse((await lines.next()).value).error.code, -32700);
   child.stdin.end();

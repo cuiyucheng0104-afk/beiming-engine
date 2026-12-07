@@ -255,7 +255,7 @@ async function run(ctx) {
   const same = prior?.id === id && prior.views && typeof prior.views === 'object';
   if (opts['dry-run']) {
     return { data: {
-      session: id, out, backend, url: provider.url, aigc: provider.aigc,
+      session: id, out, backend, url: provider.url, aigc: provider.aigc, unitUsd: provider.unitUsd, views, timeoutMs,
       recorded: same ? Object.keys(prior.views).length : 0, done: Boolean(same && prior.partial === false),
     } };
   }

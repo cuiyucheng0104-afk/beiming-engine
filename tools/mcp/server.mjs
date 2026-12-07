@@ -9,7 +9,8 @@ import { ROOT } from '../film/lib/repo.mjs';
 import { defineCommand, isMain, runCli } from '../lib/cli.mjs';
 import { commandSchema, SchemaError, toArgv, validateArgs } from '../lib/schema.mjs';
 
-export const EXPOSED = ['job-status', 'job-cancel'];
+// paint-approve 不进来：批准花钱只能来自人的原话，agent 直接调的入口不能自己批
+export const EXPOSED = ['job-status', 'job-cancel', 'paint-plan', 'paint-act', 'paint-status'];
 const filmCli = new URL('../film/cli.mjs', import.meta.url);
 const tools = await Promise.all(EXPOSED.map(async command => {
   const registration = SUBCOMMANDS[command];

@@ -157,6 +157,9 @@ test('只检查：算出会话标识和输出目录，不建目录', async t => 
   assert.equal(data.aigc, false);
   assert.equal(data.recorded, 0);
   assert.equal(data.done, false);
+  assert.equal(data.unitUsd, 0);
+  assert.equal(data.views, 12);
+  assert.equal(data.timeoutMs, 600000);
   assert.equal(fs.existsSync(data.out), false);
 });
 
