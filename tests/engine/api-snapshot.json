@@ -289,6 +289,17 @@
     "vec3Of"
    ]
   },
+  "engine/shade/pom.js": {
+   "stability": "experimental",
+   "exports": [
+    "attachPom",
+    "buildIslandAtlas",
+    "createMaterialPageLod",
+    "featherIslandAtlas",
+    "markConvexEdges",
+    "setPomHeight"
+   ]
+  },
   "engine/shade/surface.js": {
    "stability": "stable",
    "exports": [
