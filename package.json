@@ -115,9 +115,15 @@
     "tsl:index:check": "node tools/tsl-skill-index.mjs --check",
     "offscreen:compare": "node tools/offscreen/compare.mjs",
     "offscreen:bench": "node tools/offscreen/bench.mjs",
-    "offscreen:farm": "node tools/offscreen/farm.mjs"
+    "offscreen:farm": "node tools/offscreen/farm.mjs",
+    "forma:build": "cargo build --release --locked --manifest-path packages/forma/Cargo.toml -p beiming-forma-cli",
+    "forma:build:wasm": "npm --prefix packages/forma run build:wasm",
+    "forma:test": "npm --prefix packages/forma test",
+    "forma:smoke": "node tests/forma/smoke.mjs",
+    "build:wasm": "npm --prefix packages/forma run build:wasm"
   },
   "dependencies": {
+    "beiming-forma-3d": "file:packages/forma",
     "gsap": "3.15.1",
     "playwright-core": "1.63.0",
     "three": "0.170.0",

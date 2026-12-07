@@ -35,6 +35,11 @@ export const KNOWN_EXCEPTIONS = Object.freeze({
   'audio:sfx': ['声音（商用音效库）', '经 tools/env/py.mjs 启动，契约测试认不出这种包装；tools/sfx_library.py 已用 engine/audio/_cli 的 run（未知参数退出 2、--json 信封），帮助页还没有「用法」「退出码」两段'],
   'site:build': ['作品站会话', 'tools/build-showcase.py：会重建 out/site（作品站维护）'],
   'site:qa': ['作品站会话', 'tools/site-qa.mjs：-h / --help 合规，--json 信封未接入（作品站维护）'],
+  'forma:build': ['forma 几何内核', '设计上不适用：直接调 cargo 构建 forma 的原生命令行程序，参数由 cargo 解释'],
+  'forma:build:wasm': ['forma 几何内核', '设计上不适用：转给 packages/forma 自己的 npm 脚本（cargo 构建 WASM），参数由 cargo 解释'],
+  'build:wasm': ['forma 几何内核', '同 forma:build:wasm；packages/forma/CONTRIBUTING.md 里的命令在仓库根照抄可用'],
+  'forma:test': ['forma 几何内核', '设计上不适用：转给 packages/forma 自己的 npm test'],
+  'forma:smoke': ['forma 几何内核', '设计上不适用：tests/forma/smoke.mjs 是 node:test 测试文件，参数由 Node 的测试运行器解释'],
 });
 
 /** 脚本 → { runner, file, args }：只认「node|python <文件> [参数]」这种单条命令。 */

@@ -278,7 +278,7 @@ async function runGroups(sub, opts, input) {
         const file = recordFile('projection');
         if (!file) {
           const why = '没有投射质检记录（work/projection.json，也可用 --projection 指定）';
-          if (sub === 'projection') throw new QaError('usage.bad-value', why, { hint: '用 --projection 指定记录，或用 --run-dir 指向带 work/projection.json 的运行目录', exitCode: EXIT.USAGE });
+          if (sub === 'projection') throw new QaError('usage.bad-value', why, { hint: '用 --projection 指定记录（绘制命令 npm run paint 写在它的输出目录里），或用 --run-dir 指向带 work/projection.json 的运行目录', exitCode: EXIT.USAGE });
           skipped.push({ group: 'projection', reason: why });
           continue;
         }

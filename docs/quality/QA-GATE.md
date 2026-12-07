@@ -182,7 +182,7 @@
 
 ### 4.8 projection：多视角投射绘制
 
-不看成片，只看绘制贴图时写下的**投射质检记录** `projection.json`（格式是 `engine/look/proj-critic.js` 的 `projectionRecord`）：`qa report` 默认读运行目录里的 `work/projection.json`，也可以用 `--projection <文件>` 指定，或单独跑 `node tools/qa/cli.mjs projection --projection <文件>`。**没有这份记录时整组不执行**，报告的 `skipped` 里写明原因，不假装通过；记录读不出、版本不对、缺字段或判定要用的数不合理（缺失、不是数、溢色数比观测数还多、已绘制比例不在 0 到 1 之间）时按用法错误退出 2，不拿去判。阈值在档位的 `projection` 段，作品可在 film.json 的 `qa.projection` 里按键覆盖。
+不看成片，只看绘制贴图时写下的**投射质检记录** `projection.json`（格式是 `engine/look/proj-critic.js` 的 `projectionRecord`）。这份记录由绘制命令 `npm run paint` 写在它的输出目录里，和 `atlas.png`、`provenance.json` 放在一起；绘制命令自己不因为质检不通过而失败，只发一条警告，结论由这里判。`qa report` 默认读运行目录里的 `work/projection.json`，绘制的输出目录不在运行目录里时用 `--projection <绘制输出目录>/projection.json` 指定，或单独跑 `node tools/qa/cli.mjs projection --projection <文件>`。**没有这份记录时整组不执行**，报告的 `skipped` 里写明原因，不假装通过；记录读不出、版本不对、缺字段或判定要用的数不合理（缺失、不是数、溢色数比观测数还多、已绘制比例不在 0 到 1 之间）时按用法错误退出 2，不拿去判。阈值在档位的 `projection` 段，作品可在 film.json 的 `qa.projection` 里按键覆盖。
 
 | 检查 | 级别 | 判据 | 不通过怎么修 |
 |---|---|---|---|

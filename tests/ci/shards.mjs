@@ -127,7 +127,8 @@ export const ROUTABLE = {
   'beiming/calib/': { domains: ['beiming', 'ci'], golden: false },
   'beiming/infer/': { domains: ['beiming'], halves: ['b'], golden: false },
   'beiming/bench/': { domains: ['beiming', 'beiming-api', 'beiming-bench', 'ci', 'cli', 'offscreen', 'tools'], golden: false },
-  'beiming/cards/': { domains: BEIMING_CORE_DOMAINS, golden: false },
+  // （render：tests/render/forma-glb.test.mjs 引用 asset.forma 卡）
+  'beiming/cards/': { domains: [...BEIMING_CORE_DOMAINS, 'render'].sort(), golden: false },
   // （engine：tests/engine/toon-core-parity.test.mjs 拿核心底盘的 toon.mjs 与 engine/shade/toon.js 对）
   'beiming/sources/': { domains: [...BEIMING_CORE_DOMAINS, 'engine'].sort(), golden: false },
   'beiming/verify/': { domains: BEIMING_CORE_DOMAINS, golden: false },
