@@ -105,3 +105,14 @@ test('区间里混进别的代码、区间外另有同名声明时拒绝写回�
     assert.equal(readFileSync(target, 'utf8'), bad);
   }
 });
+
+test('目标文件不是合法 UTF-8 时拒绝写回，区间外的原始字节不变', async t => {
+  const target = workspaceCopy(t);
+  const bad = Buffer.concat([readFileSync(target), Buffer.from('const caf', 'latin1'), Buffer.of(0xe9), Buffer.from(' = 1;\n', 'latin1')]);
+  writeFileSync(target, bad);
+  await assert.rejects(async () => writeTable(target, POLICY_TABLES.hull), { code: 'contract.policy-encoding' });
+  const refused = run(...small, '--target', target);
+  assert.equal(refused.exitCode, 4);
+  assert.equal(refused.error.code, 'contract.policy-encoding');
+  assert.deepStrictEqual(readFileSync(target), bad);
+});

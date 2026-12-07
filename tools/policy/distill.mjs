@@ -25,7 +25,9 @@ function parseTables(section) {
 }
 
 function readTarget(path) {
-  const source = readFileSync(path, 'utf8');
+  const raw = readFileSync(path), source = raw.toString('utf8');
+  // 解码有损的文件写回会改坏区间外的字节。
+  if (!Buffer.from(source).equals(raw)) throw new CliError('contract.policy-encoding', '目标文件不是合法的 UTF-8，拒绝写回', { hint: '先把文件转成 UTF-8' });
   const start = '// === POLICY_WEIGHTS_START ===', end = '// === POLICY_WEIGHTS_END ===';
   const lo = source.indexOf(start), hi = source.indexOf(end);
   const endLine = source.slice(hi + end.length).match(/^\r?\n/);
@@ -40,18 +42,18 @@ function readTarget(path) {
     throw new CliError('contract.policy-section', '权重标记区间里不是蒸馏命令生成的权重表，或区间外另有 POLICY_TABLES 声明，拒绝写回',
       { hint: '把区间恢复成只含权重表的原样，别的代码挪到区间外' });
   }
-  return { source, lo, end: stop, tables };
+  return { raw, source, lo, end: stop, tables };
 }
 
 export function writeTable(target, entry) {
-  const { source, lo, end, tables } = readTarget(target);
+  const { raw, source, lo, end, tables } = readTarget(target);
   const section = formatPolicyTables({ ...tables, hull: entry });
   // 同目录暂写后替换，写盘失败时保留原有权重。
   const temp = mkdtempSync(join(dirname(target), '.policy-write-'));
   try {
     const staged = join(temp, 'table');
     writeFileSync(staged, source.slice(0, lo) + section + source.slice(end), { mode: statSync(target).mode });
-    if (readFileSync(target, 'utf8') !== source) throw new CliError('busy.policy-target', '目标文件在蒸馏期间发生变化');
+    if (!readFileSync(target).equals(raw)) throw new CliError('busy.policy-target', '目标文件在蒸馏期间发生变化');
     renameSync(staged, target);
   } finally {
     rmSync(temp, { recursive: true, force: true });
