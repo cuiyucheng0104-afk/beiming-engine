@@ -550,12 +550,21 @@ test('原生 B 路线（native-steps.mjs）：登记 native/run.json 与多批�
   const origRaea = process.env.RAEA_BIN;
   try {
     // 假 RAEA_BIN（仅用于 raeaInfo() 通过检查）
+    const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'engine/native/runtime.lock.json'), 'utf8'));
     const rtBin = path.join(dir, 'rt', 'bin');
     fs.mkdirSync(rtBin, { recursive: true });
-    fs.mkdirSync(path.join(dir, 'rt', 'share', 'raea'), { recursive: true });
-    const fakeBin = path.join(rtBin, 'raea');
+    fs.mkdirSync(path.join(dir, 'rt', 'share', 'beiming_raea'), { recursive: true });
+    const fakeBin = path.join(rtBin, 'beiming-raea');
     fs.writeFileSync(fakeBin, '');
-    fs.writeFileSync(path.join(dir, 'rt', 'share', 'raea', 'VERSION'), '0.1.4\n');
+    fs.writeFileSync(path.join(dir, 'rt', 'share', 'beiming_raea', 'VERSION'), `${lock.version}\n`);
+    fs.writeFileSync(path.join(dir, 'rt', '.beiming-runtime.json'), JSON.stringify({
+      schemaVersion: 2,
+      sourceDir: lock.sourceDir,
+      sourceTree: lock.sourceTree,
+      version: lock.version,
+      binaryName: lock.binaryName,
+      binarySha256: '0'.repeat(64),
+    }) + '\n');
     process.env.RAEA_BIN = fakeBin;
 
     // 1) nativeStep：登记 native/run.json 并启用 ipcStop，有效定稿经 closeSession 结算

@@ -1,98 +1,99 @@
-// B 路线原生运行时锁定（engine/native/runtime.mjs）：用假的可执行文件与 VERSION 核对各种不合格情况的退出码；
-// RAEA_BIN 写相对路径时解析成绝对路径、之后一律用它（审查 R03）；获取命令不接受许可就拒绝（exit 2）；
-// --dest 指向已有内容、又不是 fetch 装的目录时拒绝覆盖（exit 2），失败时 --dest 原样不动。
+// B 路线仓内源码运行时构建与锁定（engine/native/runtime.mjs）：
+//   · 锁文件 schemaVersion 2 绑定 packages/raea 的 40 位 git tree 哈希（无上游下载字段、无 fetch、无 BNE_ALLOW_VERSION）；
+//   · computeSourceTree 计算精确 git tree 哈希（遵守 .gitignore、检出未提交改动）；
+//   · resolveRuntime 严格校验：缺失 RAEA_BIN、文件不存在/不可执行、相对路径解析、源码树漂移（source-drift）、
+//     构建清单缺失/过期（runtime-stale）、版本不符（runtime-version，不受 BNE_ALLOW_VERSION 绕过）、
+//     可执行文件或动态库被篡改 1 字节（runtime-hash）全部 exit 3；
+//   · buildRuntime 端到端（模拟 cargo / bun）：复制 sdk 时安全跳过 node_modules 与 bench/（含失效符号链接）、
+//     只在仓外暂存目录执行 bun install、不碰仓库内 packages/raea/、支持 --update-lock、
+//     非空非本工具构建的 --dest 拒绝覆盖（exit 2）、构建失败不留半成品临时目录。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { INSTALL_MARK, assertReplaceable, download, extractArchive, loadLock, platformKey, resolveRuntime } from '../../engine/native/runtime.mjs';
-import { EXIT, fail } from '../../engine/native/cli.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  INSTALL_MARK,
+  REPO_ROOT,
+  assertReplaceable,
+  binaryFileName,
+  buildRuntime,
+  bundleLibName,
+  computeSourceTree,
+  loadLock,
+  platformKey,
+  resolveRuntime,
+} from '../../engine/native/runtime.mjs';
+import { EXIT } from '../../engine/native/cli.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/native/runtime.mjs', import.meta.url));
-const ENTRY_URL = pathToFileURL(ENTRY).href;
+const sha = buf => createHash('sha256').update(buf).digest('hex');
 
-// 最小无压缩 ZIP 构造器（仅用于本地夹具，不依赖外部 zip 命令）
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    t[i] = c >>> 0;
-  }
-  return t;
-})();
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-function writeZipFixture(filePath, entries) {
-  const locals = [], centrals = [];
-  let offset = 0;
-  for (const [name, content] of entries) {
-    const nameBuf = Buffer.from(name, 'utf8');
-    const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
-    const crc = crc32(data);
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0);
-    lh.writeUInt16LE(20, 4);
-    lh.writeUInt32LE(crc, 14);
-    lh.writeUInt32LE(data.length, 18);
-    lh.writeUInt32LE(data.length, 22);
-    lh.writeUInt16LE(nameBuf.length, 26);
-    locals.push(lh, nameBuf, data);
-    const ch = Buffer.alloc(46);
-    ch.writeUInt32LE(0x02014b50, 0);
-    ch.writeUInt16LE(20, 4);
-    ch.writeUInt16LE(20, 6);
-    ch.writeUInt32LE(crc, 16);
-    ch.writeUInt32LE(data.length, 20);
-    ch.writeUInt32LE(data.length, 24);
-    ch.writeUInt16LE(nameBuf.length, 28);
-    ch.writeUInt32LE(offset, 42);
-    centrals.push(ch, nameBuf);
-    offset += lh.length + nameBuf.length + data.length;
-  }
-  const cdSize = centrals.reduce((s, b) => s + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  writeFileSync(filePath, Buffer.concat([...locals, ...centrals, eocd]));
-}
-
-const hasUnzip = process.platform !== 'win32' && spawnSync('unzip', ['-v'], { timeout: 5000 }).status === 0;
-
-function fakeRuntime(version = '0.1.4') {
+function makeFakeBuiltRuntime({
+  version = '0.1.0-checkout',
+  sourceTree = 'a'.repeat(40),
+  body = '#!/bin/sh\necho usage\n',
+  withBundle = true,
+  bundleBody = 'fake-bundle-lib',
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bne-rt-'));
-  const exe = join(dir, 'raea', 'bin', process.platform === 'win32' ? 'raea.exe' : 'raea');
-  mkdirSync(join(dir, 'raea', 'bin'), { recursive: true });
-  mkdirSync(join(dir, 'raea', 'share', 'raea'), { recursive: true });
-  writeFileSync(exe, '#!/bin/sh\necho usage\n');
+  const prefix = join(dir, 'rt');
+  const binDir = join(prefix, 'bin');
+  const shareDir = join(prefix, 'share', 'beiming_raea');
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(shareDir, { recursive: true });
+  const exe = join(binDir, binaryFileName());
+  writeFileSync(exe, body);
   chmodSync(exe, 0o755);
-  writeFileSync(join(dir, 'raea', 'share', 'raea', 'VERSION'), `${version}\n`);
-  const sha = createHash('sha256').update(readFileSync(exe)).digest('hex');
-  return { dir, exe, sha };
-}
-const lockWith = binarySha256 => ({ version: '0.1.4', platforms: { [platformKey()]: { binarySha256 } } });
-
-test('锁文件：版本、许可、各平台归档与可执行文件哈希都在', async () => {
-  const lock = await loadLock();
-  assert.equal(lock.version, '0.1.4');
-  assert.match(lock.license, /^FSL-1\.1-ALv2$/);
-  for (const k of ['macos-arm64', 'windows-x64', 'linux-x64']) {
-    assert.match(lock.platforms[k].sha256, /^[0-9a-f]{64}$/, k);
-    assert.match(lock.platforms[k].binarySha256, /^[0-9a-f]{64}$/, k);
+  const binSha = sha(readFileSync(exe));
+  let libFile = null;
+  let bundleSha = null;
+  if (withBundle) {
+    libFile = join(binDir, bundleLibName());
+    writeFileSync(libFile, bundleBody);
+    chmodSync(libFile, 0o755);
+    bundleSha = sha(readFileSync(libFile));
   }
-  assert.equal(lock.platforms['macos-arm64'].sha256, '41ca0eaa6c2c6613671402836587e1eb83affe3b33ba0cde869fc9d640bbf34b');
-  assert.equal(lock.platforms['linux-x64'].sha256, 'e675f2ef9353d02111f8689cd83bc58cf9c85286e869b0bbcbdee6ea7586af55');
-  assert.equal(lock.platforms['windows-x64'].sha256, 'fc18058983936620e202e46cb34ba55578e475c59cf6681587aaec71d4ec71f8');
+  writeFileSync(join(shareDir, 'VERSION'), `${version}\n`);
+  const manifest = {
+    schemaVersion: 2,
+    sourceDir: 'packages/raea',
+    sourceTree,
+    version,
+    platform: platformKey(),
+    binaryName: 'beiming-raea',
+    bundleLibName: withBundle ? bundleLibName() : null,
+    binarySha256: binSha,
+    bundleSha256: bundleSha,
+    builtAt: '2026-12-07T00:00:00.000Z',
+  };
+  writeFileSync(join(prefix, INSTALL_MARK), JSON.stringify(manifest, null, 2) + '\n');
+  return { dir, prefix, exe, libFile, binSha, bundleSha, manifest };
+}
+
+const lockFor = ({ sourceTree = 'a'.repeat(40), version = '0.1.0-checkout' } = {}) => ({
+  schemaVersion: 2,
+  sourceDir: 'packages/raea',
+  binaryName: 'beiming-raea',
+  version,
+  sourceTree,
+});
+
+test('锁文件：schemaVersion 2 绑定仓内 packages/raea 源码树哈希，无上游下载与许可字段', async () => {
+  const lock = await loadLock();
+  assert.equal(lock.schemaVersion, 2);
+  assert.equal(lock.sourceDir, 'packages/raea');
+  assert.equal(lock.binaryName, 'beiming-raea');
+  assert.equal(lock.version, '0.1.0-checkout');
+  assert.match(lock.sourceTree, /^[0-9a-f]{40}$/);
+  for (const forbidden of ['downloadBase', 'releaseUrl', 'license', 'licenseUrl', 'platforms']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(lock, forbidden), false, `锁文件不应再含 ${forbidden}`);
+  }
+  const liveTree = await computeSourceTree(REPO_ROOT, lock.sourceDir);
+  assert.equal(liveTree, lock.sourceTree, 'packages/raea 实时 git tree 哈希应与 runtime.lock.json 一致');
 });
 
 test('platformKey', () => {
@@ -101,303 +102,250 @@ test('platformKey', () => {
   assert.equal(platformKey('linux', 'x64'), 'linux-x64');
 });
 
-test('没设 RAEA_BIN / 文件不存在 → exit 3，提示下一步', async () => {
-  await assert.rejects(resolveRuntime({ env: {}, lock: lockWith(null) }), e => e.exitCode === EXIT.ENV && e.code === 'env.no-runtime' && /fetch --accept-license/.test(e.hint));
-  await assert.rejects(resolveRuntime({ env: { RAEA_BIN: '/no/such/raea' }, lock: lockWith(null) }), e => e.exitCode === EXIT.ENV && e.code === 'env.bad-runtime');
+test('computeSourceTree：计算 git tree 哈希、忽略 target/ 与 node_modules/、立刻检出未提交改动', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'bne-tree-'));
+  try {
+    spawnSync('git', ['init', '-q'], { cwd: repo, timeout: 30000 });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repo, timeout: 10000 });
+    spawnSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repo, timeout: 10000 });
+    mkdirSync(join(repo, 'packages/raea/src'), { recursive: true });
+    writeFileSync(join(repo, 'packages/raea/.gitignore'), 'target/\nnode_modules/\n');
+    writeFileSync(join(repo, 'packages/raea/Cargo.toml'), '[workspace]\n');
+    writeFileSync(join(repo, 'packages/raea/src/lib.rs'), 'pub fn v() -> u32 { 1 }\n');
+    writeFileSync(join(repo, 'packages/raea/tool.sh'), '#!/bin/sh\necho ok\n');
+    chmodSync(join(repo, 'packages/raea/tool.sh'), 0o755);
+    // 被忽略目录里的文件不得影响树哈希
+    mkdirSync(join(repo, 'packages/raea/target/release'), { recursive: true });
+    writeFileSync(join(repo, 'packages/raea/target/release/tmp'), 'ignored');
+    mkdirSync(join(repo, 'packages/raea/node_modules/x'), { recursive: true });
+    writeFileSync(join(repo, 'packages/raea/node_modules/x/index.js'), 'ignored');
+
+    const beforeCommit = await computeSourceTree(repo, 'packages/raea');
+    assert.match(beforeCommit, /^[0-9a-f]{40}$/);
+
+    spawnSync('git', ['add', '--', 'packages/raea'], { cwd: repo, timeout: 30000 });
+    spawnSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo, timeout: 30000 });
+    const headTree = spawnSync('git', ['rev-parse', 'HEAD:packages/raea'], { cwd: repo, encoding: 'utf8', timeout: 10000 }).stdout.trim();
+    assert.equal(beforeCommit, headTree, '提交前临时索引计算的树哈希必须与提交后的 HEAD:packages/raea 完全一致');
+    assert.equal(await computeSourceTree(repo, 'packages/raea'), headTree);
+
+    // 模拟 Windows（core.filemode=false 且本地失去 +x）：即使强制走临时索引路径，也必须保留 HEAD 中的 100755 模式位
+    spawnSync('git', ['config', 'core.filemode', 'false'], { cwd: repo, timeout: 10000 });
+    chmodSync(join(repo, 'packages/raea/tool.sh'), 0o644);
+    assert.equal(await computeSourceTree(repo, 'packages/raea'), headTree, 'core.filemode=false 下不得因缺少 +x 产生树哈希漂移');
+
+    // 改 1 字节源码必须立即得到不同树哈希
+    writeFileSync(join(repo, 'packages/raea/src/lib.rs'), 'pub fn v() -> u32 { 2 }\n');
+    const afterEdit = await computeSourceTree(repo, 'packages/raea');
+    assert.match(afterEdit, /^[0-9a-f]{40}$/);
+    assert.notEqual(afterEdit, headTree, '未提交的源码改动必须改变 sourceTree');
+    // 改回原内容后必须恢复与 HEAD 一致（即使 core.filemode=false 且工作区文件无 +x）
+    writeFileSync(join(repo, 'packages/raea/src/lib.rs'), 'pub fn v() -> u32 { 1 }\n');
+    assert.equal(await computeSourceTree(repo, 'packages/raea'), headTree);
+    // 删除文件也必须被检出（git add --all）
+    rmSync(join(repo, 'packages/raea/src/lib.rs'));
+    const afterDelete = await computeSourceTree(repo, 'packages/raea');
+    assert.notEqual(afterDelete, headTree, '未提交的文件删除必须改变 sourceTree');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
-test('相对路径的 RAEA_BIN 按调用者当前目录解析成绝对路径（R03）', async () => {
-  const f = fakeRuntime();
+test('resolveRuntime：缺失 RAEA_BIN / 文件不存在 → exit 3，提示新构建命令且不提 fetch', async () => {
+  await assert.rejects(
+    resolveRuntime({ env: {}, lock: lockFor(), sourceTree: 'a'.repeat(40) }),
+    e => e.exitCode === EXIT.ENV && e.code === 'env.no-runtime' && /runtime\.mjs build/.test(e.hint) && !/fetch|--accept-license/.test(e.hint),
+  );
+  await assert.rejects(
+    resolveRuntime({ env: { RAEA_BIN: '/no/such/beiming-raea' }, lock: lockFor(), sourceTree: 'a'.repeat(40) }),
+    e => e.exitCode === EXIT.ENV && e.code === 'env.bad-runtime',
+  );
+});
+
+test('resolveRuntime：相对路径 RAEA_BIN 按调用者 cwd 解析成绝对路径并全量校验通过', async () => {
+  const tree = 'b'.repeat(40);
+  const f = makeFakeBuiltRuntime({ sourceTree: tree });
   try {
-    const r = await resolveRuntime({ env: { RAEA_BIN: join('raea', 'bin', process.platform === 'win32' ? 'raea.exe' : 'raea') }, cwd: f.dir, lock: lockWith(f.sha) });
+    const relBin = join('rt', 'bin', binaryFileName());
+    const r = await resolveRuntime({ env: { RAEA_BIN: relBin }, cwd: f.dir, lock: lockFor({ sourceTree: tree }), sourceTree: tree });
     assert.equal(r.exe, f.exe);
     assert.equal(r.verified, true);
-  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+    assert.equal(r.sourceTree, tree);
+    assert.equal(r.binarySha256, f.binSha);
+    assert.equal(r.bundleSha256, f.bundleSha);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
 });
 
-test('哈希：未锁定的平台记为 unlocked；与锁不符 → exit 3', async () => {
-  const f = fakeRuntime();
+test('resolveRuntime：源码树漂移、构建过期、缺清单、版本不符（不可用 BNE_ALLOW_VERSION 绕过）、二进制或动态库被篡改 → 全部 exit 3', async () => {
+  const tree = 'c'.repeat(40);
+  const otherTree = 'd'.repeat(40);
+  const f = makeFakeBuiltRuntime({ sourceTree: tree });
   try {
-    assert.equal((await resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockWith(null) })).verified, 'unlocked');
-    await assert.rejects(resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockWith('0'.repeat(64)) }), e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-hash');
-  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+    // 1. 源码树漂移（live !== lock.sourceTree）
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockFor({ sourceTree: tree }), sourceTree: otherTree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.source-drift' && /--update-lock/.test(e.hint),
+    );
+    // 2. 运行时过期（lock 已更新到 otherTree，但构建清单仍是旧 tree）
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockFor({ sourceTree: otherTree }), sourceTree: otherTree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-stale' && /runtime\.mjs build/.test(e.hint),
+    );
+    // 3. 版本不符且 BNE_ALLOW_VERSION 不再放行
+    writeFileSync(join(f.prefix, 'share', 'beiming_raea', 'VERSION'), '9.9.9\n');
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe, BNE_ALLOW_VERSION: '9.9.9' }, lock: lockFor({ sourceTree: tree }), sourceTree: tree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-version',
+    );
+    writeFileSync(join(f.prefix, 'share', 'beiming_raea', 'VERSION'), '0.1.0-checkout\n');
+    // 4. 动态库篡改 1 字节
+    writeFileSync(f.libFile, 'tampered-bundle-lib');
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockFor({ sourceTree: tree }), sourceTree: tree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-hash',
+    );
+    writeFileSync(f.libFile, 'fake-bundle-lib');
+    // 5. 可执行文件篡改 1 字节
+    writeFileSync(f.exe, '#!/bin/sh\necho tampered\n');
+    chmodSync(f.exe, 0o755);
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockFor({ sourceTree: tree }), sourceTree: tree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-hash',
+    );
+    // 6. 缺 .beiming-runtime.json
+    rmSync(join(f.prefix, INSTALL_MARK));
+    await assert.rejects(
+      resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockFor({ sourceTree: tree }), sourceTree: tree }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.bad-runtime',
+    );
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
 });
 
-test('版本：不符 → exit 3；BNE_ALLOW_VERSION 显式放行时记为 allowed、不核对哈希', async () => {
-  const f = fakeRuntime('0.2.0');
-  try {
-    await assert.rejects(resolveRuntime({ env: { RAEA_BIN: f.exe }, lock: lockWith(f.sha) }), e => e.exitCode === EXIT.ENV && e.code === 'env.runtime-version');
-    assert.equal((await resolveRuntime({ env: { RAEA_BIN: f.exe, BNE_ALLOW_VERSION: '0.2.0' }, lock: lockWith('0'.repeat(64)) })).verified, 'allowed');
-  } finally { rmSync(f.dir, { recursive: true, force: true }); }
-});
-
-test('命令行：fetch 不接受许可 → exit 2；status 没设 RAEA_BIN → exit 3，一行原因加一行下一步', () => {
+test('命令行：已移除 fetch（exit 2）；status 未设 RAEA_BIN（exit 3，两行 stderr）；hash 报告实时源码树', () => {
   const env = { ...process.env };
   delete env.RAEA_BIN;
-  const fetch = spawnSync(process.execPath, [ENTRY, 'fetch', '--json'], { encoding: 'utf8', env, timeout: 30000 });
-  assert.equal(fetch.status, EXIT.USAGE);
-  const j = JSON.parse(fetch.stdout);
-  assert.equal(j.error.code, 'usage.license');
-  assert.match(j.error.hint, /内部制作层/);
-  assert.match(j.error.message, /FSL-1\.1-ALv2/);
+  const oldFetch = spawnSync(process.execPath, [ENTRY, 'fetch', '--json'], { encoding: 'utf8', env, timeout: 30000 });
+  assert.equal(oldFetch.status, EXIT.USAGE);
+  assert.equal(JSON.parse(oldFetch.stdout).error.code, 'usage.bad-subcommand');
+
   const st = spawnSync(process.execPath, [ENTRY, 'status'], { encoding: 'utf8', env, timeout: 30000 });
   assert.equal(st.status, EXIT.ENV);
   const lines = st.stderr.trim().split('\n');
   assert.equal(lines.length, 2, st.stderr);
   assert.match(lines[0], /^错误\[env\.no-runtime\]/);
-  assert.match(lines[1], /^提示：/);
+  assert.match(lines[1], /^提示：.*runtime\.mjs build/);
+
+  const hs = spawnSync(process.execPath, [ENTRY, 'hash', '--json'], { encoding: 'utf8', env, timeout: 60000 });
+  assert.equal(hs.status, 0, hs.stderr);
+  const payload = JSON.parse(hs.stdout);
+  assert.equal(payload.data.matchesLock, true);
+  assert.match(payload.data.sourceTree, /^[0-9a-f]{40}$/);
 });
 
-test('fetch --dest：已有内容、又不是 fetch 装的目录 → exit 2，一个文件都不动；空目录与上次 fetch 装的目录可以替换', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-dest-'));
+test('assertReplaceable 与 buildRuntime：非空非标记目录拒绝覆盖（exit 2）；端到端模拟构建跳过失效链接并在仓外跑 bun install', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'bne-build-'));
   try {
-    const user = join(dir, 'tools');
-    mkdirSync(user);
-    writeFileSync(join(user, 'IMPORTANT.txt'), '别删');
-    writeFileSync(join(dir, 'fake.tar.gz'), 'not an archive');
-    const env = { ...process.env };
-    delete env.RAEA_BIN;
-    const r = spawnSync(process.execPath, [ENTRY, 'fetch', '--accept-license', '--from', join(dir, 'fake.tar.gz'), '--dest', user, '--json'], { encoding: 'utf8', env, timeout: 30000 });
-    assert.equal(r.status, EXIT.USAGE, r.stderr);
-    assert.equal(JSON.parse(r.stdout).error.code, 'usage.dest-not-empty');
-    assert.equal(readFileSync(join(user, 'IMPORTANT.txt'), 'utf8'), '别删');
-    await assertReplaceable(join(dir, 'nope'));
-    mkdirSync(join(dir, 'empty'));
-    await assertReplaceable(join(dir, 'empty'));
-    // 上次 fetch 装的（有标记）可以替换；但这次归档哈希不符 → exit 3，旧安装原样不动，旁边不留临时目录
-    const old = join(dir, 'old');
-    mkdirSync(old);
-    writeFileSync(join(old, INSTALL_MARK), '{}');
-    writeFileSync(join(old, 'raea'), 'old install');
-    const bad = spawnSync(process.execPath, [ENTRY, 'fetch', '--accept-license', '--from', join(dir, 'fake.tar.gz'), '--dest', old, '--json'], { encoding: 'utf8', env, timeout: 30000 });
-    assert.equal(bad.status, EXIT.ENV, bad.stderr);
-    assert.equal(JSON.parse(bad.stdout).error.code, 'env.archive-hash');
-    assert.equal(readFileSync(join(old, 'raea'), 'utf8'), 'old install');
-    assert.deepEqual(readdirSync(dir).sort(), ['empty', 'fake.tar.gz', 'old', 'tools']);
-    // 不给 --dest：默认缓存目录归工具管理，旧版 fetch 装的（没有标记）不拒绝；这次归档不对 → exit 3，旧安装照样不动
-    const cache = join(dir, 'cache'), lock = await loadLock();
-    const def = join(cache, 'beiming', 'raea', lock.version, platformKey());
-    mkdirSync(def, { recursive: true });
-    writeFileSync(join(def, 'raea'), 'legacy install');
-    const d = spawnSync(process.execPath, [ENTRY, 'fetch', '--accept-license', '--from', join(dir, 'fake.tar.gz'), '--json'], { encoding: 'utf8', env: { ...env, XDG_CACHE_HOME: cache, LOCALAPPDATA: cache }, timeout: 30000 });
-    assert.equal(d.status, EXIT.ENV, d.stderr);
-    assert.equal(JSON.parse(d.stdout).error.code, 'env.archive-hash');
-    assert.equal(readFileSync(join(def, 'raea'), 'utf8'), 'legacy install');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+    // 构造小型临时 git 仓库，含 packages/raea/Cargo.toml、sdk/{raea,react/js,react/tw} 及一条指向不存在路径的失效符号链接
+    const repo = join(work, 'repo');
+    mkdirSync(join(repo, 'engine/native'), { recursive: true });
+    mkdirSync(join(repo, 'packages/raea/sdk/raea/bench/bevy/passes'), { recursive: true });
+    mkdirSync(join(repo, 'packages/raea/sdk/react/js'), { recursive: true });
+    mkdirSync(join(repo, 'packages/raea/sdk/react/tw'), { recursive: true });
+    writeFileSync(join(repo, 'packages/raea/Cargo.toml'), '[workspace]\n');
+    writeFileSync(join(repo, 'packages/raea/sdk/tsconfig.base.json'), '{"compilerOptions":{}}\n');
+    writeFileSync(join(repo, 'packages/raea/sdk/raea/package.json'), '{"name":"beiming-raea"}\n');
+    writeFileSync(join(repo, 'packages/raea/sdk/react/js/package.json'), '{"name":"react-js"}\n');
+    writeFileSync(join(repo, 'packages/raea/sdk/react/tw/package.json'), '{"name":"react-tw"}\n');
+    if (process.platform !== 'win32') {
+      symlinkSync('../../../../../no/such/media', join(repo, 'packages/raea/sdk/raea/bench/bevy/passes/media'));
+    }
+    spawnSync('git', ['init', '-q'], { cwd: repo, timeout: 30000 });
+    writeFileSync(join(repo, 'engine/native/runtime.lock.json'), JSON.stringify({
+      schemaVersion: 2,
+      sourceDir: 'packages/raea',
+      binaryName: 'beiming-raea',
+      version: '0.1.0-checkout',
+      sourceTree: '0'.repeat(40),
+    }, null, 2) + '\n');
 
-test('fetch 在 Linux 上解包 .zip 不走 GNU tar，能用 zip 工具完成安装', { skip: (process.platform === 'win32' || !hasUnzip) && '需要非 Windows 且本机有 unzip' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-zip-linux-'));
-  try {
-    const fakeBin = join(dir, 'bin');
-    mkdirSync(fakeBin);
-    // 模拟 Linux 的 GNU tar：遇到 .zip 直接报错退出
-    const fakeTar = join(fakeBin, 'tar');
-    writeFileSync(fakeTar, '#!/bin/sh\necho "tar: This does not look like a tar archive" >&2\nexit 2\n');
-    chmodSync(fakeTar, 0o755);
+    // --dest 保护：非空且无标记拒绝覆盖
+    const userDir = join(work, 'user-files');
+    mkdirSync(userDir);
+    writeFileSync(join(userDir, 'KEEP.txt'), '别删');
+    await assert.rejects(assertReplaceable(userDir), e => e.exitCode === EXIT.USAGE && e.code === 'usage.dest-not-empty');
+    assert.equal(readFileSync(join(userDir, 'KEEP.txt'), 'utf8'), '别删');
+    await assertReplaceable(join(work, 'not-yet'));
 
-    const zipPath = join(dir, 'raea-0.1.4-windows-x86_64.zip');
-    const exeBody = 'fake-windows-binary-payload\n';
-    writeZipFixture(zipPath, [
-      ['raea/bin/raea.exe', exeBody],
-      ['raea/share/raea/VERSION', '0.1.4\n'],
-    ]);
-    const zipSha = createHash('sha256').update(readFileSync(zipPath)).digest('hex');
-    const binSha = createHash('sha256').update(Buffer.from(exeBody)).digest('hex');
-    const lock = {
-      version: '0.1.4',
-      license: 'Test-License',
-      licenseUrl: 'https://example.invalid/LICENSE',
-      downloadBase: 'https://example.invalid/',
-      platforms: {
-        'windows-x64': {
-          archive: 'raea-0.1.4-windows-x86_64.zip',
-          size: readFileSync(zipPath).length,
-          sha256: zipSha,
-          binary: 'raea/bin/raea.exe',
-          binarySha256: binSha,
-        },
-      },
+    const targetDir = join(work, 'cargo-target');
+    const destDir = join(work, 'out-rt');
+    const bunCalls = [];
+    const mockRun = (cmd, args, opts) => {
+      if (cmd === 'cargo' || cmd === 'bun') return { status: 0, stdout: `${cmd} 1.0.0\n`, stderr: '' };
+      if (cmd.endsWith(binaryFileName())) return { status: 0, stdout: '0.1.0-checkout\n', stderr: '' };
+      return spawnSync(cmd, args, { ...opts, encoding: 'utf8' });
     };
-    const dest = join(dir, 'installed');
-    const runner = join(dir, 'run.mjs');
-    writeFileSync(runner, `
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-Object.defineProperty(process, 'platform', { value: 'linux' });
-const origReadFile = fs.promises.readFile;
-fs.promises.readFile = async (p, ...rest) => String(p).endsWith('runtime.lock.json') ? ${JSON.stringify(JSON.stringify(lock))} : origReadFile(p, ...rest);
-syncBuiltinESMExports();
-const { command } = await import(${JSON.stringify(ENTRY_URL)});
-const { runCli } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../../tools/lib/cli.mjs', import.meta.url))).href)});
-process.exitCode = await runCli(command, ['fetch', '--accept-license', '--platform', 'windows-x64', '--from', ${JSON.stringify(zipPath)}, '--dest', ${JSON.stringify(dest)}, '--json']);
-`);
-    const env = { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH || ''}` };
-    delete env.RAEA_BIN;
-    const r = spawnSync(process.execPath, [runner], { encoding: 'utf8', env, timeout: 30000 });
-    assert.equal(r.status, 0, `Linux 解包 .zip 应成功，实际退出 ${r.status}：\nstdout=${r.stdout}\nstderr=${r.stderr}`);
-    const payload = JSON.parse(r.stdout);
-    assert.equal(payload.data.binarySha256, binSha);
-    assert.equal(readFileSync(join(dest, 'raea', 'bin', 'raea.exe'), 'utf8'), exeBody);
-    assert.equal(existsSync(join(dest, INSTALL_MARK)), true);
-    assert.equal(readdirSync(dir).some(f => f.includes('.part-')), false, '成功后不应残留临时解包目录');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('fetch 下载中途出错或超时时目标父目录不留半成品归档与临时文件', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-dl-fail-'));
-  try {
-    for (const mode of ['error', 'timeout']) {
-      const work = join(dir, mode);
-      mkdirSync(work);
-      const dest = join(work, 'dest');
-      const runner = join(dir, `run-${mode}.mjs`);
-      writeFileSync(runner, `
-globalThis.fetch = async () => ({
-  ok: true,
-  status: 200,
-  body: (async function* () {
-    yield Buffer.from('partial-archive-bytes');
-    if (${JSON.stringify(mode)} === 'timeout') {
-      const e = new Error('The operation was aborted due to timeout');
-      e.name = 'TimeoutError';
-      throw e;
-    }
-    throw new Error('simulated connection reset');
-  })(),
-});
-const { command } = await import(${JSON.stringify(ENTRY_URL)});
-const { runCli } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../../tools/lib/cli.mjs', import.meta.url))).href)});
-process.exitCode = await runCli(command, ['fetch', '--accept-license', '--dest', ${JSON.stringify(dest)}, '--json']);
-`);
-      const env = { ...process.env };
-      delete env.RAEA_BIN;
-      const r = spawnSync(process.execPath, [runner], { encoding: 'utf8', env, timeout: 30000 });
-      const wantExit = mode === 'timeout' ? EXIT.TIMEOUT : EXIT.ENV;
-      const wantCode = mode === 'timeout' ? 'timeout.download' : 'env.download';
-      assert.equal(r.status, wantExit, `${mode} 应以 ${wantExit} 退出，实际 ${r.status}：\nstdout=${r.stdout}\nstderr=${r.stderr}`);
-      assert.equal(JSON.parse(r.stdout).error.code, wantCode);
-      assert.equal(existsSync(dest), false, `${mode} 失败后不应生成目标目录`);
-      assert.deepEqual(readdirSync(work), [], `${mode} 失败后父目录不应留半成品归档或临时文件`);
-    }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('fetch 解包失败时清理临时目录且目标目录不留半成品', { skip: process.platform === 'win32' && '假解包脚本为 POSIX shell' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-extract-fail-'));
-  try {
-    const fakeBin = join(dir, 'bin');
-    mkdirSync(fakeBin);
-    // 假解包工具：往目标暂存目录写入半成品文件后再非 0 退出
-    const badScript = '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n  case "$1" in\n    -C|-d) out="$2"; shift 2;;\n    *) shift;;\n  esac\ndone\n[ -n "$out" ] && echo "partial" > "$out/half.tmp"\necho "corrupt archive" >&2\nexit 1\n';
-    for (const tool of ['tar', 'unzip']) {
-      const p = join(fakeBin, tool);
-      writeFileSync(p, badScript);
-      chmodSync(p, 0o755);
-    }
-    const zipPath = join(dir, 'raea-0.1.4-windows-x86_64.zip');
-    writeZipFixture(zipPath, [['raea/bin/raea.exe', 'x']]);
-    const zipSha = createHash('sha256').update(readFileSync(zipPath)).digest('hex');
-    const lock = {
-      version: '0.1.4',
-      license: 'Test-License',
-      licenseUrl: 'https://example.invalid/LICENSE',
-      downloadBase: 'https://example.invalid/',
-      platforms: {
-        'windows-x64': {
-          archive: 'raea-0.1.4-windows-x86_64.zip',
-          size: readFileSync(zipPath).length,
-          sha256: zipSha,
-          binary: 'raea/bin/raea.exe',
-          binarySha256: null,
-        },
-      },
+    const mockSpawn = async (cmd, args, opts) => {
+      if (cmd === 'cargo') {
+        assert.equal(opts.cwd, join(repo, 'packages/raea'));
+        assert.ok(args.includes('--no-default-features'));
+        const relOut = join(targetDir, 'release');
+        mkdirSync(relOut, { recursive: true });
+        writeFileSync(join(relOut, binaryFileName()), '#!/bin/sh\necho 0.1.0-checkout\n');
+        writeFileSync(join(relOut, bundleLibName()), 'mock-bundle-dylib');
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      }
+      if (cmd === 'bun') {
+        assert.deepEqual(args, ['install'], 'bun install 不得带 --frozen-lockfile');
+        assert.equal(opts.cwd.startsWith(repo), false, '绝不能在仓内 packages/raea/ 运行 bun install');
+        bunCalls.push(opts.cwd);
+        mkdirSync(join(opts.cwd, 'node_modules'), { recursive: true });
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      }
+      throw new Error(`unexpected spawn ${cmd}`);
     };
-    const stageParent = join(dir, 'out');
-    mkdirSync(stageParent);
-    const dest = join(stageParent, 'dest');
-    const runner = join(dir, 'run-extract-fail.mjs');
-    writeFileSync(runner, `
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
-const origReadFile = fs.promises.readFile;
-fs.promises.readFile = async (p, ...rest) => String(p).endsWith('runtime.lock.json') ? ${JSON.stringify(JSON.stringify(lock))} : origReadFile(p, ...rest);
-syncBuiltinESMExports();
-const { command } = await import(${JSON.stringify(ENTRY_URL)});
-const { runCli } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../../tools/lib/cli.mjs', import.meta.url))).href)});
-process.exitCode = await runCli(command, ['fetch', '--accept-license', '--platform', 'windows-x64', '--from', ${JSON.stringify(zipPath)}, '--dest', ${JSON.stringify(dest)}, '--json']);
-`);
-    const env = { ...process.env, PATH: `${fakeBin}${delimiter}${process.env.PATH || ''}` };
-    delete env.RAEA_BIN;
-    const r = spawnSync(process.execPath, [runner], { encoding: 'utf8', env, timeout: 30000 });
-    assert.equal(r.status, EXIT.ENV, `解包失败应退 3，实际 ${r.status}：${r.stderr}`);
-    assert.equal(JSON.parse(r.stdout).error.code, 'env.extract');
-    assert.equal(existsSync(dest), false, '解包失败后不应创建目标目录');
-    assert.deepEqual(readdirSync(stageParent), [], '解包失败后不应残留 .part 临时目录');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
 
-test('download 真实超时计时触发时返回 124 且不留半成品文件', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'bne-dl-timeout-'));
-  try {
-    const target = join(dir, 'pkg.tar.gz');
-    const hangingFetch = async (_url, { signal }) => ({
-      ok: true,
-      status: 200,
-      body: (async function* () {
-        yield Buffer.from('partial-before-hang');
-        await new Promise((_res, rej) => {
-          signal.addEventListener('abort', () => rej(signal.reason), { once: true });
-        });
-      })(),
+    const res = await buildRuntime({
+      root: repo,
+      dest: destDir,
+      targetDir,
+      updateLock: true,
+      run: mockRun,
+      spawnFn: mockSpawn,
     });
+
+    assert.equal(res.lockUpdated, true);
+    assert.equal(res.version, '0.1.0-checkout');
+    assert.equal(bunCalls.length, 3, '应在暂存目录的 raea、react/js、react/tw 各执行一次 bun install');
+    assert.equal(existsSync(join(repo, 'packages/raea/sdk/raea/node_modules')), false, '仓库内 packages/raea 不得被写入 node_modules');
+    assert.equal(existsSync(join(destDir, 'share/beiming_raea/sdk/raea/bench')), false, '复制 SDK 时跳过 bench/（避免失效链接）');
+    assert.equal(existsSync(join(destDir, INSTALL_MARK)), true);
+    assert.equal(readdirSync(work).some(f => f.includes('.part-')), false, '成功后不得残留 .part 临时目录');
+
+    // 刷新后的锁文件与构建产物可以直接通过 resolveRuntime 校验
+    const updatedLock = JSON.parse(readFileSync(join(repo, 'engine/native/runtime.lock.json'), 'utf8'));
+    assert.equal(updatedLock.sourceTree, res.sourceTree);
+    const verified = await resolveRuntime({ env: { RAEA_BIN: res.exe }, root: repo });
+    assert.equal(verified.verified, true);
+    assert.equal(verified.binarySha256, res.binarySha256);
+    assert.equal(verified.bundleSha256, res.bundleSha256);
+
+    // 已有构建目录在后续 bun install 失败时必须保持原样且不残留 .part 目录
+    const failSpawn = async (cmd, args, opts) => {
+      if (cmd === 'cargo') return { code: 0, signal: null, stdout: '', stderr: '' };
+      if (cmd === 'bun') return { code: 1, signal: null, stdout: '', stderr: 'simulated bun failure' };
+      throw new Error(`unexpected ${cmd}`);
+    };
     await assert.rejects(
-      download('https://example.invalid/pkg.tar.gz', target, 80, { fetchFn: hangingFetch }),
-      e => e.exitCode === EXIT.TIMEOUT && e.code === 'timeout.download',
+      buildRuntime({ root: repo, dest: destDir, targetDir, run: mockRun, spawnFn: failSpawn }),
+      e => e.exitCode === EXIT.ENV && e.code === 'env.bun-install',
     );
-    assert.equal(existsSync(target), false, '超时后不应写出目标归档');
-    assert.deepEqual(readdirSync(dir), [], '超时后不应残留临时分片文件');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('extractArchive 按平台和后缀选解包工具，缺工具回退，超时直接上抛', () => {
-  const calls = [];
-  const rec = fn => (cmd, args, opts) => { calls.push({ cmd, args }); return fn(cmd, args, opts); };
-
-  // Linux 解 .tar.gz 走 tar
-  extractArchive('/tmp/a.tar.gz', '/tmp/s', { platform: 'linux', run: rec(() => ({ status: 0, stdout: '', stderr: '' })) });
-  assert.equal(calls.at(-1).cmd, 'tar');
-
-  // Linux 解 .zip 优先 unzip，缺 unzip/bsdtar 时回退 python3 -m zipfile
-  calls.length = 0;
-  extractArchive('/tmp/a.zip', '/tmp/s', {
-    platform: 'linux',
-    run: rec(cmd => {
-      if (cmd === 'unzip' || cmd === 'bsdtar') throw fail(EXIT.ENV, 'missing-program', `找不到 ${cmd}`);
-      return { status: 0, stdout: '', stderr: '' };
-    }),
-  });
-  assert.deepEqual(calls.map(c => c.cmd), ['unzip', 'bsdtar', 'python3']);
-
-  // Windows 解 .zip 优先 tar，缺 tar 时回退 powershell
-  calls.length = 0;
-  extractArchive('pkg.zip', 'staging', {
-    platform: 'win32',
-    run: rec(cmd => {
-      if (cmd === 'tar') throw fail(EXIT.ENV, 'missing-program', '找不到 tar');
-      return { status: 0, stdout: '', stderr: '' };
-    }),
-  });
-  assert.deepEqual(calls.map(c => c.cmd), ['tar', 'powershell']);
-
-  // 超时不得继续回退
-  calls.length = 0;
-  assert.throws(
-    () => extractArchive('/tmp/a.zip', '/tmp/s', {
-      platform: 'linux',
-      run: rec(() => { throw fail(EXIT.TIMEOUT, 'process', '解包超时'); }),
-    }),
-    e => e.exitCode === EXIT.TIMEOUT && e.code === 'timeout.process',
-  );
-  assert.deepEqual(calls.map(c => c.cmd), ['unzip']);
+    assert.equal(existsSync(join(destDir, INSTALL_MARK)), true, '失败后旧构建目录必须原样保留');
+    assert.equal(readdirSync(work).some(f => f.includes('.part-')), false, '失败后不得残留 .part 临时目录');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });
