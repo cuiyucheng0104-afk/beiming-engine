@@ -87,7 +87,7 @@ test('四页长盒的布局指纹、切块和三角形来源都能从文件读�
   assert.deepEqual(data.strips,{ before: 6, islands: 3 });
   assert.deepEqual([data.split.cut,data.split.pieces,data.islands,data.gain,data.fingerprint,data.metrics.overlap],[1,20,22,8.203125,'b6c7a577',0]);
   assert.deepEqual([data.pages,data.grid,data.fill.length],[4,2,4]);
-  assert.equal(outputs.length,1); assert.equal(path.resolve(root,outputs[0].path),fs.realpathSync(file));
+  assert.equal(outputs.length,1); assert.equal(path.resolve(root,outputs[0].path),fs.realpathSync.native(file));
   const saved = JSON.parse(fs.readFileSync(file,'utf8')), mesh = makeMesh(saved);
   assert.equal(layoutFingerprint(mesh),'b6c7a577'); assert.equal(mesh.tris.length/3,76);
   assert.equal(saved.triSource.length,76); assert.ok(saved.triSource.every(i => Number.isInteger(i) && i >= 0 && i < 12));
@@ -204,7 +204,7 @@ test('输出目录含符号链接和 .. 时按文件系统语义解析', { skip:
   fs.symlinkSync(path.join('..','assets','source'),path.join(run,'link'));
   fs.writeFileSync(path.join(run,'uv-plan.json'),'保留原文件');
   const { outputs } = json([input,'--out',path.join(run,'link')+path.sep+'..','--force']);
-  const target = path.join(fs.realpathSync(dir),'assets','uv-plan.json');
+  const target = path.join(fs.realpathSync.native(dir),'assets','uv-plan.json');
   assert.equal(path.resolve(root,outputs[0].path),target); assert.ok(fs.existsSync(target));
   assert.equal(fs.readFileSync(path.join(run,'uv-plan.json'),'utf8'),'保留原文件');
   assert.deepEqual(fs.readdirSync(path.join(dir,'assets')).sort(),['source','uv-plan.json']);
