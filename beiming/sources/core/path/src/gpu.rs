@@ -791,6 +791,7 @@ fn splice(src: &str, marker: &str, code: &str) -> String {
 pub(crate) fn kernel_source(template: &str, k: &Kernel) -> String {
     let src = splice(&splice(&splice(template, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
     let src = splice(&splice(&src, "node-graph-functions", &k.graph_functions), "node-graph-dispatch", &k.graph_dispatch);
+    let src = splice(&src, "thin-shadow-graph-dispatch", &k.thin_shadow_graph_dispatch);
     let src = splice(&splice(&src, "closure-graph-functions", &k.closure_graph_functions), "closure-graph-dispatch", &k.closure_graph_dispatch);
     splice(&src, "shadow-graph-dispatch", &k.shadow_graph_dispatch)
 }
@@ -1545,6 +1546,8 @@ pub struct Kernel {
     /// 函数前面带节点的数学（`SVM`）。场景里没有节点图时都是空的。
     pub graph_functions: String,
     pub graph_dispatch: String,
+    /// 北冥：同一组节点图函数给薄壁玻璃阴影的分发（shader.wgsl `shader_eval_inputs_thin`），只含同时带薄壁与 Cycles 透射标志的材质的图。
+    pub thin_shadow_graph_dispatch: String,
     /// 北冥：多闭包组合图与精简阴影求值函数体及分发代码，拼进 shader.wgsl 的 `closure-graph-` 与 `shadow-graph-` 标记之间。
     pub closure_graph_functions: String,
     pub closure_graph_dispatch: String,
@@ -1642,7 +1645,7 @@ impl Kernel {
         functions.hash(&mut h);
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
-        let (mut graph_functions, mut graph_dispatch) = (String::new(), String::new());
+        let (mut graph_functions, mut graph_dispatch, mut thin_shadow_graph_dispatch) = (String::new(), String::new(), String::new());
         let (mut closure_graph_functions, mut closure_graph_dispatch, mut shadow_graph_dispatch) = (String::new(), String::new(), String::new());
         let has_any_graph = !scene.graphs.is_empty() || !scene.closure_graphs.is_empty() || !scene.shadow_graphs.is_empty();
         if has_any_graph {
@@ -1653,8 +1656,11 @@ impl Kernel {
                 format!("{SVM}\n{functions}")
             };
             graph_dispatch = dispatch;
+            let thin = crate::scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | crate::scene::MATERIAL_FLAG_THIN_WALLED;
+            thin_shadow_graph_dispatch = crate::nodegraph::graph_dispatch(&scene.graphs, |m| scene.materials.get(m as usize).is_some_and(|m| m.flags & thin == thin));
             graph_functions.hash(&mut h);
             graph_dispatch.hash(&mut h);
+            thin_shadow_graph_dispatch.hash(&mut h);
         }
         if !scene.closure_graphs.is_empty() || !scene.shadow_graphs.is_empty() {
             let (cf, cd) = crate::nodegraph::closure_kernel_code(&scene.closure_graphs);
@@ -1688,6 +1694,7 @@ impl Kernel {
             geometry_functions,
             graph_functions,
             graph_dispatch,
+            thin_shadow_graph_dispatch,
             closure_graph_functions,
             closure_graph_dispatch,
             shadow_graph_dispatch,

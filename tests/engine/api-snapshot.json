@@ -60,6 +60,16 @@
     "pitchYawWave"
    ]
   },
+  "engine/form/bent-ao.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildBentAoScene",
+    "coneOcclusion",
+    "decodeBentNormalMap",
+    "encodeBentNormalMap",
+    "evalBentAo"
+   ]
+  },
   "engine/form/bvh.js": {
    "stability": "experimental",
    "exports": [
@@ -245,6 +255,16 @@
     "unwrapCharts"
    ]
   },
+  "engine/shade/detail-layer.js": {
+   "stability": "experimental",
+   "exports": [
+    "detailCoarseLod",
+    "detailField",
+    "detailLayer",
+    "detailMix",
+    "detailNormalHooks"
+   ]
+  },
   "engine/shade/noise.glsl.js": {
    "stability": "stable",
    "exports": [
@@ -267,6 +287,17 @@
     "quantizeShadow",
     "strHash",
     "vec3Of"
+   ]
+  },
+  "engine/shade/pom.js": {
+   "stability": "experimental",
+   "exports": [
+    "attachPom",
+    "buildIslandAtlas",
+    "createMaterialPageLod",
+    "featherIslandAtlas",
+    "markConvexEdges",
+    "setPomHeight"
    ]
   },
   "engine/shade/surface.js": {
@@ -356,6 +387,13 @@
    "exports": [
     "domeGeo",
     "domePlate"
+   ]
+  },
+  "engine/stage/env-dome.js": {
+   "stability": "experimental",
+   "exports": [
+    "envDomeImage",
+    "skyGradient"
    ]
   },
   "engine/stage/film.js": {
@@ -537,6 +575,36 @@
     "renderTarget"
    ]
   },
+  "engine/look/proj-critic.js": {
+   "stability": "experimental",
+   "exports": [
+    "DEFAULT_THRESHOLDS",
+    "PROJECTION_RECORD_VERSION",
+    "bakedShading",
+    "critiqueProjection",
+    "frameArtifacts",
+    "multiViewConsistency",
+    "projectionRecord",
+    "repairBoxes",
+    "surfaceDetail"
+   ]
+  },
+  "engine/look/proj-gate.js": {
+   "stability": "experimental",
+   "exports": [
+    "applyGateWeights",
+    "detectViewPartConsensusOutliers",
+    "fitSurfelShConsistency",
+    "gateProjection"
+   ]
+  },
+  "engine/look/proj-validate.js": {
+   "stability": "experimental",
+   "exports": [
+    "crossViewAgreement",
+    "surfaceLowPass"
+   ]
+  },
   "engine/look/stage.js": {
    "stability": "experimental",
    "exports": [
@@ -559,6 +627,17 @@
     "scale",
     "translate",
     "zoomAt"
+   ]
+  },
+  "engine/paint/atlas-project.js": {
+   "stability": "experimental",
+   "exports": [
+    "buildAtlasGuide",
+    "createAtlasProjector",
+    "projectView",
+    "readMrtAttachment",
+    "readScreenGeometry",
+    "viewCamera"
    ]
   },
   "engine/paint/brushwork.js": {
@@ -609,6 +688,17 @@
     "spanPoints"
    ]
   },
+  "engine/paint/ground-tile.js": {
+   "stability": "experimental",
+   "exports": [
+    "balanceTiles",
+    "paintedGroundTone",
+    "standingFloorY",
+    "tileDirectionality",
+    "tileGround",
+    "wallNearness"
+   ]
+  },
   "engine/paint/ink.js": {
    "stability": "stable",
    "exports": [
@@ -653,6 +743,16 @@
    "exports": [
     "strandOutline",
     "strandSpine"
+   ]
+  },
+  "engine/paint/uv-refine.js": {
+   "stability": "experimental",
+   "exports": [
+    "fillUnseenTexels",
+    "refineAtlas",
+    "removeBakedShading",
+    "seamGraph",
+    "sharpenImportant"
    ]
   },
   "engine/paint/wash.js": {
