@@ -4,13 +4,19 @@
 //   orderAutoregressiveViews(lists, views, chosen, {painted, minShare, idealShare, parallel}?)
 //       → 补桥后的 chosen、order、waves、hero、parent、context、affinity、weak、swaps。
 //   computeBudgetAdvice({marginal, coverage, medianRatio}) → 建议张数 views、moreViewsHelp、瓶颈 limit、tailViews。
+//   planObjectViews(mesh, {bvh, cellSize, probeSize, imageSize, atlasSide, pages, viewCap, parallel, goal, focus, sheet}?)
+//       → 物件围拍、特征近景与内腔补拍计划，含逐张格表、覆盖曲线、借色顺序、并行波及预算。
+//   planAdaptiveScene(mesh, {bvh, nav, gaze, weights, seed, standGap, groundPass, roofPass, orbitPass, ...成像与预算选项}?)
+//       → 从人眼粗扫并按密度缺口补拍的同形计划，points 保存可站点的眼高位置。
 // 规划判断只用方向向量和半视场正切，不用三角函数、指数、对数、幂或复合求模函数。
 // 取样按帧顺序调用镜头自己的 update，会推进其场景状态。视角丢弃滚转，因此画面四角的覆盖可能改变。
 // 角度仅用于还原相机（取样时也把输入视场换成正切）：
 //   aimCamera(cam, new THREE.Vector3(...v.position), v.yaw, v.pitch);
 //   cam.fov = v.fov; cam.aspect = v.aspect; cam.near = v.near; cam.far = v.far; cam.updateProjectionMatrix();
-import { clamp } from '../core/math.js';
-import { buildBvh, raycast } from '../form/bvh.js';
+import { clamp, mulberry } from '../core/math.js';
+import { buildAdjacency, buildBvh, occluded, raycast } from '../form/bvh.js';
+import { computeCurvature, computeOpenness, computeSurfaceWeights } from '../form/surface-weights.js';
+import { bakeNavGraph, simulateWalkGaze } from './nav-graph.js';
 
 const length3 = (x, y, z) => Math.sqrt(x*x + y*y + z*z);
 const numberArray = a => Array.isArray(a) || (ArrayBuffer.isView(a) && typeof a.length === 'number');
@@ -114,7 +120,7 @@ export function sampleShotViews(table, { samplesPerShot = 3 } = {}) {
   return views;
 }
 
-function surfaceCells({ verts, tris }, cellSize) {
+function surfaceCells({ verts, tris }, cellSize, probeFootprint) {
   if (cellSize !== undefined) positive(cellSize, 'cellSize');
   const n = tris.length / 3, cellStart = new Uint32Array(n + 1), side = new Uint8Array(n);
   const area = new Float64Array(n), normal = new Float64Array(tris.length);
@@ -130,7 +136,8 @@ function surfaceCells({ verts, tris }, cellSize) {
       normal[at] = x/d; normal[at+1] = y/d; normal[at+2] = z/d;
     }
   }
-  cellSize ??= sum === 0 ? 1 : Math.max(0.02, Math.sqrt(sum / 65536));
+  // 规划器按典型机位的探测像素留出细分余量；单独探测空网格沿用一米格。
+  cellSize ??= Math.max(0.02, Math.sqrt(sum / 65536), probeFootprint ?? (sum === 0 ? 1 : 0));
   for (let t = 0; t < n; t++) {
     const k = clamp(Math.ceil(Math.sqrt(area[t]) / cellSize), 1, 64);
     side[t] = k;
@@ -148,7 +155,6 @@ function hitCell(surface, t, u, v) {
   return surface.cellStart[t] + 2*(i*k+j) + upper;
 }
 
-// eslint-disable-next-line no-unused-vars -- 两个规划器按格号取面、面积与补拍目标点。
 function decodeCell(mesh, surface, cell) {
   if (!Number.isInteger(cell) || cell < 0 || cell >= surface.cellCount) return null;
   let lo = 0, hi = surface.side.length;
@@ -465,4 +471,599 @@ export function computeBudgetAdvice({ marginal, coverage, medianRatio }) {
   }
   return { views, moreViewsHelp: marginal.at(-1) >= 0.01 && coverage < 0.9,
     limit: medianRatio >= 1 ? 'layout' : medianRatio < 0.65 ? 'views' : 'balanced', tailViews };
+}
+
+const dot3 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const sub3 = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const cross3 = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const unit = v => { const d = length3(...v); return v.map(x => x/d); };
+const along = (p, d, s) => [p[0]+s*d[0], p[1]+s*d[1], p[2]+s*d[2]];
+const utility = r => 2.5*r/(1+1.5*r);
+
+function countOption(v, name, min, max = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(v) || v < min || v > max) throw new RangeError(name + ' 必须是 ' + min + ' 到 ' + max + ' 的整数');
+}
+
+function planning(mesh, { bvh, probeSize = 48, imageSize = 1024, atlasSide = 4096, pages = 1,
+  viewCap = 36, parallel = 1, goal }, defaultGoal) {
+  if (goal === undefined) goal = defaultGoal;
+  if (!(Number.isFinite(goal) && goal > 0 && goal <= 1)) throw new RangeError('goal 必须大于零且不超过一');
+  countOption(viewCap, 'viewCap', 1, 256);
+  countOption(parallel, 'parallel', 1);
+  countOption(probeSize, 'probeSize', 1, 512);
+  for (const [name, v] of [['imageSize', imageSize], ['atlasSide', atlasSide], ['pages', pages]]) countOption(v, name, 1);
+  if (bvh !== undefined && bvh?.triOrder?.length !== mesh.tris.length/3) throw new RangeError('bvh 面数必须与 mesh 一致');
+  bvh ??= buildBvh(mesh);
+  return { mesh, bvh, bounds: bvh.bounds, probeSize, imageSize, atlasSide, pages, viewCap, parallel, goal, probed: [] };
+}
+
+function setTargets(plan, weight, density) {
+  const { area, side, cellStart, cellCount } = plan.surface;
+  const cellTri = new Uint32Array(cellCount), cellArea = new Float64Array(area.length);
+  let sum = 0;
+  for (let t = 0; t < area.length; t++) {
+    const dens = density ? density[t] : 1;
+    sum += area[t]*dens*dens;
+    cellArea[t] = area[t]/(side[t]*side[t]);
+    cellTri.fill(t, cellStart[t], cellStart[t+1]);
+  }
+  const base = sum ? plan.atlasSide*Math.sqrt(0.7*plan.pages/sum) : 1;
+  const rho = Float64Array.from(area, (_, t) => base*(density ? density[t] : 1));
+  Object.assign(plan, { weight, cellTri, cellArea, rho });
+}
+
+function probeBatch(plan, views, only, scale = 1) {
+  const group = views.map(view => ({ view, scale,
+    list: probeView(plan.mesh, plan.bvh, plan.surface, view, plan.probeSize, false, only) }));
+  for (const item of group) plan.probed.push(item);
+  return group;
+}
+
+function cellMask(plan, group) {
+  const mask = new Uint8Array(plan.surface.cellCount);
+  for (const { list } of group) for (const c of list.cells) mask[c] = 1;
+  return mask;
+}
+
+function reachableShares(plan, group, skip) {
+  const n = plan.surface.cellCount, reachable = new Uint8Array(n), share = new Float64Array(n);
+  for (const { list: { cells, clarity } } of group) {
+    for (let i = 0; i < cells.length; i++) if (clarity[i] > 0 && !skip?.[cells[i]]) reachable[cells[i]] = 1;
+  }
+  let sum = 0;
+  for (let c = 0; c < n; c++) if (reachable[c]) {
+    const t = plan.cellTri[c];
+    share[c] = plan.cellArea[t]*plan.weight[t];
+    sum += share[c];
+  }
+  if (sum) for (let c = 0; c < n; c++) share[c] /= sum;
+  return { reachable, share };
+}
+
+function paintability(dir, { empty, patches, largest }, ctx) {
+  const s = Math.abs(dir[1]);
+  let score = s <= 0.3420201433 ? 1 : Math.max(0.1, 1-0.9*(s-0.3420201433)/0.4771319010);
+  if (largest > 0.5 && ctx < 0.3) score *= 0.3;
+  if (patches < 2) score *= 0.3;
+  if (empty > 0.6) score *= 0.6;
+  return clamp(score);
+}
+
+function pixelRatio(plan, item, i) {
+  return item.scale*item.list.clarity[i]*plan.imageSize/2 / plan.rho[plan.cellTri[item.list.cells[i]]];
+}
+
+function priorResolution(plan, group) {
+  const have = new Float32Array(plan.surface.cellCount);
+  for (const item of group) {
+    const cells = item.list.cells;
+    for (let i = 0; i < cells.length; i++) have[cells[i]] = Math.max(have[cells[i]], Math.min(1, pixelRatio(plan, item, i)));
+  }
+  return have;
+}
+
+function select(plan, group, { viewCap, goal, skip, have = new Float32Array(plan.surface.cellCount), paint = false, minMarginal = 0.003 }) {
+  const { share } = reachableShares(plan, group, skip);
+  const earned = new Float64Array(have.length), chosen = [], marginal = [], used = new Uint8Array(group.length);
+  let coverage = 0;
+  for (let c = 0; c < have.length; c++) { earned[c] = share[c]*utility(have[c]); coverage += earned[c]; }
+  // 各候选的格分辨率和可获得的效用不随选择次序改变。
+  const offers = group.map((item) => {
+    const cells = item.list.cells, r = new Float64Array(cells.length), value = new Float64Array(cells.length);
+    for (let i = 0; i < cells.length; i++) {
+      r[i] = Math.min(1, pixelRatio(plan, item, i));
+      value[i] = share[cells[i]]*utility(r[i]);
+    }
+    return { r, value };
+  });
+  while (chosen.length < viewCap && coverage < goal) {
+    let best = -1, high = -1, bestGain = 0;
+    for (let k = 0; k < group.length; k++) {
+      const { view, list } = group[k], { cells } = list;
+      if (used[k] || !cells.length) continue;
+      const { r, value } = offers[k];
+      let g = 0, seen = 0;
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if (have[c] > 0.05) seen++;
+        if (r[i] > have[c]) g += value[i]-earned[c];
+      }
+      const score = g*(paint ? paintability(view.dir, list, seen/cells.length) : 1);
+      if (score > high) { best = k; high = score; bestGain = g; }
+    }
+    if (best < 0 || bestGain < minMarginal) break;
+    const { cells } = group[best].list, { r, value } = offers[best];
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (skip?.[c] || r[i] <= have[c]) continue;
+      have[c] = r[i]; earned[c] = value[i];
+    }
+    coverage += bestGain;
+    chosen.push(best); marginal.push(bestGain); used[best] = 1;
+  }
+  return { chosen, marginal, coverage: clamp(coverage), have };
+}
+
+function sortMain(plan, pool, selection, prior) {
+  return orderAutoregressiveViews(pool.map(item => item.list), pool.map(item => item.view), selection.chosen,
+    { painted: cellMask(plan, prior), parallel: plan.parallel });
+}
+
+function finishPlan(plan, mode, main, sel, rank, before, after, points, rounds) {
+  const first = before.length, ordered = [...before, ...Array.from(rank.order, k => main[k]), ...after];
+  const views = ordered.map(({ view }, id) => ({ ...view, id })), cells = ordered.map(item => item.list);
+  const waves = mode === 'object' && first ? [before.map((_, i) => i)] : before.map((_, i) => [i]);
+  for (const wave of rank.waves) waves.push(wave.map(i => first+i));
+  for (let i = first+rank.order.length; i < views.length; i++) waves.push([i]);
+  const index = new Int32Array(main.length).fill(-1);
+  rank.order.forEach((k, i) => { index[k] = first+i; });
+  const chain = { hero: rank.hero < 0 ? -1 : index[rank.hero], parent: rank.parent.map(k => k < 0 ? -1 : index[k]),
+    context: rank.context, affinity: rank.affinity, weak: rank.weak.map(k => index[k]), swaps: rank.swaps };
+
+  const { reachable, share } = reachableShares(plan, plan.probed), best = new Float64Array(reachable.length);
+  const predicted = new Float64Array(views.length);
+  let total = 0;
+  for (const [k,item] of ordered.entries()) {
+    for (let i = 0; i < item.list.cells.length; i++) {
+      const c = item.list.cells[i], r = pixelRatio(plan, item, i);
+      if (r <= best[c]) continue;
+      total += share[c]*(utility(Math.min(1,r))-utility(Math.min(1,best[c])));
+      best[c] = r;
+    }
+    predicted[k] = clamp(total);
+  }
+  const ids = [];
+  let area = 0, medianRatio = 0;
+  for (let c = 0; c < reachable.length; c++) if (reachable[c]) { ids.push(c); area += plan.cellArea[plan.cellTri[c]]; }
+  ids.sort((a, b) => best[a]-best[b] || a-b);
+  let accumulated = 0;
+  for (const c of ids) {
+    accumulated += plan.cellArea[plan.cellTri[c]];
+    if (accumulated >= area/2) { medianRatio = best[c]; break; }
+  }
+  return { mode, views, waves, cells, predicted, coverage: predicted.at(-1) ?? 0,
+    cellSize: plan.surface.cellSize, cellCount: plan.surface.cellCount, candidates: plan.probed.length, rounds,
+    chain, budget: computeBudgetAdvice({ marginal: sel.marginal, coverage: sel.coverage, medianRatio }),
+    points: Float64Array.from(points.flat()) };
+}
+
+function triPoint(mesh, t, u, v) {
+  const { verts, tris } = mesh, a = 3*tris[3*t], b = 3*tris[3*t+1], c = 3*tris[3*t+2];
+  return [0,1,2].map(d => verts[a+d] + u*(verts[b+d]-verts[a+d]) + v*(verts[c+d]-verts[a+d]));
+}
+
+function spatialKey(bounds, gap) {
+  // 混合进制按格坐标、法线分量的字典序编码。大场景用整数运算保留低位的朝向键。
+  const ny = BigInt(Math.floor(bounds.size[1]/gap))+1n, nz = BigInt(Math.floor(bounds.size[2]/gap))+1n;
+  return (p, n) => {
+    const xyz = p.map((x, d) => Math.floor((x-bounds.min[d])/gap));
+    const face = (Math.round(n[0])+1)*9 + (Math.round(n[1])+1)*3 + Math.round(n[2])+1;
+    return ((BigInt(xyz[0])*ny+BigInt(xyz[1]))*nz+BigInt(xyz[2]))*27n+BigInt(face);
+  };
+}
+
+function binFor(bins, key) {
+  let bin = bins.get(key);
+  if (!bin) {
+    bin = { key, sum: [0,0,0], normal: [0,0,0], mass: 0, density: 0, score: 0,
+      low: [Infinity,Infinity,Infinity], high: [-Infinity,-Infinity,-Infinity] };
+    bins.set(key, bin);
+  }
+  return bin;
+}
+
+function grow(bin, point) {
+  for (let d = 0; d < 3; d++) {
+    bin.low[d] = Math.min(bin.low[d], point[d]);
+    bin.high[d] = Math.max(bin.high[d], point[d]);
+  }
+}
+
+function boundFace(bin, mesh, t) {
+  for (let j = 0; j < 3; j++) {
+    const at = 3*mesh.tris[3*t+j];
+    grow(bin, mesh.verts.subarray(at, at+3));
+  }
+}
+
+function accumulate(bin, p, n, mass, area, score) {
+  for (let d = 0; d < 3; d++) { bin.sum[d] += mass*p[d]; bin.normal[d] += area*n[d]; }
+  bin.mass += mass; bin.score += score;
+}
+
+const halfDiagonal = bin => length3(...sub3(bin.high, bin.low))/2;
+const binCenter = bin => bin.sum.map(x => x/bin.mass);
+function topBins(bins, limit) {
+  return [...bins.values()].sort((a,b) => b.score-a.score || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).slice(0,limit);
+}
+
+function* spiralAngles(count) {
+  const cg = -0.73736887807831974, sg = 0.67549029426152385;
+  let cs = 1, sn = 0;
+  for (let i = 0; i < count; i++) {
+    yield [cs,sn];
+    const x = cs*cg-sn*sg, z = sn*cg+cs*sg, len = length3(x,0,z);
+    cs = x/len; sn = z/len;
+  }
+}
+
+const opposite = v => [-v[0], -v[1], -v[2]];
+function shellRadius(plan, d, radius) {
+  const origin = along(plan.bounds.center, d, 4*radius);
+  const hit = raycast(plan.bvh, origin, opposite(d), { tMax: 4*radius });
+  return hit ? 4*radius-hit.t : radius;
+}
+
+function outerViews(plan, radius, count, ring) {
+  const views = [], center = plan.bounds.center;
+  let i = 0;
+  for (const [cs,sn] of spiralAngles(count)) {
+    const y = (1-2*(i++ + 0.5)/count)*0.985;
+    if (ring && Math.abs(y) > 0.65) continue;
+    const r = Math.sqrt(1-y*y), d = unit([r*cs,y,r*sn]);
+    const dist = Math.max((ring ? 1.75 : 2.35)*radius, shellRadius(plan,d,radius)+Math.max(0.15,0.45*radius));
+    const tanHalf = ring ? clamp(0.95*radius/dist,0.3838640350,0.7265425280) : clamp(1.18*radius/dist,0.3443276133,0.6745085168);
+    const pos = along(center,d,dist);
+    views.push(makeView(ring ? 'ring' : 'shell', pos, sub3(center,pos), tanHalf));
+  }
+  return views;
+}
+
+function featureTargets(plan, radius, named, curvature, openness) {
+  const { mesh, surface, bounds } = plan, groups = new Map(), bins = new Map();
+  const comp = named.some(Boolean) ? buildAdjacency(mesh).triComp : null;
+  const key = spatialKey(bounds, Math.max(0.08,0.35*radius));
+  for (let t = 0; t < surface.side.length; t++) {
+    if (named[mesh.triPart?.[t]]) {
+      const bin = binFor(groups, comp[t]);
+      bin.firstTri ??= t;
+      bin.score += surface.area[t]; boundFace(bin, mesh, t);
+    }
+    const sigma = curvature[t]*(0.35+0.65*openness[t]), area = surface.area[t];
+    if (sigma < 0.28 || area < 1e-9) continue;
+    const p = triPoint(mesh,t,1/3,1/3), n = surface.normal.subarray(3*t,3*t+3);
+    const bin = binFor(bins, key(p,n));
+    accumulate(bin,p,n,1,area,sigma*Math.sqrt(area+1e-6)); boundFace(bin,mesh,t);
+  }
+  const targets = [...groups.values()].sort((a,b) => a.firstTri-b.firstTri).map(bin => {
+    const p = bin.low.map((v,i) => v/2+bin.high[i]/2), outward = sub3(p,bounds.center);
+    return { p, n: unit(dot3(outward,outward) <= 1e-6 ? [0,0.3,1] : outward),
+      size: Math.max(0.06*radius,halfDiagonal(bin)), priority: 100+bin.score, whole: true };
+  });
+  for (const bin of topBins(bins,20)) {
+    if (dot3(bin.normal,bin.normal) < 1e-10) continue;
+    targets.push({ p: binCenter(bin), n: unit(bin.normal), size: Math.max(0.08*radius,halfDiagonal(bin)), priority: bin.score });
+  }
+  return targets.sort((a,b) => b.priority-a.priority);
+}
+
+function localBasis(n) {
+  const tangent = unit(cross3(Math.abs(n[1]) < 0.95 ? [0,1,0] : [1,0,0], n));
+  return [tangent, cross3(n,tangent), n];
+}
+
+function localDir([t,b,n], x, y, z, tilt) {
+  const e = unit([0,1,2].map(i => x*t[i]+y*b[i]+z*n[i]));
+  if (Math.abs(e[1]) <= 0.985) return e;
+  e[0] += tilt;
+  return unit(e);
+}
+
+function freshPosition(seen, pos, p, gap) {
+  const key = [...pos,...p].map(x => Math.round(x/gap)).join(',');
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return true;
+}
+
+function featureViews(plan, radius, target, seen) {
+  const { p, n, size, whole } = target, basis = localBasis(n), views = [];
+  const dist = Math.max(0.2, Math.min(2.1*radius,Math.max(0.85*radius,2.3*size)));
+  for (const [x,y,z] of [[0,0,1],[0.55,0,0.835],[-0.55,0,0.835],[0,0.55,0.835],[0,-0.55,0.835]]) {
+    const e = localDir(basis,x,y,z,0.18), pos = along(p,e,dist);
+    const hit = raycast(plan.bvh,pos,opposite(e),{ tMax: dist });
+    if (hit && hit.t < dist-(whole ? size : 0)-0.04*radius) continue;
+    const outward = sub3(pos,plan.bounds.center);
+    if (dot3(outward,outward) && raycast(plan.bvh,pos,unit(outward),{ tMax: 3*radius })?.backface) continue;
+    if (!freshPosition(seen,pos,p,Math.max(0.05,0.18*radius))) continue;
+    views.push(makeView('feature',pos,sub3(p,pos),clamp(1.9*size/dist,0.3838640350,0.6745085168)));
+    if (views.length === (whole ? 3 : 2)) break;
+  }
+  return views;
+}
+
+function gapTargets(plan, have, skip, gap, count, objectRadius) {
+  const bins = new Map(), key = spatialKey(plan.bounds,gap), { mesh, surface, weight, cellTri } = plan;
+  for (let c = 0; c < surface.cellCount; c++) {
+    if (skip?.[c]) continue;
+    const rem = 1-utility(have[c]), delta = weight[cellTri[c]]*rem;
+    if (objectRadius ? have[c] >= 0.2 : rem < 0.12 || delta < 0.15) continue;
+    const cell = decodeCell(mesh,surface,c);
+    if (!cell || !cell.area) continue;
+    const { center, normal, area, tri } = cell, bin = binFor(bins,key(center,normal));
+    accumulate(bin,center,normal,area,area,objectRadius ? area : delta*area);
+    grow(bin,center); bin.density += plan.rho[tri]*area;
+  }
+  const targets = [];
+  for (const bin of topBins(bins,count)) {
+    const lenSq = dot3(bin.normal,bin.normal);
+    if (objectRadius ? lenSq <= 1e-8 : lenSq < 1e-10) continue;
+    targets.push({ p: binCenter(bin), n: unit(bin.normal), density: bin.density/bin.mass,
+      size: objectRadius ? Math.max(0.06*objectRadius,0.8*gap) : Math.max(0.75,halfDiagonal(bin)) });
+  }
+  return targets;
+}
+
+function escapeViews(plan, radius, { p,n,size }, seen) {
+  const basis = localBasis(n), start = along(p,n,Math.max(0.005,0.015*radius));
+  const exits = [], range = { tMax: Math.max(0.5,2.2*radius) };
+  function tryExit(x,y,z) {
+    const e = localDir(basis,x,y,z,0.14);
+    if (!occluded(plan.bvh,start,e,range)) exits.push({ e,z });
+  }
+  tryExit(0,0,1);
+  let i = 1;
+  for (const [cs,sn] of spiralAngles(25)) {
+    const z = 0.94-0.8*(i++-0.5)/25, r = Math.sqrt(1-z*z);
+    tryExit(r*cs,r*sn,z);
+  }
+  for (const exit of exits) {
+    let neighbors = 0;
+    for (const other of exits) if (exit !== other && dot3(exit.e,other.e) > 0.78) neighbors++;
+    exit.score = (0.35+0.65*exit.z)*(1+0.25*neighbors);
+  }
+  const picked = [], views = [];
+  for (const { e } of exits.sort((a,b) => b.score-a.score)) {
+    if (picked.some(d => dot3(d,e) > 0.82)) continue;
+    picked.push(e);
+    if (picked.length === 2) break;
+  }
+  for (const e of picked) {
+    const outer = Math.max(0.2*radius,shellRadius(plan,e,radius));
+    const dist = Math.max(0.35*radius,Math.min(2.25*radius,Math.max(outer-dot3(sub3(p,plan.bounds.center),e)+0.45*radius,2.1*size)));
+    const pos = along(p,e,dist), ray = sub3(start,pos), len = length3(...ray);
+    const hit = len && raycast(plan.bvh,pos,unit(ray),{ tMax: len });
+    if (hit && hit.t < len-Math.max(0.02,0.04*radius)) continue;
+    if (!freshPosition(seen,pos,p,Math.max(0.05,0.16*radius))) continue;
+    views.push(makeView('escape',pos,sub3(p,pos),clamp(1.85*Math.max(size,0.22*radius)/dist,0.3639702343,0.6494075932)));
+  }
+  return views;
+}
+
+function sheetViews(plan, radius) {
+  const a = 0.5455036074, b = 0.3090169944, c = 0.7790598896;
+  return [[a,b,c],[c,b,-a],[-a,b,-c],[-c,b,a]].map(raw => {
+    const d = unit(raw), dist = Math.max(0.3,2.55*radius,shellRadius(plan,d,radius)+Math.max(0.2,0.55*radius));
+    const pos = along(plan.bounds.center,d,dist);
+    return makeView('sheet',pos,sub3(plan.bounds.center,pos),clamp(1.14*radius/dist,0.3249196962,0.5543090515));
+  });
+}
+
+export function planObjectViews(mesh, opts = {}) {
+  const plan = planning(mesh,opts,0.995), { focus = [], sheet = false } = opts;
+  if (!Array.isArray(focus) || [...focus].some(s => typeof s !== 'string')) throw new TypeError('focus 必须是字符串数组');
+  const terms = focus.map(s => s.trim().toLowerCase()).filter(Boolean);
+  const named = mesh.triPart && mesh.partNames ? mesh.partNames.map(name => terms.some(s => name.toLowerCase().includes(s))) : [];
+  const radius = Math.max(0.1,length3(...plan.bounds.size)/2);
+  plan.surface = surfaceCells(mesh,opts.cellSize,4*radius/plan.probeSize);
+  const open = computeOpenness(mesh,{ bvh: plan.bvh, radius: Math.max(0.25,0.8*radius) });
+  const curve = computeCurvature(mesh,{ scale: 1.5/clamp(radius,0.25,2) }).value;
+  const weight = Float64Array.from(open,(o,t) => (0.45+0.55*o)*(1+0.55*curve[t])*(named[mesh.triPart?.[t]] ? 2 : 1));
+  setTargets(plan,weight);
+  const seen = new Set(), seenEscape = new Set(), { goal, viewCap } = plan;
+  let main = [], first = [];
+  if (plan.surface.area.some(a => a > 0)) {
+    const views = [...outerViews(plan,radius,42,false),...outerViews(plan,radius,16,true)];
+    for (const target of featureTargets(plan,radius,named,curve,open)) views.push(...featureViews(plan,radius,target,seen));
+    main = probeBatch(plan,views);
+    const draft = select(plan,main,{ viewCap: Math.max(6,Math.ceil(0.7*viewCap)), goal });
+    const extra = [];
+    for (const target of gapTargets(plan,draft.have,null,Math.max(0.06,0.25*radius),20,radius)) {
+      extra.push(...featureViews(plan,radius,target,seen),...escapeViews(plan,radius,target,seenEscape));
+    }
+    main.push(...probeBatch(plan,extra));
+    if (sheet && viewCap >= 4) first = probeBatch(plan,sheetViews(plan,radius),undefined,0.5);
+  }
+  const sel = select(plan,main,{ viewCap: viewCap-first.length, goal, have: priorResolution(plan,first) });
+  const rank = sortMain(plan,main,sel,first);
+  return finishPlan(plan,'object',main,sel,rank,first,[],[],1);
+}
+
+function standingPoints(nav, gap) {
+  const points = [], floors = [];
+  for (let i = 0; i < nav.count; i++) {
+    const x = nav.feet[3*i], y = nav.feet[3*i+1], z = nav.feet[3*i+2];
+    if (points.some((p,j) => (p[0]-x)*(p[0]-x)+(p[2]-z)*(p[2]-z) < gap*gap && Math.abs(floors[j]-y) < 2)) continue;
+    points.push([x,y+1.65,z]); floors.push(y);
+  }
+  return { points, floors };
+}
+
+function groundBatch(plan, points, floors) {
+  const views = [], levels = new Set(floors.map(y => Math.round(y*4)));
+  for (const [i,[x,,z]] of points.entries()) {
+    const y = floors[i], hit = raycast(plan.bvh,[x,y+0.1,z],[0,1,0]);
+    const h = Math.min(3.5,hit ? hit.t-0.2 : Infinity);
+    if (h >= 2) views.push(makeView('ground',[x,y+h,z],[0,-0.9993908270,-0.03489949670],1,{ baseY: y }));
+  }
+  return probeBatch(plan,views,(_t,y,ny) => {
+    if (ny <= 0.7) return false;
+    // 每米四档，0.4 米以内的档位离最近整数档至多两档。
+    const nearest = Math.round(4*y);
+    for (let offset = -2; offset <= 2; offset++) {
+      const level = nearest+offset;
+      if (levels.has(level) && Math.abs(level/4-y) < 0.4) return true;
+    }
+    return false;
+  });
+}
+
+const CARDINAL = [[0,-1],[-1,0],[0,1],[1,0]];
+const rotateXZ = ([x,z], c,s) => [x*c+z*s,z*c-x*s];
+function roofBatch(plan, cls, rnd) {
+  const { mesh,surface } = plan, points = [], views = [], gap = 8.25;
+  const roof = t => cls[t] === 3 && surface.normal[3*t+1] > 0.25;
+  for (let t = 0; t < cls.length; t++) {
+    if (!roof(t)) continue;
+    const m = 4*surface.area[t]/(gap*gap), whole = Math.floor(m), count = whole+(rnd() < m-whole ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      let u = rnd(), v = rnd();
+      if (u+v > 1) { u = 1-u; v = 1-v; }
+      const p = triPoint(mesh,t,u,v);
+      if (points.some(other => { const delta = sub3(other,p); return dot3(delta,delta) < gap*gap; })) continue;
+      points.push(p);
+      const n = surface.normal.subarray(3*t,3*t+3), l = length3(n[0],0,n[2]);
+      let headings = CARDINAL;
+      if (l >= 0.2) {
+        const f = [-n[0]/l,-n[2]/l];
+        headings = [f,rotateXZ(f,0.7648421873,-0.6442176872),rotateXZ(f,0.7648421873,0.6442176872)];
+      }
+      // 用指定的纵分量补足单位长度，避免两个截短的三角常数经归一化后改变俯角。
+      const y = -0.7660444431, horizontal = Math.sqrt(1-y*y), origin = along(p,n,0.05);
+      for (const [x,z] of headings) {
+        const s = horizontal/length3(x,0,z), dir = [x*s,y,z*s];
+        if (!occluded(plan.bvh,origin,opposite(dir),{ tMax: 15 })) {
+          views.push(makeView('rooftop',along(p,dir,-15),dir,0.5773502692));
+        }
+      }
+    }
+  }
+  return probeBatch(plan,views,roof);
+}
+
+function eyeViews(points, rnd) {
+  const h = Math.SQRT1_2, headings = [[0,-1],[-h,-h],[-1,0],[-h,h],[0,1],[h,h],[1,0],[h,-h]];
+  const views = [];
+  for (const p of points) {
+    const tau = rnd()*0.4142135624, den = 1+tau*tau, c = (1-tau*tau)/den, s = 2*tau/den;
+    for (const heading of headings) {
+      const [x,z] = rotateXZ(heading,c,s);
+      views.push(makeView('eye',p,[x,0.1051042353,z],1));
+    }
+  }
+  return views;
+}
+
+function lookKey(p, dir, tanHalf) {
+  return [...p.map(Math.round),...dir.map(x => Math.round(x*6)),Math.round(tanHalf*10)].join(',');
+}
+
+function lookViews(plan, targets, points, seen, limit) {
+  const views = [];
+  for (const { p,n,density } of targets) {
+    const nearest = points.map((point,i) => {
+      const diff = sub3(p,point);
+      return { i,diff,squared: dot3(diff,diff) };
+    }).sort((a,b) => a.squared-b.squared || a.i-b.i);
+    let accepted = 0;
+    for (const { i,diff,squared } of nearest) {
+      const dist = Math.sqrt(squared);
+      if (dist > 15) break;
+      if (dist < 1.5) continue;
+      const eye = points[i], dir = diff.map(x => x/dist), cosv = -dot3(n,dir);
+      if (cosv < 0.25) continue;
+      const hit = raycast(plan.bvh,eye,dir,{ tMax: dist });
+      if (hit && hit.t < dist-0.3) continue;
+      accepted++;
+      const tight = clamp(plan.imageSize*cosv/(2*dist*density),0.6008606190,0.9004040443);
+      const h = length3(dir[0],0,dir[2]), ymax = 0.3338068592;
+      if (h > 0) {
+        if (Math.abs(dir[1]) > ymax) {
+          const scale = Math.sqrt(1-ymax*ymax)/h;
+          dir[0] *= scale; dir[1] = Math.sign(dir[1])*ymax; dir[2] *= scale;
+        }
+        for (const tanHalf of tight < 0.7812856265 ? [tight,0.9325150861] : [tight]) {
+          const key = lookKey(eye,dir,tanHalf);
+          if (seen.has(key)) continue;
+          seen.add(key); views.push(makeView('look',eye,dir,tanHalf));
+        }
+      }
+      if (accepted === limit) break;
+    }
+  }
+  return views;
+}
+
+function orbitViews(bounds, count) {
+  const a = 0.3826834324, b = 0.7071067812, c = 0.9238795325;
+  const headings = [[0,1],[a,c],[b,b],[c,a],[1,0],[c,-a],[b,-b],[a,-c],
+    [0,-1],[-a,-c],[-b,-b],[-c,-a],[-1,0],[-c,a],[-b,b],[-a,c]];
+  const { center: [x,,z], size, min, max } = bounds, rh = length3(size[0],0,size[2])/2, views = [];
+  function ring(n, radius, y, targetY) {
+    for (let j = 0; j < n; j++) {
+      const [hx,hz] = headings[j*16/n], pos = [x+hx*radius,y,z+hz*radius], dir = sub3([x,targetY,z],pos);
+      if (dot3(dir,dir)) views.push(makeView('orbit',pos,dir,0.7002075382));
+    }
+  }
+  ring(count,0.9*rh,max[1]+0.55*rh,min[1]);
+  ring(2*count,1.05*rh,min[1]+Math.min(12,0.45*size[1]),min[1]+3);
+  return views;
+}
+
+export function planAdaptiveScene(mesh, opts = {}) {
+  const { seed = 7, standGap = 4, groundPass = 0, roofPass = 0, orbitPass = 0 } = opts;
+  countOption(seed,'seed',0,4294967293);
+  countOption(groundPass,'groundPass',0,64); countOption(roofPass,'roofPass',0,64);
+  if (![0,4,8].includes(orbitPass)) throw new RangeError('orbitPass 必须是 0、4 或 8');
+  if (!Number.isFinite(standGap) || standGap <= 0) throw new RangeError('standGap 必须是正有限数');
+  const plan = planning(mesh,opts,0.97), { bvh, goal, viewCap } = plan, n = mesh.tris.length/3;
+  const { nav = bakeNavGraph(mesh,{ bvh }), gaze, weights } = opts;
+  if (nav?.triCount !== n) throw new RangeError('nav.triCount 必须等于面数');
+  if (gaze !== undefined && gaze?.importance?.length !== n) throw new RangeError('gaze.importance 长度必须等于面数');
+  if (weights !== undefined) for (const key of ['importance','density','cls']) {
+    if (weights?.[key]?.length !== n) throw new RangeError('weights.'+key+' 长度必须等于面数');
+  }
+  if (!nav.count) {
+    const { probeSize, imageSize, atlasSide, pages, parallel } = plan;
+    return planObjectViews(mesh,{ bvh, probeSize,imageSize,atlasSide,pages,viewCap,parallel,
+      ...(opts.cellSize === undefined ? {} : { cellSize: opts.cellSize }) });
+  }
+  plan.surface = surfaceCells(mesh,opts.cellSize,3*standGap/plan.probeSize);
+  const g = (gaze ?? simulateWalkGaze(mesh,{ bvh,nav })).importance, w = weights ?? computeSurfaceWeights(mesh,{ bvh });
+  setTargets(plan,Float64Array.from(w.importance,(v,t) => v*(g[t] > 0 ? 0.15+1.65*g[t] : 0.04)),w.density);
+  const { points,floors } = standingPoints(nav,standGap);
+  const ground = groundPass ? groundBatch(plan,points,floors) : [];
+  const floorSel = select(plan,ground,{ viewCap: groundPass, goal: 0.98, paint: true }).chosen.map(i => ground[i]);
+  const roofs = roofPass ? roofBatch(plan,w.cls,mulberry(seed+2)) : [];
+  const roofSel = select(plan,roofs,{ viewCap: roofPass, goal: 0.98 }).chosen.map(i => roofs[i]);
+  const skip = cellMask(plan,[...floorSel,...roofs]);
+  const main = probeBatch(plan,eyeViews(points,mulberry(seed+1)));
+  const seen = new Set(main.map(({ view: v }) => lookKey(v.position,v.dir,v.tanHalf)));
+  let rounds = 1;
+  for (let j = 1; j <= (viewCap >= 8 ? 2 : 1); j++) {
+    const draft = select(plan,main,{ viewCap: Math.max(2,Math.ceil(viewCap*(j === 1 ? 0.5 : 0.85))), goal,skip,paint: true });
+    const targets = gapTargets(plan,draft.have,skip,j === 1 ? 2.6 : 1.8,j === 1 ? 36 : 24);
+    const extra = lookViews(plan,targets,points,seen,j === 1 ? 3 : 2);
+    if (!extra.length) break;
+    main.push(...probeBatch(plan,extra)); rounds++;
+  }
+  const sel = select(plan,main,{ viewCap,goal,skip,paint: true }), rank = sortMain(plan,main,sel,floorSel);
+  const after = [...roofSel];
+  if (orbitPass) {
+    const air = probeBatch(plan,orbitViews(plan.bounds,orbitPass));
+    const have = priorResolution(plan,[...floorSel,...Array.from(rank.order,i => main[i])]);
+    const airSel = select(plan,air,{ viewCap: 2*orbitPass,goal,have,skip: cellMask(plan,roofs) });
+    after.push(...airSel.chosen.map(i => air[i]));
+  }
+  return finishPlan(plan,'scene',main,sel,rank,floorSel,after,points,rounds);
 }

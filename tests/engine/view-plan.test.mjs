@@ -5,6 +5,7 @@ import { makeMesh, mergeMeshes, buildBvh, hashMesh } from '../../engine/form/bvh
 import { aimCamera } from '../../engine/stage/camera.js';
 import { shotTable } from '../../engine/stage/film.js';
 import { sampleShotViews, probeViewsCpu, orderAutoregressiveViews, computeBudgetAdvice } from '../../engine/stage/view-plan.js';
+import { planObjectViews, planAdaptiveScene } from '../../engine/stage/view-plan.js';
 
 const range = (start, n) => Array.from({ length: n }, (_, i) => start+i);
 const view = (position = [0, 0, 0], dir = [0, 0, -1], extras = {}) =>
@@ -345,4 +346,243 @@ test('空网格、裁面、分辨率、可选加速结构和入参只读', () =>
   }
   assert.throws(() => probeViewsCpu(mesh, {}), TypeError);
   assert.throws(() => probeViewsCpu(mesh, [view('xyz')]), TypeError);
+});
+
+// 各面朝外；底面和顶面绕序相反，屋顶分类与壳内遮挡都使用实际几何法线。
+function solid([x,y,z], w,h,d, nx = 1, ny = 1, nz = 1) {
+  return mergeMeshes([
+    grid([x,y,z],[w,0,0],[0,0,d],nx,nz), grid([x,y+h,z],[0,0,d],[w,0,0],nz,nx),
+    grid([x,y,z],[0,h,0],[w,0,0],ny,nx), grid([x,y,z+d],[w,0,0],[0,h,0],nx,ny),
+    grid([x,y,z],[0,0,d],[0,h,0],nz,ny), grid([x+w,y,z],[0,h,0],[0,0,d],ny,nz),
+  ]);
+}
+
+function squareTube() {
+  // 每个端环按四条棱建四个矩形环壁，截面顶点绕 X 轴正向排列。
+  const loops = [0.5,0.25].map(r => [[-r,-r],[r,-r],[r,r],[-r,r]]);
+  const outer = [], inner = [], rim = [];
+  for (let j = 0; j < 4; j++) {
+    const next = (j+1)%4;
+    for (const [side,loop] of loops.entries()) {
+      const a = loop[j], b = loop[next], p = [-1.5,...a], edge = [0,b[0]-a[0],b[1]-a[1]];
+      if (side === 0) outer.push(grid(p,edge,[3,0,0],4,12));
+      else inner.push(grid(p,[3,0,0],edge,12,2));
+    }
+    for (const x of [-1.5,1.5]) {
+      const verts = [loops[0][j],loops[0][next],loops[1][next],loops[1][j]].flatMap(yz => [x,...yz]);
+      rim.push(makeMesh({ verts, tris: x > 0 ? [0,1,2,0,2,3] : [0,2,1,0,3,2] }));
+    }
+  }
+  return mergeMeshes([mergeMeshes(outer),mergeMeshes(inner),mergeMeshes(rim)],{ partNames: ['outer','inner','rim'] });
+}
+
+const floorMesh = (width, segments) => grid([-width/2,0,-width/2],[0,0,width],[width,0,0],segments,segments);
+function columnHall() {
+  return mergeMeshes([floorMesh(12,24),
+    grid([-6,0,-6],[12,0,0],[0,3,0],24,6), grid([6,0,6],[-12,0,0],[0,3,0],24,6),
+    grid([-6,0,6],[0,0,-12],[0,3,0],24,6), grid([6,0,-6],[0,0,12],[0,3,0],24,6),
+    solid([-2.3,0,-0.3],0.6,3,0.6,2,6,2),solid([1.7,0,-0.3],0.6,3,0.6,2,6,2)]);
+}
+
+function flatRoofHouse() {
+  return mergeMeshes([floorMesh(20,40),
+    grid([-4,0,-4],[0,2.8,0],[8,0,0],6,16),grid([-4,0,4],[0,2.8,0],[0,0,-8],6,16),
+    grid([4,0,-4],[0,2.8,0],[0,0,8],6,16),grid([-4,0,4],[3.25,0,0],[0,2.8,0],7,6),
+    grid([0.75,0,4],[3.25,0,0],[0,2.8,0],7,6),grid([-0.75,2.2,4],[1.5,0,0],[0,0.6,0],3,2),
+    solid([-4,2.8,-4],8,0.2,8,16,1,16)],{ partNames: ['ground','back','west','east','left','right','lintel','roof'] });
+}
+
+// 从原顶点独立量面积，把格表的并集与整件实物（含未被任何候选看到的面）比较。
+function visibleArea(mesh, plan, part) {
+  const seen = new Set(plan.cells.flatMap(list => [...list.cells]));
+  let start = 0, total = 0, covered = 0;
+  for (let t = 0; t < mesh.tris.length/3; t++) {
+    const [a,b,c] = [0,1,2].map(j => new Vector3().fromArray(mesh.verts,3*mesh.tris[3*t+j]));
+    const area = b.sub(a).cross(c.sub(a)).length()/2;
+    const k = Math.max(1,Math.min(64,Math.ceil(Math.sqrt(area)/plan.cellSize)));
+    if (part === undefined || mesh.triPart[t] === part) {
+      total += area;
+      let count = 0;
+      for (let i = 0; i < 2*k*k; i++) if (seen.has(start+i)) count++;
+      covered += area*count/(k*k);
+    }
+    start += 2*k*k;
+  }
+  assert.equal(start,plan.cellCount);
+  return covered/total;
+}
+
+const smallBox = () => solid([-1,-0.5,-0.5],2,1,1,8,4,4);
+function planStats(p, atlasSide = 4096) {
+  const kinds = {};
+  for (const v of p.views) kinds[v.kind] = (kinds[v.kind] ?? 0)+1;
+  return { cellSize: p.cellSize, atlasSide, coverage: p.coverage, selected: p.views.length, candidates: p.candidates, rounds: p.rounds, kinds };
+}
+
+function checkPlan(p) {
+  assert.deepEqual(p.views.map(v => v.id), range(0,p.views.length));
+  assert.deepEqual(p.waves.flat().sort((a,b) => a-b), range(0,p.views.length));
+  assert.equal(p.coverage,p.predicted.at(-1) ?? 0);
+  assert.equal(p.predicted.length,p.views.length);
+  assert.equal(p.cells.length,p.views.length);
+  for (let i = 0; i < p.predicted.length; i++) assert.ok(p.predicted[i] >= (p.predicted[i-1] ?? 0) && p.predicted[i] <= 1);
+  assert.ok(p.views.length <= p.candidates);
+}
+
+test('物件围拍覆盖细分盒子的外表面，所有视角从包围球外看向盒子', t => {
+  const mesh = smallBox(), atlasSide = 1024, p = planObjectViews(mesh,{ atlasSide }), ratio = visibleArea(mesh,p);
+  const radius = Math.sqrt(6)/2, distances = p.views.map(v => Math.hypot(...v.position));
+  t.diagnostic(JSON.stringify({ ...planStats(p,atlasSide), geometric: ratio, minDistance: Math.min(...distances), radius }));
+  checkPlan(p);
+  assert.equal(p.mode,'object');
+  assert.equal(p.points.length,0);
+  assert.ok(p.views.length <= 36);
+  assert.ok(p.coverage >= 0.97, '加权覆盖 '+p.coverage);
+  assert.ok(ratio >= 0.99, '盒面覆盖 '+ratio);
+  assert.ok(distances.every(d => d > radius));
+  for (const v of p.views) assert.ok(new Vector3(...v.dir).dot(new Vector3(...v.position).negate()) > 0);
+  const full = planObjectViews(mesh), fullRatio = visibleArea(mesh,full);
+  t.diagnostic(JSON.stringify({ ...planStats(full), geometric: fullRatio }));
+  assert.ok(fullRatio >= 0.99, '默认贴图集的盒面覆盖 '+fullRatio);
+});
+
+test('四宫格独占首波和四个名额，剩余名额用于主组', t => {
+  const mesh = smallBox();
+  for (const viewCap of [36,4,3]) {
+    const p = planObjectViews(mesh,{ sheet: true,viewCap });
+    t.diagnostic(JSON.stringify({ viewCap,...planStats(p) }));
+    checkPlan(p); assert.ok(p.views.length <= viewCap);
+    if (viewCap < 4) { assert.ok(p.views.every(v => v.kind !== 'sheet')); continue; }
+    assert.deepEqual(p.views.slice(0,4).map(v => v.kind), Array(4).fill('sheet'));
+    assert.deepEqual(p.waves[0],[0,1,2,3]);
+    assert.ok(p.waves.slice(1).flat().every(i => i >= 4));
+    assert.equal(p.chain.hero, p.views.length > 4 ? 4 : -1);
+  }
+});
+
+test('点名零件由近景视线照到，匹配忽略大小写与首尾空白', t => {
+  const mesh = mergeMeshes([smallBox(),solid([1,-0.15,-0.15],0.3,0.3,0.3,2,2,2)],{ partNames: ['body','wheel'] });
+  const p = planObjectViews(mesh,{ focus: [' Wheel '] }), center = new Vector3(1.15,0,0);
+  let miss = Infinity;
+  for (const v of p.views.filter(v => v.kind === 'feature')) {
+    const delta = center.clone().sub(new Vector3(...v.position)), dir = new Vector3(...v.dir);
+    miss = Math.min(miss,delta.addScaledVector(dir,-Math.max(0,delta.dot(dir))).length());
+  }
+  t.diagnostic(JSON.stringify({ ...planStats(p), miss }));
+  assert.ok(miss <= 0.3, '近景视线到零件中心距离 '+miss);
+});
+
+test('开口方管沿轴取景并按完整内壁面积验收', t => {
+  const mesh = squareTube(), p = planObjectViews(mesh), ratio = visibleArea(mesh,p,1);
+  const axial = Math.max(...p.views.map(v => Math.abs(v.dir[0])));
+  t.diagnostic(JSON.stringify({ ...planStats(p), inner: ratio, axial }));
+  assert.ok(ratio >= 0.9, '内壁面积覆盖 '+ratio);
+  assert.ok(axial > 0.9);
+});
+
+test('柱厅从可站眼点粗扫与补拍，重探格表和重复规划逐位一致', t => {
+  const mesh = columnHall(), hash = hashMesh(mesh), p = planAdaptiveScene(mesh);
+  t.diagnostic(JSON.stringify({ ...planStats(p), stands: p.points.length/3, hero: p.chain.hero }));
+  checkPlan(p);
+  assert.equal(p.mode,'scene'); assert.ok(p.points.length/3 >= 4);
+  assert.ok(p.views.length <= 36);
+  assert.equal(p.chain.hero,p.views.findIndex(v => v.kind === 'eye' || v.kind === 'look'));
+  const eyes = new Set();
+  for (let i = 0; i < p.points.length; i += 3) eyes.add(p.points.slice(i,i+3).join(','));
+  for (const v of p.views) {
+    assert.ok(eyes.has(v.position.join(',')));
+    const [x,y,z] = v.position;
+    assert.ok(!(y < 3 && Math.abs(z) < 0.3 && (Math.abs(x-2) < 0.3 || Math.abs(x+2) < 0.3)));
+    if (v.kind === 'eye') assert.ok(v.dir[1] > 0 && v.dir[1] < 0.11);
+    else { assert.equal(v.kind,'look'); assert.ok(Math.abs(v.dir[1]) <= 0.3338068592+1e-12); }
+  }
+  assert.deepEqual(probeViewsCpu(mesh,p.views,{ cellSize: p.cellSize,probeSize: 48 }),p.cells);
+  assert.deepEqual(planAdaptiveScene(mesh),p);
+  const others = planAdaptiveScene(mesh,{ seed: 8 }).views.filter(v => v.kind === 'eye');
+  assert.ok(p.views.some(v => v.kind === 'eye' && others.every(other => other.dir.some((x,i) => x !== v.dir[i]))));
+  assert.equal(hashMesh(mesh),hash);
+  assert.ok(p.coverage >= 0.85, '柱厅加权覆盖 '+p.coverage);
+});
+
+test('航拍以选中俯拍和平视的分辨率为起点', t => {
+  const mesh = floorMesh(6,12), atlasSide = 512;
+  for (const groundPass of [0,4]) {
+    const p = planAdaptiveScene(mesh,{ viewCap: 1,orbitPass: 4,groundPass,atlasSide });
+    t.diagnostic(JSON.stringify({ groundPass,...planStats(p,atlasSide), stands: p.points.length/3 }));
+    const ground = p.views.filter(v => v.kind === 'ground'), air = p.views.filter(v => v.kind === 'orbit');
+    if (!groundPass) { assert.ok(air.length >= 1); continue; }
+    assert.ok(ground.length >= 1);
+    assert.deepEqual(p.views.slice(0,ground.length),ground);
+    assert.deepEqual(p.waves.slice(0,ground.length),ground.map((_,i) => [i]));
+    assert.equal(air.length,0);
+  }
+});
+
+test('平屋顶近景位于屋面之上，作为平视之后、航拍之前的独立波次', t => {
+  const mesh = flatRoofHouse();
+  for (const roofPass of [4,0]) {
+    const p = planAdaptiveScene(mesh,{ roofPass,orbitPass: 4 }), roof = p.views.filter(v => v.kind === 'rooftop');
+    t.diagnostic(JSON.stringify({ roofPass,...planStats(p), heights: roof.map(v => v.position[1]) }));
+    if (!roofPass) { assert.equal(roof.length,0); continue; }
+    assert.ok(roof.length > 0);
+    for (const v of roof) {
+      assert.ok(v.position[1] > 3); close(v.dir[1],-0.7660444431,1e-12);
+      assert.ok(p.views.slice(v.id+1).every(w => ['rooftop','orbit'].includes(w.kind)));
+      assert.ok(p.views.slice(0,v.id).every(w => w.kind !== 'orbit'));
+      assert.deepEqual(p.waves.find(w => w.includes(v.id)),[v.id]);
+    }
+  }
+});
+
+test('物件规划重复运行逐位一致，无脚点回退物件，空网格返回空计划', () => {
+  const mesh = smallBox(), hash = hashMesh(mesh);
+  assert.deepEqual(planObjectViews(mesh),planObjectViews(mesh));
+  assert.equal(hashMesh(mesh),hash);
+  assert.equal(planAdaptiveScene(grid([0,0,0],[0,4,0],[2,0,0])).mode,'object');
+  for (const planner of [planAdaptiveScene,planObjectViews]) {
+    const p = planner(makeMesh({ verts: [],tris: [] }));
+    checkPlan(p);
+    assert.deepEqual(p.views,[]); assert.equal(p.coverage,0); assert.equal(p.budget.views,0);
+  }
+});
+
+test('规划器校验预算、种子、帧面数量与点名类型', () => {
+  const mesh = triangle();
+  for (const opts of [{ weights: { importance: [] } },{ weights: { importance: [1],density: [],cls: [0] } },
+    { weights: { importance: [1],density: [1],cls: [] } },{ gaze: { importance: [] } },{ nav: { triCount: 0 } },
+    { orbitPass: 3 },{ groundPass: -1 },{ roofPass: 65 },{ seed: -1 },{ seed: 4294967294 },{ standGap: Infinity }]) {
+    assert.throws(() => planAdaptiveScene(mesh,opts),RangeError);
+  }
+  for (const planner of [planObjectViews,planAdaptiveScene]) {
+    for (const opts of [{ viewCap: 0 },{ viewCap: 1.5 },{ parallel: 0 },{ imageSize: 0 },{ atlasSide: NaN },
+      { pages: 1.5 },{ goal: 0 },{ goal: 1.01 },{ bvh: buildBvh(makeMesh({ verts: [],tris: [] })) }]) {
+      assert.throws(() => planner(mesh,opts),RangeError);
+    }
+  }
+  assert.throws(() => planObjectViews(mesh,{ focus: [7] }),TypeError);
+  assert.doesNotThrow(() => planAdaptiveScene(mesh,{ seed: 4294967293 }));
+});
+
+test('单格四宫格的累计效用按半线分辨率计算，预算使用未封顶的密度比', () => {
+  const mesh = triangle(), imageSize = 1024, atlasSide = 1024;
+  const p = planObjectViews(mesh,{ cellSize: 1,sheet: true,viewCap: 4,imageSize,atlasSide });
+  const density = atlasSide*Math.sqrt(0.7/0.5);
+  let best = 0;
+  for (const [i,list] of p.cells.entries()) {
+    assert.deepEqual([...list.cells],[0]);
+    best = Math.max(best,0.5*list.clarity[0]*imageSize/(2*density));
+    const r = Math.min(best,1);
+    close(p.predicted[i],2.5*r/(1+1.5*r),1e-12);
+  }
+  assert.deepEqual(p.budget,computeBudgetAdvice({ marginal: [],coverage: 0,medianRatio: best }));
+});
+
+test('缺省格距随探测像素变化，无脚点回退后使用物件半径，显式格距优先', () => {
+  const wall = grid([0,0,0],[0,4,0],[2,0,0]), floor = floorMesh(6,12);
+  const opts = { standGap: 3, probeSize: 24, viewCap: 1 };
+  const expected = 4*(Math.sqrt(20)/2)/opts.probeSize;
+  assert.equal(planObjectViews(wall,opts).cellSize,expected);
+  assert.equal(planAdaptiveScene(wall,opts).cellSize,expected);
+  assert.equal(planAdaptiveScene(floor,opts).cellSize,3*opts.standGap/opts.probeSize);
+  for (const mesh of [wall,floor]) assert.equal(planAdaptiveScene(mesh,{ ...opts,cellSize: 0.1 }).cellSize,0.1);
 });
