@@ -677,6 +677,7 @@ fn grid_texture(d: &wgpu::Device, label: &str, dims: [u32; 3], written: bool) ->
         format: GRID_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | if written { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -2067,7 +2068,7 @@ impl Gpu {
             label: Some("threert"),
             required_features: features,
             required_limits: limits,
-            // Ray queries are still flagged experimental in wgpu 30.
+            // Ray queries are still flagged experimental in wgpu 31.
             experimental_features: if hwrt { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
             ..Default::default()
         }).await?;
@@ -2093,6 +2094,7 @@ impl Gpu {
             format: wgpu::TextureFormat::R32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let no_vis_view = one.create_view(&Default::default());
         let no_grid_view = grid_texture(&device, "no grid", [1, 1, 1], false).create_view(&Default::default());
@@ -2286,6 +2288,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         for (z, chain) in packed.layers.iter().enumerate() {
             for (lvl, img) in chain.iter().enumerate() {
@@ -2609,7 +2612,7 @@ impl Gpu {
                 }
                 // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
                 let custom = if huge_scene { i as u32 } else { first as u32 };
-                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask));
+                t[base] = Some(wgpu::TlasInstance::new(blas_at(i), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, mask, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
                 base += 1;
             }
             for (k, inst) in scene.instances.iter().enumerate() {
@@ -2617,7 +2620,7 @@ impl Gpu {
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                t[base + k] = Some(wgpu::TlasInstance::new(blas_at(GROUPS + inst.mesh as usize), xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
@@ -2652,7 +2655,7 @@ impl Gpu {
                 let record = (scene.gpu_instances.len() + j) as u32;
                 anyhow::ensure!(record < INSTANCE_BIT, "too many instances for 23-bit custom data");
                 let k = scene.proc_layout.as_ref().map_or(j, |l| l.blob_of[j]);
-                t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden)));
+                t[proc_base + j] = Some(wgpu::TlasInstance::new(&geo_blas[k], tlas_rows(p.world), record, instance_mask(p.cast_shadow, p.hidden), 0, wgpu::AccelerationStructureInstanceFlags::empty()));
             }
             let entries: Vec<wgpu::BlasBuildEntry> = proc_new
                 .iter()
@@ -2829,6 +2832,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.write_env_texels(&t, env);
         t
@@ -5255,7 +5259,7 @@ mod tests {
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff));
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff, 0, wgpu::AccelerationStructureInstanceFlags::empty()));
         let entry = wgpu::BlasBuildEntry {
             blas: &blas,
             geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
