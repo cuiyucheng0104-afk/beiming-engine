@@ -577,6 +577,29 @@
     "shadowOnly"
    ]
   },
+  "engine/paint/consolidate.js": {
+   "stability": "experimental",
+   "exports": [
+    "alignViewByFlow",
+    "atlasAdjacency",
+    "blendFeathered",
+    "carveSilhouetteBleed",
+    "chamferDistance",
+    "chooseViewPerTexel",
+    "clearOutside",
+    "consolidateAtlasViews",
+    "consolidationWriteback",
+    "dilateMask",
+    "matchBoundaryColor",
+    "measureSeams",
+    "occlusionContinuity",
+    "paintRegion",
+    "preAlignView",
+    "rimContinuity",
+    "screenedPoissonBlend",
+    "unchangedMask"
+   ]
+  },
   "engine/paint/curve.js": {
    "stability": "stable",
    "exports": [
