@@ -123,6 +123,7 @@
     "decomposeConvexHullsPerPart",
     "hullPairIntersects",
     "hullPlanes",
+    "hullPolicyGroups",
     "hullRayIntersect",
     "hullSignedDistancePoint",
     "splitTrisByPlane"
@@ -161,6 +162,20 @@
     "pineTree",
     "strands",
     "tuft"
+   ]
+  },
+  "engine/form/policy-mlp.js": {
+   "stability": "experimental",
+   "exports": [
+    "POLICY_TABLES",
+    "decodePolicyTable",
+    "encodePolicyTable",
+    "evalInt8Mlp",
+    "formatPolicyTables",
+    "loadPolicy",
+    "policyInputInRange",
+    "policyTableBytes",
+    "quantizePolicyInput"
    ]
   },
   "engine/form/props.js": {

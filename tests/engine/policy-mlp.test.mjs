@@ -163,3 +163,9 @@ test('源码中只有一对标记，替换为非空表后按名共享解码结�
   assert.deepStrictEqual(module.loadPolicy('toy'), decodePolicyTable(ENTRY));
   assert.strictEqual(module.loadPolicy('toy'), module.loadPolicy('toy'));
 });
+
+test('内置凸包策略的结构与权重字节数', () => {
+  const hull = loadPolicy('hull');
+  assert.deepStrictEqual(hull.dims, [16, 32, 16, 1]);
+  assert.strictEqual(hull.bytes, 1248);
+});

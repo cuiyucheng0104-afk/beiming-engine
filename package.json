@@ -66,6 +66,7 @@
     "eval:score": "node tools/eval/score.mjs run",
     "eval:summary": "node tools/eval/score.mjs summary",
     "eval:selftest": "node tools/eval/score.mjs --self-test",
+    "policy:distill": "node tools/policy/distill.mjs",
     "test:eval": "node --test \"tests/eval/*.test.mjs\"",
     "film": "node tools/film/cli.mjs",
     "beiming:build": "node tools/film/beiming.mjs",

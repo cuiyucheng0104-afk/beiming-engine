@@ -7,14 +7,16 @@
 //   hullPlanes(hull)：凸包 → 每面四个数的单位外法线与平面偏移。
 //   candidateAxes(mesh)：三角网格 → 世界轴和按面积加权的主轴方向列表。
 //   splitTrisByPlane(mesh, normal, d)：按法线和偏移裁剪 → 保留面标签的 { front, back }，切面敞开。
-//   decomposeConvexHulls(mesh, { maxHulls, maxVertsPerHull, concavity, name })：网格与预算 → 凸包、名字、凹度和总体积。
+//   decomposeConvexHulls(mesh, { maxHulls, maxVertsPerHull, concavity, name, policy })：网格与预算 → 凸包、名字、凹度和总体积。
 //     开放网格以自身包围盒中心为参考点估算有向体积。
 //     顶点预算不够时壳比真实凸包小，报的凹度会偏小。
-//     shortcut: 每轮只看一刀的改善，环形这类要连切两刀才见效的形体会停在一个凸包；要给环形物体出碰撞体时改成多看一步。
+//     默认仍只看一刀；打开 policy 后会多看一步，只有总体积严格下降才采用策略结果。
+//   hullPolicyGroups(mesh, { maxHulls, maxVertsPerHull, concavity })：网格与预算 → 逐块的切面特征与两步下降目标、最终块数和凹度。
 //   decomposeConvexHullsPerPart(mesh, opts)：按部件体积分配同一预算（每件至少一个，部件比预算多时按部件数给），返回同样的分解结果。
 //   hullSignedDistancePoint(hull, p)：凸包与 xyz 点 → 表面有向欧氏距离，内部为负。
 //   hullPairIntersects(a, b)：两个凸包 → 内部是否重叠。
 //   hullRayIntersect(hull, origin, dir, { tMin, tMax })：射线与参数范围 → { tEnter, tExit } 或 null。
+import { evalInt8Mlp, policyInputInRange, loadPolicy } from './policy-mlp.js';
 import { clamp, DEG } from '../core/math.js';
 
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -522,20 +524,35 @@ function volumeReference(mesh, singleVolume) {
   return { solid, denominator: closed && solid > 0 ? solid : singleVolume };
 }
 
-export function decomposeConvexHulls(mesh, { maxHulls = 8, maxVertsPerHull = 32, concavity = 0.05, name = 'mesh' } = {}) {
+function rootPiece(mesh, maxVertsPerHull) {
   // 只有被三角形引用的顶点属于这件实体。
   const builder = meshBuilder(mesh);
   forTriangles(mesh, (a, b, c, i) => builder.add(a, b, c, i));
-  const root = makePiece(builder.finish(), maxVertsPerHull);
+  return makePiece(builder.finish(), maxVertsPerHull);
+}
+
+function pickPiece(pieces) {
+  let pick = -1;
+  for (let i = 0; i < pieces.length; i++) {
+    if (pieces[i].gap > -Infinity && (pick < 0 || pieces[i].gap > pieces[pick].gap)) pick = i;
+  }
+  return pick;
+}
+
+function hullResult(pieces, hullVolume, solid, denominator, name) {
+  return {
+    hulls: pieces.map(p => p.hull), names: pieces.map((_, i) => 'UCX_' + name + '_' + String(i + 1).padStart(2, '0')),
+    concavity: (hullVolume - solid) / denominator, hullVolume,
+  };
+}
+
+function decomposeOriginal(root, { maxHulls, maxVertsPerHull, concavity, name }) {
   if (!root) return { hulls: [], names: [], concavity: 0, hullVolume: 0 };
   const { solid, denominator } = volumeReference(root.mesh, root.size);
   const pieces = [root];
   let hullVolume = root.size;
   while (pieces.length < Math.floor(maxHulls) && (hullVolume - solid) / denominator > concavity) {
-    let pick = -1;
-    for (let i = 0; i < pieces.length; i++) {
-      if (pieces[i].gap > -Infinity && (pick < 0 || pieces[i].gap > pieces[pick].gap)) pick = i;
-    }
+    const pick = pickPiece(pieces);
     if (pick < 0) break;
     const part = pieces[pick], pair = bestSplit(part, maxVertsPerHull);
     const gain = pair ? part.size - pair[0].size - pair[1].size : 0;
@@ -544,14 +561,202 @@ export function decomposeConvexHulls(mesh, { maxHulls = 8, maxVertsPerHull = 32,
     // 只接受总体积单调下降的切分，因此当前结果就是历轮最优。
     hullVolume = pieces.reduce((sum, p) => sum + p.size, 0);
   }
-  return {
-    hulls: pieces.map(p => p.hull), names: pieces.map((_, i) => 'UCX_' + name + '_' + String(i + 1).padStart(2, '0')),
-    concavity: (hullVolume - solid) / denominator, hullVolume,
-  };
+  return hullResult(pieces, hullVolume, solid, denominator, name);
+}
+
+function splitCandidates(piece, steps) {
+  const points = pointsOf(piece.mesh.verts), base = points[0];
+  const candidates = [];
+  for (const [a, axis] of candidateAxes(piece.mesh).entries()) {
+    const [lo, hi] = projection(points, axis, base), span = hi - lo;
+    for (const k of steps) {
+      const shift = lo + span * k / 8;
+      candidates.push({ a, axis, k, span, d: dot(axis, base) + shift, origin: base.map((x, i) => x + shift * axis[i]) });
+    }
+  }
+  return candidates;
+}
+
+function exactSplit(piece, { axis, d, origin }, maxVerts) {
+  const { front, back } = splitTrisByPlane(piece.mesh, axis, d);
+  const a = makePiece(front, maxVerts, origin), b = makePiece(back, maxVerts, origin);
+  return a && b ? [a, b] : null;
+}
+
+function emptyBox() {
+  return { lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity] };
+}
+
+function includePoint(box, p) {
+  for (let j = 0; j < 3; j++) {
+    box.lo[j] = Math.min(box.lo[j], p[j]);
+    box.hi[j] = Math.max(box.hi[j], p[j]);
+  }
+}
+
+function boxVolume({ lo, hi }) {
+  return lo[0] > hi[0] ? 0 : (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+}
+
+function planeFeatures(piece, { a, axis, k, span, d }, maxSpan, { C, hullVolume, count, maxHulls }) {
+  const u = unit(cross(Math.abs(axis[1]) < 0.9 ? world[1] : world[0], axis)), v = cross(axis, u);
+  const whole = emptyBox(), left = emptyBox(), right = emptyBox();
+  const plane = emptyBox(), section = emptyBox();
+  let area = 0, leftArea = 0, crossing = 0, slab = 0, wall = 0, nl = 0, nr = 0;
+  forTriangles(piece.mesh, (p0, p1, p2) => {
+    const n = normalOf(p0, p1, p2), a2 = length(n);
+    if (!a2) return;
+    const points = [p0, p1, p2], heights = points.map(p => dot(axis, p) - d);
+    const center = (heights[0] + heights[1] + heights[2]) / 3, ar = a2 / 2;
+    area += ar;
+    if (center <= 0) { leftArea += ar; nl++; } else nr++;
+    if (Math.abs(center) <= 0.06 * span) slab += ar;
+    if (Math.abs(center) <= 0.04 * span && Math.abs(dot(n, axis)) / a2 > 0.82) wall += ar;
+    if (Math.min(...heights) < 0 && Math.max(...heights) > 0) crossing += ar;
+    for (let e = 0; e < 3; e++) {
+      const p = points[e], next = (e + 1) % 3, h = heights[e], hn = heights[next];
+      includePoint(whole, p);
+      includePoint(plane, [dot(p, u), dot(p, v), 0]);
+      if (h <= 0) includePoint(left, p);
+      if (h >= 0) includePoint(right, p);
+      if ((h < 0 && hn > 0) || (h > 0 && hn < 0)) {
+        const t = h / (h - hn), m = p.map((x, j) => x + (points[next][j] - x) * t);
+        includePoint(left, m);
+        includePoint(right, m);
+        includePoint(section, [dot(m, u), dot(m, v), 0]);
+      }
+    }
+  });
+  const fl = 1e-6 * length(sub(whole.hi, whole.lo));
+  const p2 = Math.max(plane.hi[0] - plane.lo[0], fl) * Math.max(plane.hi[1] - plane.lo[1], fl);
+  const x2 = section.lo[0] === Infinity ? 0 : (section.hi[0] - section.lo[0]) * (section.hi[1] - section.lo[1]);
+  const vl = boxVolume(left), vr = boxVolume(right), vol = boxVolume(whole), f = k / 8;
+  return Float64Array.of(f, Math.abs(2 * f - 1), span / maxSpan, a >= 3 ? 1 : 0,
+    leftArea / area, crossing / area, 2 * Math.min(nl, nr) / (nl + nr), slab / area, wall / area,
+    Math.min(vl / piece.size, 2) / 2, Math.min(vr / piece.size, 2) / 2, clamp((vol - vl - vr) / vol, -0.5, 1),
+    clamp(x2 / p2), Math.min(Math.min(vl, vr) / piece.size, 2) / 2, clamp(C),
+    clamp(0.5 * piece.size / hullVolume + 0.5 * (maxHulls - count) / maxHulls));
+}
+
+function secondGain(piece, maxVerts) {
+  let size = piece.size;
+  for (const candidate of splitCandidates(piece, [2, 4, 6])) {
+    const pair = exactSplit(piece, candidate, maxVerts);
+    if (pair) size = Math.min(size, pair[0].size + pair[1].size);
+  }
+  return piece.size - size;
+}
+
+function teacherSplit(piece, candidates, features, maxVerts, groups) {
+  const targets = new Float64Array(candidates.length);
+  let best = null, score = 0;
+  for (const [i, candidate] of candidates.entries()) {
+    const pair = exactSplit(piece, candidate, maxVerts);
+    if (!pair) continue;
+    const [a, b] = pair, g1 = piece.size - a.size - b.size;
+    const g2 = secondGain(a, maxVerts) + secondGain(b, maxVerts);
+    targets[i] = clamp((g1 + g2) / piece.size);
+    if (targets[i] > score) { score = targets[i]; best = pair; }
+  }
+  if (score <= 0.005) return null;
+  groups.push({ features, targets });
+  return best;
+}
+
+function rankedSplit(piece, candidates, features, maxVerts, ctx, table, stats) {
+  const ranked = [];
+  for (const [i, x] of features.entries()) {
+    const score = policyInputInRange(table, x) ? evalInt8Mlp(table, x)[0] : NaN;
+    if (!Number.isFinite(score)) {
+      stats.fallbackSteps++;
+      const pair = bestSplit(piece, maxVerts);
+      return pair && piece.size - pair[0].size - pair[1].size >= 0.005 * ctx.hullVolume ? pair : null;
+    }
+    ranked.push({ i, score });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.i - b.i);
+  let first = null, best = null, size = piece.size;
+  for (const { i } of ranked.slice(0, 8)) {
+    const pair = exactSplit(piece, candidates[i], maxVerts);
+    if (!pair) continue;
+    first ??= pair;
+    const sum = pair[0].size + pair[1].size;
+    if (sum < size) { size = sum; best = pair; }
+  }
+  if (best && piece.size - size >= 0.005 * ctx.hullVolume) return best;
+  if (first && ctx.count + 2 <= ctx.maxHulls) { stats.lookaheadSplits++; return first; }
+  return null;
+}
+
+// 两条路径在同一块、同一预算下提取特征；采样记录最终分解，运行时保留历史最小体积。
+function guidedPieces(root, { maxHulls, maxVertsPerHull, concavity }, table, groups, stats) {
+  const { solid, denominator } = volumeReference(root.mesh, root.size);
+  const pieces = [root];
+  let hullVolume = root.size, bestPieces = pieces.slice(), bestVolume = hullVolume;
+  while (pieces.length < maxHulls && (hullVolume - solid) / denominator > concavity) {
+    const pick = pickPiece(pieces);
+    if (pick < 0) break;
+    const piece = pieces[pick], candidates = splitCandidates(piece, [1, 2, 3, 4, 5, 6, 7]);
+    const maxSpan = Math.max(...candidates.map(c => c.span));
+    const ctx = { C: (hullVolume - solid) / denominator, count: pieces.length, hullVolume, maxHulls };
+    const features = candidates.map(c => planeFeatures(piece, c, maxSpan, ctx));
+    const pair = table ? rankedSplit(piece, candidates, features, maxVertsPerHull, ctx, table, stats)
+      : teacherSplit(piece, candidates, features, maxVertsPerHull, groups);
+    if (!pair) { piece.gap = -Infinity; continue; }
+    pieces.splice(pick, 1, ...pair);
+    hullVolume = pieces.reduce((sum, p) => sum + p.size, 0);
+    if (table && hullVolume < bestVolume) { bestVolume = hullVolume; bestPieces = pieces.slice(); }
+  }
+  return { pieces: table ? bestPieces : pieces, hullVolume: table ? bestVolume : hullVolume, solid, denominator };
+}
+
+export function hullPolicyGroups(mesh, { maxHulls = 8, maxVertsPerHull = 32, concavity = 0.05 } = {}) {
+  const groups = [], root = rootPiece(mesh, maxVertsPerHull);
+  if (!root) return { groups, count: 0, concavity: 0 };
+  const result = guidedPieces(root, { maxHulls: Math.floor(maxHulls), maxVertsPerHull, concavity }, null, groups);
+  return { groups, count: result.pieces.length, concavity: (result.hullVolume - result.solid) / result.denominator };
+}
+
+function policyTable(policy) {
+  if (policy === true) {
+    const table = loadPolicy('hull');
+    if (!table) throw new RangeError('还没有凸包策略的权重表，先运行 tools/policy/distill.mjs hull');
+    return table;
+  }
+  const dims = [16, 32, 16, 1];
+  if (policy?.dims?.length !== dims.length || !dims.every((n, i) => policy.dims[i] === n)
+    || policy.bytes !== 1248 || !(policy.inputLo instanceof Int8Array) || policy.inputLo.length !== 16
+    || !(policy.inputHi instanceof Int8Array) || policy.inputHi.length !== 16
+    || policy.scales?.length !== 3 || policy.weights?.length !== 3 || policy.biases?.length !== 3
+    || !dims.slice(1).every((n, l) => typeof policy.scales[l] === 'number'
+      && policy.weights[l] instanceof Int8Array && policy.weights[l].length === n * dims[l]
+      && policy.biases[l] instanceof Float32Array && policy.biases[l].length === n)) {
+    throw new RangeError('凸包策略必须是 true 或 16→32→16→1 的已解码权重表');
+  }
+  return policy;
+}
+
+export function decomposeConvexHulls(mesh, { maxHulls = 8, maxVertsPerHull = 32, concavity = 0.05, name = 'mesh', policy = false } = {}) {
+  const table = policy === false ? null : policyTable(policy);
+  const opts = { maxHulls: Math.floor(maxHulls), maxVertsPerHull, concavity, name };
+  const root = rootPiece(mesh, maxVertsPerHull);
+  const heuristic = decomposeOriginal(table && root ? { ...root } : root, opts);
+  if (!table) return heuristic;
+  const stats = { fallbackSteps: 0, lookaheadSplits: 0 };
+  let result = heuristic;
+  if (root) {
+    const { pieces, hullVolume, solid, denominator } = guidedPieces(root, opts, table, null, stats);
+    result = hullResult(pieces, hullVolume, solid, denominator, name);
+  }
+  const accepted = result.hullVolume < heuristic.hullVolume;
+  return { ...(accepted ? result : heuristic),
+    policy: { accepted, policyHullVolume: result.hullVolume, heuristicHullVolume: heuristic.hullVolume, ...stats } };
 }
 
 export function decomposeConvexHullsPerPart(mesh, opts = {}) {
   if (!mesh.triPart) return decomposeConvexHulls(mesh, opts);
+  const summary = opts.policy === undefined || opts.policy === false ? null : { accepted: 0, fallbackSteps: 0, lookaheadSplits: 0 };
+  if (summary) policyTable(opts.policy);
   const groups = new Map();
   forTriangles(mesh, (a, b, c, i) => {
     const id = mesh.triPart[i];
@@ -585,6 +790,11 @@ export function decomposeConvexHullsPerPart(mesh, opts = {}) {
     hulls.push(...result.hulls);
     names.push(...result.names);
     hullVolume += result.hullVolume;
+    if (summary) {
+      summary.accepted += Number(result.policy.accepted);
+      summary.fallbackSteps += result.policy.fallbackSteps;
+      summary.lookaheadSplits += result.policy.lookaheadSplits;
+    }
   }
   const reference = volumeReference(mesh, 0);
   if (!reference.denominator && parts.length) {
@@ -592,7 +802,9 @@ export function decomposeConvexHullsPerPart(mesh, opts = {}) {
     const hull = computeConvexHull(points, { maxVerts: opts.maxVertsPerHull });
     if (hull) reference.denominator = volume(hull);
   }
-  return { hulls, names, concavity: reference.denominator ? (hullVolume - reference.solid) / reference.denominator : 0, hullVolume };
+  const result = { hulls, names, concavity: reference.denominator ? (hullVolume - reference.solid) / reference.denominator : 0, hullVolume };
+  if (summary) result.policy = summary;
+  return result;
 }
 
 function directions(mesh, points) {
