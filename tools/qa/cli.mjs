@@ -6,6 +6,8 @@
 //   texts             文字：打开作品页面逐帧读 window.TEXTS，查越界、安全区、停留时长、对比度、缺字（cmap）
 //   plates   [图片…]  底板：透明底板的直线淡出 / 硬切边是否露在画内、画内贴图密度（页面逐帧投影；B 路线与单独图片只做静态找边）
 //   sync     <成片>   声画同步：作品描述的事件帧 vs 最终音轨的起音
+//   layer-a           几何：悬空大件、自相交、立着稳不稳、表面起伏（读运行目录 work/geometry.json 或 --geometry）
+//   sweep             几何：运动过程中道具凸包有没有互相穿入（同上）
 //   report   <成片>   以上全部 → qa/report.json + report.md + contact.jpg
 //   profiles          列出交付档位及来源
 //   validate <报告>   校验一份 qa/report.json 的结构
@@ -24,6 +26,7 @@ import { buildReport, validateReport, toMarkdown, technicalAcceptanceFrom } from
 import { requireFfmpeg } from './lib/proc.mjs';
 import { recordVideoVerifier, sha256File } from './lib/probe.mjs';
 import { readPageRecord } from './lib/page.mjs';
+import { readGeometry } from './lib/geometry.mjs';
 
 const COMMON = {
   '--json': { type: 'boolean', desc: 'stdout 只输出一个 JSON 信封' },
@@ -37,6 +40,7 @@ const COMMON = {
   '--telemetry': { type: 'string', desc: '渲染期画面遥测；母版默认读取同级 work/telemetry.json' },
   '--plates': { type: 'string', desc: '渲染期底板投影表；母版默认读取同级 work/plates.json' },
   '--run-dir': { type: 'string', desc: '读取此运行目录 work/ 下的渲染期记录' },
+  '--geometry': { type: 'string', desc: '几何记录；缺省读取运行目录的 work/geometry.json' },
 };
 const pick = (...keys) => Object.fromEntries(keys.map(k => [k, COMMON[k]]));
 const PAGE = {
@@ -54,12 +58,14 @@ const SUBS = {
   texts: { args: '', pos: 0, options: { ...pick('--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), ...PAGE } },
   plates: { args: '[图片…]', pos: 0, max: Infinity, options: { ...pick('--plates', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), '--page': PAGE['--page'], '--offscreen': PAGE['--offscreen'], '--step': PAGE['--step'], '--ready-timeout': PAGE['--ready-timeout'], '--size': PAGE['--size'] } },
   sync: { args: '<成片>', pos: 1, options: { ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), '--events': { type: 'string', desc: '事件表（film.json 或 events.json）；缺省用作品描述的 events' } } },
+  'layer-a': { args: '', pos: 0, options: pick('--geometry', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout') },
+  sweep: { args: '', pos: 0, options: pick('--geometry', '--run-dir', '--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout') },
   report: {
     args: '<成片>', pos: 1,
     options: {
-      ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), ...PAGE, ...pick('--telemetry', '--plates', '--run-dir'),
+      ...pick('--json', '--help', '--profile', '--profiles-file', '--film', '--waivers', '--out', '--timeout'), ...PAGE, ...pick('--telemetry', '--plates', '--geometry', '--run-dir'),
       '--events': { type: 'string', desc: '事件表（缺省用作品描述的 events）' },
-      '--skip': { type: 'list', desc: '跳过的检查组：delivery,visual,texts,plates,sync' },
+      '--skip': { type: 'list', desc: '跳过的检查组：delivery,visual,texts,plates,sync,layer-a,sweep' },
       '--no-sheet': { type: 'boolean', desc: '不出联系表' },
     },
   },
@@ -72,6 +78,8 @@ const DESC = {
   texts: '文字（越界、安全区、停留时长、对比度、缺字）；优先使用渲染期记录',
   plates: '底板（直线淡出 / 硬切边露在画内、贴图密度）；优先使用渲染期记录',
   sync: '声画同步（事件帧 vs 起音，按 craft/animation.md §5.7 的不对称容差）',
+  'layer-a': '几何：悬空大件、自相交、立着稳不稳、表面起伏（读几何记录，不看画面）',
+  sweep: '几何：运动过程中道具凸包有没有互相穿入（读几何记录，不看画面）',
   report: '全部检查 → qa/report.json + report.md + contact.jpg',
   profiles: '列出交付档位、来源与关键数值',
   validate: '校验 qa/report.json 的结构（附录 C8）',
@@ -155,13 +163,22 @@ async function runGroups(sub, opts, input) {
     const file = run && path.join(run, 'work', name + '.json');
     return file && fs.existsSync(file) ? file : null;
   }
-  const offlinePlates = sub === 'plates' && !opts.images.length && recordFile('plates');
-  const env = sub === 'texts' || offlinePlates ? { node: process.versions.node, platform: `${process.platform}-${process.arch}`, warnings: [] } : await envInfo();
-  const warnings = [...ctx.warnings, ...env.warnings];
-  const ALL = ['delivery', 'visual', 'texts', 'plates', 'sync'];
+  const ALL = ['delivery', 'visual', 'texts', 'plates', 'sync', 'layer-a', 'sweep'];
+  const GEOMETRY = ['layer-a', 'sweep'];
   const groups = sub === 'report' ? ALL.filter(g => !(opts.skip || []).includes(g)) : [sub];
   const bad = (opts.skip || []).filter(g => !ALL.includes(g));
   if (bad.length) throw usageError(`--skip 只认 ${ALL.join(',')}，收到 ${bad.join(',')}`);
+  const offlinePlates = sub === 'plates' && !opts.images.length && recordFile('plates');
+  const noFfmpeg = sub === 'texts' || offlinePlates || groups.every(g => GEOMETRY.includes(g));
+  const env = noFfmpeg ? { node: process.versions.node, platform: `${process.platform}-${process.arch}`, warnings: [] } : await envInfo();
+  const warnings = [...ctx.warnings, ...env.warnings];
+  let geometry;
+  function loadGeometry() {
+    if (geometry !== undefined) return geometry;
+    const file = recordFile('geometry');
+    if (!file) return (geometry = null);
+    return (geometry = readGeometry(file, { filmFrameCount: ctx.film?.frameCount ?? null }));
+  }
   const checks = [], skipped = [], extra = {}, errors = [];
   let probe = null, facts = null, foi = [], verifier;
   function recordVerifier() {
@@ -268,6 +285,18 @@ async function runGroups(sub, opts, input) {
         log(`▶ sync：${events.filter(e => e.needsSound).length} 个要求有声的事件`);
         const r = await runSync({ input, profile: ctx.profile, film: ctx.film, events, probe, timeoutMs: ctx.timeoutMs });
         checks.push(...r.checks);
+      } else if (GEOMETRY.includes(g)) {
+        const geo = loadGeometry();
+        let why = geo ? null : '作品没有几何记录 work/geometry.json';
+        if (geo && g === 'sweep' && geo.props.length < 2) why = '几何记录里不到两个道具，没有可以互相比的';
+        if (why) {
+          if (sub === g) throw new QaError('usage.bad-value', why, { hint: '用 --geometry 指定几何记录，或用 --run-dir 指向带 work/geometry.json 的运行目录', exitCode: EXIT.USAGE });
+          skipped.push({ group: g, reason: why });
+          continue;
+        }
+        log(`▶ ${g}：读取几何记录 ${rel(geo.file)}，${geo.props.length} 个道具`);
+        const r = g === 'layer-a' ? (await import('./checks/layer-a.mjs')).runLayerA({ geometry: geo }) : (await import('./checks/sweep.mjs')).runSweep({ geometry: geo });
+        recordPageGroup(g, r);
       }
     } catch (e) {
       if (e instanceof QaError && (e.exitCode === EXIT.USAGE || sub !== 'report')) throw e;
@@ -357,7 +386,7 @@ async function main(argv) {
   if (opts.help) { process.stdout.write(usage(sub) + '\n'); return { code: EXIT.OK, command, silent: true }; }
   if (positionals.length < spec.pos) throw usageError(`缺少参数 ${spec.args}`, `node tools/qa/cli.mjs ${sub} --help`, 'usage.missing-argument');
 
-  ROOT = repoRootOf((sub !== 'plates' && positionals[0]) || opts.page || opts.film || opts.runDir || opts.texts || opts.plates || positionals[0] || process.cwd()) || REPO_ROOT;
+  ROOT = repoRootOf((sub !== 'plates' && positionals[0]) || opts.page || opts.film || opts.runDir || opts.texts || opts.plates || opts.geometry || positionals[0] || process.cwd()) || REPO_ROOT;
   if (sub === 'profiles') {
     const store = loadProfiles({ root: ROOT, file: opts.profilesFile || null });
     const list = [...store.profiles.values()].map(p => ({ id: p.id, label: p.label, source: p.source, width: p.width, height: p.height, fps: p.fps, pixFmt: p.video.pixFmt, color: `${p.video.colorRange}/${p.video.colorSpace}`, loudness: `${p.audio.integratedLufs}±${p.audio.lufsTolerance} LUFS`, truePeak: `≤${p.audio.truePeakMaxDbtp} dBTP` }));

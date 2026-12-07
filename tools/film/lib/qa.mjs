@@ -8,7 +8,7 @@
 //   film.effective.json（tools/film/lib/effective.mjs），一致时给作品目录的 film.json；页面型作品另把视口 --size 明确交给 QA。
 //   --events：film.json 没写 events、页面导出了 window.EV 时（C 路线），把运行目录里的 events.json 交给声画同步组——
 //   QA 原本到作品目录找它，但编排器把这份导出写进了运行目录（附录 C4：产物只写进运行目录）。
-//   report 跑全部检查组（交付规格、画面异常、文字、底板、声画同步，再加已知问题台账），写 qa/report.json、report.md、contact.jpg；
+//   report 跑全部检查组（交付规格、画面异常、文字、底板、声画同步，运行目录里有几何记录时再加道具几何两组，最后是已知问题台账），写 qa/report.json、report.md、contact.jpg；
 //   B 路线没有页面，文字与底板组由 QA 自己跳过并写明原因。
 //   stdout 是 C2 信封：result 是 C8 报告本身，result.technicalAcceptance 是 QA 给的技术验收结论。
 //   退出码：0 → passed；4 → failed（硬门不过，整个出片失败）；2 → 参数不匹配（编排器与 QA 版本不一致，按 not-run 并告警）；
