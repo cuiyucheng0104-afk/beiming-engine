@@ -17,6 +17,7 @@
 | 素材入库前查边 | `node tools/qa/cli.mjs plates <图片…>` | 只做静态找边，不需要页面 |
 | 只看声画同步 | `node tools/qa/cli.mjs sync <成片> --film films/<名>` | 事件帧 vs 最终 AAC 的起音 |
 | 只看道具几何 | `node tools/qa/cli.mjs layer-a --run-dir <运行目录>`、`node tools/qa/cli.mjs sweep --run-dir <运行目录>`（或 `--geometry <文件>`） | 悬空大件、自相交、稳不稳、表面起伏；运动中凸包互相穿入。只读几何记录，不需要成片和 FFmpeg（见 4.7） |
+| 只看贴图绘制 | `node tools/qa/cli.mjs projection --projection <projection.json>`（或 `--run-dir <运行目录>`） | 多视角投射绘制的溢色、接缝、覆盖、多视角复核。只读绘制时写下的记录，不需要成片和 FFmpeg（见 4.8） |
 | 列档位 | `node tools/qa/cli.mjs profiles` | 交付档位、来源与关键数值 |
 | 校验报告结构 | `node tools/qa/cli.mjs validate <qa/report.json>` | 附录 C8 的报告是否合格；P05 的 `validate-result` 判 `technicalAcceptance.evidence` 用同一个函数 |
 
@@ -44,7 +45,7 @@
 
 - **交付档位**：权威表是 `engine/production/profiles.json`（P05 维护，D07）。缺这个文件、缺某个档位或缺字段时，用 `tools/qa/profiles.builtin.json` 的内置值兜底，**报告里逐项写 warn**，说明哪些值来自兜底。内置值与 D07 一致：默认 `web-1080p24`（1920×1080、24 fps、H.264 High、yuv420p、BT.709 有限范围且四项标注齐全、AAC-LC 48 kHz 立体声、−14 LUFS ±1 LU、真峰值 ≤ −1.0 dBTP）；另有 `master-1080p24`、`uhd-2160p24`、`vertical-1080x1920-30`、`broadcast-1080p25`（−23 LUFS ±0.5）、《北冥》专用 `beiming-1040p24`。
 - **作品描述 film.json**（v2，附录 C6）：帧数、画幅、镜头表（切点）、事件（声画同步）、`aigc`（D11 标识）、`audio.mode`（`none` 时不要求音轨），以及下面的 `qa` 段。
-- 检查代码里不写死数字；阈值都在档位的 `visual`、`texts`、`plates`、`sync`、`safeArea` 段，作品可在 film.json 的 `qa` 段按需覆盖（覆盖了什么，报告的「期望」一栏照实写出）。
+- 检查代码里不写死数字；阈值都在档位的 `visual`、`texts`、`plates`、`projection`、`sync`、`safeArea` 段，作品可在 film.json 的 `qa` 段按需覆盖（覆盖了什么，报告的「期望」一栏照实写出）。
 
 ### film.json 的 `qa` 段
 
@@ -178,6 +179,17 @@
 | `layer-a.stability` | 软项 | 只查 `standing` 的道具：先按第 0 帧姿态变到世界坐标（没有 `frames` 用原坐标），`computePhysicsReport` 算重心与支撑面；重心落在支撑面外记注意，写余量与倾覆角；网格不闭合算不了体积，也记注意并写原因，不让整组出错 | 加宽底座、降低重心，或靠在别的道具上并写进 `contact` |
 | `layer-a.surface-hygiene` | 软项 | 面板折角均方根（相邻小面法线夹角按边长加权的均方根，硬棱不计）超过 4° 记注意，写实测值与阈值。依据：`tests/engine` 光顺与审计用的造型在同一细分级别下实测，光滑球 2.52°、带 3% 波纹的球 4.93°、盒子 0°。这个量随网格疏密变化，很粗的光滑网格也会超过，所以是软项 | 加密网格或做一次光顺（`fairPositions`） |
 | `sweep.hull-clearance` | 软项 | 每个道具求一次凸包（`engine/form/hull.js`，至多 64 个顶点），逐帧按姿态变到世界；没有互相声明 `contact` 的两个道具凸包相交（`hullPairIntersects`）就记下，同一对连续相交的帧合成一条注意，带帧区间 `[a, b)`。粗筛：每个道具每帧一个包围球，两球不相交就不做精确判定；两个都静止的只判一次，evidence 里记粗筛与精确判定的次数。凸包把凹处填平，比真实形状大，所以只是近似、是软项：按帧号逐帧看。凸包至多 64 个顶点，细密的圆面会被削掉一点，轻微的真实穿入也可能漏报。扁平、求不出凸包的道具记注意，不参与扫掠。记录里不到两个道具时这一组不执行 | 真穿进去了就改动画；本来就该接触的在记录里写 `contact` |
+
+### 4.8 projection：多视角投射绘制
+
+不看成片，只看绘制贴图时写下的**投射质检记录** `projection.json`（格式是 `engine/look/proj-critic.js` 的 `projectionRecord`）：`qa report` 默认读运行目录里的 `work/projection.json`，也可以用 `--projection <文件>` 指定，或单独跑 `node tools/qa/cli.mjs projection --projection <文件>`。**没有这份记录时整组不执行**，报告的 `skipped` 里写明原因，不假装通过。阈值在档位的 `projection` 段，作品可在 film.json 的 `qa.projection` 里按键覆盖。
+
+| 检查 | 级别 | 判据 | 不通过怎么修 |
+|---|---|---|---|
+| `projection.bleed` | 硬门 | 各视角里被判为轮廓溢色、清除掉的观测占全部观测的比例；任何一个视角超过 `maxBleedShare`（默认 0.05）即不通过，逐视角列出 | 检查那个视角的画面几何与出的图是否对齐（尺寸、裁切、有没有被缩放过），把那个视角重画 |
+| `projection.seam` | 软项 | 贴图接缝两侧的色差与同侧相邻色差之比超过 `maxSeamContrast`（默认 1.35）记注意；接缝边少于 `minSeamEdges`（默认 20）条时不判 | 换视角顺序，或重跑接缝整合 |
+| `projection.coverage` | 硬门 | 模型表面已绘制的比例低于 `minCoverage`（默认 0.88）即不通过 | 按记录里的补画建议加视角 |
+| `projection.fidelity` | 软项 | 各视角互相投过去比颜色：能对上的比例低于 `minSupport`（默认 0.25），或某个部件的平均差（0–255）超过 `maxMae`（默认 24）记注意，逐部件列出；记录里没有多视角复核结果时记为没执行 | 看是哪个部件、哪个视角对不上，单独重画 |
 
 ## 5. 豁免
 

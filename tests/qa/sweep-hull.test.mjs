@@ -97,7 +97,7 @@ function runDirWith(geometry) {
   if (geometry) writeJson(path.join(run, 'work/geometry.json'), geometry);
   return run;
 }
-const OLD = 'delivery,visual,texts,plates,sync';
+const OLD = 'delivery,visual,texts,plates,projection,sync';
 
 test('子命令 layer-a / sweep：--geometry 或 --run-dir 读记录，不需要成片与 FFmpeg；没有记录是用法错误', () => {
   const file = writeJson(path.join(dir, 'cli.json'), docOf([{ name: 'rock', mesh: unit() }, mover()], N));
