@@ -46,6 +46,14 @@ npm run check                                 # 全部检查：仓库规范、�
 
 命令细节：出片编排见 [tools/film/README.md](tools/film/README.md)；页面约定、错误码、镜头缓存与续跑见 [engine/render/README.md](engine/render/README.md)。整片前 `npm run film -- plan films/<名字>` 估算耗时与磁盘（A、C、D），出片前 `npm run env:gpu` 看 GPU，没有 GPU 的机器（CI）设 `BEIMING_GPU=software-ok`；页面要跟着交付帧率走时写 `window.FPS = window.__RENDER?.fps ?? 24`。声音：混音门禁 `npm run audio:qa -- --film films/<名字>`，声画拍点核对 `npm run audio:cuecheck -- films/<名字>`，旁白、字幕与口型写 `dialogue.json` 后 `npm run audio:voice -- build films/<名字>`（[写法](engine/audio/voice/README.md)）；缺中国器物干声时可用 `npm run audio:foundry -- gen --prompt <描述>` 按需生成补库（要隔离 venv 与 ≥18 GiB 空闲显存，产物含 AI 生成内容，缓存不入库，详见 `npm run audio:foundry -- --help`）。
 
+### 新能力索引与统一 MCP
+
+- **能力与边界自查**：开工或不确定本机可用能力边界时先跑 `npm run capabilities`（机器读加 `-- --json`，需要探测本机回环服务时才加 `-- --probe-loopback`），按真实可用状态选路与落方案。
+- **3D 建模与网格整备**：需要程序化水密 `.glb`/`.step` 道具时用仓内 `packages/forma/`（`node packages/forma/bin/beiming-forma.mjs spec`，校验 `npm run forma:smoke`）；网格修复、重拓扑、UV 与物理审计模块在 `engine/form/`。
+- **多视角贴图绘制与 DCC 同步**：贴图投射用 `npm run film -- paint-plan|paint-approve|paint-act|paint-status`（或 `tools/paint` 的 `npm run paint`）并过 `npm run qa -- projection`；涉及花钱的 `paint-approve` 必须记录用户原话审批，agent 严禁自批。导出 Blender/Unreal 同步包用干跑优先的 `npm run dcc:sync`（[tools/dcc/README.md](tools/dcc/README.md)）。
+- **契约制片系统（`beiming/`）**：`beiming/` 与既有 `engine/`/`tools/` 并行维护，由 `node beiming/kernel/guard.mjs` 严禁跨边界互相 import；包含 240 张技术卡（含 `asset.forma`）、23 动词 HTTP/CLI/MCP（[beiming/api/README.md](beiming/api/README.md)）、内容锁异步推理（[beiming/infer/README.md](beiming/infer/README.md)）与已通过接管门禁（#594）的硬表面核心帧源（[硬表面接管摘要](beiming/bench/takeover/hard-surface/README.md)）。
+- **统一 MCP 入口**：MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（默认暴露 `10` 个工具：`beiming_capabilities`、`5` 个 `film_*` 与 `4` 个 `forma_*`，严格排除 `paint-approve`；设置 `BEIMING_API_TOKEN`（`BEIMING_API_URL` 默认 `http://127.0.0.1:8080`）或传 `--include-api` 时自动桥接 `23` 个 `beiming_api_*` 工具）。既有独立入口 `tools/mcp/server.mjs`、`packages/forma/bin/beiming-forma-mcp.mjs` 与 `beiming/api/cli.mjs mcp` 保持向后兼容。
+
 ## 做引擎工程（仅在用户明确要求时）
 
 做作品不读这一节，也不领工程任务。用户明确要求改引擎、工具或分派工程任务时：
