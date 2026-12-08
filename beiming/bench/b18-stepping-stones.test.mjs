@@ -275,7 +275,7 @@ test('B18-5: 严防空洞数组、缺帧、NaN 与自报极值作弊', () => {
   }
 });
 
-test('B18-6: exam.mjs 纳入 level-4 三道垫脚题（18 道公开题全过 + 5 道 expected-fail 跳过）', async () => {
+test('B18-6: exam.mjs 纳入 level-4 三道垫脚题（实评题全过 + expected-fail 跳过）', async () => {
   const report = await runExam({ outDir: null });
   assert.equal(report.ok, true, JSON.stringify(report.error));
   assert.equal(report.exitCode, 0);

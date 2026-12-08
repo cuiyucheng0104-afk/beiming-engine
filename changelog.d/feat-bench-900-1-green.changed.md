@@ -1,0 +1,2 @@
+- 考题 `900-1`（同框混合三渲二角色与写实物体）随硬表面片型核心接管正式转正：题目文件由 `beiming/bench/questions/expected-fail/900-1.json` 移至 `beiming/bench/questions/level-5/900-1.json`，`flags.expectedFail` 置为 `false`、`flags.blockedBy` 清空，标准答案 `beiming/bench/solutions/level-5/900-1.mjs` 同步指向新路径并走常规 `runExamQuestion` 实跑。
+- `beiming/bench/exam.mjs` 将 `level-5`（`900-1`）纳入内置必需题集校验，离线考试实评题数升至 20 题（全部通过），`expected-fail/` 余 4 题（`10-1`、`14-1`、`24-1`、`30-2`）；小卷与全卷一至四计分场次保持 27 / 23 / 26 / 28 不变，对作品画面无影响。

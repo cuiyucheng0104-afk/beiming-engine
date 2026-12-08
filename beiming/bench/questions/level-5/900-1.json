@@ -48,7 +48,7 @@
     }
   ],
   "controls": {
-    "referencePass": "核心路径追踪写实接管与 G18 同框混合基线在互相投影、反射、溢色与遮蔽上均得满分",
+    "referencePass": "核心路径追踪写实接管与同框混合基线在互相投影、反射、溢色与遮蔽上均得满分",
     "negative": "前后分层合成而无互相投影反射、缺少互遮蔽或溢色中断的假混合提交必须判不合格"
   },
   "needs": [
@@ -65,14 +65,12 @@
   },
   "flags": {
     "hidden": false,
-    "expectedFail": true,
-    "blockedBy": [
-      "核心接管写实（core 路径追踪写实接管）"
-    ]
+    "expectedFail": false,
+    "blockedBy": []
   },
   "calibration": {
     "status": "uncalibrated",
-    "source": "08 第 5 节刚体无贴图同框混合承诺初值，待核心写实接管与 G18 落地后校准",
+    "source": "08 第 5 节刚体无贴图同框混合承诺初值，待容差校准",
     "noiseFloor": null,
     "version": 0
   },

@@ -37,7 +37,7 @@
 
 ## 离线考试核验
 
-`node beiming/bench/exam.mjs [--out <目录>] [--json] [--dry-run] [--questions <题库目录>]`（测试 `node --test beiming/bench/exam.test.mjs`，代码入口 `runExam()`）。校验全部公开题、参考夹具内容与公开投影，再经 `runExamQuestion` 如实求值基础谓词并跑正负对照，写 `<out>/report.json`（`bench-exam-report/0.1`）。900-1 转正以后照它的参考夹具 `refs/level-5/900-1.json` 离线重判（七条谓词、两项指标、三种假混合对照）。题库空或契约/夹具不过 exit 4，评测失败、负对照失守或全跳过无实跑 exit 1，绝不假绿。
+`node beiming/bench/exam.mjs [--out <目录>] [--json] [--dry-run] [--questions <题库目录>]`（测试 `node --test beiming/bench/exam.test.mjs`，代码入口 `runExam()`）。校验全部公开题、参考夹具内容与公开投影，再经 `runExamQuestion` 如实求值基础谓词并跑正负对照，写 `<out>/report.json`（`bench-exam-report/0.1`）。五级题 `900-1`（`questions/level-5/900-1.json`）照参考夹具 `refs/level-5/900-1.json` 离线重判（七条谓词、两项指标、三种假混合对照）。题库空或契约/夹具不过 exit 4，评测失败、负对照失守或全跳过无实跑 exit 1，绝不假绿。
 
 ## 看板
 

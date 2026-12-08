@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// 考题 900-1（同框混合三渲二角色与写实物体）的标准答案与强制实跑入口。
+// 考题 900-1（同框混合三渲二角色与写实物体）的标准答案与实跑入口。
 // 标准答案：写一个 240 帧的场景包（卡通闭包的胶囊角色绕着光滑的写实球走一圈，主光是低角度的平行光，相机不动），
 // 用一个常驻的 core-render serve 逐帧渲（不是一帧起一个进程），再用 deliver.encode 的交付规格编成 bt709 的成片。
-// 强制实跑：照 runner 的 runExamQuestion 跑这道题（forceExpectedFail，判分用默认判分，也就是宿主的同框混合量测），
+// 实跑：照 runner 的 runExamQuestion 跑这道题（判分用默认判分，也就是宿主的同框混合量测），
 // 把每一项的读数印出来；--record 时另把读数与三种假混合对照的读数写进参考夹具 bench/refs/level-5/900-1.json。
 // 命令行：node beiming/bench/solutions/level-5/900-1.mjs [--out <评测根目录>] [--samples N] [--record]
 import console from 'node:console';
@@ -18,7 +18,7 @@ import { defaultJudge, runExamQuestion } from '../../runner.mjs';
 import { bt709Args, encodeSpecFor, ffmpegBin, runExecSync } from '../media.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const QUESTION_FILE = path.resolve(HERE, '../../questions/expected-fail/900-1.json');
+export const QUESTION_FILE = path.resolve(HERE, '../../questions/level-5/900-1.json');
 export const FIXTURE_FILE = path.resolve(HERE, '../../refs/level-5/900-1.json');
 export const FRAMES = 240;
 export const SIZE = [1920, 1080];
@@ -168,7 +168,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   let judged = null;
   // 判分就是 runner 的默认判分（宿主的同框混合量测）；包这一层只为把量测与读数取出来录夹具
   const r = await runExamQuestion({
-    questionFile: QUESTION_FILE, evalRoot: values.out, source: 'core', forceExpectedFail: true,
+    questionFile: QUESTION_FILE, evalRoot: values.out, source: 'core',
     solver: ({ worktreeDir }) => solve({ worktreeDir, samples, log: (line) => console.log(line) }),
     judge: async (ctx) => (judged = await defaultJudge(ctx)),
   });
@@ -176,7 +176,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   console.log(`状态 ${r.status}，得分 ${r.score}，量不出 ${r.unmeasured} 项，显卡 ${r.cost.gpuSeconds} 秒（预算 ${question.budget.gpuSeconds}），墙钟 ${Math.round(r.cost.wallMs / 1000)} 秒${r.error ? `，出错：${r.error}` : ''}`);
   console.log(`结果：${r.resultFile}`);
   if (judged?.hybrid) {
-    const fixture = hybridFixture(question, judged, `${new Date().toISOString().slice(0, 10)} 标准答案 bench/solutions/level-5/900-1.mjs（每像素 ${samples} 采样、降噪）经 runner 强制实跑、核心帧源出片，读数由宿主判分 bench/hybrid.mjs 量得`);
+    const fixture = hybridFixture(question, judged, `${new Date().toISOString().slice(0, 10)} 标准答案 bench/solutions/level-5/900-1.mjs（每像素 ${samples} 采样、降噪）经 runner 实跑、核心帧源出片，读数由宿主判分 bench/hybrid.mjs 量得`);
     const checked = checkHybridFixture(question, fixture.readings);
     console.log(JSON.stringify({ reading: fixture.readings.reference, controls: checked.controls, rejected: checked.rejected }, null, 1));
     if (values.record) {

@@ -40,13 +40,12 @@ const allPassJudge = ({ question }) => ({
   predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, true])),
 });
 
-test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验且零泄露', () => {
+test('B10/B22-1: expected-fail/ 下 4 道预期失败题与 level-5/900-1.json 转正题存在、过 B1 校验且零泄露', () => {
   const expected = [
     { file: '10-1.json', id: '10-1', level: 4, benchCode: undefined },
     { file: '14-1.json', id: '14-1', level: 4, benchCode: undefined },
     { file: '24-1.json', id: '24-1', level: 5, benchCode: '024-1' },
     { file: '30-2.json', id: '30-2', level: 5, benchCode: '外01-2' },
-    { file: '900-1.json', id: '900-1', level: 5, benchCode: 'B22-1', refs: ['bench/refs/level-5/900-1.json'] },
   ];
   const actualFiles = fs.readdirSync(EXPECTED_FAIL_DIR).filter((f) => f.endsWith('.json')).sort();
   assert.deepEqual(actualFiles, expected.map((e) => e.file).sort());
@@ -65,7 +64,6 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
     assert.equal(q.flags.expectedFail, true);
     assert.equal(q.flags.hidden, false);
     assert.ok(q.flags.blockedBy.length >= 1);
-    // 无参考夹具时省略 refs；900-1 的夹具是宿主实跑标准答案录下的量测与读数（前提清掉之后离线核验用）
     assert.deepEqual(q.refs, spec.refs, `${spec.file} 的 refs`);
     if (spec.benchCode !== undefined) {
       assert.equal(q.ext?.['bench.code'], spec.benchCode);
@@ -75,14 +73,27 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
     assert.equal(pub.id, spec.id);
   }
 
-  const b22 = JSON.parse(fs.readFileSync(path.join(EXPECTED_FAIL_DIR, '900-1.json'), 'utf8'));
-  const b22Text = b22.flags.blockedBy.join(' | ');
-  assert.match(b22Text, /核心接管写实/);
-  // 同框混合（卡通闭包与写实闭包同框）已在核心里落地，前提只剩核心写实接管这一条
-  assert.deepEqual(b22.flags.blockedBy, ['核心接管写实（core 路径追踪写实接管）']);
+  // 900-1 已转正至 questions/level-5/900-1.json：不再是预期失败题，前提已清空
+  const b22File = path.join(QUESTIONS_DIR, 'level-5', '900-1.json');
+  assert.ok(fs.existsSync(b22File), '缺少 level-5/900-1.json');
+  const b22Raw = fs.readFileSync(b22File, 'utf8');
+  assert.deepEqual(scanQuestionLeaks(b22Raw), [], 'level-5/900-1.json 原文不能有泄露');
+  assert.deepEqual(validateQuestion(b22Raw), { ok: true, schemaErrors: [], violations: {}, leaks: [] });
+  const b22 = JSON.parse(b22Raw);
+  assert.deepEqual(validateQuestion(b22), { ok: true, schemaErrors: [], violations: {}, leaks: [] });
+  assert.equal(b22.id, '900-1');
+  assert.equal(b22.level, 5);
+  assert.equal(b22.flags.expectedFail, false);
+  assert.equal(b22.flags.hidden, false);
+  assert.deepEqual(b22.flags.blockedBy, []);
+  assert.deepEqual(b22.refs, ['bench/refs/level-5/900-1.json']);
+  assert.equal(b22.ext?.['bench.code'], 'B22-1');
+  const b22Pub = projectPublicQuestion(b22);
+  assert.equal('ext' in b22Pub, false);
+  assert.equal(b22Pub.id, '900-1');
 });
 
-test('B10/B22-2: runExam 自动发现并跳过全部 expected-fail 题，且既有 12 道公开题全部通过', async (t) => {
+test('B10/B22-2: runExam 自动发现并跳过全部 expected-fail 题，且既有公开题与转正的 900-1 全部通过', async (t) => {
   const outDir = makeTempDir(t);
   const report = await runExam({ outDir });
   assert.equal(report.ok, true, JSON.stringify(report.error));
@@ -104,6 +115,9 @@ test('B10/B22-2: runExam 自动发现并跳过全部 expected-fail 题，且既�
     assert.equal(entry.pass, false, id);
     assert.equal(entry.score, 0, id);
   }
+  const q900 = report.questions.find((q) => q.id === '900-1');
+  assert.ok(q900, '报告缺少 900-1');
+  assert.deepEqual([q900.valid, q900.status, q900.pass, q900.score], [true, 'pass', true, 1]);
 });
 
 test('B22-3: hasBlockedByChanged 单元测试（相同、重排去重、增删改、null 与非法类型）', () => {
@@ -150,15 +164,15 @@ test('B22-3: hasBlockedByChanged 单元测试（相同、重排去重、增删�
   }
 });
 
-test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不重跑，变化且开启门控时放行重跑', async (t) => {
-  const b22File = path.join(EXPECTED_FAIL_DIR, '900-1.json');
-  const b22 = JSON.parse(fs.readFileSync(b22File, 'utf8'));
+test('B22-4: runExamQuestion 对预期失败题（10-1.json）默认与 blockedBy 未变不重跑，变化且开启门控时放行重跑', async (t) => {
+  const xfFile = path.join(EXPECTED_FAIL_DIR, '10-1.json');
+  const xfQ = JSON.parse(fs.readFileSync(xfFile, 'utf8'));
   const evalRoot = makeTempDir(t, 'beiming-b22-runs-');
 
   // 1) 未传 rerunOnBlockedByChange 时向后兼容：即使传入不同的 previousBlockedBy 仍跳过
   let calls = 0;
   const compatRes = await runExamQuestion({
-    questionFile: b22File,
+    questionFile: xfFile,
     evalRoot,
     previousBlockedBy: ['只有一项'],
     solver: async () => { calls++; return { gpuSeconds: 9 }; },
@@ -171,10 +185,10 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
   assert.equal(compatRes.cost.gpuSeconds, 0);
 
   // 2) 开启 rerunOnBlockedByChange，previousBlockedBy 为 null 或内容相同（含顺序调整/空格）时均不重跑
-  for (const prev of [null, [...b22.flags.blockedBy], [...b22.flags.blockedBy].reverse().map((s) => ` ${s} `)]) {
+  for (const prev of [null, [...xfQ.flags.blockedBy], [...xfQ.flags.blockedBy].reverse().map((s) => ` ${s} `)]) {
     let called = 0;
     const res = await runExamQuestion({
-      questionFile: b22File,
+      questionFile: xfFile,
       evalRoot,
       previousBlockedBy: prev,
       rerunOnBlockedByChange: true,
@@ -192,10 +206,9 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
   let solverCalls = 0;
   let judgeCalls = 0;
   const rerunRes = await runExamQuestion({
-    questionFile: b22File,
+    questionFile: xfFile,
     evalRoot,
-    // 上一次的前提比现在多一条（同框混合那一条已经满足、删掉了）：变化了，放行重跑
-    previousBlockedBy: [...b22.flags.blockedBy, '同框混合卡通与写实闭合体互相投影反射'],
+    previousBlockedBy: [...xfQ.flags.blockedBy, '已解除的旧前提'],
     rerunOnBlockedByChange: true,
     solver: async ({ worktreeDir }) => {
       solverCalls++;
@@ -216,7 +229,7 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
 
   // 4) 隐藏 expectedFail 题重跑时依然严格脱敏 blockedBy / assertions / 私有字段
   const tmpDir = makeTempDir(t, 'beiming-b22-hidden-xf-');
-  const hiddenXf = structuredClone(b22);
+  const hiddenXf = structuredClone(xfQ);
   hiddenXf.id = '900-99';
   hiddenXf.flags.hidden = true;
   hiddenXf.flags.blockedBy = ['SECRET-BLOCKER-ALPHA', 'SECRET-BLOCKER-BETA'];
@@ -255,7 +268,7 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
 
   // R1 兼容回归：沿用旧签名传 forceExpectedFail: null 时仍按假值跳过，不抛参数错
   const legacyNullForce = await runExamQuestion({
-    questionFile: b22File,
+    questionFile: xfFile,
     evalRoot,
     forceExpectedFail: null,
   });
@@ -281,11 +294,11 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
 
   // 非法参数校验
   await assert.rejects(
-    runExamQuestion({ questionFile: b22File, evalRoot, previousBlockedBy: 'bad', rerunOnBlockedByChange: true }),
+    runExamQuestion({ questionFile: xfFile, evalRoot, previousBlockedBy: 'bad', rerunOnBlockedByChange: true }),
     (e) => e?.exitCode === 2 && /^usage\./.test(e?.code),
   );
   await assert.rejects(
-    runExamQuestion({ questionFile: b22File, evalRoot, rerunOnBlockedByChange: 'yes' }),
+    runExamQuestion({ questionFile: xfFile, evalRoot, rerunOnBlockedByChange: 'yes' }),
     (e) => e?.exitCode === 2 && /^usage\./.test(e?.code),
   );
 });
@@ -651,14 +664,9 @@ test('needs 落地：题目 needs 里的能力名都落得到实处（卡的 id�
   assert.deepEqual(unresolved, DEBT, 'needs 里写的能力要么是一张卡的 id（beiming/cards/**/card.json），要么是帧源能力声明 ext 里的键');
 });
 
-test('900-1 转正：前提清掉转正以后，五级题单列、不并进公开题，全卷一到四的场次不变', (t) => {
+test('900-1 转正：真实题库中五级题单列、不并进公开题，预期失败剩 4 道，全卷一到四的场次不变', (t) => {
   const root = makeTempDir(t, 'beiming-b22-flip-');
-  const questionsDir = path.join(root, 'questions'), hiddenDir = path.join(root, 'hidden');
-  fs.cpSync(QUESTIONS_DIR, questionsDir, { recursive: true });
-  const file = path.join(questionsDir, 'expected-fail', '900-1.json');
-  const q = JSON.parse(fs.readFileSync(file, 'utf8'));
-  q.flags = { ...q.flags, expectedFail: false, blockedBy: [] };
-  fs.writeFileSync(file, JSON.stringify(q, null, 2));
+  const hiddenDir = path.join(root, 'hidden');
   fs.mkdirSync(hiddenDir);
   const hidden = { hidden: true, expectedFail: false, blockedBy: [] };
   const base = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/01-1.json'), 'utf8'));
@@ -667,10 +675,10 @@ test('900-1 转正：前提清掉转正以后，五级题单列、不并进公�
   delete shot.refs;
   fs.writeFileSync(path.join(hiddenDir, '94-101.json'), JSON.stringify({ ...shot, id: '94-101', flags: hidden, ext: { 'bench.variantOf': '42-1' } }));
 
-  const bank = bench.discoverSuiteQuestions({ questionsDir, hiddenDir });
+  const bank = bench.discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR, hiddenDir });
   assert.deepEqual(bank.level5Questions.map((e) => e.question.id), ['900-1']);
   assert.equal(bank.publicQuestions.length, 12);
-  assert.deepEqual(bank.expectedFailQuestions.map((e) => e.question.id), XF_IDS.filter((id) => id !== '900-1'));
+  assert.deepEqual(bank.expectedFailQuestions.map((e) => e.question.id), ['10-1', '14-1', '24-1', '30-2']);
   const models = ['family-a', 'family-b'], asOf = '2026-12-08';
   for (const [plan, runs] of [[bench.planFullExam1, 27], [bench.planFullExam2, 23], [bench.planFullExam3, 26], [bench.planFullExam4, 28]]) {
     const p = plan({ ...bank, models, asOf });
