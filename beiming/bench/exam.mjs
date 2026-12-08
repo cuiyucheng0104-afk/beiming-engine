@@ -76,6 +76,7 @@ const LEVEL4_IDS = new Set([...LEVEL4_STEPPING_STONE_IDS, ...LEVEL4_SHOT_IDS]);
 // 同框混合题：判分在 hybrid.mjs，参考夹具是宿主实跑标准答案录下的量测与读数（含三种假混合对照）
 const HYBRID_IDS = new Set(['900-1']);
 const REQUIRED_QUESTION_SETS = Object.freeze([
+  Object.freeze({ name: 'level-5', evaluator: null, ids: Object.freeze([...HYBRID_IDS]) }),
   Object.freeze({ name: 'level-4', evaluator: 'evaluate-b18.mjs', ids: Object.freeze([...LEVEL4_IDS]) }),
   Object.freeze({ name: 'level-3', evaluator: 'evaluate-b17.mjs', ids: Object.freeze([...LEVEL3_IDS]) }),
   Object.freeze({ name: 'level-1', evaluator: 'evaluate-b2.mjs', ids: Object.freeze([...LEVEL1_IDS]) }),
@@ -162,9 +163,11 @@ function checkRequiredQuestionSets({ questionsDir, entries, enforceBuiltinSets }
         errors.push(`缺少内置题集目录：${set.name}`);
         continue;
       }
-      const evalFile = path.join(setDir, set.evaluator);
-      if (!isFilePath(evalFile)) {
-        errors.push(`内置题集 ${set.name} 缺少评分器：${set.evaluator}`);
+      if (set.evaluator) {
+        const evalFile = path.join(setDir, set.evaluator);
+        if (!isFilePath(evalFile)) {
+          errors.push(`内置题集 ${set.name} 缺少评分器：${set.evaluator}`);
+        }
       }
       const setEntries = entries.filter((e) => e.file.startsWith(`${set.name}/`));
       if (setEntries.length === 0) {

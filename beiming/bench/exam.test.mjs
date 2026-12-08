@@ -410,6 +410,15 @@ test('exam-10 回归：默认考试缺少任一内置题集或子目录为空时
   assert.equal(r3.exitCode, 4);
   assert.equal(r3.error?.code, 'contract.missing-question-set');
   assert.match(r3.error?.message ?? '', /level-2-b/);
+
+  // 5. 默认题库缺少已转正的 level-5 题目（900-1.json）-> exit 4
+  const c4 = copyBench();
+  fs.rmSync(path.join(c4.fakeBench, 'questions/level-5/900-1.json'));
+  const r4 = await runExam({ benchDir: c4.fakeBench, dryRun: true, outDir: null });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.exitCode, 4);
+  assert.equal(r4.error?.code, 'contract.missing-question-set');
+  assert.match(r4.error?.message ?? '', /level-5/);
 });
 
 test('exam-11 回归：orbit_total 基础谓词带 @ [start,end) 区间时必须按区间逐帧角度求值（消除 scoped-orbit 假绿）', async (t) => {
@@ -987,8 +996,10 @@ test('exam-18 防作弊正式接入考场验收：内置伪造渲染器与参考
   assert.equal(forgedReport.questions[0].antiCheat?.counterexampleFrame, 1);
 });
 
-test('exam-19 同框混合题 900-1：照参考夹具离线重判七条谓词与两项指标，三种假混合对照全拦；转正以后考试判它过，篡改夹具判不过', async (t) => {
-  const question = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'expected-fail/900-1.json'), 'utf8'));
+test('exam-19 同框混合题 900-1：已转正至 level-5，照参考夹具离线重判七条谓词与两项指标，三种假混合对照全拦；默认考试直接判过，篡改夹具判不过', async (t) => {
+  const question = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-5/900-1.json'), 'utf8'));
+  assert.equal(question.flags.expectedFail, false);
+  assert.deepEqual(question.flags.blockedBy, []);
   const out = evaluateOfflineQuestion({ question });
   assert.equal(out.pass, true, out.detail);
   assert.equal(out.controlsOk, true);
@@ -997,12 +1008,14 @@ test('exam-19 同框混合题 900-1：照参考夹具离线重判七条谓词与
   for (const text of question.basePredicates) assert.deepEqual(out.predicates[text], { pass: true, basis: 'offline-eval-hybrid' }, text);
   for (const { metric } of question.scoring) assert.deepEqual(out.metrics[metric], { pass: true, basis: 'offline-eval-hybrid' }, metric);
 
-  // 转正：前提清掉、不再预期失败，考试照参考夹具判它
-  const dir = makeTempDir(t);
-  fs.writeFileSync(path.join(dir, '900-1.json'), JSON.stringify({ ...question, flags: { ...question.flags, expectedFail: false, blockedBy: [] } }, null, 2));
-  const report = await runExam({ questionsDir: dir, outDir: null });
-  assert.equal(report.ok, true, JSON.stringify(report.error));
-  const entry = report.questions.find((q) => q.id === '900-1');
+  // 默认题库考试直接判 900-1 通过（20 道实评全过、4 道 expected-fail 跳过）
+  const fullReport = await runExam({ outDir: null });
+  assert.equal(fullReport.ok, true, JSON.stringify(fullReport.error));
+  assert.deepEqual(
+    [fullReport.summary.totalQuestions, fullReport.summary.evaluatedQuestions, fullReport.summary.passedQuestions, fullReport.summary.skippedQuestions],
+    [24, 20, 20, 4],
+  );
+  const entry = fullReport.questions.find((q) => q.id === '900-1');
   assert.deepEqual([entry.status, entry.pass, entry.score, entry.negativeControlsChecked, entry.negativeControlsRejected], ['pass', true, 1, 3, 3]);
 
   // 篡改夹具：参考读数换成分层硬叠的、成片里多一段 30 帧的冻结、少一种对照，都判不过

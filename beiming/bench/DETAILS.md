@@ -37,7 +37,7 @@
 - **假混合对照**：分层硬叠（卡通永远在上）、按深度合成两份单独渲的、单向（卡通取去掉刚体的那份）由同一批渲染拼出来，走同一个判分，必须每一种都至少一项不过。
 - 门限是未校准的初值（`HYBRID_LIMITS`，题目 `calibration` 是 `uncalibrated`）。场景包不在时要场景的谓词与两项指标判不过。
 
-标准答案 [solutions/level-5/900-1.mjs](solutions/level-5/900-1.mjs) 写场景包、经常驻的渲染程序逐帧渲（`serveRenderer`，不是一帧起一个进程）、编成 bt709 成片。`node beiming/bench/solutions/level-5/900-1.mjs --out <仓库外目录> [--samples N] [--record]` 照 `runExamQuestion` 强制实跑这道题并印出每一项的读数；`--record` 另把量测与读数（含三种对照）写进参考夹具 `refs/level-5/900-1.json`，`exam.mjs` 在题目转正以后照它离线重判。改了判分或门限要重录夹具。
+标准答案 [solutions/level-5/900-1.mjs](solutions/level-5/900-1.mjs) 写场景包、经常驻的渲染程序逐帧渲（`serveRenderer`，不是一帧起一个进程）、编成 bt709 成片。`node beiming/bench/solutions/level-5/900-1.mjs --out <仓库外目录> [--samples N] [--record]` 照 `runExamQuestion` 实跑这道题并印出每一项的读数；`--record` 另把量测与读数（含三种对照）写进参考夹具 `refs/level-5/900-1.json`，`exam.mjs` 照它离线重判。改了判分或门限要重录夹具。
 
 ## 做题进程的隔离
 
@@ -97,8 +97,8 @@
 
 - `hasBlockedByChanged(currentBlockedBy, previousBlockedBy)`：纯函数。`previousBlockedBy` 为 `null`、`undefined` 或隐藏题落盘脱敏占位 `["[hidden]"]`（元素 `trim()` 后仅含 `"[hidden]"`）时返回 `false`；双方为字符串数组时先对元素做 `trim()` 并过滤空串，再按去重排序集合比较，内容相同返回 `false`，存在增删改返回 `true`；传入既非空值也非字符串数组的非法参数（含数组空洞、非字符串项、代理与访问器）抛 `usageError`（`exitCode: 2`）。
 - `runExamQuestion({ ..., forceExpectedFail = false, previousBlockedBy = null, rerunOnBlockedByChange = false, denyReadDirs = null })`：未开启 `rerunOnBlockedByChange` 时保持向后兼容，照旧 `skip = expectedFail && !forceExpectedFail`；开启 `rerunOnBlockedByChange: true` 时直接复用 `hasBlockedByChanged(blockedBy, prevBlockedBy)` 判定，无变化（含未传 `previousBlockedBy` 或传回脱敏占位 `["[hidden]"]`）则直接跳过（不调 `solver`、`gpuSeconds` 为 `0`、`status: 'expected-fail'`），变化时才放行重跑 `solver` 与 `judge`，隐藏题的 `blockedBy` 原文仍维持 `[hidden]` 脱敏边界。`denyReadDirs` 为可选字符串数组（或 `null`/`undefined`），与环境变量 `BEIMING_DENY_READ_DIRS` 一起收紧 macOS `seatbelt` 拒读目录边界。
-- 公开预期失败题集位于 `beiming/bench/questions/expected-fail/`，已登记 `10-1`（逆光熊猫毛）、`14-1`（雨夜小巷五镜）、`24-1`（`bench.code: 024-1`，僵尸手爬行与后空翻）、`30-2`（`bench.code: 外01-2`，龙头特写）与 `900-1`（`bench.code: B22-1`，同框混合三渲二角色与写实物体），`exam.mjs` 自动发现并记为 `expected-fail` 跳过，不计入失败。
-- 900-1 已带参考夹具：前提清掉、转正以后考试照夹具离线判它，套卷把它单列（见下文「小卷与全卷调度」一节的 `level5Questions`），不用改别的题的计数。
+- 公开预期失败题集位于 `beiming/bench/questions/expected-fail/`，当前登记 `10-1`（逆光熊猫毛）、`14-1`（雨夜小巷五镜）、`24-1`（`bench.code: 024-1`，僵尸手爬行与后空翻）与 `30-2`（`bench.code: 外01-2`，龙头特写），`exam.mjs` 自动发现并记为 `expected-fail` 跳过，不计入失败。
+- 同框混合五级题 `900-1`（`bench.code: B22-1`，同框混合三渲二角色与写实物体）已随核心硬表面接管落盘转正至 `beiming/bench/questions/level-5/900-1.json`（`expectedFail: false`、`blockedBy: []`）：`exam.mjs` 照参考夹具 `refs/level-5/900-1.json` 离线重判，套卷把它单列在 `level5Questions`（见下文「小卷与全卷调度」一节），不改其余公开题与全卷场次计数。
 
 ## 看板
 
