@@ -134,6 +134,7 @@ export function createHubSession({
   let apiToolsPromise = null;
   let formaNameMap = new Map();
   let apiNameMap = new Map();
+  let inFlightClose = null;
 
   function getFormaProxy() {
     if (!formaProxy) {
@@ -342,6 +343,7 @@ export function createHubSession({
 
   async function close() {
     const tasks = [];
+    if (inFlightClose) tasks.push(inFlightClose);
     if (formaProxy) tasks.push(formaProxy.close());
     if (apiProxy) tasks.push(apiProxy.close());
     formaProxy = null;
@@ -352,7 +354,11 @@ export function createHubSession({
     apiToolsPromise = null;
     formaNameMap = new Map();
     apiNameMap = new Map();
-    await Promise.allSettled(tasks);
+    const run = Promise.allSettled(tasks).then(() => {
+      if (inFlightClose === run) inFlightClose = null;
+    });
+    inFlightClose = run;
+    await run;
   }
 
   return { enabledGroups, listTools, handleMessage, close };

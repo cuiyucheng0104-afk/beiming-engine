@@ -32,6 +32,7 @@ export function createStdioMcpProxy({
   let child = null;
   let rl = null;
   let startPromise = null;
+  let closePromise = null;
   let closed = false;
   let nextId = 1;
   let stderrTail = '';
@@ -120,8 +121,10 @@ export function createStdioMcpProxy({
       });
       child = proc;
 
-      // 防止子进程管道提前关闭时 proc.stdin 异步发出未捕获的 EPIPE 导致宿主崩溃；退出清理由 close 统一接管。
+      // 防止子进程管道提前关闭或 taskkill 强杀时 stdio 异步发出未捕获的 EPIPE/ECONNRESET；退出清理由 close 统一接管。
       proc.stdin?.on('error', () => {});
+      proc.stdout?.on('error', () => {});
+      proc.stderr?.on('error', () => {});
       proc.stderr?.setEncoding('utf8');
       proc.stderr?.on('data', chunk => { stderrTail = tailAppend(stderrTail, chunk); });
 
@@ -152,7 +155,7 @@ export function createStdioMcpProxy({
       } catch (err) {
         const pid = proc.pid;
         resetState(err);
-        if (pid && proc.exitCode === null && proc.signalCode === null) {
+        if (!closed && pid && proc.exitCode === null && proc.signalCode === null) {
           await killTree(pid, { graceMs: 500, forceWaitMs: 1000 });
         }
         cleanupStreams(proc);
@@ -177,26 +180,30 @@ export function createStdioMcpProxy({
     return request('tools/call', { name: toolName, arguments: toolArgs }, opts);
   }
 
-  async function close() {
+  function close() {
+    if (closePromise) return closePromise;
     closed = true;
     const proc = child;
     resetState(new Error(`MCP 代理 ${name} 已关闭`));
-    if (!proc) return;
-    // rl.close() 会暂停 stdout；先恢复排空再关 stdin，避免 Windows 子进程写缓冲或管道阻塞退出。
-    try { proc.stdout?.resume(); } catch {}
-    try { proc.stdin?.end(); } catch {}
-    if (proc.exitCode === null && proc.signalCode === null) {
-      const exited = await new Promise(resolve => {
-        let timer;
-        const done = () => { clearTimeout(timer); resolve(true); };
-        proc.once('exit', done);
-        timer = setTimeout(() => { proc.off('exit', done); resolve(false); }, 500);
-      });
-      if (!exited && proc.pid) {
-        await killTree(proc.pid, { graceMs: 1000, forceWaitMs: 1500 });
+    closePromise = (async () => {
+      if (!proc) return;
+      // rl.close() 会暂停 stdout；先恢复排空再关 stdin，避免 Windows 子进程写缓冲或管道阻塞退出。
+      try { proc.stdout?.resume(); } catch {}
+      try { proc.stdin?.end(); } catch {}
+      if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
+        const exited = await new Promise(resolve => {
+          let timer;
+          const done = () => { clearTimeout(timer); resolve(true); };
+          proc.once('exit', done);
+          timer = setTimeout(() => { proc.off('exit', done); resolve(false); }, 500);
+        });
+        if (!exited && proc.pid) {
+          await killTree(proc.pid, { graceMs: 1000, forceWaitMs: 1500 });
+        }
       }
-    }
-    cleanupStreams(proc);
+      cleanupStreams(proc);
+    })();
+    return closePromise;
   }
 
   return {

@@ -21,6 +21,15 @@ const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 
 
 const req = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
 
+function cleanApiEnv(base = process.env) {
+  const env = { ...base };
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === 'BEIMING_API_TOKEN' || upper === 'BEIMING_API_URL') delete env[key];
+  }
+  return env;
+}
+
 test('CLI --help 无副作用退出 0，非法 --only 返回退出码 2', () => {
   const help = spawnSync(process.execPath, [HUB_BIN, '--help'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
   assert.equal(help.status, 0, help.stderr);
@@ -43,9 +52,7 @@ test('parseGroups 按环境变量与选项准确判定启用工具组', () => {
 });
 
 test('默认模式：initialize、ping、10 个无冲突工具（严禁含 paint-approve）及错误码', { timeout: 30_000 }, async t => {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.BEIMING_API_TOKEN;
-  delete cleanEnv.BEIMING_API_URL;
+  const cleanEnv = cleanApiEnv();
   const hub = createHubSession({ root: ROOT, repoRoot: ROOT, env: cleanEnv });
   t.after(() => hub.close());
 
@@ -87,9 +94,7 @@ test('默认模式：initialize、ping、10 个无冲突工具（严禁含 paint
 });
 
 test('实时调用 beiming_capabilities、forma_eval/forma_inspect（真实 WASM）、film 委托与审批拒答', { timeout: 30_000 }, async t => {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.BEIMING_API_TOKEN;
-  delete cleanEnv.BEIMING_API_URL;
+  const cleanEnv = cleanApiEnv();
   const hub = createHubSession({
     root: ROOT,
     repoRoot: ROOT,
@@ -163,9 +168,7 @@ test('默认注入真实 tools/capabilities.mjs：返回完整能力清单且绝
 });
 
 test('--include-api 暴露 33 个无冲突工具，未配置令牌调用 beiming_api_* 返回清晰启动指引且不崩溃', { timeout: 30_000 }, async t => {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.BEIMING_API_TOKEN;
-  delete cleanEnv.BEIMING_API_URL;
+  const cleanEnv = cleanApiEnv();
   const hub = createHubSession({ root: ROOT, repoRoot: ROOT, env: cleanEnv, includeApi: true });
   t.after(() => hub.close());
 
@@ -189,7 +192,16 @@ test('--include-api 暴露 33 个无冲突工具，未配置令牌调用 beiming
 
 test('StdioMcpProxy 支持并发乱序响应，且子进程意外退出时立即拒绝未决调用并允许恢复', { timeout: 30_000 }, async t => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-test-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  let proxy = null;
+  // node:test 的 t.after 按 FIFO 执行且首钩子抛错会中止后续钩子：
+  // 必须先关闭以 tmpDir 为 cwd 的子进程，再删临时目录，否则 Windows NTFS 报 EBUSY 会跳过 proxy.close() 导致子进程常驻卡死。
+  t.after(async () => {
+    try {
+      await proxy?.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 
   const fakeScript = path.join(tmpDir, 'fake-mcp.mjs');
   fs.writeFileSync(fakeScript, `
@@ -215,8 +227,7 @@ for await (const line of rl) {
 }
 `, 'utf8');
 
-  const proxy = createStdioMcpProxy({ name: 'fake-mcp', args: [fakeScript], cwd: tmpDir, timeoutMs: 5000 });
-  t.after(() => proxy.close());
+  proxy = createStdioMcpProxy({ name: 'fake-mcp', args: [fakeScript], cwd: tmpDir, timeoutMs: 5000 });
 
   // 并发发送慢请求与快请求，验证按单调 id 精确匹配乱序返回
   const [slow, fast] = await Promise.all([
@@ -236,9 +247,7 @@ for await (const line of rl) {
 });
 
 test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 stdin EOF 干净收尾', { timeout: 30_000 }, async t => {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.BEIMING_API_TOKEN;
-  delete cleanEnv.BEIMING_API_URL;
+  const cleanEnv = cleanApiEnv();
   const child = spawn(process.execPath, [HUB_BIN, '--only', 'capabilities,film,forma'], {
     cwd: ROOT,
     env: cleanEnv,
@@ -248,9 +257,11 @@ test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 s
     killSignal: 'SIGKILL',
   });
   let stderr = '';
+  child.stdin.on('error', () => {});
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => { stderr += chunk; });
   const exitPromise = once(child, 'exit');
+  exitPromise.catch(() => {});
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   t.after(async () => {
     try { rl.close(); } catch {}
@@ -262,7 +273,15 @@ test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 s
     try { child.stderr?.destroy(); } catch {}
     child.unref?.();
     if (child.exitCode === null && child.signalCode === null) {
-      await Promise.race([exitPromise, new Promise(r => setTimeout(r, 1000))]);
+      let timer;
+      try {
+        await Promise.race([
+          exitPromise,
+          new Promise(r => { timer = setTimeout(r, 1000); timer.unref?.(); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
   });
 
@@ -285,6 +304,9 @@ test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 s
 });
 
 test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only 禁组报 -32602 且并发加载无竞态', { timeout: 30_000 }, async t => {
+  const hubs = [];
+  t.after(() => Promise.allSettled(hubs.map(h => h.close())));
+
   // 1. H-01: 验证 getApiProxy 绝不在 argv 里传递 --token / --url 或任何凭据原文
   const captured = [];
   const secretToken = 'bma_super_secret_argv_check_999';
@@ -292,7 +314,7 @@ test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only
     root: ROOT,
     repoRoot: ROOT,
     only: 'api',
-    env: { ...process.env, BEIMING_API_URL: 'http://alice:hunter2@127.0.0.1:8787', BEIMING_API_TOKEN: secretToken },
+    env: { ...cleanApiEnv(), BEIMING_API_URL: 'http://alice:hunter2@127.0.0.1:8787', BEIMING_API_TOKEN: secretToken },
     proxyFactory: opts => {
       captured.push(opts);
       return {
@@ -302,7 +324,7 @@ test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only
       };
     },
   });
-  t.after(() => stubHub.close());
+  hubs.push(stubHub);
   const listRes = await stubHub.handleMessage(req(30, 'tools/list'));
   assert.deepEqual(listRes.result.tools.map(x => x.name), ['beiming_api_guide']);
   assert.equal(captured.length, 1);
@@ -316,9 +338,9 @@ test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only
     root: ROOT,
     repoRoot: ROOT,
     only: 'capabilities',
-    env: { ...process.env, BEIMING_API_URL: 'http://alice:hunter2@127.0.0.1:8787', BEIMING_API_TOKEN: '' },
+    env: { ...cleanApiEnv(), BEIMING_API_URL: 'http://alice:hunter2@127.0.0.1:8787', BEIMING_API_TOKEN: '' },
   });
-  t.after(() => unauthHub.close());
+  hubs.push(unauthHub);
   const unauth = await unauthHub.handleMessage(req(31, 'tools/call', { name: 'beiming_api_guide', arguments: {} }));
   assert.equal(unauth.result.isError, true);
   assert.ok(!unauth.result.content[0].text.includes('hunter2'), '错误提示不得泄漏 URL 密码');
@@ -329,19 +351,17 @@ test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only
     root: ROOT,
     repoRoot: ROOT,
     only: 'capabilities,film',
-    env: { ...process.env, BEIMING_API_URL: 'http://127.0.0.1:8787', BEIMING_API_TOKEN: secretToken },
+    env: { ...cleanApiEnv(), BEIMING_API_URL: 'http://127.0.0.1:8787', BEIMING_API_TOKEN: secretToken },
   });
-  t.after(() => restrictedHub.close());
+  hubs.push(restrictedHub);
   const disabled = await restrictedHub.handleMessage(req(32, 'tools/call', { name: 'beiming_api_guide', arguments: {} }));
   assert.equal(disabled.error.code, -32602);
   assert.match(disabled.error.message, /未启用/);
 
   // 4. H-03: 全新会话同时并发发起 tools/list 与 tools/call(forma_eval) 无竞态
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.BEIMING_API_TOKEN;
-  delete cleanEnv.BEIMING_API_URL;
+  const cleanEnv = cleanApiEnv();
   const raceHub = createHubSession({ root: ROOT, repoRoot: ROOT, only: 'forma', env: cleanEnv });
-  t.after(() => raceHub.close());
+  hubs.push(raceHub);
   const [rList, rEval] = await Promise.all([
     raceHub.handleMessage(req(33, 'tools/list')),
     raceHub.handleMessage(req(34, 'tools/call', { name: 'forma_eval', arguments: { code: 'b = box(1, 1, 1)' } })),
