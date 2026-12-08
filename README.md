@@ -6,7 +6,7 @@
 
 **代码即影片。**
 
-四条确定性出片路线，仓内无头 3D 建模与多视角贴图工具链，确定性声音栈，131 部点开即播的成片，以及面向 Agent 的契约制片接口与 3 套 MCP 服务。
+四条确定性出片路线，仓内无头 3D 建模与多视角贴图工具链，确定性声音栈，131 部点开即播的成片，以及面向 Agent 的契约制片接口与统一 MCP 命令中枢（涵盖 3 套本地 MCP 服务）。
 
 造型、光影、墨线、镜头、版式与混音都写成代码，画面只由帧号决定：可重渲、可追溯、可换一种画风重来。<br>
 手绘底板、提案原画、AI 生成画面或公有领域影像只作素材，归档作品的来源逐部记录在案例卡里。
@@ -104,6 +104,7 @@ A、C 两条路线共用的画面引擎按职责分九层：
 ```sh
 npm ci
 npm run setup                                    # 安装依赖、锁定无头浏览器与仓内 Python 3.12 虚拟环境 (.venv)
+npm run capabilities                             # 离线速查本机真实可用能力、边界与 MCP 入口（机器读加 -- --json）
 npm run env:doctor -- --route a                  # 只读环境体检；缺依赖退出 3 并列出修复命令
 npm run new -- a my-film --title 晨渡            # 从路线模版生成 films/my-film/；b、c、d 同理
 npm run fonts:fetch                              # 仅 A 路线首次需要：取回锁定的 OFL 字体（不进 git）
@@ -130,19 +131,22 @@ npm run film -- paint-plan --help                # 查看作品内绘制计划�
 npm run dcc:sync -- --help                       # 查看 Blender / Unreal 同步包导出选项
 ```
 
-### 3. 给 Agent 接入：仓内 3 套 MCP 服务
+### 3. 给 Agent 接入：统一 MCP 命令中枢与 3 套专用服务
 
-当前仓库按职责提供 3 套独立 stdio MCP 服务（均仅在本地运行，不提供云端托管）：
+推荐 MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（默认提供 10 个本地工具，配置 API 后自动扩展至 33 个工具）；原有 3 套专用 stdio MCP 服务继续保留向后兼容（均仅在本地运行，不提供云端托管）：
 
 | MCP 服务 | 启动入口 | 覆盖范围与权限边界 |
 |---|---|---|
+| **`beiming`**（推荐统一中枢） | `node tools/mcp/hub.mjs` | 默认暴露 10 个工具：`beiming_capabilities` + 5 个 `film_*` + 4 个 `forma_*`（严格排除 `paint-approve`）；设置 `BEIMING_API_TOKEN`（或加 `--include-api`）后自动桥接 23 个 `beiming_api_*` 工具（共 33 个） |
 | **`beiming-api`** | `node beiming/api/cli.mjs mcp` | 由 `beiming/api/contract.mjs`（[OpenAPI](beiming/api/openapi.json)）单源生成的 23 个制片动词（建片、补丁、渲染、查询、联系表、验片、交付与委托编排），经本地 HTTP 服务与工作区令牌运行 |
 | **`beiming-film`** | `node tools/mcp/server.mjs` | 暴露 5 个制片/绘制后台工具（`film_job_status`、`film_job_cancel`、`film_paint_plan`、`film_paint_act`、`film_paint_status`），刻意不暴露 `paint-approve` 以守住人工花钱审批 |
 | **`forma-mcp`** | `node packages/forma/bin/beiming-forma-mcp.mjs` | 4 个纯本地 Rust/WASM 3D 建模工具（`eval`、`inspect`、`tx`、`export`，约 1,006 `o200k` token），可直接导出 `.glb` 与内联 4 视角预览 PNG |
 
-启动 `beiming/api` 制片服务与 MCP 入口示例（详见 [beiming/api/README.md](beiming/api/README.md)）：
+启动统一 MCP 中枢、`beiming/api` 制片服务与专用入口示例（详见 [beiming/api/README.md](beiming/api/README.md)）：
 
 ```sh
+node tools/mcp/hub.mjs --help                                                   # 查看统一 MCP 中枢选项（不启动子进程）
+node tools/mcp/hub.mjs                                                          # 启动统一 stdio MCP 中枢（默认 10 工具，配齐令牌后 33 工具）
 node beiming/api/cli.mjs issue-token --data-dir out/.beiming-api                # 签发账户令牌，仅显示这一次
 node beiming/api/cli.mjs serve --data-dir out/.beiming-api --port 8787          # 启动本地回环服务（另开终端执行后续命令）
 export BEIMING_API_URL=http://127.0.0.1:8787 BEIMING_API_TOKEN=bma_xxxx         # 替换为真实令牌；PowerShell 用 $env:NAME = '值'
@@ -184,7 +188,7 @@ films/      具体作品目录（由 npm run new 生成；films/<名字>/out/ �
 engine/     画面引擎九层 + production / offscreen / native / pathtrace / audio
 packages/   仓内原生子包：纯 Rust/WASM 3D 建模内核 packages/forma/ 与 B 路线运行时 packages/raea/
 beiming/    契约制片系统：kernel / sources (含 core) / host / comp / observe / verify / cards / bench / calib / harvest / infer / api / jobs / crew
-tools/      出片编排 film/、多视角绘制 paint/、DCC 同步 dcc/、制片 MCP mcp/、质检 qa/、规范检查 repo-check/、合规 compliance/、评测 eval/、环境与案例工具
+tools/      能力自查 capabilities.mjs、统一 MCP 中枢 mcp/hub.mjs、出片编排 film/、多视角绘制 paint/、DCC 同步 dcc/、质检 qa/、规范检查 repo-check/、合规 compliance/、评测 eval/、环境与案例工具
 site/       作品站源码，构建输出至 out/site/
 cases/      96 条归档记录：entries/ previews/ source/ vendor/ catalog.json
 tests/      契约、治理、渲染与工具测试
@@ -199,7 +203,7 @@ examples/   B 路线的《北冥》10 秒例片（目录名沿用兼容保留名
 
 ## 维护者验证、CI 与发布
 
-仓库全部 114 个 npm 脚本登记于 [docs/CLI.md](docs/CLI.md)，本机复现与发版流程见 [tests/ci/README.md](tests/ci/README.md)。日常提交常用校验：
+仓库全部 115 个 npm 脚本登记于 [docs/CLI.md](docs/CLI.md)，本机复现与发版流程见 [tests/ci/README.md](tests/ci/README.md)。日常提交常用校验：
 
 ```sh
 npm test                                         # 跑全部 Node 与 Python 测试（缺前置环境自动跳过并说明）
