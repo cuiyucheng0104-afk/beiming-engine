@@ -164,7 +164,7 @@ function serve(bin, deadline, graceMs = STOP_CLOSE_GRACE_MS) {
 }
 
 /** 帧源之外直接要渲染程序的（考题的标准答案、宿主判分）：起一个常驻的 core-render serve（--pack-only），交回 { request(作业), stop() }。
- *  request 发一条作业（如 { op: 'render-pack', pack, frame, spp, width, height, seed, denoise, out, passes?, lightPaths? }）、等它的应答 */
+ *  request 发一条作业（如 render-pack 请求，带 pack、frame、spp、width、height、seed、denoise、out、passes?、lightPaths?）、等它的应答 */
 export const serveRenderer = (bin = findRenderer()) => serve(bin, undefined);
 
 // ------------------------------------------------------------------------------------------------ 读场景包（只读元数据要的几样）
@@ -537,7 +537,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
             const quarter = plan.size.map((n) => Math.max(1, Math.round(n / 4))), tmp = join(out, 'visible');
             await mkdir(tmp, { recursive: true });
             const idsOf = async (p) => {
-              await request({ op: 'render-pack', pack: p, frame: f, spp: 1, width: quarter[0], height: quarter[1], seed: locked.seed, denoise: false, out: join(tmp, 'preview.png'), passes: tmp });
+              await request({ op: 'render-pack', pack: p, frame: f, spp: 1, width: quarter[0], height: quarter[1], seed: locked.seed, denoise: false, out: join(tmp, 'visible.png'), passes: tmp });
               const b = await readFile(join(tmp, LAYERS.objectId[0]));
               return new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4);
             };
