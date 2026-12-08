@@ -12,6 +12,7 @@ import {
 } from './takeover.mjs';
 import * as benchIndex from './index.mjs';
 import { appendBoardHistory, buildBoard, renderBoardHtml } from './board.mjs';
+import { hasDuplicateJsonKeys } from './publish.mjs';
 
 const hash = 'sha256:' + 'a'.repeat(64), otherHash = 'sha256:' + 'b'.repeat(64);
 const decidedAt = '2028-02-01T12:00:00.000000001Z';
@@ -1476,4 +1477,91 @@ test('CLI 从 Git 读预登记签发免除记录：退出 0 且复验与发布�
   const refused = verify(ref);
   assert.equal(refused.status, 4);
   assert.match(refused.stderr, /仅因负校准漏抓/);
+});
+
+const PUBLISHED_HARD_SURFACE_DIR = path.join(import.meta.dirname, 'takeover', 'hard-surface');
+const PUBLISHED_RECORD_DIGEST = 'sha256:3219c96eb9e9820bad2f06c9f924bd0e929ee9cb7461d27b9442fc3b2b23bf13';
+const PUBLISHED_CORE_COMMIT = '073e37817deb81aabbb9389944b3c53896bab2fa';
+
+test('仓内落盘的硬表面接管记录、公开摘要、看板与路由通过全量复验且零泄露', () => {
+  const recordFile = path.join(PUBLISHED_HARD_SURFACE_DIR, 'record.json');
+  const summaryFile = path.join(PUBLISHED_HARD_SURFACE_DIR, 'summary.json');
+  const preregFile = path.join(PUBLISHED_HARD_SURFACE_DIR, 'blind-prereg.json');
+  const readmeFile = path.join(PUBLISHED_HARD_SURFACE_DIR, 'README.md');
+
+  const rawRecord = fs.readFileSync(recordFile, 'utf8');
+  const rawSummary = fs.readFileSync(summaryFile, 'utf8');
+  const rawReadme = fs.readFileSync(readmeFile, 'utf8');
+  assert.equal(hasDuplicateJsonKeys(rawRecord), false);
+  assert.equal(hasDuplicateJsonKeys(rawSummary), false);
+  assert.deepEqual(benchIndex.scanQuestionLeaks(rawRecord), []);
+  assert.deepEqual(benchIndex.scanQuestionLeaks(rawSummary), []);
+  assert.deepEqual(benchIndex.scanQuestionLeaks(rawReadme), []);
+
+  const record = JSON.parse(rawRecord);
+  const summary = JSON.parse(rawSummary);
+  const preregOnDisk = JSON.parse(fs.readFileSync(preregFile, 'utf8'));
+  const pins = { expectedDigest: PUBLISHED_RECORD_DIGEST, expectedCommit: PUBLISHED_CORE_COMMIT };
+  const verified = verifyTakeoverRecord(record, pins);
+  assert.equal(verified.approved, true);
+  assert.equal(verified.gates.blind.passed, false);
+  assert.equal(verified.gates.blind.waived, true);
+  assert.equal(verified.gates.speed.passed, true);
+  assert.equal(verified.gates.packParity.passed, true);
+  assert.equal(verified.gates.hiddenLevel5.passed, true);
+
+  for (const [key, value] of Object.entries(preregOnDisk)) {
+    assert.equal(verified.blindPrereg[key], value, key);
+  }
+  assert.equal(verified.expectedPreregDigest, 'sha256:52fc9b1459b9abc0ee5e2afccb372a473404ca66f5e8c4c32b8747ef9851e269');
+
+  const active = resolveHardSurfaceRenderer({ record, ...pins, asOf: verified.decidedAt });
+  assert.deepEqual(active, {
+    defaultSource: 'core',
+    takeoverActive: true,
+    parallelComparisonActive: true,
+    comparisonDaysRemaining: 28,
+    legacyRole: 'parallel-comparison',
+    effectiveSource: 'core',
+  });
+  const afterWindow = resolveHardSurfaceRenderer({ record, ...pins, asOf: '2027-01-05T08:11:05.678Z' });
+  assert.deepEqual(afterWindow, {
+    defaultSource: 'core',
+    takeoverActive: true,
+    parallelComparisonActive: false,
+    comparisonDaysRemaining: 0,
+    legacyRole: 'oracle-only',
+    effectiveSource: 'core',
+  });
+  assert.equal(
+    resolveHardSurfaceRenderer({ record, ...pins, asOf: '2027-01-05T08:11:05.678Z', explicitSource: 'blender' }).legacyOracleOverride,
+    true,
+  );
+
+  const projected = toPublicTakeoverSummary(record, { asOf: verified.decidedAt, ...pins });
+  assert.deepEqual(summary, projected);
+  assert.ok(!rawSummary.includes(verified.evidence.blind.waiver.quote));
+
+  const board = buildBoard({ asOf: '2026-12-08', hardSurfaceTakeover: projected });
+  const html = renderBoardHtml(JSON.parse(JSON.stringify(board)), {
+    takeoverRecord: record,
+    takeoverExpectedDigest: PUBLISHED_RECORD_DIGEST,
+    takeoverExpectedCommit: PUBLISHED_CORE_COMMIT,
+  });
+  assert.match(html, /已过门（默认走 core）/);
+  assert.match(html, /免除（负责人决定）/);
+  assert.ok(rawReadme.includes(renderTakeoverMarkdown(verified).trimEnd()));
+  assert.ok(rawReadme.includes(PUBLISHED_RECORD_DIGEST));
+  assert.ok(rawReadme.includes(PUBLISHED_CORE_COMMIT));
+
+  const cliRun = spawnSync(process.execPath, [
+    path.join(import.meta.dirname, 'takeover.mjs'), 'resolve',
+    '--record', recordFile,
+    '--expected-digest', PUBLISHED_RECORD_DIGEST,
+    '--expected-commit', PUBLISHED_CORE_COMMIT,
+    '--as-of', verified.decidedAt,
+    '--json',
+  ], { encoding: 'utf8' });
+  assert.equal(cliRun.status, 0, cliRun.stderr);
+  assert.deepEqual(JSON.parse(cliRun.stdout).data, active);
 });
