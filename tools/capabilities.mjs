@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as C from './env/lib/checks.mjs';
 import { defineCommand, isMain, runCli, usageError } from './lib/cli.mjs';
+import { readRegistry } from './lib/routes.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DOMAINS = Object.freeze(['render', 'geometry3d', 'paint-dcc', 'audio', 'control-qa']);
@@ -231,7 +232,7 @@ async function runLightweightChecks(root, env) {
 }
 
 function routeDocMap(root) {
-  const reg = tryReadJson(path.join(root, 'routes', 'routes.json'));
+  const { raw: reg } = readRegistry(root);
   const map = new Map();
   if (Array.isArray(reg?.routes)) {
     for (const r of reg.routes) {
@@ -433,7 +434,7 @@ export async function collectCapabilities({
       available: routeAStatus === 'ready',
       missing: routeAMissing,
       entrypoints: ['npm run new -- a my-film', 'npm run film -- build films/my-film'],
-      doc: routeA?.manual ?? 'routes/a-webgl/README.md',
+      doc: routeA?.manual ?? null,
       fix: uniq(pageFixes),
     },
     {
@@ -448,7 +449,7 @@ export async function collectCapabilities({
         runtimeReady: raeaOk,
       },
       entrypoints: ['npm run b:build-runtime', 'npm run b:preflight', 'npm run film -- build films/my-film'],
-      doc: routeB?.manual ?? 'routes/b-native/README.md',
+      doc: routeB?.manual ?? null,
       fix: uniq(routeBFixes),
     },
     {
@@ -459,7 +460,7 @@ export async function collectCapabilities({
       available: routeCStatus === 'ready',
       missing: routeCMissing,
       entrypoints: ['npm run c:styles -- find <关键词>', 'npm run new -- c my-film', 'npm run film -- build films/my-film'],
-      doc: routeC?.manual ?? 'routes/c-style/README.md',
+      doc: routeC?.manual ?? null,
       fix: uniq(pageFixes),
     },
     {
@@ -474,7 +475,7 @@ export async function collectCapabilities({
         runtimeReady: pathtraceOk,
       },
       entrypoints: ['npm run new -- d my-film', 'npm run film -- build films/my-film'],
-      doc: routeD?.manual ?? 'routes/d-pathtrace/README.md',
+      doc: routeD?.manual ?? null,
       fix: uniq(routeDFixes),
     },
     {
