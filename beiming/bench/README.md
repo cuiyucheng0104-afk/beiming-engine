@@ -43,6 +43,10 @@
 
 `node beiming/bench/board.mjs build --out-dir <目录>` 汇出 `board.json`（`bench-board/0.1`）、`history.json` 与离线 `index.html`（纯函数 `buildBoard`、`renderBoardHtml`、`appendBoardHistory`），见 [DETAILS.md](DETAILS.md#看板)。
 
+## 硬表面接管
+
+已签发硬表面接管记录与公开摘要见 [takeover/hard-surface/README.md](takeover/hard-surface/README.md)（`takeover.mjs` 校验并路由至 `core`，并行对照 28 天）。
+
 ## 已知限制
 
 - 无独立指标登记表，仅认本题 `scoring` 指标；与卡同名由 `B1_METRIC_NAMESPACE` 拦截。
