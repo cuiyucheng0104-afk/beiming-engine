@@ -45,12 +45,21 @@ export function createStdioMcpProxy({
     pending.clear();
   }
 
-  function resetState(reason) {
+  function cleanupStreams(proc) {
+    if (!proc) return;
+    try { proc.stdin?.destroy(); } catch {}
+    try { proc.stdout?.destroy(); } catch {}
+    try { proc.stderr?.destroy(); } catch {}
+    proc.unref?.();
+  }
+
+  function resetState(reason, { destroyProc = null } = {}) {
     const activeRl = rl;
     rl = null;
     child = null;
     startPromise = null;
     try { activeRl?.close(); } catch {}
+    if (destroyProc) cleanupStreams(destroyProc);
     if (reason) rejectAll(reason);
   }
 
@@ -122,25 +131,31 @@ export function createStdioMcpProxy({
 
       proc.once('error', err => {
         if (child !== proc) return;
-        resetState(new Error(`MCP 子进程 ${name} 启动失败：${err.message}`));
+        resetState(new Error(`MCP 子进程 ${name} 启动失败：${err.message}`), { destroyProc: proc });
       });
 
       proc.once('close', (code, signal) => {
         if (child !== proc) return;
         const tail = stderrTail.trim();
         const suffix = tail ? `（stderr：${tail.slice(-300)}）` : '';
-        resetState(new Error(`MCP 子进程 ${name} 意外退出（code=${code}, signal=${signal}）${suffix}`));
+        resetState(new Error(`MCP 子进程 ${name} 意外退出（code=${code}, signal=${signal}）${suffix}`), { destroyProc: proc });
       });
 
       try {
         await sendRaw('initialize', { protocolVersion, capabilities: {}, clientInfo }, Math.min(timeoutMs, 30000));
-        if (child === proc && proc.stdin?.writable) {
+        if (closed || child !== proc) {
+          throw new Error(`MCP 代理 ${name} 已关闭`);
+        }
+        if (proc.stdin?.writable) {
           proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
         }
       } catch (err) {
         const pid = proc.pid;
         resetState(err);
-        if (pid) await killTree(pid, { graceMs: 500, forceWaitMs: 1000 });
+        if (pid && proc.exitCode === null && proc.signalCode === null) {
+          await killTree(pid, { graceMs: 500, forceWaitMs: 1000 });
+        }
+        cleanupStreams(proc);
         throw err;
       }
     })();
@@ -167,19 +182,21 @@ export function createStdioMcpProxy({
     const proc = child;
     resetState(new Error(`MCP 代理 ${name} 已关闭`));
     if (!proc) return;
+    // rl.close() 会暂停 stdout；先恢复排空再关 stdin，避免 Windows 子进程写缓冲或管道阻塞退出。
+    try { proc.stdout?.resume(); } catch {}
     try { proc.stdin?.end(); } catch {}
     if (proc.exitCode === null && proc.signalCode === null) {
       const exited = await new Promise(resolve => {
         let timer;
         const done = () => { clearTimeout(timer); resolve(true); };
-        proc.once('close', done);
-        timer = setTimeout(() => { proc.off('close', done); resolve(false); }, 500);
-        timer.unref?.();
+        proc.once('exit', done);
+        timer = setTimeout(() => { proc.off('exit', done); resolve(false); }, 500);
       });
       if (!exited && proc.pid) {
         await killTree(proc.pid, { graceMs: 1000, forceWaitMs: 1500 });
       }
     }
+    cleanupStreams(proc);
   }
 
   return {

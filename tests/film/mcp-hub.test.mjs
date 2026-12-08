@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ALL_GROUPS, createHubSession, DEFAULT_GROUPS, parseGroups } from '../../tools/mcp/hub.mjs';
 import { createStdioMcpProxy } from '../../tools/mcp/lib/stdio-proxy.mjs';
+import { killTree } from '../../tools/film/lib/proc.mjs';
 
 export const BEIMING_TEST_SERIAL = '拉起 stdio MCP 子进程并校验并发退出与清理';
 
@@ -41,7 +42,7 @@ test('parseGroups 按环境变量与选项准确判定启用工具组', () => {
   assert.deepEqual(parseGroups({ only: 'capabilities,film', env: { BEIMING_API_TOKEN: 'bma_x' } }), ['capabilities', 'film']);
 });
 
-test('默认模式：initialize、ping、10 个无冲突工具（严禁含 paint-approve）及错误码', async t => {
+test('默认模式：initialize、ping、10 个无冲突工具（严禁含 paint-approve）及错误码', { timeout: 30_000 }, async t => {
   const cleanEnv = { ...process.env };
   delete cleanEnv.BEIMING_API_TOKEN;
   delete cleanEnv.BEIMING_API_URL;
@@ -85,7 +86,7 @@ test('默认模式：initialize、ping、10 个无冲突工具（严禁含 paint
   }
 });
 
-test('实时调用 beiming_capabilities、forma_eval/forma_inspect（真实 WASM）、film 委托与审批拒答', async t => {
+test('实时调用 beiming_capabilities、forma_eval/forma_inspect（真实 WASM）、film 委托与审批拒答', { timeout: 30_000 }, async t => {
   const cleanEnv = { ...process.env };
   delete cleanEnv.BEIMING_API_TOKEN;
   delete cleanEnv.BEIMING_API_URL;
@@ -140,7 +141,7 @@ test('实时调用 beiming_capabilities、forma_eval/forma_inspect（真实 WASM
   assert.equal(JSON.parse(job.result.content[0].text).error.code, 'usage.no-such-job');
 });
 
-test('默认注入真实 tools/capabilities.mjs：返回完整能力清单且绝不泄漏令牌', async t => {
+test('默认注入真实 tools/capabilities.mjs：返回完整能力清单且绝不泄漏令牌', { timeout: 60_000 }, async t => {
   const secret = 'bma_secret_do_not_leak_in_mcp_hub_123456';
   const hub = createHubSession({
     root: ROOT,
@@ -161,7 +162,7 @@ test('默认注入真实 tools/capabilities.mjs：返回完整能力清单且绝
   assert.equal(body.probedLoopback, false);
 });
 
-test('--include-api 暴露 33 个无冲突工具，未配置令牌调用 beiming_api_* 返回清晰启动指引且不崩溃', async t => {
+test('--include-api 暴露 33 个无冲突工具，未配置令牌调用 beiming_api_* 返回清晰启动指引且不崩溃', { timeout: 30_000 }, async t => {
   const cleanEnv = { ...process.env };
   delete cleanEnv.BEIMING_API_TOKEN;
   delete cleanEnv.BEIMING_API_URL;
@@ -186,7 +187,7 @@ test('--include-api 暴露 33 个无冲突工具，未配置令牌调用 beiming
   assert.deepEqual((await hub.handleMessage(req(22, 'ping'))).result, {});
 });
 
-test('StdioMcpProxy 支持并发乱序响应，且子进程意外退出时立即拒绝未决调用并允许恢复', async t => {
+test('StdioMcpProxy 支持并发乱序响应，且子进程意外退出时立即拒绝未决调用并允许恢复', { timeout: 30_000 }, async t => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-test-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -234,7 +235,7 @@ for await (const line of rl) {
   assert.equal(recovered.content[0].text, 'after-restart');
 });
 
-test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 stdin EOF 干净收尾', async t => {
+test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 stdin EOF 干净收尾', { timeout: 30_000 }, async t => {
   const cleanEnv = { ...process.env };
   delete cleanEnv.BEIMING_API_TOKEN;
   delete cleanEnv.BEIMING_API_URL;
@@ -243,32 +244,47 @@ test('stdio 真实子进程端到端交互：并发查询、坏 JSON 报错与 s
     env: cleanEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    timeout: 30_000,
+    killSignal: 'SIGKILL',
   });
-  const close = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const exitPromise = once(child, 'exit');
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await close;
+    try { rl.close(); } catch {}
+    if (child.exitCode === null && child.signalCode === null && child.pid) {
+      await killTree(child.pid, { graceMs: 500, forceWaitMs: 1000 });
+    }
+    try { child.stdin?.destroy(); } catch {}
+    try { child.stdout?.destroy(); } catch {}
+    try { child.stderr?.destroy(); } catch {}
+    child.unref?.();
+    if (child.exitCode === null && child.signalCode === null) {
+      await Promise.race([exitPromise, new Promise(r => setTimeout(r, 1000))]);
+    }
   });
 
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const lines = rl[Symbol.asyncIterator]();
   child.stdin.write([req(1, 'initialize'), req(2, 'tools/list')].map(m => JSON.stringify(m)).join('\n') + '\n');
   const first = JSON.parse((await lines.next()).value);
   const second = JSON.parse((await lines.next()).value);
   const byId = new Map([[first.id, first], [second.id, second]]);
-  assert.equal(byId.get(1).result.serverInfo.name, 'beiming');
-  assert.equal(byId.get(2).result.tools.length, 10);
+  assert.equal(byId.get(1).result.serverInfo.name, 'beiming', stderr);
+  assert.equal(byId.get(2).result.tools.length, 10, stderr);
 
   // 坏 JSON 触发 -32700，进程继续服务
   child.stdin.write('{\n');
   const parseErr = JSON.parse((await lines.next()).value);
-  assert.equal(parseErr.error.code, -32700);
+  assert.equal(parseErr.error.code, -32700, stderr);
 
   // stdin EOF 后进程及全部代理子进程干净退出
   child.stdin.end();
-  assert.deepEqual(await close, [0, null]);
+  assert.deepEqual(await exitPromise, [0, null], stderr);
 });
 
-test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only 禁组报 -32602 且并发加载无竞态', async t => {
+test('H-01/H-03 回归：绝不经 argv 传令牌、脱敏 URL userinfo、--only 禁组报 -32602 且并发加载无竞态', { timeout: 30_000 }, async t => {
   // 1. H-01: 验证 getApiProxy 绝不在 argv 里传递 --token / --url 或任何凭据原文
   const captured = [];
   const secretToken = 'bma_super_secret_argv_check_999';

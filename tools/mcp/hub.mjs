@@ -380,9 +380,12 @@ export const hubCommand = defineCommand({
   async run(ctx) {
     const groups = parseGroups({ only: ctx.opts.only, includeApi: Boolean(ctx.opts['include-api']), env: ctx.env });
     const hub = createHubSession({ root: process.cwd(), repoRoot: ROOT, env: ctx.env, groups });
-    ctx.onCleanup(() => hub.close());
-
     const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    ctx.onCleanup(async () => {
+      rl.close();
+      await hub.close();
+    });
+
     const pending = new Set();
     const send = response => {
       if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
@@ -405,6 +408,7 @@ export const hubCommand = defineCommand({
       }
       await Promise.allSettled(pending);
     } finally {
+      rl.close();
       await hub.close();
     }
   },
