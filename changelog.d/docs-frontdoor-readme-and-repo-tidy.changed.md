@@ -1,0 +1,3 @@
+- 重写中英文首页入口文档（`README.md` 与 `README.en.md`），系统梳理北冥引擎当前五大能力域（四条出片路线、仓内几何内核 `packages/forma`、多视角投射绘制与 DCC 同步、`beiming/` 代理制片平台与硬表面核心接管、以及 131 部作品与 96 条归档案例）、明确能力边界与硬件/许可/花费约束、区分首次上手与三个 MCP 入口，并同步补全仓库地图；对作品画面与混音无影响。
+- 更新 `docs/README.md` 与 `beiming/README.md`：修正导航日期与作品站成片数量（98 改为 131），补齐 `beiming/infer/`、`packages/forma/`、`packages/raea/`、`tools/{paint,dcc,mcp}/`、硬表面核心接管记录及推送前快检与迁移记录链接。
+- 清理 `tools/repo-check/core/waivers.json` 中 2 条已不再命中的过期豁免与 `tools/compliance/allowlist.json` 中 3 条失效条目，保持检查清单最小。
