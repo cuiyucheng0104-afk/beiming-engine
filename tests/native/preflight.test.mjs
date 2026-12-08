@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { specHash } from '../../engine/native/prepare.mjs';
-import { INSTALL_MARK, platformKey } from '../../engine/native/runtime.mjs';
+import { INSTALL_MARK, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/render/native.mjs', import.meta.url));
 const LOCK = JSON.parse(readFileSync(new URL('../../engine/native/runtime.lock.json', import.meta.url), 'utf8'));
@@ -26,11 +26,15 @@ function setup({ git = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bne-pre-'));
   const rt = join(root, 'rt', 'raea');
   mkdirSync(join(rt, 'bin'), { recursive: true });
-  mkdirSync(join(rt, 'share', 'beiming_raea'), { recursive: true });
+  mkdirSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src'), { recursive: true });
+  writeFileSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src', 'index.ts'), 'export const ok = true;\n');
   const exe = join(rt, 'bin', process.platform === 'win32' ? 'beiming-raea.cmd' : 'beiming-raea');
   // 假运行时：render 子命令睡 30 秒（模拟长渲染，供中断测试），其余打印 usage
   writeFileSync(exe, process.platform === 'win32' ? '@echo usage\r\n' : '#!/bin/sh\nif [ "$1" = render ]; then echo "$$" > "$BNE_TEST_PIDFILE"; exec sleep 30; fi\necho usage\n');
   chmodSync(exe, 0o755);
+  const libFile = join(rt, 'bin', bundleLibName());
+  writeFileSync(libFile, 'fake-bundle');
+  chmodSync(libFile, 0o755);
   writeFileSync(join(rt, 'share', 'beiming_raea', 'VERSION'), `${LOCK.version}\n`);
   writeFileSync(join(rt, INSTALL_MARK), JSON.stringify({
     schemaVersion: 2,
@@ -39,9 +43,10 @@ function setup({ git = true } = {}) {
     version: LOCK.version,
     platform: platformKey(),
     binaryName: LOCK.binaryName,
-    bundleLibName: null,
+    bundleLibName: bundleLibName(),
     binarySha256: sha(readFileSync(exe)),
-    bundleSha256: null,
+    bundleSha256: sha(readFileSync(libFile)),
+    sdkSha256: hashSdkTree(join(rt, 'share', 'beiming_raea', 'sdk')),
     builtAt: '2026-12-07T00:00:00.000Z',
   }, null, 2) + '\n');
   const film = join(root, 'films', 'demo');

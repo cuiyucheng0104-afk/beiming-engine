@@ -8,7 +8,7 @@
 //   node engine/native/runtime.mjs hash [--json]
 //        计算当前 packages/raea 的 git tree 哈希并与锁比对；若已设 RAEA_BIN，一并输出可执行文件与 VERSION 哈希。
 //   node engine/native/runtime.mjs build [--dest <目录>] [--target-dir <目录>] [--update-lock] [--json]
-//        检查 packages/raea/Cargo.toml、cargo 与 bun → cargo build --release -p beiming-raea-cli --no-default-features →
+//        检查 packages/raea/Cargo.toml、cargo 与 bun → cargo build --release --locked -p beiming-raea-cli --no-default-features →
 //        暂存到 <dest> 旁边的临时目录（bin/beiming-raea、bin/libbeiming_raea_bundle.*、share/beiming_raea/sdk/ + bun install --frozen-lockfile、
 //        share/beiming_raea/VERSION、.beiming-runtime.json）→ 原子替换 <dest>（默认 <缓存>/beiming/raea/<sourceTree>/<平台>/）→
 //        打印 RAEA_BIN 应设的值。--dest 已有非空内容且不是本工具构建的（缺少 .beiming-runtime.json）时拒绝覆盖（exit 2）。
@@ -19,9 +19,10 @@
 //   resolveRuntime({ env, cwd, root, lock, sourceTree }) → { exe, real, version, versionFile, manifestFile, sourceTree, platform, binarySha256, bundleSha256, lock, verified, problems }
 //   缺失、源码树漂移、构建过期、版本或哈希不符 → exit 3（env.*）。
 // 退出码：0 · 2 用法错误 · 3 运行时 / 源码 / 工具缺失或核对失败 · 124 构建超时。
-import { access, chmod, constants, copyFile, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { access, chmod, constants, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { EXIT, bind, exitWith, fail, log, offCleanup, onCleanup, runQuick, sha256File, spawnStream, warn } from './cli.mjs';
@@ -35,9 +36,82 @@ export const INSTALL_MARK = '.beiming-runtime.json';
 export const DEFAULT_SOURCE_DIR = 'packages/raea';
 export const DEFAULT_BINARY_NAME = 'beiming-raea';
 const SDK_BUN_DIRS = ['raea', 'react/js', 'react/tw'];
+const GIT_ENV_STRIP = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'];
 const BUILD_HINT = '运行 node engine/native/runtime.mjs build（或 npm run b:build-runtime），再按输出设置 RAEA_BIN';
 
 export const loadLock = async (root = REPO_ROOT) => JSON.parse(await readFile(root === REPO_ROOT ? LOCK_PATH : join(root, 'engine/native/runtime.lock.json'), 'utf8'));
+
+export function cleanGitEnv(baseEnv = process.env, extra = null) {
+  const out = { ...baseEnv };
+  for (const k of GIT_ENV_STRIP) delete out[k];
+  return extra ? { ...out, ...extra } : out;
+}
+
+export function runtimeExecEnv(baseEnv = process.env, extra = null) {
+  const out = { ...baseEnv };
+  delete out.BEIMING_RAEA_HOME;
+  out.BEIMING_RAEA_NO_TREE = '1';
+  return extra ? { ...out, ...extra } : out;
+}
+
+function buildCargoEnv(baseEnv = process.env) {
+  const out = { ...baseEnv };
+  delete out.BEIMING_RAEA_BUNDLE_SKIP;
+  delete out.BEIMING_RAEA_HOME;
+  return out;
+}
+
+async function canonicalPath(p) {
+  const abs = resolve(p);
+  const tail = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = await realpath(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSameOrInside(child, parent, platform = process.platform) {
+  const norm = s => (platform === 'win32' ? s.toLowerCase() : s);
+  const rel = relative(norm(parent), norm(child));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel));
+}
+
+export function hashSdkTree(sdkDir) {
+  const st = lstatSync(sdkDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`SDK 目录非法：${sdkDir}`);
+  }
+  const h = createHash('sha256');
+  const walk = (dir, rel) => {
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === 'bench') continue;
+      const full = join(dir, e.name);
+      const p = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) {
+        h.update(`L\0${p}\0${readlinkSync(full)}\0`);
+      } else if (e.isDirectory()) {
+        h.update(`D\0${p}\0`);
+        walk(full, p);
+      } else if (e.isFile()) {
+        const buf = readFileSync(full);
+        h.update(`F\0${p}\0${buf.length}\0`);
+        h.update(buf);
+      }
+    }
+  };
+  walk(sdkDir, '');
+  return h.digest('hex');
+}
 
 export function platformKey(platform = process.platform, arch = process.arch) {
   const os = platform === 'darwin' ? 'macos' : platform === 'win32' ? 'windows' : 'linux';
@@ -69,15 +143,16 @@ export async function computeSourceTree(root = REPO_ROOT, sourceDir = DEFAULT_SO
   if (!existsSync(abs)) {
     throw fail(EXIT.ENV, 'no-source', `找不到仓内运行时源码目录：${abs}`, '确认仓库检出完整（packages/raea/ 存在）');
   }
-  const head = run('git', ['-C', root, 'rev-parse', '--verify', '-q', `HEAD:${rel}`], { env, timeoutMs: 15000, label: 'git rev-parse' });
+  const baseGitEnv = cleanGitEnv(env);
+  const head = run('git', ['-C', root, 'rev-parse', '--verify', '-q', `HEAD:${rel}`], { env: baseGitEnv, timeoutMs: 15000, label: 'git rev-parse' });
   const headHash = head.status === 0 ? head.stdout.trim() : '';
   if (/^[0-9a-f]{40}$/.test(headHash)) {
-    const st = run('git', ['-C', root, 'status', '--porcelain', '--untracked-files=all', '--', rel], { env, timeoutMs: 30000, label: 'git status' });
+    const st = run('git', ['-C', root, 'status', '--porcelain', '--untracked-files=all', '--', rel], { env: baseGitEnv, timeoutMs: 30000, label: 'git status' });
     if (st.status === 0 && !st.stdout.trim()) return headHash;
   }
   const tmpDir = await mkdtemp(join(tmpdir(), 'beiming-raea-tree-'));
   const tmpIndex = join(tmpDir, 'index');
-  const gitEnv = { ...env, GIT_INDEX_FILE: tmpIndex };
+  const gitEnv = cleanGitEnv(env, { GIT_INDEX_FILE: tmpIndex });
   try {
     // 有 HEAD 时从 HEAD 初始化临时索引，保证 Windows（core.filemode=false / core.symlinks=false）上保留 100755 与 120000 模式位，
     // 再用 git add --all -- <rel> 反映工作树中的增删改，确保未提交漂移仍会被检出。
@@ -149,16 +224,33 @@ export async function resolveRuntime({ env = process.env, cwd = process.cwd(), r
   if (typeof meta.binarySha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.binarySha256) || meta.binarySha256 !== binarySha256) {
     throw fail(EXIT.ENV, 'runtime-hash', `RAEA_BIN 的 sha256 ${binarySha256} 与构建清单记录 ${meta.binarySha256 || '缺失'} 不符（可执行文件被替换或改动过）`, BUILD_HINT);
   }
-  let bundleSha256 = null;
-  if (meta.bundleSha256) {
-    const libFile = join(dirname(real), meta.bundleLibName || bundleLibName());
-    if (!existsSync(libFile)) {
-      throw fail(EXIT.ENV, 'runtime-hash', `缺少配套动态库 ${libFile}（构建清单记录了 bundleSha256）`, BUILD_HINT);
-    }
-    bundleSha256 = await sha256File(libFile);
-    if (bundleSha256 !== meta.bundleSha256) {
-      throw fail(EXIT.ENV, 'runtime-hash', `配套动态库 ${basename(libFile)} 的 sha256 ${bundleSha256} 与构建清单记录 ${meta.bundleSha256} 不符`, BUILD_HINT);
-    }
+  const expectedBundleLib = bundleLibName();
+  if (meta.bundleLibName !== expectedBundleLib) {
+    throw fail(EXIT.ENV, 'runtime-hash', `构建清单的 bundleLibName（${meta.bundleLibName || '缺失'}）与当前平台期望值 ${expectedBundleLib} 不符`, BUILD_HINT);
+  }
+  if (typeof meta.bundleSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.bundleSha256)) {
+    throw fail(EXIT.ENV, 'runtime-hash', `构建清单缺少有效的配套动态库 sha256（${meta.bundleSha256 || '缺失'}）`, BUILD_HINT);
+  }
+  const libFile = join(dirname(real), expectedBundleLib);
+  if (!existsSync(libFile)) {
+    throw fail(EXIT.ENV, 'runtime-hash', `缺少配套动态库 ${libFile}`, BUILD_HINT);
+  }
+  const bundleSha256 = await sha256File(libFile);
+  if (bundleSha256 !== meta.bundleSha256) {
+    throw fail(EXIT.ENV, 'runtime-hash', `配套动态库 ${basename(libFile)} 的 sha256 ${bundleSha256} 与构建清单记录 ${meta.bundleSha256} 不符`, BUILD_HINT);
+  }
+  if (typeof meta.sdkSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sdkSha256)) {
+    throw fail(EXIT.ENV, 'runtime-hash', `构建清单缺少有效的 SDK 完整性哈希（${meta.sdkSha256 || '缺失'}）`, BUILD_HINT);
+  }
+  const sdkDir = join(prefix, 'share', 'beiming_raea', 'sdk');
+  let sdkSha256;
+  try {
+    sdkSha256 = hashSdkTree(sdkDir);
+  } catch {
+    throw fail(EXIT.ENV, 'runtime-hash', `缺少或无法读取运行时 SDK 目录 ${sdkDir}`, BUILD_HINT);
+  }
+  if (sdkSha256 !== meta.sdkSha256) {
+    throw fail(EXIT.ENV, 'runtime-hash', `运行时 SDK 目录 ${sdkDir} 的哈希 ${sdkSha256} 与构建清单记录 ${meta.sdkSha256} 不符（SDK 被改动或残缺）`, BUILD_HINT);
   }
   return {
     exe,
@@ -170,19 +262,38 @@ export async function resolveRuntime({ env = process.env, cwd = process.cwd(), r
     platform: platformKey(),
     binarySha256,
     bundleSha256,
+    sdkSha256,
     lock,
     verified: true,
     problems: [],
   };
 }
 
-// <dest> 不存在、是空目录、或是本工具构建的（带 .beiming-runtime.json）才允许整个替换；否则拒绝（exit 2），一个文件都不动
+// <dest> 不存在、是空目录、或是本工具构建的（带 .beiming-runtime.json 普通文件）才允许整个替换；否则拒绝（exit 2），一个文件都不动
 export async function assertReplaceable(dest) {
-  if (!existsSync(dest)) return;
+  let st;
+  try {
+    st = await lstat(dest);
+  } catch (e) {
+    if (e?.code === 'ENOENT') return;
+    throw fail(EXIT.USAGE, 'dest', `无法检查目标路径 ${dest}：${e?.message || e}`, '给一个新目录，或省略 --dest 用默认缓存位置');
+  }
+  if (st.isSymbolicLink()) {
+    throw fail(EXIT.USAGE, 'dest', `${dest} 是符号链接，拒绝替换`, '给一个真实目录路径，或省略 --dest 用默认缓存位置');
+  }
+  if (!st.isDirectory()) {
+    throw fail(EXIT.USAGE, 'dest', `${dest} 不是目录`, '给一个新目录，或省略 --dest 用默认缓存位置');
+  }
   let entries;
-  try { entries = await readdir(dest); } catch { throw fail(EXIT.USAGE, 'dest', `--dest ${dest} 不是目录`, '给一个新目录，或省略 --dest 用默认缓存位置'); }
-  if (entries.length && !entries.includes(INSTALL_MARK)) {
-    throw fail(EXIT.USAGE, 'dest-not-empty', `--dest ${dest} 里已有 ${entries.length} 项内容，且不是本工具构建的运行时（没有 ${INSTALL_MARK}）：拒绝覆盖`, '给一个新的空目录，或省略 --dest 用默认缓存位置');
+  try { entries = await readdir(dest); } catch { throw fail(EXIT.USAGE, 'dest', `无法读取目录 ${dest}`, '给一个新目录，或省略 --dest 用默认缓存位置'); }
+  if (!entries.length) return;
+  if (!entries.includes(INSTALL_MARK)) {
+    throw fail(EXIT.USAGE, 'dest-not-empty', `${dest} 里已有 ${entries.length} 项内容，且不是本工具构建的运行时（没有 ${INSTALL_MARK}）：拒绝覆盖`, '给一个新的空目录，或省略 --dest 用默认缓存位置');
+  }
+  let markStat;
+  try { markStat = await lstat(join(dest, INSTALL_MARK)); } catch { markStat = null; }
+  if (!markStat || !markStat.isFile()) {
+    throw fail(EXIT.USAGE, 'dest-not-empty', `${dest} 中的 ${INSTALL_MARK} 不是普通文件：拒绝覆盖`, '给一个新的空目录，或省略 --dest 用默认缓存位置');
   }
 }
 
@@ -217,6 +328,7 @@ export async function buildRuntime({
   env = process.env,
   run = runQuick,
   spawnFn = spawnStream,
+  renameFn = rename,
   platform = process.platform,
   arch = process.arch,
 } = {}) {
@@ -226,6 +338,10 @@ export async function buildRuntime({
   const sourceRoot = join(root, sourceDir);
   if (!existsSync(join(sourceRoot, 'Cargo.toml'))) {
     throw fail(EXIT.ENV, 'no-source', `找不到 ${join(sourceRoot, 'Cargo.toml')}`, '确认仓内 packages/raea/ 源码完整');
+  }
+  const srcSdkDir = join(sourceRoot, 'sdk');
+  if (!existsSync(srcSdkDir)) {
+    throw fail(EXIT.ENV, 'no-source', `找不到 ${srcSdkDir}`, '确认仓内 packages/raea/sdk/ 源码完整');
   }
   const cargoCheck = run('cargo', ['--version'], { env, timeoutMs: 15000, label: 'cargo' });
   if (cargoCheck.status !== 0) {
@@ -244,18 +360,38 @@ export async function buildRuntime({
   const platKey = platformKey(platform, arch);
   const resolvedTargetDir = resolve(targetDir || env.CARGO_TARGET_DIR || join(cacheRoot(env, platform), 'raea', 'target'));
   const resolvedDest = resolve(dest || join(cacheRoot(env, platform), 'raea', sourceTree, platKey));
-  if (dest) await assertReplaceable(resolvedDest);
 
+  const [canonRoot, canonDest, canonTarget] = await Promise.all([
+    canonicalPath(root),
+    canonicalPath(resolvedDest),
+    canonicalPath(resolvedTargetDir),
+  ]);
+  if (isSameOrInside(canonDest, canonRoot, platform) || isSameOrInside(canonRoot, canonDest, platform)) {
+    throw fail(EXIT.USAGE, 'dest-in-repo', `安装目录 ${resolvedDest} 位于仓库 ${root} 内或包含仓库目录：拒绝写入`, '将 --dest / XDG_CACHE_HOME / LOCALAPPDATA 指向仓库外的缓存目录');
+  }
+  if (isSameOrInside(canonTarget, canonRoot, platform)) {
+    throw fail(EXIT.USAGE, 'target-in-repo', `Cargo 构建目录 ${resolvedTargetDir} 位于仓库 ${root} 内：拒绝写入`, '将 --target-dir / CARGO_TARGET_DIR 指向仓库外的缓存目录');
+  }
+  if (isSameOrInside(canonDest, canonTarget, platform) || isSameOrInside(canonTarget, canonDest, platform)) {
+    throw fail(EXIT.USAGE, 'dest-target-overlap', `安装目录 ${resolvedDest} 与 Cargo 构建目录 ${resolvedTargetDir} 重叠或互为父子：拒绝构建`, '为 --dest 与 --target-dir 指定互不重叠的仓库外目录');
+  }
+  await assertReplaceable(resolvedDest);
+
+  const cargoEnv = buildCargoEnv(env);
   log(`构建仓内运行时 ${sourceDir}（tree ${sourceTree.slice(0, 12)}，target ${resolvedTargetDir}）……`);
   const t0 = performance.now();
-  const buildRes = await spawnFn('cargo', ['build', '--release', '-p', 'beiming-raea-cli', '--no-default-features', '--target-dir', resolvedTargetDir], {
+  const buildRes = await spawnFn('cargo', ['build', '--release', '--locked', '-p', 'beiming-raea-cli', '--no-default-features', '--target-dir', resolvedTargetDir], {
     cwd: sourceRoot,
-    env,
+    env: cargoEnv,
     timeoutMs: 60 * 60 * 1000,
     label: 'cargo build beiming-raea-cli',
   });
   if (buildRes.code !== 0) {
     throw fail(EXIT.FAIL, 'cargo-build', `cargo build 失败（退出码 ${buildRes.code ?? buildRes.signal}）`, '检查 Rust / Xcode Metal（macOS）或系统构建依赖后重试');
+  }
+  const postBuildTree = await computeSourceTree(root, sourceDir, { run, env });
+  if (postBuildTree !== sourceTree) {
+    throw fail(EXIT.ENV, 'source-drift', `构建期间仓内源码 ${sourceDir} 发生变化（构建前 ${sourceTree.slice(0, 12)}，构建后 ${postBuildTree.slice(0, 12)}）`, '确认 Cargo 构建未改写仓内文件（含 Cargo.lock）且无并发改动后重试');
   }
   const binFile = binaryFileName(binaryName, platform);
   const builtBin = join(resolvedTargetDir, 'release', binFile);
@@ -264,14 +400,17 @@ export async function buildRuntime({
   }
   const libFile = bundleLibName(platform);
   const builtLib = join(resolvedTargetDir, 'release', libFile);
-  const hasLib = existsSync(builtLib);
+  if (!existsSync(builtLib)) {
+    throw fail(EXIT.FAIL, 'cargo-output', `构建成功但找不到配套动态库：${builtLib}`, '确认未跳过 bundle 动态库构建且 packages/raea/runtime/react 构建完整');
+  }
 
   await mkdir(dirname(resolvedDest), { recursive: true });
   const staging = await mkdtemp(join(dirname(resolvedDest), `.${basename(resolvedDest)}.part-`));
   const dropStaging = onCleanup(() => rm(staging, { recursive: true, force: true }));
   let version = lock.version;
   let binarySha256;
-  let bundleSha256 = null;
+  let bundleSha256;
+  let sdkSha256;
   let exe;
   try {
     const stageBinDir = join(staging, 'bin');
@@ -284,43 +423,38 @@ export async function buildRuntime({
     await copyFile(builtBin, stagedBin);
     if (platform !== 'win32') await chmod(stagedBin, 0o755);
 
-    let stagedLib = null;
-    if (hasLib) {
-      stagedLib = join(stageBinDir, libFile);
-      await copyFile(builtLib, stagedLib);
-      if (platform !== 'win32') await chmod(stagedLib, 0o755);
-    }
+    const stagedLib = join(stageBinDir, libFile);
+    await copyFile(builtLib, stagedLib);
+    if (platform !== 'win32') await chmod(stagedLib, 0o755);
 
-    const srcSdkDir = join(sourceRoot, 'sdk');
-    if (existsSync(srcSdkDir)) {
-      log('暂存 SDK 并安装依赖到仓外缓存……');
-      await copySdkTree(srcSdkDir, stageSdkDir);
-      for (const sub of SDK_BUN_DIRS) {
-        const pkgDir = join(stageSdkDir, sub);
-        if (!existsSync(join(pkgDir, 'package.json'))) continue;
-        // 按 bun.lock 原样安装、不改写（锁对不上就失败），SDK 依赖随源码树一起锁定；只在仓外暂存副本里装，绝不在仓内 packages/raea/ 执行
-        const bunRes = await spawnFn('bun', ['install', '--frozen-lockfile'], {
-          cwd: pkgDir,
-          env,
-          timeoutMs: 10 * 60 * 1000,
-          quiet: true,
-          label: `bun install (${sub})`,
-        });
-        if (bunRes.code !== 0) {
-          throw fail(EXIT.ENV, 'bun-install', `bun install 失败（${sub}，退出码 ${bunRes.code ?? bunRes.signal}）：${(bunRes.stderr || bunRes.stdout || '').trim().split('\n').slice(-4).join(' ')}`, '检查网络或 bun 缓存后重试');
-        }
+    log('暂存 SDK 并安装依赖到仓外缓存……');
+    await copySdkTree(srcSdkDir, stageSdkDir);
+    for (const sub of SDK_BUN_DIRS) {
+      const pkgDir = join(stageSdkDir, sub);
+      if (!existsSync(join(pkgDir, 'package.json'))) continue;
+      // 按 bun.lock 原样安装、不改写（锁对不上就失败），SDK 依赖随源码树一起锁定；只在仓外暂存副本里装，绝不在仓内 packages/raea/ 执行
+      const bunRes = await spawnFn('bun', ['install', '--frozen-lockfile'], {
+        cwd: pkgDir,
+        env: cargoEnv,
+        timeoutMs: 10 * 60 * 1000,
+        quiet: true,
+        label: `bun install (${sub})`,
+      });
+      if (bunRes.code !== 0) {
+        throw fail(EXIT.ENV, 'bun-install', `bun install 失败（${sub}，退出码 ${bunRes.code ?? bunRes.signal}）：${(bunRes.stderr || bunRes.stdout || '').trim().split('\n').slice(-4).join(' ')}`, '检查网络或 bun 缓存后重试');
       }
     }
 
     try {
-      const probe = run(stagedBin, ['--version'], { env, timeoutMs: 30000, label: `${binaryName} --version` });
+      const probe = run(stagedBin, ['--version'], { env: runtimeExecEnv(env), timeoutMs: 30000, label: `${binaryName} --version` });
       const firstLine = (probe.stdout || '').trim().split(/\r?\n/)[0]?.trim();
       if (probe.status === 0 && firstLine) version = firstLine;
     } catch { /* 用锁里的版本 */ }
 
     await writeFile(join(stageShareDir, 'VERSION'), `${version}\n`);
     binarySha256 = await sha256File(stagedBin);
-    if (stagedLib) bundleSha256 = await sha256File(stagedLib);
+    bundleSha256 = await sha256File(stagedLib);
+    sdkSha256 = hashSdkTree(stageSdkDir);
 
     const manifest = {
       schemaVersion: 2,
@@ -329,15 +463,33 @@ export async function buildRuntime({
       version,
       platform: platKey,
       binaryName,
-      bundleLibName: hasLib ? libFile : null,
+      bundleLibName: libFile,
       binarySha256,
       bundleSha256,
+      sdkSha256,
       builtAt: new Date().toISOString(),
     };
     await writeFile(join(staging, INSTALL_MARK), JSON.stringify(manifest, null, 2) + '\n');
     if (platform !== 'win32') await chmod(staging, 0o755);
-    if (existsSync(resolvedDest)) await rm(resolvedDest, { recursive: true, force: true });
-    await rename(staging, resolvedDest);
+
+    // 替换前再次以 lstat 核对目标路径，采用「旧目录备份 rename → 新目录 rename → 失败回滚 → 清理备份」原子替换
+    await assertReplaceable(resolvedDest);
+    let destExists = true;
+    try { await lstat(resolvedDest); } catch (e) { if (e?.code === 'ENOENT') destExists = false; else throw e; }
+    let backup = null;
+    if (destExists) {
+      backup = join(dirname(resolvedDest), `.${basename(resolvedDest)}.old-${process.pid}-${Date.now()}`);
+      await renameFn(resolvedDest, backup);
+    }
+    try {
+      await renameFn(staging, resolvedDest);
+    } catch (swapErr) {
+      if (backup) {
+        try { await renameFn(backup, resolvedDest); } catch { /* 尽力回滚 */ }
+      }
+      throw swapErr;
+    }
+    if (backup) await rm(backup, { recursive: true, force: true }).catch(() => {});
     exe = join(resolvedDest, 'bin', binFile);
   } finally {
     offCleanup(dropStaging);
@@ -356,8 +508,13 @@ export async function buildRuntime({
       sourceTree,
     };
     const tmpLock = `${lockFile}.${process.pid}.part`;
-    await writeFile(tmpLock, JSON.stringify(nextLock, null, 2) + '\n');
-    await rename(tmpLock, lockFile);
+    try {
+      await writeFile(tmpLock, JSON.stringify(nextLock, null, 2) + '\n');
+      await renameFn(tmpLock, lockFile);
+    } catch (e) {
+      await rm(tmpLock, { force: true }).catch(() => {});
+      throw e;
+    }
     lockUpdated = true;
     log(`已更新 ${sourceDir} 源码树锁：${sourceTree}（版本 ${version}）`);
   } else if (sourceTree !== lock.sourceTree || version !== lock.version) {
@@ -377,6 +534,7 @@ export async function buildRuntime({
     platform: platKey,
     binarySha256,
     bundleSha256,
+    sdkSha256,
     seconds,
     lockUpdated,
   };
@@ -398,6 +556,7 @@ async function cmdStatus() {
       verified: r.verified,
       binarySha256: r.binarySha256,
       bundleSha256: r.bundleSha256,
+      sdkSha256: r.sdkSha256,
       versionSha256: versionSha,
     },
   };

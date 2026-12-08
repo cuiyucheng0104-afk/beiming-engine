@@ -9,7 +9,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { checkRaea, raeaValidatedVersion, loadSpec } from '../../tools/env/lib/checks.mjs';
-import { INSTALL_MARK, binaryFileName, platformKey } from '../../engine/native/runtime.mjs';
+import { INSTALL_MARK, binaryFileName, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SPEC = loadSpec(ROOT);
@@ -21,8 +21,14 @@ function fakeRuntime({ version = LOCK.version, sourceTree = LOCK.sourceTree, bod
   const exe = path.join(dir, 'bin', binaryFileName());
   fs.writeFileSync(exe, body, { mode: 0o755 });
   const sha = createHash('sha256').update(body).digest('hex');
+  const libFile = path.join(dir, 'bin', bundleLibName());
+  fs.writeFileSync(libFile, 'fake-bundle', { mode: 0o755 });
+  const bundleSha = createHash('sha256').update('fake-bundle').digest('hex');
+  const sdkDir = path.join(dir, 'share', 'beiming_raea', 'sdk', 'raea', 'src');
+  fs.mkdirSync(sdkDir, { recursive: true });
+  fs.writeFileSync(path.join(sdkDir, 'index.ts'), 'export const ok = true;\n');
+  const sdkSha = hashSdkTree(path.join(dir, 'share', 'beiming_raea', 'sdk'));
   if (version !== null) {
-    fs.mkdirSync(path.join(dir, 'share', 'beiming_raea'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'share', 'beiming_raea', 'VERSION'), version + '\n');
   }
   if (withManifest) {
@@ -33,9 +39,10 @@ function fakeRuntime({ version = LOCK.version, sourceTree = LOCK.sourceTree, bod
       version: version ?? LOCK.version,
       platform: platformKey(),
       binaryName: LOCK.binaryName,
-      bundleLibName: null,
+      bundleLibName: bundleLibName(),
       binarySha256: manifestSha ?? sha,
-      bundleSha256: null,
+      bundleSha256: bundleSha,
+      sdkSha256: sdkSha,
       builtAt: '2026-12-07T00:00:00.000Z',
     }, null, 2) + '\n');
   }

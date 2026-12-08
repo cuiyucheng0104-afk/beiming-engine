@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { specHash } from '../../engine/native/prepare.mjs';
-import { INSTALL_MARK, platformKey } from '../../engine/native/runtime.mjs';
+import { INSTALL_MARK, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/render/native.mjs', import.meta.url));
 const LOCK = JSON.parse(readFileSync(new URL('../../engine/native/runtime.lock.json', import.meta.url), 'utf8'));
@@ -29,14 +29,16 @@ out=""; man=""
 while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; --manifest) man="$2"; shift 2;; *) shift;; esac; done
 case "$cmd" in
   render)
-    if [ -n "$BNE_TEST_ENV_OUT" ]; then printf '%s:%s\n' "$BEIMING_RAEA_AUDIO_MUTE" "$BEIMING_RAEA_GOAL_RENDER" > "$BNE_TEST_ENV_OUT"; fi
+    if [ -n "$BNE_TEST_ENV_OUT" ]; then printf '%s:%s:%s:%s\n' "$BEIMING_RAEA_AUDIO_MUTE" "$BEIMING_RAEA_GOAL_RENDER" "\${BEIMING_RAEA_HOME:-UNSET}" "\${BEIMING_RAEA_NO_TREE:-UNSET}" > "$BNE_TEST_ENV_OUT"; fi
     if [ -n "$BNE_TEST_RENDER_FAIL" ]; then echo "ERROR shader: 测试用的编译失败" >&2; exit 1; fi
     "$BNE_TEST_FFMPEG" -hide_banner -loglevel error -nostdin -y -f lavfi -i "color=c=0x334455:s=1920x1080:r=24" -frames:v 24 -c:v libx264 -preset ultrafast \\
       -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv "$out" || exit 1
     [ -n "$man" ] && echo '{}' > "$man"
     exit 0;;
   floor|check) printf '%s' "$BNE_TEST_CHECK" > "$out"; exit 0;;
-  *) echo usage;;
+  *)
+    if [ -n "$BNE_TEST_HELP_ENV_OUT" ]; then printf '%s:%s\n' "\${BEIMING_RAEA_HOME:-UNSET}" "\${BEIMING_RAEA_NO_TREE:-UNSET}" > "$BNE_TEST_HELP_ENV_OUT"; fi
+    echo usage;;
 esac
 `;
 
@@ -44,10 +46,14 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), 'bne-gates-'));
   const rt = join(root, 'rt', 'raea');
   mkdirSync(join(rt, 'bin'), { recursive: true });
-  mkdirSync(join(rt, 'share', 'beiming_raea'), { recursive: true });
+  mkdirSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src'), { recursive: true });
+  writeFileSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src', 'index.ts'), 'export const ok = true;\n');
   const exe = join(rt, 'bin', 'beiming-raea');
   writeFileSync(exe, FAKE);
   chmodSync(exe, 0o755);
+  const libFile = join(rt, 'bin', bundleLibName());
+  writeFileSync(libFile, 'fake-bundle');
+  chmodSync(libFile, 0o755);
   writeFileSync(join(rt, 'share', 'beiming_raea', 'VERSION'), `${LOCK.version}\n`);
   writeFileSync(join(rt, INSTALL_MARK), JSON.stringify({
     schemaVersion: 2,
@@ -56,9 +62,10 @@ function setup() {
     version: LOCK.version,
     platform: platformKey(),
     binaryName: LOCK.binaryName,
-    bundleLibName: null,
+    bundleLibName: bundleLibName(),
     binarySha256: sha(readFileSync(exe)),
-    bundleSha256: null,
+    bundleSha256: sha(readFileSync(libFile)),
+    sdkSha256: hashSdkTree(join(rt, 'share', 'beiming_raea', 'sdk')),
     builtAt: '2026-12-07T00:00:00.000Z',
   }, null, 2) + '\n');
   const film = join(root, 'films', 'gate');
@@ -145,10 +152,14 @@ test('成片检查（0.1.4 findings 格式）：findings 含 level=error → exi
     assert.deepEqual(record.checks.raeaCheck.issues, failCheck.findings);
 
     const envOut = join(s.root, 'env.txt');
+    const helpEnvOut = join(s.root, 'help-env.txt');
+    const chk = await runEntry([s.film, '--check-only', '--json'], { ...s.env, BEIMING_RAEA_HOME: '/evil/home', BNE_TEST_HELP_ENV_OUT: helpEnvOut });
+    assert.equal(chk.code, 0, chk.err);
+    assert.equal(readFileSync(helpEnvOut, 'utf8').trim(), 'UNSET:1', 'native.mjs --check-only 必须清除 BEIMING_RAEA_HOME 并设 BEIMING_RAEA_NO_TREE=1');
     const warnCheck = { file: 'web.mp4', fps: 24, passed: ['clipped'], findings: [{ check: 'reading', level: 'warn', frames: [0, 10], says: '停留偏短（提示）' }] };
-    const ok = await runEntry([s.film, '--run-id', 'f014-warn', '--skip-qa', '--json'], { ...s.env, BNE_TEST_CHECK: JSON.stringify(warnCheck), BNE_TEST_ENV_OUT: envOut });
+    const ok = await runEntry([s.film, '--run-id', 'f014-warn', '--skip-qa', '--json'], { ...s.env, BEIMING_RAEA_HOME: '/evil/home', BNE_TEST_CHECK: JSON.stringify(warnCheck), BNE_TEST_ENV_OUT: envOut });
     assert.equal(ok.code, 0, ok.err);
-    assert.equal(readFileSync(envOut, 'utf8').trim(), '1:0', 'native.mjs 默认向运行时注入 BEIMING_RAEA_AUDIO_MUTE=1 与 BEIMING_RAEA_GOAL_RENDER=0');
+    assert.equal(readFileSync(envOut, 'utf8').trim(), '1:0:UNSET:1', 'native.mjs 渲染时必须清除 BEIMING_RAEA_HOME 并注入 BEIMING_RAEA_NO_TREE=1、BEIMING_RAEA_AUDIO_MUTE=1 与 BEIMING_RAEA_GOAL_RENDER=0');
     const okRec = JSON.parse(readFileSync(join(s.film, 'out', 'f014-warn', 'run.json'), 'utf8'));
     assert.equal(okRec.checks.raeaCheck.ok, true);
     assert.deepEqual(okRec.checks.raeaCheck.issues, warnCheck.findings);

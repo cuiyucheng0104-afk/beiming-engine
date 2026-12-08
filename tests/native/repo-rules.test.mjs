@@ -59,6 +59,19 @@ test('锁里 sourceTree 与 packages/raea 实时树哈希不一致时：route-b.
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('route-b.runtime-lock：在 GIT_DIR / GIT_WORK_TREE 污染环境下仍按 --root 正确核对 sourceTree', () => {
+  const other = mkdtempSync(join(tmpdir(), 'bne-other-git-'));
+  try {
+    spawnSync('git', ['init', '-q'], { cwd: other, timeout: 30000 });
+    const env = { ...process.env, GIT_DIR: join(other, '.git'), GIT_WORK_TREE: other, GIT_COMMON_DIR: join(other, '.git'), GIT_INDEX_FILE: join(other, '.git', 'index') };
+    const r = spawnSync(process.execPath, [join(ROOT, 'tools/repo-check.mjs'), '--only', 'route-b.runtime-lock', '--json'], { encoding: 'utf8', env, timeout: 120000 });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    const j = JSON.parse(r.stdout);
+    const rule = j.data.rules.find(x => x.id === 'route-b.runtime-lock');
+    assert.notEqual(rule?.status, 'fail', JSON.stringify(j.data.findings));
+  } finally { rmSync(other, { recursive: true, force: true }); }
+});
+
 test('反例：写死契约、锁文件残缺、辅助模块越界 import、缺 aigc、直接 spawnSync、手册缺仓内构建与决定链接、入口不用命令约定库、运行时二进制入库都被抓到', () => {
   const root = mkdtempSync(join(tmpdir(), 'bne-rules-'));
   const put = (f, text) => { mkdirSync(dirname(join(root, f)), { recursive: true }); writeFileSync(join(root, f), text); };

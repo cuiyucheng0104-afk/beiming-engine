@@ -37,7 +37,7 @@ import { defineCommand, isMain, OUTPUTS_MANIFEST_ENV, runCli } from '../../tools
 import { ffmpegBins } from '../../tools/env/lib/ffmpeg.mjs';
 import { preflight } from '../../tools/env/preflight.mjs';
 import { declaredAssets, hashAsset, readFilmSpec, referencedAssets, sourceFiles } from '../native/film.mjs';
-import { resolveRuntime } from '../native/runtime.mjs';
+import { cleanGitEnv, resolveRuntime, runtimeExecEnv } from '../native/runtime.mjs';
 import { SPEC_KINDS, specHash } from '../native/prepare.mjs';
 import * as D from '../native/delivery.mjs';
 import { probeSharedGpu } from './lib/slots.mjs';
@@ -102,7 +102,7 @@ async function ffmpegInfo() {
 // 原生运行时按 git 工作树认「项目目录」：作品不在工作树里（例如 git archive 导出的目录）时运行时会 REFUSED，提前说清楚
 function checkWorktree(dir) {
   let r;
-  try { r = runQuick('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { timeoutMs: 10000, label: 'git' }); }
+  try { r = runQuick('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { env: cleanGitEnv(process.env), timeoutMs: 10000, label: 'git' }); }
   catch (e) { if (e.exitCode === EXIT.ENV) throw fail(EXIT.ENV, 'git', '找不到 git：原生运行时要求作品在 git 工作树里', '装好 git 并放进 PATH'); throw e; }
   if (r.status !== 0) throw fail(EXIT.ENV, 'not-worktree', `作品目录不在 git 工作树里（${repoRel(dir)}）：原生运行时会以「outside raea's home and the project's folder」拒绝渲染`, '在仓库的 git 检出里做作品（films/<名字>/）；git archive 导出的目录先 git init 再用');
 }
@@ -190,9 +190,10 @@ function gpuNames() {
 // ───────── 运行目录 ─────────
 function gitInfo() {
   try {
-    const c = runQuick('git', ['-C', ROOT, 'rev-parse', '--short=7', 'HEAD'], { timeoutMs: 5000 });
-    const full = runQuick('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { timeoutMs: 5000 });
-    const s = runQuick('git', ['-C', ROOT, 'status', '--porcelain', '--untracked-files=no'], { timeoutMs: 10000 });
+    const gitEnv = cleanGitEnv(process.env);
+    const c = runQuick('git', ['-C', ROOT, 'rev-parse', '--short=7', 'HEAD'], { env: gitEnv, timeoutMs: 5000 });
+    const full = runQuick('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { env: gitEnv, timeoutMs: 5000 });
+    const s = runQuick('git', ['-C', ROOT, 'status', '--porcelain', '--untracked-files=no'], { env: gitEnv, timeoutMs: 10000 });
     if (c.status !== 0) return { short: 'nogit', commit: null, dirty: null };
     return { short: c.stdout.trim(), commit: full.stdout.trim(), dirty: s.stdout.trim().length > 0 };
   } catch { return { short: 'nogit', commit: null, dirty: null }; }
@@ -399,7 +400,7 @@ async function run(ctx) {
   log(`预检通过：运行时 ${rt.version}（${rt.platform}，源码树 ${rt.sourceTree.slice(0, 12)}… 与锁一致），${Object.keys(assets.hashes).length} 个素材与 prepared.json 一致，交付档位 ${p.name}（${p.source}）`);
   if (a['check-only']) {
     let help;
-    try { help = runQuick(rt.exe, ['--help'], { env: { ...process.env, BEIMING_RAEA_AUDIO_MUTE: process.env.BEIMING_RAEA_AUDIO_MUTE ?? '1' }, timeoutMs: 30000, label: '原生运行时' }); }
+    try { help = runQuick(rt.exe, ['--help'], { env: runtimeExecEnv(process.env, { BEIMING_RAEA_AUDIO_MUTE: process.env.BEIMING_RAEA_AUDIO_MUTE ?? '1' }), timeoutMs: 30000, label: '原生运行时' }); }
     catch (e) { if (e.exitCode === EXIT.TIMEOUT) throw e; throw fail(EXIT.ENV, 'runtime-exec', `原生运行时无法启动：${e.message}`, '检查执行权限，或重新构建：node engine/native/runtime.mjs build'); }
     if (help.status !== 0 && !/usage/i.test(help.stdout + help.stderr)) throw fail(EXIT.ENV, 'runtime-exec', `原生运行时无法启动（退出码 ${help.status}）：${(help.stderr || help.stdout).trim().slice(0, 200)}`);
     log('只做了预检，没有启动 GPU 渲染。');
@@ -411,7 +412,7 @@ async function run(ctx) {
   const git = gitInfo();
   const { runDir, runId } = await makeRunDir(spec, a, git);
   const rel = f => posix(relative(spec.dir, join(runDir, f)));
-  const env = { ...process.env };
+  const env = runtimeExecEnv(process.env);
   if (process.platform === 'win32' && !env.WGPU_BACKEND) env.WGPU_BACKEND = 'vulkan';
   if (env.BEIMING_RAEA_AUDIO_MUTE === undefined) env.BEIMING_RAEA_AUDIO_MUTE = '1';
   if (env.BEIMING_RAEA_GOAL_RENDER === undefined) env.BEIMING_RAEA_GOAL_RENDER = '0';

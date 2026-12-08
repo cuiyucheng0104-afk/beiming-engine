@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { acquireSlot, checkSharedGpu, guardGpu, tryTake } from '../../engine/render/lib/slots.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
 import { specHash } from '../../engine/native/prepare.mjs';
-import { INSTALL_MARK, platformKey } from '../../engine/native/runtime.mjs';
+import { INSTALL_MARK, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 // 有已中止信号立刻返回的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
 export const BEIMING_TEST_SERIAL = '已中止信号立刻返回的墙钟上界';
 
@@ -102,10 +102,14 @@ function setupNativeFilm() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-native-gpu-'));
   const rt = path.join(root, 'rt', 'raea');
   fs.mkdirSync(path.join(rt, 'bin'), { recursive: true });
-  fs.mkdirSync(path.join(rt, 'share', 'beiming_raea'), { recursive: true });
+  fs.mkdirSync(path.join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src', 'index.ts'), 'export const ok = true;\n');
   const exe = path.join(rt, 'bin', 'beiming-raea');
   fs.writeFileSync(exe, FAKE_RAEA);
   fs.chmodSync(exe, 0o755);
+  const libFile = path.join(rt, 'bin', bundleLibName());
+  fs.writeFileSync(libFile, 'fake-bundle');
+  fs.chmodSync(libFile, 0o755);
   fs.writeFileSync(joinPath(rt, 'share', 'beiming_raea', 'VERSION'), `${LOCK.version}\n`);
   fs.writeFileSync(joinPath(rt, INSTALL_MARK), JSON.stringify({
     schemaVersion: 2,
@@ -114,9 +118,10 @@ function setupNativeFilm() {
     version: LOCK.version,
     platform: platformKey(),
     binaryName: LOCK.binaryName,
-    bundleLibName: null,
+    bundleLibName: bundleLibName(),
     binarySha256: sha(fs.readFileSync(exe)),
-    bundleSha256: null,
+    bundleSha256: sha(fs.readFileSync(libFile)),
+    sdkSha256: hashSdkTree(path.join(rt, 'share', 'beiming_raea', 'sdk')),
     builtAt: '2026-12-07T00:00:00.000Z',
   }, null, 2) + '\n');
   const film = path.join(root, 'films', 'gpu-check');

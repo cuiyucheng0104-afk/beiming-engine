@@ -16,9 +16,10 @@ const PREPARE = path.join(ROOT, 'engine/native/prepare.mjs');
 const LOCK_FILE = path.join(ROOT, 'engine/native/runtime.lock.json');
 const FILM_EXCLUDE = ['out', 'review', 'events.json', 'timeline.json'];
 
-export function raeaInfo() {
-  const bin = process.env.RAEA_BIN;
-  if (!bin) return { ok: false, reason: 'unset' };
+export function raeaInfo({ env = process.env, lockFile = LOCK_FILE, cwd = ROOT } = {}) {
+  const rawBin = env.RAEA_BIN;
+  if (!rawBin) return { ok: false, reason: 'unset' };
+  const bin = path.resolve(cwd, rawBin);
   if (!fs.existsSync(bin)) return { ok: false, reason: 'missing', bin };
   let real = bin;
   try { real = fs.realpathSync(bin); } catch { /* 用 bin */ }
@@ -27,15 +28,21 @@ export function raeaInfo() {
   try { version = fs.readFileSync(path.join(prefix, 'share/beiming_raea/VERSION'), 'utf8').trim(); } catch { /* 下面报 */ }
   if (!version) return { ok: false, reason: 'no-version', bin };
   const meta = readJson(path.join(prefix, '.beiming-runtime.json'));
-  if (!meta || typeof meta !== 'object') return { ok: false, reason: 'no-manifest', bin, version };
-  const lock = readJson(LOCK_FILE);
-  if (lock?.version && version !== lock.version) return { ok: false, reason: 'version-mismatch', bin, version, expectedVersion: lock.version };
-  if (lock?.sourceTree && meta.sourceTree !== lock.sourceTree) return { ok: false, reason: 'stale', bin, version, sourceTree: meta.sourceTree || null, expectedSourceTree: lock.sourceTree };
-  return { ok: true, reason: null, bin, version, sourceTree: meta.sourceTree || null };
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return { ok: false, reason: 'no-manifest', bin, version };
+  const lock = readJson(lockFile);
+  if (!lock || typeof lock !== 'object' || Array.isArray(lock)
+    || typeof lock.version !== 'string' || !lock.version.trim()
+    || typeof lock.sourceTree !== 'string' || !/^[0-9a-f]{40}$/.test(lock.sourceTree)) {
+    return { ok: false, reason: 'bad-lock', bin, version };
+  }
+  if (version !== lock.version) return { ok: false, reason: 'version-mismatch', bin, version, expectedVersion: lock.version };
+  if (meta.sourceTree !== lock.sourceTree) return { ok: false, reason: 'stale', bin, version, sourceTree: meta.sourceTree || null, expectedSourceTree: lock.sourceTree };
+  const binarySha256 = typeof meta.binarySha256 === 'string' && /^[0-9a-f]{64}$/.test(meta.binarySha256) ? meta.binarySha256 : null;
+  return { ok: true, reason: null, bin, version, sourceTree: meta.sourceTree, binarySha256 };
 }
 
 export function requireRaea(ctx) {
-  const r = raeaInfo();
+  const r = raeaInfo({ env: ctx.env || process.env });
   if (r.ok) return r;
   const why = r.reason === 'unset'
     ? '没有设 RAEA_BIN'
@@ -45,9 +52,11 @@ export function requireRaea(ctx) {
         ? `RAEA_BIN 构建目录缺少 share/beiming_raea/VERSION：${r.bin}`
         : r.reason === 'no-manifest'
           ? `RAEA_BIN 构建目录缺少 .beiming-runtime.json：${r.bin}`
-          : r.reason === 'version-mismatch'
-            ? `RAEA_BIN 版本是 ${r.version}，runtime.lock.json 锁定为 ${r.expectedVersion}`
-            : `RAEA_BIN 源码树 ${r.sourceTree || '缺失'} 与 runtime.lock.json（${r.expectedSourceTree}）不一致（已过期）`;
+          : r.reason === 'bad-lock'
+            ? 'engine/native/runtime.lock.json 缺失或格式非法'
+            : r.reason === 'version-mismatch'
+              ? `RAEA_BIN 版本是 ${r.version}，runtime.lock.json 锁定为 ${r.expectedVersion}`
+              : `RAEA_BIN 源码树 ${r.sourceTree || '缺失'} 与 runtime.lock.json（${r.expectedSourceTree}）不一致（已过期）`;
   ctx.fail(3, 'raea-missing', `B 路线原生运行时不可用（${why}）`,
     '先从仓内源码构建：node engine/native/runtime.mjs build（或 npm run b:build-runtime），再按输出设置 RAEA_BIN（macOS / Linux：`export RAEA_BIN="<路径>"`；PowerShell：`$env:RAEA_BIN = "<路径>"`）');
 }
@@ -120,6 +129,7 @@ function nativeStep({ kind }) {
     key: ctx => ctx.hashJson({
       step: `native@2:${kind}`, film: ctx.hashTree(ctx.film.dir, { exclude: FILM_EXCLUDE }), native: ctx.hashTree(path.join(ROOT, 'engine/native')),
       entry: ctx.fileHash(NATIVE), quality: draft ? 'draft' : 'master', raea: (ctx.raea || {}).version || null, sourceTree: (ctx.raea || {}).sourceTree || null,
+      binarySha256: (ctx.raea || {}).binarySha256 || null,
       backend: process.env.WGPU_BACKEND || null, platform: `${process.platform}-${process.arch}`,
     }),
     outputs: () => ({ [draft ? 'animatic' : 'master']: outName, technical: 'native/run.json', manifest: 'native/render.json' }),
@@ -177,8 +187,8 @@ export async function nativeStills(ctx, frames, destDir) {
 }
 
 export function nativeKey(ctx) {
-  const rt = raeaInfo();
-  return ctx.hashJson({ step: 'native-stills@1', film: ctx.hashTree(ctx.film.dir, { exclude: FILM_EXCLUDE }), native: ctx.hashTree(path.join(ROOT, 'engine/native')), entry: ctx.fileHash(NATIVE), raea: rt.version || null, sourceTree: rt.sourceTree || null, platform: `${process.platform}-${process.arch}` });
+  const rt = raeaInfo({ env: ctx.env || process.env });
+  return ctx.hashJson({ step: 'native-stills@1', film: ctx.hashTree(ctx.film.dir, { exclude: FILM_EXCLUDE }), native: ctx.hashTree(path.join(ROOT, 'engine/native')), entry: ctx.fileHash(NATIVE), raea: rt.version || null, sourceTree: rt.sourceTree || null, binarySha256: rt.binarySha256 || null, platform: `${process.platform}-${process.arch}` });
 }
 
 function readJson(f) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } }

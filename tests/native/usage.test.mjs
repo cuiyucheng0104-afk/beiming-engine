@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { specHash } from '../../engine/native/prepare.mjs';
-import { INSTALL_MARK, platformKey } from '../../engine/native/runtime.mjs';
+import { INSTALL_MARK, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 import { nativeUsageFromStats } from '../../engine/render/native.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/render/native.mjs', import.meta.url));
@@ -74,10 +74,14 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), 'bne-usage-'));
   const rt = join(root, 'rt', 'raea');
   mkdirSync(join(rt, 'bin'), { recursive: true });
-  mkdirSync(join(rt, 'share', 'beiming_raea'), { recursive: true });
+  mkdirSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src'), { recursive: true });
+  writeFileSync(join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src', 'index.ts'), 'export const ok = true;\n');
   const exe = join(rt, 'bin', 'beiming-raea');
   writeFileSync(exe, FAKE);
   chmodSync(exe, 0o755);
+  const libFile = join(rt, 'bin', bundleLibName());
+  writeFileSync(libFile, 'fake-bundle');
+  chmodSync(libFile, 0o755);
   writeFileSync(join(rt, 'share', 'beiming_raea', 'VERSION'), `${LOCK.version}\n`);
   writeFileSync(join(rt, INSTALL_MARK), JSON.stringify({
     schemaVersion: 2,
@@ -86,9 +90,10 @@ function setup() {
     version: LOCK.version,
     platform: platformKey(),
     binaryName: LOCK.binaryName,
-    bundleLibName: null,
+    bundleLibName: bundleLibName(),
     binarySha256: sha(readFileSync(exe)),
-    bundleSha256: null,
+    bundleSha256: sha(readFileSync(libFile)),
+    sdkSha256: hashSdkTree(join(rt, 'share', 'beiming_raea', 'sdk')),
     builtAt: '2026-12-07T00:00:00.000Z',
   }, null, 2) + '\n');
   const film = join(root, 'films', 'demo');
