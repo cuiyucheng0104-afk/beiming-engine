@@ -33,11 +33,11 @@
 
 `node beiming/bench/runner.mjs run --question <题目> --root <仓库外目录> (--solver-cmd <命令> | --model <模型>)`，代码入口 `runExamQuestion()`。
 
-先过校验（不过 exit 4），在 `<root>/<题号>/<runId>/` 建 `worktree/`（只放公开投影 `question.json`），判完写 `result.json`、`meta.json`、`observation.json`。exit 0 仅表示跑完落盘，及格看 `pass` 与 `status`。隐藏题只落总分；`expectedFail` 题加 `--force-expected-fail` 才跑。宿主判分（`defaultJudge`，缺 `ffprobe` exit 3）实测 `deliverable.mp4`，未接量测器一律不过（计 `unmeasured`）。macOS 用 `sandbox-exec` 隔离，其余平台无边界，见 [DETAILS.md](DETAILS.md)。
+先过校验（不过 exit 4），在 `<root>/<题号>/<runId>/` 建 `worktree/`（只放公开投影 `question.json`），判完写 `result.json`、`meta.json`、`observation.json`。exit 0 仅表示跑完落盘，及格看 `pass` 与 `status`。隐藏题只落总分；`expectedFail` 题加 `--force-expected-fail` 才跑。宿主判分（`defaultJudge`，缺 `ffprobe` exit 3）实测 `deliverable.mp4`，未接量测器一律不过（计 `unmeasured`）；带 `hybrid.*` 指标的题（900-1）整道由 [hybrid.mjs](hybrid.mjs) 照成片与做题方留下的场景包判，见 [DETAILS.md](DETAILS.md#同框混合题-judgehybrid)。macOS 用 `sandbox-exec` 隔离，其余平台无边界，见 [DETAILS.md](DETAILS.md)。
 
 ## 离线考试核验
 
-`node beiming/bench/exam.mjs [--out <目录>] [--json] [--dry-run] [--questions <题库目录>]`（测试 `node --test beiming/bench/exam.test.mjs`，代码入口 `runExam()`）。校验全部公开题、参考夹具内容与公开投影，再经 `runExamQuestion` 如实求值基础谓词并跑正负对照，写 `<out>/report.json`（`bench-exam-report/0.1`）。题库空或契约/夹具不过 exit 4，评测失败、负对照失守或全跳过无实跑 exit 1，绝不假绿。
+`node beiming/bench/exam.mjs [--out <目录>] [--json] [--dry-run] [--questions <题库目录>]`（测试 `node --test beiming/bench/exam.test.mjs`，代码入口 `runExam()`）。校验全部公开题、参考夹具内容与公开投影，再经 `runExamQuestion` 如实求值基础谓词并跑正负对照，写 `<out>/report.json`（`bench-exam-report/0.1`）。900-1 转正以后照它的参考夹具 `refs/level-5/900-1.json` 离线重判（七条谓词、两项指标、三种假混合对照）。题库空或契约/夹具不过 exit 4，评测失败、负对照失守或全跳过无实跑 exit 1，绝不假绿。
 
 ## 看板
 

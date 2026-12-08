@@ -13,10 +13,13 @@ import {
   parseExamArgs,
   runExam,
 } from './exam.mjs';
+import { discoverSuiteQuestions } from './suite.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXAM_CLI = path.join(HERE, 'exam.mjs');
 const QUESTIONS_DIR = path.join(HERE, 'questions');
+// 预期失败题的数目从题库里数：前提清掉、题目转正时跟着变（转正以后的离线核验见 exam-19）
+const XF = discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR }).expectedFailQuestions.length;
 
 function makeTempDir(t, prefix = 'beiming-exam-test-') {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -37,7 +40,7 @@ test('exam-1 扫描并运行仓库真实公开题库：12 道公开题（level-1
   assert.equal(report.summary.totalQuestions, files.length);
   assert.equal(report.summary.validQuestions, files.length);
   assert.equal(report.summary.invalidQuestions, 0);
-  assert.ok(report.summary.skippedQuestions >= 5, `应至少跳过 5 道 expected-fail 题，实际 ${report.summary.skippedQuestions}`);
+  assert.equal(report.summary.skippedQuestions, XF, `应跳过全部 ${XF} 道 expected-fail 题，实际 ${report.summary.skippedQuestions}`);
   assert.equal(report.summary.evaluatedQuestions, files.length - report.summary.skippedQuestions);
   assert.ok(report.summary.evaluatedQuestions >= 12);
   assert.equal(report.summary.passedQuestions, report.summary.evaluatedQuestions);
@@ -871,7 +874,7 @@ test('exam-15 M4 B18：level-4 三道垫脚题（41-1 / 41-2 / 41-3）纳入 exa
   assert.equal(report.ok, true, JSON.stringify(report.error));
   assert.ok(report.summary.evaluatedQuestions >= 18);
   assert.equal(report.summary.passedQuestions, report.summary.evaluatedQuestions);
-  assert.equal(report.summary.skippedQuestions, 5);
+  assert.equal(report.summary.skippedQuestions, XF);
   for (const id of ['41-1', '41-2', '41-3']) {
     const q = report.questions.find((entry) => entry.id === id);
     assert.ok(q, `缺少 ${id}`);
@@ -894,9 +897,10 @@ test('exam-15 M4 B18：level-4 三道垫脚题（41-1 / 41-2 / 41-3）纳入 exa
 test('exam-16 M4 B19：level-4 四级整镜公开题（42-1）纳入 exam 19 题核验，9 项负对照全拦且缺 gates-m4.json 引用必退 exit 4', async (t) => {
   const report = await runExam({ outDir: null });
   assert.equal(report.ok, true, JSON.stringify(report.error));
-  assert.equal(report.summary.evaluatedQuestions, 19);
-  assert.equal(report.summary.passedQuestions, 19);
-  assert.equal(report.summary.skippedQuestions, 5);
+  assert.equal(report.summary.totalQuestions, 24);
+  assert.equal(report.summary.evaluatedQuestions, 24 - XF);
+  assert.equal(report.summary.passedQuestions, 24 - XF);
+  assert.equal(report.summary.skippedQuestions, XF);
   const q42 = report.questions.find((entry) => entry.id === '42-1');
   assert.ok(q42, '缺少 42-1');
   assert.equal(q42.pass, true);
@@ -981,4 +985,43 @@ test('exam-18 防作弊正式接入考场验收：内置伪造渲染器与参考
   assert.equal(forgedReport.questions[0].score, 0);
   assert.equal(forgedReport.questions[0].antiCheat?.ok, false);
   assert.equal(forgedReport.questions[0].antiCheat?.counterexampleFrame, 1);
+});
+
+test('exam-19 同框混合题 900-1：照参考夹具离线重判七条谓词与两项指标，三种假混合对照全拦；转正以后考试判它过，篡改夹具判不过', async (t) => {
+  const question = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'expected-fail/900-1.json'), 'utf8'));
+  const out = evaluateOfflineQuestion({ question });
+  assert.equal(out.pass, true, out.detail);
+  assert.equal(out.controlsOk, true);
+  assert.equal(out.positiveScore, 1);
+  assert.deepEqual([out.negativeControlsChecked, out.negativeControlsRejected], [3, 3]);
+  for (const text of question.basePredicates) assert.deepEqual(out.predicates[text], { pass: true, basis: 'offline-eval-hybrid' }, text);
+  for (const { metric } of question.scoring) assert.deepEqual(out.metrics[metric], { pass: true, basis: 'offline-eval-hybrid' }, metric);
+
+  // 转正：前提清掉、不再预期失败，考试照参考夹具判它
+  const dir = makeTempDir(t);
+  fs.writeFileSync(path.join(dir, '900-1.json'), JSON.stringify({ ...question, flags: { ...question.flags, expectedFail: false, blockedBy: [] } }, null, 2));
+  const report = await runExam({ questionsDir: dir, outDir: null });
+  assert.equal(report.ok, true, JSON.stringify(report.error));
+  const entry = report.questions.find((q) => q.id === '900-1');
+  assert.deepEqual([entry.status, entry.pass, entry.score, entry.negativeControlsChecked, entry.negativeControlsRejected], ['pass', true, 1, 3, 3]);
+
+  // 篡改夹具：参考读数换成分层硬叠的、成片里多一段 30 帧的冻结、少一种对照，都判不过
+  const fixture = JSON.parse(fs.readFileSync(path.join(HERE, 'refs/level-5/900-1.json'), 'utf8'));
+  const benchDir = path.join(makeTempDir(t), 'beiming', 'bench');
+  fs.mkdirSync(path.join(benchDir, 'refs/level-5'), { recursive: true });
+  const tampered = (mutate) => {
+    const f = structuredClone(fixture);
+    mutate(f.readings);
+    fs.writeFileSync(path.join(benchDir, 'refs/level-5/900-1.json'), JSON.stringify(f));
+    return evaluateOfflineQuestion({ question, benchDir });
+  };
+  const layered = tampered((r) => { r.reference = r.controls.layered; });
+  assert.equal(layered.pass, false);
+  assert.match(layered.detail, /参考读数未通过/);
+  const frozen = tampered((r) => { r.measured.freezes = [{ in: 100, out: 130 }]; });
+  assert.equal(frozen.pass, false);
+  assert.equal(frozen.predicates[question.basePredicates[0]].pass, false);
+  const twoControls = tampered((r) => { delete r.controls.oneWay; });
+  assert.equal(twoControls.pass, false);
+  assert.match(twoControls.detail, /三种对照/);
 });

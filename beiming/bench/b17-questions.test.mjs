@@ -14,6 +14,8 @@ import { discoverQuestions, discoverSuiteQuestions, planFullExam2, runFullExam2 
 const bench = import.meta.dirname;
 const read = (...parts) => JSON.parse(fs.readFileSync(path.join(bench, ...parts), 'utf8'));
 const cases = [['3-1', '03B-1', true], ['31-1', 'X7-1', true], ['1-2', '01-2', false]];
+// 预期失败题的数目从题库里数：前提清掉、题目转正时跟着变（转正以后全卷场次不变，见 b10-b22.test.mjs 的「900-1 转正」一项）
+const XF = discoverSuiteQuestions({ questionsDir: path.join(bench, 'questions') }).expectedFailQuestions.length;
 
 for (const [id, code, included] of cases) {
   test(`${code} 三级题、阶段验收标记和 T3 预算`, () => {
@@ -108,7 +110,7 @@ test('exam 扫描并真实核验至少 15 道公开题（含全部三级题）�
   assert.ok(report.ok, JSON.stringify(report.error));
   assert.ok(report.summary.passedQuestions >= 15);
   assert.equal(report.summary.passedQuestions, report.summary.evaluatedQuestions);
-  assert.equal(report.summary.skippedQuestions, 5);
+  assert.equal(report.summary.skippedQuestions, XF);
   for (const [id] of cases) assert.equal(report.questions.find(q => q.id === id).score, 1);
 });
 
@@ -156,11 +158,11 @@ test('full-2：两周轮抽、23 次计分、门控不占分母、隐藏题不�
     });
     assert.equal(calls.length, 23 + day);
     assert.equal(calls.includes('10-1'), day === 1);
-    assert.equal(result.summary.expectedFailRuns, 5 - day);
+    assert.equal(result.summary.expectedFailRuns, XF - day);
     assert.equal(result.summary.passedRuns, 23);
     assert.equal(result.summary.scoredRuns, 23);
     assert.equal(result.summary.actualTokens, (23 + day) * 37);
-    assert.equal(result.results.length, 28);
+    assert.equal(result.results.length, 23 + XF);
     assert.ok(result.results.every(r => fs.existsSync(r.resultFile)));
     assert.equal(result.summary.historyRows, day + 1);
     for (const file of Object.values(result.outputs)) {

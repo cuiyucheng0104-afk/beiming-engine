@@ -25,7 +25,19 @@
 
 `submission.json` 是做题方写的，只读成片的相对路径和 `cost.gpuSeconds`（自报的开销，只拿来对预算），里面自报的过没过不看。所以没交片时成片相关的项全部不过。
 
-还没核的：`delivery` 在谓词契约里还要色彩标签、黑帧和冻结，这里没查。带 `unmeasured` 项的题用默认判分过不了，结果里的 `unmeasured` 是这类项的条数；要判就传自己的 `judge({ question, worktreeDir, runDir })`，回 `{ metrics: { 指标名: true | { pass } }, predicates: { 断言原文: true | { pass } } }`，这时 `basis` 记 `judge`。
+还没核的：`delivery` 在谓词契约里还要色彩标签、黑帧和冻结，这里没查（同框混合题除外，见下）。带 `unmeasured` 项的题用默认判分过不了，结果里的 `unmeasured` 是这类项的条数；要判就传自己的 `judge({ question, worktreeDir, runDir })`，回 `{ metrics: { 指标名: true | { pass } }, predicates: { 断言原文: true | { pass } } }`，这时 `basis` 记 `judge`。
+
+### 同框混合题 `judgeHybrid`
+
+题目的 `scoring` 里有 `hybrid.mutual-shadow-reflection` 或 `hybrid.color-bleed-occlusion`（考题 900-1）时，`defaultJudge` 整道交给 [hybrid.mjs](hybrid.mjs) 的 `judgeHybrid`，全部谓词和两项指标都由宿主量（`basis: host`）。题面要求做题目录保留成片和渲出它的场景包 `scene/pack.json`：
+
+- **成片**：`observe` 的规格与色彩标签、黑帧与冻结、切点、静止区噪声残差、边缘锯齿度，交 `verify` 的 `evaluateAssertion` 判 `delivery`（含色彩标签、黑帧、冻结）、`no_cut`、`noise_residual`、`alias_edge`。
+- **场景包**：经核心帧源开一个草稿档会话，逐帧要元数据判 `inside_frame`，逐帧穿插查询判 `no_intersect`，主角屏占最大的那一帧出像素算可见比例判 `visible`。
+- **两项指标**：分层抽 16 帧（每层取哪一帧由成片的哈希定），照场景包各渲完整的、去掉卡通的、去掉刚体的三份（半分辨率、带编号层与光路通道）。完整的减去去掉施者的，就是施者在受者身上的效果；按光路通道把受者身上的块分成投影、反射、溢色、遮挡四类，两个方向各一份。成片对每类效果复现了多少记作份额（成片按通道仿射对齐到重渲之后，投到「完整减去掉施者」的方向上），份额、块数、均方根都过下限才算这类效果成立。另有两道门：成片与重渲的一致性（块均方根差、离群块份额），交界带（卡通与刚体交界外 `maxSeamPx + 2` 到 `maxSeamPx + 4` 像素，全分辨率）比内部多出来的误差。
+- **假混合对照**：分层硬叠（卡通永远在上）、按深度合成两份单独渲的、单向（卡通取去掉刚体的那份）由同一批渲染拼出来，走同一个判分，必须每一种都至少一项不过。
+- 门限是未校准的初值（`HYBRID_LIMITS`，题目 `calibration` 是 `uncalibrated`）。场景包不在时要场景的谓词与两项指标判不过。
+
+标准答案 [solutions/level-5/900-1.mjs](solutions/level-5/900-1.mjs) 写场景包、经常驻的渲染程序逐帧渲（`serveRenderer`，不是一帧起一个进程）、编成 bt709 成片。`node beiming/bench/solutions/level-5/900-1.mjs --out <仓库外目录> [--samples N] [--record]` 照 `runExamQuestion` 强制实跑这道题并印出每一项的读数；`--record` 另把量测与读数（含三种对照）写进参考夹具 `refs/level-5/900-1.json`，`exam.mjs` 在题目转正以后照它离线重判。改了判分或门限要重录夹具。
 
 ## 做题进程的隔离
 
@@ -86,6 +98,7 @@
 - `hasBlockedByChanged(currentBlockedBy, previousBlockedBy)`：纯函数。`previousBlockedBy` 为 `null`、`undefined` 或隐藏题落盘脱敏占位 `["[hidden]"]`（元素 `trim()` 后仅含 `"[hidden]"`）时返回 `false`；双方为字符串数组时先对元素做 `trim()` 并过滤空串，再按去重排序集合比较，内容相同返回 `false`，存在增删改返回 `true`；传入既非空值也非字符串数组的非法参数（含数组空洞、非字符串项、代理与访问器）抛 `usageError`（`exitCode: 2`）。
 - `runExamQuestion({ ..., forceExpectedFail = false, previousBlockedBy = null, rerunOnBlockedByChange = false, denyReadDirs = null })`：未开启 `rerunOnBlockedByChange` 时保持向后兼容，照旧 `skip = expectedFail && !forceExpectedFail`；开启 `rerunOnBlockedByChange: true` 时直接复用 `hasBlockedByChanged(blockedBy, prevBlockedBy)` 判定，无变化（含未传 `previousBlockedBy` 或传回脱敏占位 `["[hidden]"]`）则直接跳过（不调 `solver`、`gpuSeconds` 为 `0`、`status: 'expected-fail'`），变化时才放行重跑 `solver` 与 `judge`，隐藏题的 `blockedBy` 原文仍维持 `[hidden]` 脱敏边界。`denyReadDirs` 为可选字符串数组（或 `null`/`undefined`），与环境变量 `BEIMING_DENY_READ_DIRS` 一起收紧 macOS `seatbelt` 拒读目录边界。
 - 公开预期失败题集位于 `beiming/bench/questions/expected-fail/`，已登记 `10-1`（逆光熊猫毛）、`14-1`（雨夜小巷五镜）、`24-1`（`bench.code: 024-1`，僵尸手爬行与后空翻）、`30-2`（`bench.code: 外01-2`，龙头特写）与 `900-1`（`bench.code: B22-1`，同框混合三渲二角色与写实物体），`exam.mjs` 自动发现并记为 `expected-fail` 跳过，不计入失败。
+- 900-1 已带参考夹具：前提清掉、转正以后考试照夹具离线判它，套卷把它单列（见下文「小卷与全卷调度」一节的 `level5Questions`），不用改别的题的计数。
 
 ## 看板
 
@@ -251,7 +264,7 @@ node beiming/bench/board.mjs build --out-dir <目录> [--as-of <YYYY-MM-DD>] [--
 
 代码 [suite.mjs](suite.mjs)（经 [index.mjs](index.mjs) 重导出），测试 `node --test beiming/bench/b13-b14-suite.test.mjs`、`node --test beiming/bench/b18-stepping-stones.test.mjs`、`node --test beiming/bench/b19-level4-exam.test.mjs`。
 
-- **常量与题库发现**：导出 `SUITE_FORMAT = 'bench-suite/0.1'`、`DEFAULT_MINI_MAX_BUDGET_SHARE = 0.4`、`DEFAULT_T2_UNIT_TOKENS = 250_000`、`B18_STEPPING_STONE_IDS = ['41-1', '41-2', '41-3']`、`B19_LEVEL4_SHOT_IDS = ['42-1']` 与 `discoverSuiteQuestions({ questionsDir, hiddenDir })`。递归校验 `questionsDir`（跳过隐藏题，仅收公开题与预期失败题）及可选仓库外 `hiddenDir`（仅收 `flags.hidden === true` 隐藏题），任一题未过 `validateQuestion` 抛 `contract.question-invalid`（exit 4），按 `level` 升序 + `id` 字典序返回 `{ publicQuestions, level3Questions, level4Questions, level4ShotQuestions, hiddenQuestions, expectedFailQuestions }`。
+- **常量与题库发现**：导出 `SUITE_FORMAT = 'bench-suite/0.1'`、`DEFAULT_MINI_MAX_BUDGET_SHARE = 0.4`、`DEFAULT_T2_UNIT_TOKENS = 250_000`、`B18_STEPPING_STONE_IDS = ['41-1', '41-2', '41-3']`、`B19_LEVEL4_SHOT_IDS = ['42-1']` 与 `discoverSuiteQuestions({ questionsDir, hiddenDir })`。递归校验 `questionsDir`（跳过隐藏题，仅收公开题与预期失败题）及可选仓库外 `hiddenDir`（仅收 `flags.hidden === true` 隐藏题），任一题未过 `validateQuestion` 抛 `contract.question-invalid`（exit 4），按 `level` 升序 + `id` 字典序返回 `{ publicQuestions, level3Questions, level4Questions, level4ShotQuestions, level5Questions, hiddenQuestions, expectedFailQuestions }`。不再预期失败的五级题单列在 `level5Questions`，不并进 `publicQuestions`：全卷二到四要的公开题固定是 12 道一、二级题，五级题不进小卷和全卷，由 `exam.mjs` 照参考夹具离线核验。
 - **每日小卷 `planMiniExam`（B13）**：按 `start = (dayIndex * count) % N` 从排序后的公开题中连续取 `min(count, N)` 题（`count = 6` 时两天轮完 12 题无重复，`count = 3` 时四天轮完），按 `(dayIndex + i) % models.length` 交替分配给 1–2 个模型家族；强制核验 `estimatedTokens <= Math.floor(validationBudgetTokens * maxBudgetShare)`（默认不超过当天验证栏的 40%），超限时 `onOverBudget === 'reject'` 抛 `RangeError`（`code = 'budget.exceeds-daily-cap'`），`'trim'` 自动裁减题数至预算上限内（不足 1 题仍拒），返回深冻结计划。
 - **全卷一 `planFullExam1`（B14）**：要求 `models` 恰含 2 个不重复模型家族；公开题（12 道）× 双家族（24 次）+ 仓库外一二级隐藏题（默认 3 道，传 `hiddenCount: 0` 可无隐藏题干跑，不足时抛 `RangeError`）× 单一模型家族（`hiddenModel ?? models[0]`，3 次）合计 27 次计分运行；预期失败题逐一通过 `hasBlockedByChanged` 门控，未变时 `forceExpectedFail: false`（0 solver 调用、直接落 `expected-fail`），变化时 `forceExpectedFail: true` 放行重跑。
 - **全卷二 `planFullExam2`（B15）、全卷三 `planFullExam3`（B16 / B18）与全卷四 `planFullExam4`（B16 / B19）**：全卷二在第一家族 12 道一二级题 + 第二家族按 UTC 自然周奇偶轮抽 6 道 + 2 道三级阶段验收题（`3-1`、`31-1`）+ 3 道一二级隐藏题上执行精确 23 次计分；全卷三在全卷二 23 次基础上叠加 B18 三道四级垫脚题（`41-1` 线性 HDR 后期链对拍、`41-2` 多段扫掠脊线运动学、`41-3` 指数阻尼吐息粒子闭式重放），执行精确 26 次计分；全卷四在全卷三 26 次基础上叠加 B19 第 4 级整镜公开题 `42-1`（峡谷吐息整镜）与 1 道仓库外四级整镜隐藏变体（按 `level === 4 || ext['bench.variantOf'] === '42-1'` 结构筛选），执行精确 28 次计分。全部四级公开题与隐藏变体统一通过 `gateRef` 引用单一公开锁定阈值源 `beiming/bench/questions/level-4/gates-m4.json`（`evaluate-b18.mjs` / `evaluate-b19.mjs` / `solutions/level-4/run-b18.mjs` / `solutions/level-4/run-b19.mjs`），题目内不重复写门限数字；`b19-level4-exam.test.mjs` 同时验证 FX15 跨题复用涨分（M4 卡 `post.grade-cl` 与 `time.bake` 在非 M4 考题 `1-2` 与 `23-1` 的真实评分器下带来 `Δscore > 0` 提升至满分）。

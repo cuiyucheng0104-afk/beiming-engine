@@ -31,6 +31,8 @@ import {
 const BENCH_DIR = import.meta.dirname;
 const readJson = (...parts) => JSON.parse(fs.readFileSync(path.join(BENCH_DIR, ...parts), 'utf8'));
 const readText = (...parts) => fs.readFileSync(path.join(BENCH_DIR, ...parts), 'utf8');
+// 预期失败题的数目从题库里数：前提清掉、题目转正时跟着变（转正以后全卷场次不变，见 b10-b22.test.mjs 的「900-1 转正」一项）
+const XF = discoverSuiteQuestions({ questionsDir: path.join(BENCH_DIR, 'questions') }).expectedFailQuestions.length;
 
 const STEPPING_STONES = [
   [
@@ -279,7 +281,7 @@ test('B18-6: exam.mjs 纳入 level-4 三道垫脚题（18 道公开题全过 + 5
   assert.equal(report.exitCode, 0);
   assert.ok(report.summary.passedQuestions >= 18);
   assert.equal(report.summary.passedQuestions, report.summary.evaluatedQuestions);
-  assert.equal(report.summary.skippedQuestions, 5);
+  assert.equal(report.summary.skippedQuestions, XF);
   assert.equal(report.summary.totalQuestions, report.summary.evaluatedQuestions + report.summary.skippedQuestions);
   for (const [id] of STEPPING_STONES) {
     const qReport = report.questions.find((q) => q.id === id);
@@ -355,8 +357,8 @@ test('B18-7: suite.mjs 保持 full-2 23 场不变，新增 full-3 精确 26 场�
   assert.equal(calls.length, 26);
   assert.equal(res3.summary.scoredRuns, 26);
   assert.equal(res3.summary.passedRuns, 26);
-  assert.equal(res3.summary.expectedFailRuns, 5);
-  assert.equal(res3.results.length, 31);
+  assert.equal(res3.summary.expectedFailRuns, XF);
+  assert.equal(res3.results.length, 26 + XF);
   for (const file of Object.values(res3.outputs)) {
     const text = fs.readFileSync(file, 'utf8');
     assert.ok(!text.includes(marker) && !text.includes(root) && !text.includes(hiddenDir));
