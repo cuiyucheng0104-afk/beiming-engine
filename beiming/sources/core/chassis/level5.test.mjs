@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught, lightNegativeCaughtAll, lightGroups, worldLightGroup } from './level5.mjs';
+import { ADAPTIVE, LIGHT_NEGATIVE, LIMITS, SUN_ANGLE_NEGATIVE_MIN, REF_FILTER, REQUIRED, adaptiveArgs, adaptiveNegativeItems, canDeriveWorldLightgroup, colorPercentiles, compareAdaptive, coreArgs, coreLayer, deriveWorldLightgroup, judgeChannel, judgedChannels, lampPowerNegative, level5Points, lumaPercentiles, percentile, scaledLightsPack, zeroSunAnglePack, lightNegativeCaught, lightNegativeCaughtAll, lightGroups, worldLightGroup } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -254,9 +254,32 @@ test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.10；
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights[0], { name: 'key', watts: 20 }, '原来的场景包不动');
   fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'sun' }] }));
   assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /负对照改不了它的功率/);
+  // 平行光没有 watts：乘的是辐照度
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'key', watts: 20 }, { name: 'sun', type: 'sun', irradiance: 3 }] }));
+  scaledLightsPack(src, LIGHT_NEGATIVE, out);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights.map((l) => l.watts ?? l.irradiance), [22, 3 * LIGHT_NEGATIVE]);
   // 灯表带 watts 列：渲染读的是表，改清单不起作用，拒绝
   fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'key', watts: 20 }], frames: { lights: { fields: ['mat16', 'watts'] } } }));
   assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /逐帧给.*负对照改不了它的功率/);
+});
+
+test('平行光张角的负对照：场景包抄一份，每盏平行光的张角置 0；没有张角不小于 1° 的平行光时不适用；原包不动', (t) => {
+  const root = tmp(t), src = path.join(root, 'p'), out = path.join(root, 'work', 'p');
+  fs.mkdirSync(src, { recursive: true });
+  const write = (lights) => fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights }));
+  const deg = Math.PI / 180;
+  assert.equal(SUN_ANGLE_NEGATIVE_MIN, deg);
+  const lights = [{ name: 'key', type: 'area-rect', watts: 20 }, { name: 'sun', type: 'sun', irradiance: 3, angle: 2 * deg }, { name: 'moon', type: 'sun', irradiance: 1 }];
+  write(lights);
+  assert.equal(zeroSunAnglePack(src, out), out);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights, [lights[0], { ...lights[1], angle: 0 }, { ...lights[2], angle: 0 }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights, lights, '原来的场景包不动');
+  for (const none of [[lights[0]], [lights[2]], [{ ...lights[1], angle: 0.5 * deg }], [{ ...lights[1], angle: 0 }], []]) {
+    write(none);
+    assert.equal(zeroSunAnglePack(src, path.join(root, 'work', 'q')), null, JSON.stringify(none));
+    assert.ok(!fs.existsSync(path.join(root, 'work', 'q')), '不适用时不抄');
+  }
+  assert.throws(() => { write(lights); zeroSunAnglePack(src, path.join(src, 'copy')); }, /和原包重叠/);
 });
 
 test('分灯组的负对照：场景包目录、里面的文件是软链接时抄的是实际内容，原包一个字节不动', (t) => {

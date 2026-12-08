@@ -21,11 +21,13 @@
 //   另判 color 的亮度（Rec.709）第 level5.percentiles 分位：核心 16 个种子的均值图对参考包收敛图，相对差 ≤ level5.percentileRel。
 //   参考的那一分位是 0 时（世界对相机不可见，背景全黑，低分位落在背景上）相对差没有意义：核心也是 0 算一致，否则判不过。
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
-//   负对照两条，各出 4 个种子：
+//   负对照两条，各出 4 个种子（场景包里有张角不小于 1° 的平行光时另加第三条，见下）：
 //     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
 //     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE，每一个分灯组层都必须从过变成不过：同一批种子（正式那一轮生产参考的前
 //     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。参考和核心这一层没乘、
 //     乘了都全黑的（这盏灯照不到这一帧，乘了还是全黑）不计入；计入的层一层都没有时不算判出。
+//     场景包里有张角（lights[].angle）不小于 1° 的平行光时：场景包抄一份、每盏平行光的张角置 0（影子的边变硬），同一批种子没改之前
+//     过的层里至少一层要变成不过。张角只动直射光的逐像素分布、不动总量，靠 HDR-FLIP 那一条判出。
 //   自适应采样（--compare-adaptive）：同一（场景包, 帧）每一套另开自适应采样（render-pack --adaptive-threshold ADAPTIVE.threshold，
 //   最少样本数取参考包采样数的四分之三，见 ADAPTIVE）再出 16 个种子判一遍。开了的那一轮判这几项：每一层的能量比、color 的 HDR-FLIP
 //   对地板、亮度分位；子层（光路通道、分灯组）的 HDR-FLIP 照算、写进报告，这一层的 floor.recordOnly 为真，只记不判；不算 Welch。
@@ -288,29 +290,51 @@ export function coreLayer(dir, name, n, worldCtx = null) {
   return readF32(file);
 }
 
-/** 分灯组的负对照用：场景包抄一份到 out，每盏灯的功率乘 factor。场景包目录是软链接时抄的是它指向的实际目录；副本里的清单先删再
- *  写成新的普通文件（原包里的清单若本身是软链接，副本里的那个也是，直接写会写回原包） */
-export function scaledLightsPack(packDir, factor, out) {
+/** 负对照用：场景包抄一份到 out，清单交给 edit(pack, name) 改（它返回 false：这条负对照对这个包不适用，不抄，返回 null）。场景包目录是
+ *  软链接时抄的是它指向的实际目录；副本里的清单先删再写成新的普通文件（原包里的清单若本身是软链接，副本里的那个也是，直接写会写回原包） */
+function editedPack(packDir, out, what, edit) {
   const src = fs.realpathSync(packDir), name = path.basename(packDir);
   const pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
-  if (Array.isArray(pack.lights) && pack.lights.length === 0) return null;
+  if (edit(pack, name) === false) return null;
   // 删旧副本之前先看清它在哪：副本的位置和原包是同一处、或一个在另一个里面，删了就是删原包
   const parent = path.dirname(path.resolve(out));
   fs.mkdirSync(parent, { recursive: true });
   const dst = fs.existsSync(out) ? fs.realpathSync(out) : path.join(fs.realpathSync(parent), path.basename(out));
   const within = (a, b) => a === b || a.startsWith(b + path.sep);
-  if (within(dst, src) || within(src, dst)) throw new Error(`${name} 的副本位置（${out}）和原包重叠：分灯组的负对照不动原包`);
+  if (within(dst, src) || within(src, dst)) throw new Error(`${name} 的副本位置（${out}）和原包重叠：${what}不动原包`);
   fs.rmSync(out, { recursive: true, force: true });
   fs.cpSync(src, out, { recursive: true, dereference: true });
   const file = path.join(out, 'pack.json');
-  // shortcut: 只认功率写在清单 lights[].watts 里的灯；平行光或功率逐帧给的场景包进第 5 级时再补
-  if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${name} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
-  // 灯表带 watts 列时渲染读的是表里的（场景包契约 5.5），改清单不起作用
-  if (pack.frames?.lights?.fields?.includes('watts')) throw new Error(`${name} 的灯功率逐帧给（frames.lights 带 watts 列），渲染读的是表、不是清单：分灯组的负对照改不了它的功率`);
-  for (const l of pack.lights) l.watts *= factor;
   fs.rmSync(file, { force: true });
   fs.writeFileSync(file, `${JSON.stringify(pack, null, 1)}\n`);
   return out;
+}
+
+/** 分灯组的负对照用：场景包抄一份到 out，每盏灯的功率乘 factor（平行光乘的是辐照度 irradiance）。没有灯的包返回 null */
+export function scaledLightsPack(packDir, factor, out) {
+  return editedPack(packDir, out, '分灯组的负对照', (pack, name) => {
+    if (Array.isArray(pack.lights) && pack.lights.length === 0) return false;
+    const key = (l) => (l.type === 'sun' ? 'irradiance' : 'watts');
+    // shortcut: 只认功率写在清单里的灯（lights[].watts，平行光是 lights[].irradiance）；功率逐帧给的场景包进第 5 级时再补
+    if (!pack.lights?.length || pack.lights.some((l) => typeof l[key(l)] !== 'number')) throw new Error(`${name} 的灯不全是清单里写 watts（平行光写 irradiance）的：分灯组的负对照改不了它的功率`);
+    // 灯表带 watts 列时渲染读的是表里的（场景包契约 5.5），改清单不起作用
+    if (pack.frames?.lights?.fields?.includes('watts')) throw new Error(`${name} 的灯功率逐帧给（frames.lights 带 watts 列），渲染读的是表、不是清单：分灯组的负对照改不了它的功率`);
+    for (const l of pack.lights) l[key(l)] *= factor;
+    return true;
+  });
+}
+
+/** 平行光张角的负对照管的张角下限（弧度，1°）：比它窄的平行光，张角置 0 之后影子边缘的差在第 5 级的分辨率下不一定判得出，不强求 */
+export const SUN_ANGLE_NEGATIVE_MIN = Math.PI / 180;
+/** 平行光张角的负对照用：场景包抄一份到 out，每盏平行光的张角 angle 置 0（影子的边变硬）。包里没有张角不小于
+ *  SUN_ANGLE_NEGATIVE_MIN 的平行光时不适用，返回 null */
+export function zeroSunAnglePack(packDir, out) {
+  return editedPack(packDir, out, '平行光张角的负对照', (pack) => {
+    const suns = (pack.lights ?? []).filter((l) => l.type === 'sun');
+    if (!suns.some((l) => l.angle >= SUN_ANGLE_NEGATIVE_MIN)) return false;
+    for (const l of suns) l.angle = 0;
+    return true;
+  });
 }
 
 /** 分灯组负对照的一层算不算判出：before 是正式那一轮（没乘）这一层的判定，after 是乘了之后的。同一批种子（前 count 个；HDR-FLIP 两边都用
@@ -470,6 +494,18 @@ export function lampPowerNegative(root, bin, g, base, log) {
   return { ...control, caught: lightNegativeCaughtAll(channels), channels };
 }
 
+/** 平行光张角的负对照：张角置 0 的副本照生产参考判，同一批种子没改之前过的层里至少一层要变成不过（影子的软硬只动直射光的
+ *  逐像素分布，总量不变：靠的是 HDR-FLIP 那一条） */
+export function sunAngleNegative(root, bin, g, base, log) {
+  const control = { name: '平行光的张角置 0', pack: g.pack, frame: g.frame };
+  const hard = zeroSunAnglePack(path.join(root, 'scene-packs', g.pack), path.join(WORK, 'negative-sun-angle', g.pack));
+  if (hard === null) return { ...control, notApplicable: true, caught: null, channels: [] };
+  log(`负对照：${g.pack} ${control.name}，${NEGATIVE_SEEDS.length} 个种子`);
+  const channels = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: hard, log }).channels
+    .map((c) => ({ ...brief(c), ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
+  return { ...control, caught: channels.some((c) => c.caught), channels };
+}
+
 /** 自适应采样的对照（--compare-adaptive）：rows 是正式那一轮（不开）。每一套开了再判一遍，只判每一层的能量比、color 的 HDR-FLIP、亮度分位
  *  （子层的 HDR-FLIP 只记不判，不算 Welch），这几项的判定要与不开的完全一致，不开的那一轮全判要过；negative 为真时另跑负对照，见文件头 */
 export function adaptiveComparison(root, bin, points, rows, lost, log, negative = true) {
@@ -521,6 +557,8 @@ export async function runLevel5({ root, only, negative = true, compareAdaptive: 
       negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map(brief) });
       const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles.production.channels;
       negatives.push(lampPowerNegative(root, bin, g, base, log));
+      const sun = sunAngleNegative(root, bin, g, base, log);
+      if (!sun.notApplicable) negatives.push(sun);
     }
   }
   const compared = adaptive && points.length ? adaptiveComparison(root, bin, points, rows, lost, log, negative) : null;
