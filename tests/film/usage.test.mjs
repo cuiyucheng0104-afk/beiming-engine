@@ -19,7 +19,7 @@ import {
 } from '../../tools/film/lib/session.mjs';
 import { exec, killAll } from '../../tools/film/lib/proc.mjs';
 import { pathtraceFrameMs, renderPathtraceFrames, createPathtraceStep } from '../../tools/film/lib/pathtrace-steps.mjs';
-import { nativeSteps, nativeStills } from '../../tools/film/lib/native-steps.mjs';
+import { nativeSteps, nativeStills, raeaInfo } from '../../tools/film/lib/native-steps.mjs';
 import { preflight as envPreflight } from '../../tools/env/preflight.mjs';
 import { browserOk } from '../ci/browser.mjs';
 import { ROOT, CLI, runCli, makeWork, cleanupTestRoot, hasTool, removeLink } from './helpers.mjs';
@@ -550,13 +550,33 @@ test('原生 B 路线（native-steps.mjs）：登记 native/run.json 与多批�
   const origRaea = process.env.RAEA_BIN;
   try {
     // 假 RAEA_BIN（仅用于 raeaInfo() 通过检查）
+    const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'engine/native/runtime.lock.json'), 'utf8'));
     const rtBin = path.join(dir, 'rt', 'bin');
     fs.mkdirSync(rtBin, { recursive: true });
-    fs.mkdirSync(path.join(dir, 'rt', 'share', 'raea'), { recursive: true });
-    const fakeBin = path.join(rtBin, 'raea');
+    fs.mkdirSync(path.join(dir, 'rt', 'share', 'beiming_raea'), { recursive: true });
+    const fakeBin = path.join(rtBin, 'beiming-raea');
     fs.writeFileSync(fakeBin, '');
-    fs.writeFileSync(path.join(dir, 'rt', 'share', 'raea', 'VERSION'), '0.1.4\n');
+    fs.writeFileSync(path.join(dir, 'rt', 'share', 'beiming_raea', 'VERSION'), `${lock.version}\n`);
+    fs.writeFileSync(path.join(dir, 'rt', '.beiming-runtime.json'), JSON.stringify({
+      schemaVersion: 2,
+      sourceDir: lock.sourceDir,
+      sourceTree: lock.sourceTree,
+      version: lock.version,
+      binaryName: lock.binaryName,
+      binarySha256: '0'.repeat(64),
+    }) + '\n');
     process.env.RAEA_BIN = fakeBin;
+
+    // 0) raeaInfo 在 runtime.lock.json 缺失、损坏或缺字段时必须 fail-closed（ok: false）
+    const missingLock = raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: path.join(dir, 'no-such.lock.json') });
+    assert.equal(missingLock.ok, false, '缺失 runtime.lock.json 时 raeaInfo 不得返回 ok: true');
+    assert.equal(missingLock.reason, 'bad-lock');
+    const badLockFile = path.join(dir, 'bad.lock.json');
+    fs.writeFileSync(badLockFile, '{not-json');
+    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile }).reason, 'bad-lock');
+    fs.writeFileSync(badLockFile, JSON.stringify({ schemaVersion: 2 }));
+    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile }).reason, 'bad-lock');
+    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin } }).binarySha256, '0'.repeat(64));
 
     // 1) nativeStep：登记 native/run.json 并启用 ipcStop，有效定稿经 closeSession 结算
     const ctx1 = makeMiniCtx(path.join(dir, 'r1'), { command: 'build', kind: 'build', route: 'b' });
