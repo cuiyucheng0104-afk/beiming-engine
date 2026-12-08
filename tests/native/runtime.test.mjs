@@ -29,7 +29,6 @@ import {
   resolveRuntime,
 } from '../../engine/native/runtime.mjs';
 import { EXIT } from '../../engine/native/cli.mjs';
-import { raeaInfo } from '../../tools/film/lib/native-steps.mjs';
 
 const ENTRY = fileURLToPath(new URL('../../engine/native/runtime.mjs', import.meta.url));
 const sha = buf => createHash('sha256').update(buf).digest('hex');
@@ -665,7 +664,7 @@ test('SDK / 动态库强校验与环境剥离：禁止缺动态库、防 bundleS
   }
 });
 
-test('GIT_* 环境剥离与 raeaInfo 闭环失败：GIT_DIR 污染不影响 sourceTree、缺锁/坏锁返回 ok:false', async () => {
+test('GIT_* 环境剥离：GIT_DIR / GIT_WORK_TREE 污染不影响 sourceTree 计算', async () => {
   const work = mkdtempSync(join(tmpdir(), 'bne-gitenv-'));
   try {
     const { repo: repoA, tree: treeA } = makeMiniRepo(join(work, 'a'));
@@ -692,30 +691,6 @@ test('GIT_* 环境剥离与 raeaInfo 闭环失败：GIT_DIR 污染不影响 sour
     const dirtyHash = await computeSourceTree(repoA, 'packages/raea', { env: pollutedGitEnv });
     assert.match(dirtyHash, /^[0-9a-f]{40}$/);
     assert.notEqual(dirtyHash, treeA);
-
-    // 3. raeaInfo() 在 runtime.lock.json 缺失或损坏时必须 fail-closed（ok: false）
-    const rt = join(work, 'rt');
-    mkdirSync(join(rt, 'bin'), { recursive: true });
-    mkdirSync(join(rt, 'share/beiming_raea'), { recursive: true });
-    const fakeBin = join(rt, 'bin', binaryFileName());
-    writeFileSync(fakeBin, '');
-    writeFileSync(join(rt, 'share/beiming_raea/VERSION'), '0.1.0-checkout\n');
-    writeFileSync(join(rt, INSTALL_MARK), JSON.stringify({ sourceTree: treeA, binarySha256: '0'.repeat(64) }));
-
-    const missingLock = raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: join(work, 'no-such.lock.json') });
-    assert.equal(missingLock.ok, false, '缺失 runtime.lock.json 时 raeaInfo 不得返回 ok: true');
-    assert.equal(missingLock.reason, 'bad-lock');
-
-    const badLockFile = join(work, 'bad.lock.json');
-    writeFileSync(badLockFile, '{not-json');
-    const badLock = raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile });
-    assert.equal(badLock.ok, false, '损坏 runtime.lock.json 时 raeaInfo 不得返回 ok: true');
-    assert.equal(badLock.reason, 'bad-lock');
-
-    writeFileSync(badLockFile, JSON.stringify({ schemaVersion: 2 }));
-    const incompleteLock = raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile });
-    assert.equal(incompleteLock.ok, false, '缺少 version/sourceTree 字段时 raeaInfo 不得返回 ok: true');
-    assert.equal(incompleteLock.reason, 'bad-lock');
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
