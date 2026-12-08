@@ -32,6 +32,9 @@ function makeTempDir(t, prefix = 'beiming-b10-b22-') {
   return dir;
 }
 
+// 预期失败题从题库里数：前提清掉、题目转正时这些计数跟着变，不用逐处改（转正以后公开题与全卷场次不变，见「900-1 转正」一项）
+const XF_IDS = bench.discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR }).expectedFailQuestions.map((e) => e.question.id);
+
 const allPassJudge = ({ question }) => ({
   metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
   predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, true])),
@@ -43,7 +46,7 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
     { file: '14-1.json', id: '14-1', level: 4, benchCode: undefined },
     { file: '24-1.json', id: '24-1', level: 5, benchCode: '024-1' },
     { file: '30-2.json', id: '30-2', level: 5, benchCode: '外01-2' },
-    { file: '900-1.json', id: '900-1', level: 5, benchCode: 'B22-1' },
+    { file: '900-1.json', id: '900-1', level: 5, benchCode: 'B22-1', refs: ['bench/refs/level-5/900-1.json'] },
   ];
   const actualFiles = fs.readdirSync(EXPECTED_FAIL_DIR).filter((f) => f.endsWith('.json')).sort();
   assert.deepEqual(actualFiles, expected.map((e) => e.file).sort());
@@ -62,7 +65,8 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
     assert.equal(q.flags.expectedFail, true);
     assert.equal(q.flags.hidden, false);
     assert.ok(q.flags.blockedBy.length >= 1);
-    assert.equal('refs' in q, false, `${spec.file} 无参考夹具时省略 refs`);
+    // 无参考夹具时省略 refs；900-1 的夹具是宿主实跑标准答案录下的量测与读数（前提清掉之后离线核验用）
+    assert.deepEqual(q.refs, spec.refs, `${spec.file} 的 refs`);
     if (spec.benchCode !== undefined) {
       assert.equal(q.ext?.['bench.code'], spec.benchCode);
     }
@@ -78,7 +82,7 @@ test('B10/B22-1: expected-fail/ 下 5 道预期失败题存在、过 B1 校验�
   assert.deepEqual(b22.flags.blockedBy, ['核心接管写实（core 路径追踪写实接管）']);
 });
 
-test('B10/B22-2: runExam 自动发现并跳过 5 道 expected-fail 题，且既有 12 道公开题全部通过', async (t) => {
+test('B10/B22-2: runExam 自动发现并跳过全部 expected-fail 题，且既有 12 道公开题全部通过', async (t) => {
   const outDir = makeTempDir(t);
   const report = await runExam({ outDir });
   assert.equal(report.ok, true, JSON.stringify(report.error));
@@ -86,13 +90,13 @@ test('B10/B22-2: runExam 自动发现并跳过 5 道 expected-fail 题，且既�
   assert.ok(report.summary.totalQuestions >= 17);
   assert.equal(report.summary.validQuestions, report.summary.totalQuestions);
   assert.equal(report.summary.invalidQuestions, 0);
-  assert.ok(report.summary.skippedQuestions >= 5);
+  assert.equal(report.summary.skippedQuestions, XF_IDS.length);
   assert.equal(report.summary.evaluatedQuestions, report.summary.totalQuestions - report.summary.skippedQuestions);
   assert.ok(report.summary.evaluatedQuestions >= 12);
   assert.equal(report.summary.passedQuestions, report.summary.evaluatedQuestions);
   assert.equal(report.summary.failedQuestions, 0);
 
-  for (const id of ['10-1', '14-1', '24-1', '30-2', '900-1']) {
+  for (const id of XF_IDS) {
     const entry = report.questions.find((q) => q.id === id);
     assert.ok(entry, `报告缺少 ${id}`);
     assert.equal(entry.valid, true, id);
@@ -286,7 +290,7 @@ test('B22-4: runExamQuestion 对 B22 (900-1.json) 默认与 blockedBy 未变不�
   );
 });
 
-test('B10/B22-5: 看板纳入 5 道预期失败题并校验隐藏题投影与零泄露', (t) => {
+test('B10/B22-5: 看板纳入全部预期失败题并校验隐藏题投影与零泄露', (t) => {
   const realQuestions = fs.readdirSync(QUESTIONS_DIR, { recursive: true })
     .filter((f) => String(f).endsWith('.json'))
     .map((f) => JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, String(f)), 'utf8')));
@@ -324,7 +328,7 @@ test('B10/B22-5: 看板纳入 5 道预期失败题并校验隐藏题投影与零
     assert.equal(hiddenKey in pub, false, `公开投影不得包含 ${hiddenKey}`);
   }
 
-  const publicResults = ['10-1', '14-1', '24-1', '30-2', '900-1'].map((questionId) => ({
+  const publicResults = XF_IDS.map((questionId) => ({
     format: 'bench-result/0.1',
     questionId,
     source: 'three',
@@ -342,12 +346,9 @@ test('B10/B22-5: 看板纳入 5 道预期失败题并校验隐藏题投影与零
     results: publicResults,
   });
   const publicHtml = renderBoardHtml(publicBoard);
-  assert.ok(publicBoard.reverseIndicators.expectedFailQuestions.count >= 5);
-  assert.deepEqual(
-    ['10-1', '14-1', '24-1', '30-2', '900-1'].filter((id) => publicBoard.reverseIndicators.expectedFailQuestions.ids.includes(id)),
-    ['10-1', '14-1', '24-1', '30-2', '900-1'],
-  );
-  for (const id of ['10-1', '14-1', '24-1', '30-2', '900-1']) {
+  assert.ok(publicBoard.reverseIndicators.expectedFailQuestions.count >= XF_IDS.length);
+  assert.deepEqual(XF_IDS.filter((id) => publicBoard.reverseIndicators.expectedFailQuestions.ids.includes(id)), XF_IDS);
+  for (const id of XF_IDS) {
     const row = publicBoard.matrix.rows.find((r) => r.questionId === id);
     assert.ok(row, id);
     assert.equal(row.expectedFail, true, id);
@@ -377,7 +378,7 @@ test('B10/B22-5: 看板纳入 5 道预期失败题并校验隐藏题投影与零
   });
   const html = renderBoardHtml(board);
 
-  assert.ok(board.reverseIndicators.expectedFailQuestions.count >= 5);
+  assert.ok(board.reverseIndicators.expectedFailQuestions.count >= XF_IDS.length);
   const hiddenRow = board.matrix.rows.find((r) => r.questionId === '29-901');
   assert.equal(hiddenRow.hidden, true);
   assert.equal(hiddenRow.title, '隐藏题 29-901');
@@ -624,4 +625,56 @@ fs.writeFileSync('r3-out.json', JSON.stringify({
   assert.equal(out.siblingDirErr, 'EPERM');
   assert.equal(out.desktopListErr, 'EPERM');
   assert.equal(out.trailingFileErr, 'EPERM');
+});
+
+test('needs 落地：题目 needs 里的能力名都落得到实处（卡的 id，或核心帧源能力声明里的 ext 键），没落地的欠账只减不增', async () => {
+  const cardsDir = path.join(REPO, 'beiming/cards');
+  const cardIds = new Set(fs.readdirSync(cardsDir, { recursive: true })
+    .filter((f) => path.basename(String(f)) === 'card.json')
+    .map((f) => JSON.parse(fs.readFileSync(path.join(cardsDir, String(f)), 'utf8')).id));
+  const { caps } = await import('../sources/core/caps.mjs');
+  const capsExt = new Set(Object.keys(caps('test').ext ?? {}));
+  assert.ok(capsExt.has('core.pathtrace-hybrid'), '核心帧源要声明同框混合（900-1 的 needs）');
+  // 欠账：题目等着的卡还没有。只许减少：卡落地了这里会对不上，把那一项删掉；新题的 needs 一项也不许落空
+  const DEBT = {
+    '10-1': ['fx.volumetric-beam', 'shade.shell-fur'],
+    '14-1': ['fx.rain-ripple'],
+    '24-1': ['probe.contact', 'probe.joint-vel', 'rig.skeleton'],
+    '30-2': ['form.sdf-nets', 'shade.scales'],
+  };
+  const unresolved = {};
+  for (const f of fs.readdirSync(QUESTIONS_DIR, { recursive: true }).filter((x) => String(x).endsWith('.json'))) {
+    const q = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, String(f)), 'utf8'));
+    const miss = (q.needs ?? []).filter((n) => !cardIds.has(n) && !capsExt.has(n)).sort();
+    if (miss.length) unresolved[q.id] = miss;
+  }
+  assert.deepEqual(unresolved, DEBT, 'needs 里写的能力要么是一张卡的 id（beiming/cards/**/card.json），要么是帧源能力声明 ext 里的键');
+});
+
+test('900-1 转正：前提清掉转正以后，五级题单列、不并进公开题，全卷一到四的场次不变', (t) => {
+  const root = makeTempDir(t, 'beiming-b22-flip-');
+  const questionsDir = path.join(root, 'questions'), hiddenDir = path.join(root, 'hidden');
+  fs.cpSync(QUESTIONS_DIR, questionsDir, { recursive: true });
+  const file = path.join(questionsDir, 'expected-fail', '900-1.json');
+  const q = JSON.parse(fs.readFileSync(file, 'utf8'));
+  q.flags = { ...q.flags, expectedFail: false, blockedBy: [] };
+  fs.writeFileSync(file, JSON.stringify(q, null, 2));
+  fs.mkdirSync(hiddenDir);
+  const hidden = { hidden: true, expectedFail: false, blockedBy: [] };
+  const base = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/01-1.json'), 'utf8'));
+  for (const id of ['91-1', '92-1', '93-1']) fs.writeFileSync(path.join(hiddenDir, `${id}.json`), JSON.stringify({ ...base, id, refs: [], flags: hidden }));
+  const shot = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-4/42-1.json'), 'utf8'));
+  delete shot.refs;
+  fs.writeFileSync(path.join(hiddenDir, '94-101.json'), JSON.stringify({ ...shot, id: '94-101', flags: hidden, ext: { 'bench.variantOf': '42-1' } }));
+
+  const bank = bench.discoverSuiteQuestions({ questionsDir, hiddenDir });
+  assert.deepEqual(bank.level5Questions.map((e) => e.question.id), ['900-1']);
+  assert.equal(bank.publicQuestions.length, 12);
+  assert.deepEqual(bank.expectedFailQuestions.map((e) => e.question.id), XF_IDS.filter((id) => id !== '900-1'));
+  const models = ['family-a', 'family-b'], asOf = '2026-12-08';
+  for (const [plan, runs] of [[bench.planFullExam1, 27], [bench.planFullExam2, 23], [bench.planFullExam3, 26], [bench.planFullExam4, 28]]) {
+    const p = plan({ ...bank, models, asOf });
+    assert.equal(p.scoredRunCount, runs, p.kind);
+    assert.equal(p.runs.some((r) => r.questionId === '900-1'), false, p.kind);
+  }
 });

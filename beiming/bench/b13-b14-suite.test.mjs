@@ -31,6 +31,9 @@ function makeTempDir(t, prefix = 'beiming-b13-b14-') {
   return dir;
 }
 
+// 预期失败题从题库里数：前提清掉、题目转正时这些计数跟着变，不用逐处改（转正以后公开题与全卷场次不变，见 b10-b22.test.mjs 的「900-1 转正」一项）
+const XF_IDS = discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR }).expectedFailQuestions.map((e) => e.question.id);
+
 const allPassJudge = ({ question }) => ({
   metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
   predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, true])),
@@ -93,7 +96,7 @@ test('B13/B14-0: index.mjs 正确重导出全部 suite 公共符号与常量', (
 test('B13-1: 两天/四天确定性轮转覆盖 12/12 公开题无重复，且严格执行 40% 日预算门控', (t) => {
   const discovered = discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR });
   assert.equal(discovered.publicQuestions.length, 12);
-  assert.equal(discovered.expectedFailQuestions.length, 5);
+  assert.ok(discovered.expectedFailQuestions.length >= 1);
   assert.equal(discovered.hiddenQuestions.length, 0);
 
   // count = 6：两天精确轮完 12/12 道公开题，零重复
@@ -274,7 +277,7 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
   const discovered = discoverSuiteQuestions({ questionsDir: QUESTIONS_DIR, hiddenDir });
   assert.equal(discovered.publicQuestions.length, 12);
   assert.equal(discovered.hiddenQuestions.length, 3);
-  assert.equal(discovered.expectedFailQuestions.length, 5);
+  assert.deepEqual(discovered.expectedFailQuestions.map((e) => e.question.id), XF_IDS);
 
   assert.throws(
     () => planFullExam1({ publicQuestions: discovered.publicQuestions, hiddenQuestions: discovered.hiddenQuestions, models: ['only-one'] }),
@@ -299,7 +302,7 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
   assert.equal(dryNoHidden.scoredRunCount, 24);
   assert.equal(dryNoHidden.hiddenRunCount, 0);
 
-  // 1) 默认 blockedBy 未变：精确执行 27 次计分运行（12×2 + 3），5 道 expected-fail 全部 0 solver 调用跳过
+  // 1) 默认 blockedBy 未变：精确执行 27 次计分运行（12×2 + 3），expected-fail 题全部 0 solver 调用跳过
   const solverCalls1 = [];
   const res1 = await runExamSuite({
     mode: 'full-1',
@@ -319,20 +322,20 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
   assert.equal(res1.plan.publicRunCount, 24);
   assert.equal(res1.plan.hiddenRunCount, 3);
   assert.equal(res1.plan.scoredRunCount, 27);
-  assert.equal(res1.plan.expectedFailCount, 5);
+  assert.equal(res1.plan.expectedFailCount, XF_IDS.length);
   assert.deepEqual(res1.plan.rerunExpectedFailIds, []);
   assert.equal(solverCalls1.length, 27);
   assert.equal(res1.summary.scoredRuns, 27);
   assert.equal(res1.summary.passedRuns, 27);
-  assert.equal(res1.summary.expectedFailRuns, 5);
+  assert.equal(res1.summary.expectedFailRuns, XF_IDS.length);
   assert.equal(res1.summary.hiddenRuns, 3);
-  assert.equal(res1.summary.totalRuns, 32);
+  assert.equal(res1.summary.totalRuns, 27 + XF_IDS.length);
 
-  // 验证 27+5 份 result.json 均已实际落盘
+  // 验证 27 份计分与全部 expected-fail 的 result.json 均已实际落盘
   for (const r of res1.results) {
     assert.ok(fs.existsSync(r.resultFile), `缺少 result.json: ${r.questionId}`);
   }
-  for (const efId of ['10-1', '14-1', '24-1', '30-2', '900-1']) {
+  for (const efId of XF_IDS) {
     const ef = res1.results.find((r) => r.questionId === efId);
     assert.ok(ef);
     assert.equal(ef.status, 'expected-fail');
@@ -345,8 +348,8 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
   const html1 = fs.readFileSync(res1.outputs.boardHtml, 'utf8');
   const report1 = JSON.parse(fs.readFileSync(res1.outputs.suiteReport, 'utf8'));
 
-  assert.ok(board1.reverseIndicators.expectedFailQuestions.count >= 5);
-  assert.equal(board1.matrix.scoredCells, 32);
+  assert.ok(board1.reverseIndicators.expectedFailQuestions.count >= XF_IDS.length);
+  assert.equal(board1.matrix.scoredCells, 27 + XF_IDS.length);
   for (const hiddenId of ['91-1', '92-1', '93-1']) {
     const row = board1.matrix.rows.find((r) => r.questionId === hiddenId);
     assert.ok(row, `看板应包含隐藏题行 ${hiddenId}`);
@@ -359,17 +362,11 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
     assert.equal(combinedOutputs.includes(secret), false, `输出泄露了敏感内容: ${secret}`);
   }
 
-  // 2) 当 1 道 expected-fail 题（10-1）的 blockedBy 较 previousBlockedBy 变化时，仅该题自动放行重跑，其余 4 道保持跳过
+  // 2) 当 1 道 expected-fail 题（10-1）的 blockedBy 较 previousBlockedBy 变化时，仅该题自动放行重跑，其余保持跳过
   const evalRoot2 = path.join(root, 'evals-run2');
   const boardDir2 = path.join(root, 'board-run2');
   const efQuestions = Object.fromEntries(discovered.expectedFailQuestions.map((e) => [e.question.id, e.question]));
-  const previousBlockedBy = {
-    '10-1': ['旧阻塞：已解封'],
-    '14-1': [...efQuestions['14-1'].flags.blockedBy],
-    '24-1': [...efQuestions['24-1'].flags.blockedBy],
-    '30-2': [...efQuestions['30-2'].flags.blockedBy],
-    '900-1': [...efQuestions['900-1'].flags.blockedBy],
-  };
+  const previousBlockedBy = Object.fromEntries(Object.entries(efQuestions).map(([id, q]) => [id, id === '10-1' ? ['旧阻塞：已解封'] : [...q.flags.blockedBy]]));
 
   const solverCalls2 = [];
   const res2 = await runExamSuite({
@@ -393,8 +390,8 @@ test('B14-1: 全卷一 27 次计分 + 预期失败门控 + 隐藏题零泄露端
   assert.equal(solverCalls2.includes('10-1'), true);
   assert.equal(res2.summary.scoredRuns, 28);
   assert.equal(res2.summary.passedRuns, 28);
-  assert.equal(res2.summary.expectedFailRuns, 4);
-  for (const keptId of ['14-1', '24-1', '30-2', '900-1']) {
+  assert.equal(res2.summary.expectedFailRuns, XF_IDS.length - 1);
+  for (const keptId of XF_IDS.filter((id) => id !== '10-1')) {
     assert.equal(solverCalls2.includes(keptId), false);
     assert.equal(res2.results.find((r) => r.questionId === keptId).status, 'expected-fail');
   }
@@ -535,7 +532,7 @@ test('B16-full-3: 保持 full-2 23 场不变，新增 full-3 精确 26 场计分
   });
   assert.equal(res3.summary.scoredRuns, 26);
   assert.equal(res3.summary.passedRuns, 26);
-  assert.equal(res3.summary.expectedFailRuns, 5);
+  assert.equal(res3.summary.expectedFailRuns, XF_IDS.length);
 });
 
 function resolveTestFfprobe(root) {

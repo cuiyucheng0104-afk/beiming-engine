@@ -242,7 +242,7 @@ function loadAndValidateQuestions(dir, { isHiddenBank }) {
 
 /**
  * 发现并校验题库题目（公开题、预期失败题与可选外部目录隐藏题）。
- * publicQuestions 供小卷和全卷一使用，三级公开题单列在 level3Questions。
+ * publicQuestions 供小卷和全卷一使用，三级公开题单列在 level3Questions，不再是预期失败的五级题单列在 level5Questions（不进全卷）。
  */
 export function discoverSuiteQuestions({ questionsDir = DEFAULT_QUESTIONS_DIR, hiddenDir = null } = {}) {
   const qDirRaw = questionsDir === undefined || questionsDir === null
@@ -261,11 +261,14 @@ export function discoverSuiteQuestions({ questionsDir = DEFAULT_QUESTIONS_DIR, h
   const level3Questions = [];
   const level4Questions = [];
   const level4ShotQuestions = [];
+  const level5Questions = [];
   const expectedFailQuestions = [];
   for (const entry of loadAndValidateQuestions(resolvedQuestionsDir, { isHiddenBank: false })) {
     if (entry.question.flags?.hidden === true) continue;
     if (entry.question.flags?.expectedFail === true) expectedFailQuestions.push(entry);
     else if (entry.question.level === 3) level3Questions.push(entry);
+    // 五级题去掉预期失败之后单列，不并进公开题：全卷二到四的公开题固定是 12 道一、二级题，五级题不进这几张卷
+    else if (entry.question.level === 5) level5Questions.push(entry);
     else if (entry.question.level === 4) {
       if (entry.question.ext?.['bench.fullShot'] === true || B19_LEVEL4_SHOT_IDS.includes(entry.question.id)) {
         level4ShotQuestions.push(entry);
@@ -301,6 +304,7 @@ export function discoverSuiteQuestions({ questionsDir = DEFAULT_QUESTIONS_DIR, h
     ...level3Questions,
     ...level4Questions,
     ...level4ShotQuestions,
+    ...level5Questions,
     ...hiddenQuestions,
     ...expectedFailQuestions,
   ], '题库');
@@ -310,6 +314,7 @@ export function discoverSuiteQuestions({ questionsDir = DEFAULT_QUESTIONS_DIR, h
     level3Questions: sortQuestionEntries(level3Questions),
     level4Questions: sortQuestionEntries(level4Questions),
     level4ShotQuestions: sortQuestionEntries(level4ShotQuestions),
+    level5Questions: sortQuestionEntries(level5Questions),
     hiddenQuestions: sortQuestionEntries(hiddenQuestions),
     expectedFailQuestions: sortQuestionEntries(expectedFailQuestions),
   };

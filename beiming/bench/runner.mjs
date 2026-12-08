@@ -23,6 +23,7 @@ import { cutScene } from '../observe/index.mjs';
 import { readProcessAudit } from '../jobs/ledger.mjs';
 import { runAntiCheatChecks } from '../verify/anti-cheat.mjs';
 import { checkAssertion, evaluateAssertion } from '../verify/predicates.mjs';
+import { HYBRID_METRICS, judgeHybrid } from './hybrid.mjs';
 import { projectPublicQuestion, validateQuestion } from './validate-question.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -265,12 +266,14 @@ async function probeDeliverable(file) {
  * 宿主侧的默认判分：只认宿主自己量到的。成片用 ffprobe 实测尺寸、帧率（有理数精确比）、帧数、有没有音轨，对题目的 deliverable。
  * delivery(...) 和 delivery.spec / deliver.spec 看这个实测（basis: 'host'）；no_cut 用 observe 的切点检测加 verify 的求值；
  * 别的谓词和指标还没接量测器，一律不过（basis: 'unmeasured'），要判就传自己的 judge。
+ * 带同框混合指标（hybrid.*）的题整道交给 hybrid.mjs 的 judgeHybrid：成片与做题方留下的场景包都由宿主量，全部谓词和两项指标都是 host。
  * submission.json 是做题方写的，只读成片的相对路径和 cost.gpuSeconds，自报的过没过不看。
  * shortcut: delivery 只核规格和音轨，色彩标签、黑帧、冻结（谓词契约 5.6 第 1 条的其余部分）没核；指标登记表落地后换成它。
  */
-export async function defaultJudge({ question, worktreeDir }) {
+export async function defaultJudge({ question, worktreeDir, runDir }) {
   const submission = readJsonIfExists(path.join(worktreeDir, 'submission.json'));
   const file = findDeliverable(worktreeDir, submission);
+  if (question.scoring.some((s) => HYBRID_METRICS.includes(s.metric))) return judgeHybrid({ question, worktreeDir, file, submission, runDir });
   const got = file && await probeDeliverable(file);
   const want = question.deliverable, [wantNum, wantDen] = want.fps.split('/').map(Number);
   const specOk = Boolean(got) && got.width === want.size[0] && got.height === want.size[1] && got.fpsDen > 0 && got.fpsNum * wantDen === wantNum * got.fpsDen

@@ -41,6 +41,7 @@ import {
 import { runLevel3Controls } from './solutions/level-3/run-b17.mjs';
 import { runSteppingStoneControls } from './solutions/level-4/run-b18.mjs';
 import { runLevel4ShotControls } from './solutions/level-4/run-b19.mjs';
+import { checkHybridFixture, hybridFilm, hybridFixtureErrors } from './hybrid.mjs';
 import { RESULT_FORMAT, runExamQuestion } from './runner.mjs';
 import {
   projectPublicQuestion,
@@ -72,6 +73,8 @@ const LEVEL3_IDS = new Set(['3-1', '31-1', '1-2']);
 const LEVEL4_STEPPING_STONE_IDS = new Set(['41-1', '41-2', '41-3']);
 const LEVEL4_SHOT_IDS = new Set(['42-1']);
 const LEVEL4_IDS = new Set([...LEVEL4_STEPPING_STONE_IDS, ...LEVEL4_SHOT_IDS]);
+// 同框混合题：判分在 hybrid.mjs，参考夹具是宿主实跑标准答案录下的量测与读数（含三种假混合对照）
+const HYBRID_IDS = new Set(['900-1']);
 const REQUIRED_QUESTION_SETS = Object.freeze([
   Object.freeze({ name: 'level-4', evaluator: 'evaluate-b18.mjs', ids: Object.freeze([...LEVEL4_IDS]) }),
   Object.freeze({ name: 'level-3', evaluator: 'evaluate-b17.mjs', ids: Object.freeze([...LEVEL3_IDS]) }),
@@ -230,6 +233,11 @@ function validateRefData(question, data, refLabel) {
   }
   if (typeof data.question !== 'string' || data.question !== question.id) {
     bad(`题号字段 question=${JSON.stringify(data.question)} 与题目 ${question.id} 不匹配`);
+    return errors;
+  }
+
+  if (HYBRID_IDS.has(question.id)) {
+    for (const msg of hybridFixtureErrors(question, data)) bad(msg);
     return errors;
   }
 
@@ -542,7 +550,7 @@ function isHardcoded30_1Sample(question, data) {
 function validateRefs(question, benchDir) {
   const errors = [];
   const refs = question.refs ?? [];
-  if ((LEVEL1_IDS.has(question.id) || LEVEL2A_IDS.has(question.id) || LEVEL2B_IDS.has(question.id) || LEVEL3_IDS.has(question.id) || LEVEL4_IDS.has(question.id)) && refs.length === 0) {
+  if ((LEVEL1_IDS.has(question.id) || LEVEL2A_IDS.has(question.id) || LEVEL2B_IDS.has(question.id) || LEVEL3_IDS.has(question.id) || LEVEL4_IDS.has(question.id) || HYBRID_IDS.has(question.id)) && refs.length === 0) {
     errors.push(`题目 ${question.id} 缺少参考夹具声明（refs 为空）`);
     return errors;
   }
@@ -1381,6 +1389,34 @@ export function evaluateOfflineQuestion({ question, benchDir = HERE }) {
             ? `正对照未通过（score=${posVerdict.score}，basePass=${posVerdict.basePass}）`
             : `负对照未全部拦截（${negRejected}/${negChecked}）`,
     };
+  }
+
+  if (HYBRID_IDS.has(question.id)) {
+    try {
+      if (question.refs?.length !== 1) return failOutcome('同框混合题须声明一份参考夹具');
+      const ref = JSON.parse(fs.readFileSync(resolveRefPath(benchDir, question.refs[0]), 'utf8'));
+      const errors = validateRefData(question, ref, question.refs[0]);
+      if (errors.length) return failOutcome(errors.join('；'));
+      // 基础谓词照夹具里宿主量到的重新求值；两项指标照参考读数重判，三种假混合对照每一种都得判不过
+      const predMap = evaluateBasePredicates(question, hybridFilm(question), ref.readings.measured);
+      const basePass = (question.basePredicates ?? []).every((text) => predMap[text] === 'pass');
+      const fx = checkHybridFixture(question, ref.readings);
+      const checked = Object.keys(fx.rejected).length, rejected = Object.values(fx.rejected).filter(Boolean).length;
+      const evidence = (pass) => ({ pass, basis: 'offline-eval-hybrid' });
+      const metrics = Object.fromEntries(question.scoring.map((s) => [s.metric, evidence(fx.controlsOk && fx.ref[s.metric]?.pass === true)]));
+      return {
+        pass: fx.controlsOk && basePass && Object.values(metrics).every((m) => m.pass),
+        controlsOk: fx.controlsOk,
+        positiveScore: question.scoring.reduce((n, s) => n + (metrics[s.metric].pass ? s.weight : 0), 0),
+        negativeControlsChecked: checked,
+        negativeControlsRejected: rejected,
+        predicates: Object.fromEntries((question.basePredicates ?? []).map((text) => [text, evidence(predMap[text] === 'pass')])),
+        metrics,
+        detail: !fx.refOk ? '同框混合题参考读数未通过' : !fx.controlsOk ? `假混合对照只拦下 ${rejected}/${checked}` : !basePass ? '基础谓词未通过' : 'ok',
+      };
+    } catch (err) {
+      return failOutcome(`同框混合题离线核验失败：${err.message}`);
+    }
   }
 
   return failOutcome(`题号 ${question.id} 尚未接入离线核验器`);

@@ -45,6 +45,8 @@ import {
 const BENCH_DIR = import.meta.dirname;
 const readJson = (...parts) => JSON.parse(fs.readFileSync(path.join(BENCH_DIR, ...parts), 'utf8'));
 const readText = (...parts) => fs.readFileSync(path.join(BENCH_DIR, ...parts), 'utf8');
+// 预期失败题的数目从题库里数：前提清掉、题目转正时跟着变（转正以后全卷场次不变，见 b10-b22.test.mjs 的「900-1 转正」一项）
+const XF = discoverSuiteQuestions({ questionsDir: path.join(BENCH_DIR, 'questions') }).expectedFailQuestions.length;
 
 const EXPECTED_NEEDS = [
   'fx.breath',
@@ -233,13 +235,13 @@ test('B19-4: 严防空洞数组、缺帧、NaN、倒置包围盒与自报极值�
   }
 });
 
-test('B19-5: exam.mjs 纳入 42-1（19 道公开实评题全过 + 5 道 expected-fail 跳过）', async () => {
+test('B19-5: exam.mjs 纳入 42-1（24 道题里 expected-fail 之外的全部实评全过，expected-fail 全部跳过）', async () => {
   const report = await runExam({ outDir: null });
   assert.equal(report.ok, true, JSON.stringify(report.error));
   assert.equal(report.exitCode, 0);
-  assert.equal(report.summary.evaluatedQuestions, 19);
-  assert.equal(report.summary.passedQuestions, 19);
-  assert.equal(report.summary.skippedQuestions, 5);
+  assert.equal(report.summary.evaluatedQuestions, 24 - XF);
+  assert.equal(report.summary.passedQuestions, 24 - XF);
+  assert.equal(report.summary.skippedQuestions, XF);
   assert.equal(report.summary.totalQuestions, 24);
 
   const q42 = report.questions.find((q) => q.id === '42-1');
@@ -358,8 +360,8 @@ test('B19-6: suite.mjs 保持 full-1(27)/full-2(23)/full-3(26) 零回归，新�
   assert.equal(res4.summary.scoredRuns, 28);
   assert.equal(res4.summary.passedRuns, 28);
   assert.equal(res4.summary.hiddenRuns, 4);
-  assert.equal(res4.summary.expectedFailRuns, 5);
-  assert.equal(res4.results.length, 33);
+  assert.equal(res4.summary.expectedFailRuns, XF);
+  assert.equal(res4.results.length, 28 + XF);
   for (const file of Object.values(res4.outputs)) {
     const text = fs.readFileSync(file, 'utf8');
     assert.ok(!text.includes(marker) && !text.includes(root) && !text.includes(hiddenDir));
