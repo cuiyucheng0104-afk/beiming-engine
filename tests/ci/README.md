@@ -206,6 +206,15 @@ smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 
    - 建草稿 Release：正文取自 CHANGELOG 的对应段落，有 `docs/rights/RELEASE-FOOTER.md` 时把它附在末尾作署名区块；附件是接触印与静帧压缩包。
 4. 维护者在 Releases 页核对说明与附件后，点「发布」。发布是公开、不可撤回的动作，流水线不会自动完成。
 
+### npm 内容包 `beiming-engine`
+
+内容包只带风格、卡、手册、路线模版，连同它们引用到的文件、总目录、找和取的命令、许可与署名；案例归档和影片工程只在仓库里。发布是公开动作，由维护者自己登录 npm 后执行，agent 不新建、不读取 npm 令牌。
+
+1. 在 main 上生成发布目录：`npm run content -- pack --to out/npm/beiming-engine`（预发布加 `--pkg-version 1.0.0-rc.0`）。目录必须是空的。
+2. 进目录看清单：`npm pack --dry-run`；想先自己装一遍，`npm pack` 出压缩包，在空目录里 `npm install <压缩包>` 后跑 `npx beiming-engine find 水墨`、`npx beiming-engine get <编号> --to <空目录>`。
+3. 发布：预发布 `npm publish --tag next`，正式版 `npm publish`。
+4. 两套外部风格库的快照（`cases/vendor/` 下的两个目录）现在随包分发，许可与署名一并带上；自研的净室版逐式替换完以后，下一版内容包去掉这两份快照，`THIRD-PARTY.md` 的许可清单同步删掉那两行。
+
 `node tests/ci/changelog.mjs notes vX.Y.Z --package package.json` 可以在本机预览说明，并检查版本号是否对得上；`notes --unreleased` 预览还没发布的部分（含片段）。
 
 v1.0 标签停在首个提交，GitHub 上的 Latest 仍指向它。要替换，在当前 main 打新版本标签，并发布对应的 Release。这一步是公开动作，需要维护者确认后执行。

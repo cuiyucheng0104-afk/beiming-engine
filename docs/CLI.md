@@ -162,7 +162,7 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | `eval:stress`、`eval:ablation` | `tools/eval/stress.mjs`、`tools/eval/ablation.mjs` | 评测 | 已接入（`eval:stress` 按固定种子程序化生成一批带毛病的网格压测整备链，`--strict` 时有不该失败的失败退出 4，可加 `--cond-pipe` 拿外置整备工具作对照；`eval:ablation --regrade <记录.json>` 只对已有的对照试验记录复评，不调用模型） |
 | `test:env`、`test:qa`、`test:comp`、`test:eval` | `node --test "tests/<域>/*.test.mjs"` | 各域属主 | 例外（不适用）：参数由 Node 的测试运行器解释；总入口 `npm test` 已接入 |
 | `audio:sfx` | `tools/sfx_library.py` 经 `tools/env/py.mjs` | 声音 | 通用 BYO 音效库配置、扫盘建本地 FTS5 索引、检索与解析（`init-config\|scan\|status\|search\|info\|fetch\|manifest\|index`）；已用 `engine/audio/_cli` 的 `run` 与信封，经 `py.mjs` 启动的写法契约测试还认不出，帮助页缺「用法」「退出码」两段，登记为已知例外 |
-| `content`、`content:check` | `tools/content.mjs`（另有 `find <关键词…>`、`get <编号> --to <空目录>`） | 内容总目录 | 已接入：把风格、卡、手册、路线模版、案例、影片汇成 `content/catalog.json`，供 agent 找和取；总目录是生成物，登记表变了重跑 |
+| `content`、`content:check` | `tools/content.mjs`（另有 `find <关键词…>`、`get <编号> --to <空目录>`、`pack --to <空目录>`） | 内容总目录 | 已接入：把风格、卡、手册、路线模版、案例、影片汇成 `content/catalog.json`，供 agent 找和取；总目录是生成物，登记表变了重跑；`pack` 生成 npm 内容包 `beiming-engine` 的发布目录，装好的包里 `find`、`get` 直接读总目录 |
 | `cases:list`、`cases:check`、`cases:restore`、`cases:index`、`cases:rights` | `tools/casebook.py` 经 `tools/env/py.mjs` | 案例库 | `casebook.py` 已接入 `cli.py`；经 `py.mjs` 启动的写法契约测试还认不出，登记为已知例外 |
 | `site:build`、`site:qa` | `tools/build-showcase.py`、`tools/site-qa.mjs` | 作品站会话 | 待改造（作品站维护）：`site:build` 会重建 `out/site`，`site:qa` 的 `--json` 信封未接入 |
 
