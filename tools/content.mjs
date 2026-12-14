@@ -160,7 +160,10 @@ export function filesOf(root, item) {
     seen.add(f);
     if (!/\.(mjs|js|html|ts|tsx)$/.test(f)) continue;
     // shortcut: 用正则认 import，注释行直接跳过；遇到跨行拼出来的路径会漏，真出现漏报再换成语法解析
-    const code = fs.readFileSync(path.join(root, f), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const raw = fs.readFileSync(path.join(root, f), 'utf8');
+    // 改写自第三方代码的文件在文件头点名许可全文（MIT 要求随副本附上），点到的一起取走
+    for (const m of raw.matchAll(/docs\/rights\/third-party-notices\/[\w.-]+\.txt/g)) stack.push([m[0], f]);
+    const code = raw.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
     // 页面写了 <base href="/"> 时地址按仓库根算；否则不带 ./ 的地址哪边（页面目录、仓库根）有文件就算哪边，两边都没有就不追
     const rootBase = f.endsWith('.html') && /<base\s+href\s*=\s*['"]\/['"]/i.test(code);
     const html = !f.endsWith('.html') ? [] : [...code.matchAll(HTML_REF)].map(m => m[1]).filter(u => !/^([a-z]+:|\/\/|\/)/i.test(u)).flatMap(u => {

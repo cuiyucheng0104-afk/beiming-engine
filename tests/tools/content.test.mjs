@@ -25,6 +25,8 @@ test('自家内容引用的文件都在：风格卡、卡、路线模版、影�
   assert.ok(filesOf(ROOT, byId('template:a')).files.includes('engine/core/clock.js'));
   // 页面直接挂的脚本（<script src>）、.ts 源码里的引用也要顺着走；路线模版带上自己的手册
   assert.ok(filesOf(ROOT, byId('style:sy/01-handdrawn')).files.includes('cases/vendor/sy-style-100/lib/core.js'));
+  // 改写自上游的自研风格卡：文件头点名的 MIT 全文随副本一起取走
+  assert.ok(filesOf(ROOT, byId('style:bm/brush-bleed-rice')).files.includes('docs/rights/third-party-notices/LemoLab-MIT.txt'));
   const d = filesOf(ROOT, byId('template:d'));
   assert.ok(d.files.includes('engine/pathtrace/index.js') && d.files.includes('routes/d-pathtrace/README.md') && d.needs.includes('@threert/scene'));
 });
@@ -93,6 +95,9 @@ test('打包：内容包里在空目录装好后，找和取直接读总目录�
   assert.equal(JSON.parse(found.stdout).data.candidates[0].id, 'style:bm/flatbed-pen-plotter');
   const ink = JSON.parse(cli('find', '水墨', '--kind', 'style', '--json').stdout).data.candidates[0].id;
   assert.match(ink, /^style:bm\//, '包里搜水墨，排第一的是自研风格');
+  const inkOut = path.join(tmp(), 'ink');
+  assert.equal(cli('get', ink, '--to', inkOut).status, 0);
+  assert.ok(fs.existsSync(path.join(inkOut, 'docs/rights/third-party-notices/LemoLab-MIT.txt')), '派生卡取出来要带上游 MIT 全文');
   assert.equal(cli('get', 'style:sy/18-ink', '--to', path.join(tmp(), 'sy')).status, 2, '快照条目在包里查无此号（用法错误）');
   const out = path.join(tmp(), 'got');
   const got = cli('get', 'manual:judgment/speaking-face', '--to', out);
