@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 内容总目录：把散在各处登记表里的风格、卡、手册、路线模版、案例、影片汇成一份，供 agent 找和取。只读现有登记表，不另存一份事实。
 //   node tools/content.mjs                        重写 content/catalog.json（生成物，别手改）
-//   node tools/content.mjs --check                只核对：总目录是否与各登记表一致、登记本身有没有矛盾（不写文件）
+//   node tools/content.mjs --check                只核对：总目录是否与各登记表一致、登记有没有矛盾、自家内容引用的文件是否都在（不写文件）
 //   node tools/content.mjs find <关键词…> [--kind style|card|manual|template|case|film] [--top 8]
 //   node tools/content.mjs get <编号> --to <空目录> 把这一条和它顺着相对引用用到的文件拷过去，保留仓库内的相对路径
 //   通用：命令约定见 docs/CLI.md（tools/lib/cli.mjs）。
@@ -90,7 +90,7 @@ export function collect(root = ROOT) {
   }
 
   for (const r of readJson(root, 'routes/routes.json').routes) {
-    add({ id: `template:${r.id}`, kind: 'template', sub: r.slug, title: r.label, summary: clip(r.summary), tags: strs([...(r.aliases ?? []), r.backend]), path: r.template, doc: r.manual });
+    add({ id: `template:${r.id}`, kind: 'template', sub: r.slug, title: r.label, summary: clip(r.summary), tags: strs([...(r.aliases ?? []), r.backend]), path: r.template, doc: r.manual, mount: 'films/<名字>' });
   }
 
   for (const c of readJson(root, 'cases/catalog.json').cases) {
@@ -136,27 +136,37 @@ export function find(items, words, { kind = null, top = 8 } = {}) {
 
 const ALIAS = { '@engine/': 'engine/', '@film/': 'src/' }; // 影片页面的 importmap 约定（engine/render/README.md）
 const IMPORT = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"\n]+)['"]/g;
-/** files：这一条自己的文件加上顺着相对引用连带用到的文件（仓库内相对路径）；needs：用到的 npm 包名，取出后要自己装。 */
+/** files：这一条自己的文件加上顺着相对引用连带用到的文件（仓库内相对路径）；needs：用到的 npm 包名，取出后要自己装；missing：引用了但仓库里没有的文件。 */
 export function filesOf(root, item) {
   const own = fs.statSync(path.join(root, item.path)).isDirectory() ? walk(root, item.path) : [item.path];
-  const seen = new Set(), needs = new Set(), stack = [...own, ...(item.notice ?? [])];
+  // 路线模版里的相对引用是按“复制到 mount 之后”的位置写的（npm run new 做这一步），解析时按那个位置算
+  const at = f => (item.mount && f.startsWith(`${item.path}/`) ? item.mount + f.slice(item.path.length) : f);
+  const seen = new Set(), needs = new Set(), missing = new Set(), stack = [...own.map(f => [f, null]), ...(item.notice ?? []).map(f => [f, null])];
   while (stack.length) {
-    const f = stack.pop();
-    if (seen.has(f) || !fs.existsSync(path.join(root, f))) continue;
+    const [f, from] = stack.pop();
+    if (seen.has(f)) continue;
+    if (!fs.existsSync(path.join(root, f))) { missing.add(`${f}（被 ${from} 引用）`); continue; }
     seen.add(f);
     if (!/\.(mjs|js|html)$/.test(f)) continue;
-    for (const [, spec] of fs.readFileSync(path.join(root, f), 'utf8').matchAll(IMPORT)) {
+    // shortcut: 用正则认 import，注释行直接跳过；遇到跨行拼出来的路径会漏，真出现漏报再换成语法解析
+    const code = fs.readFileSync(path.join(root, f), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    for (const [, spec] of code.matchAll(IMPORT)) {
       const alias = Object.keys(ALIAS).find(a => spec.startsWith(a));
-      if (alias) stack.push(ALIAS[alias] + spec.slice(alias.length));
+      if (alias) stack.push([ALIAS[alias] + spec.slice(alias.length), f]);
       else if (spec.startsWith('.')) {
-        const target = posix.normalize(posix.join(posix.dirname(f), spec));
-        if (!target.startsWith('..')) stack.push(target);
+        const target = posix.normalize(posix.join(posix.dirname(at(f)), spec));
+        if (!target.startsWith('..')) stack.push([item.mount && target.startsWith(`${item.mount}/`) ? item.path + target.slice(item.mount.length) : target, f]);
       } else if (!spec.startsWith('node:') && !spec.startsWith('/') && !builtinModules.includes(spec)) {
         needs.add(spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/'));
       }
     }
   }
-  return { files: [...seen].sort(), needs: [...needs].sort() };
+  return { files: [...seen].sort(), needs: [...needs].sort(), missing: [...missing].sort() };
+}
+
+/** 自家内容（风格卡、卡、路线模版、影片）里引用了却不在仓库里的文件。归档案例与第三方快照不查：它们本来就不是可直接运行的工程。 */
+export function dangling(root, items) {
+  return items.filter(it => !it.path.startsWith('cases/')).flatMap(it => filesOf(root, it).missing.map(m => `${it.id} 缺 ${m}`));
 }
 
 export function get(root, item, to) {
@@ -185,7 +195,7 @@ export const command = defineCommand({
   ],
   description: [
     `不带参数：按各登记表重写 ${OUT}（生成物，别手改）。`,
-    '--check：只核对总目录是否最新、登记有没有矛盾，不写文件。',
+    '--check：只核对总目录是否最新、登记有没有矛盾、自家内容引用的文件是否都在，不写文件。',
     'find：按标题、编号、标签、说明给候选打分排序（多个词取并集）。',
     'get：把这一条和它顺着相对引用用到的文件拷到空目录，保留仓库内的相对路径；案例不在这里取，走 npm run cases:restore。',
   ],
@@ -210,6 +220,7 @@ export const command = defineCommand({
       if (e.code === 'ENOENT') throw new CliError('env.missing-source', `登记表不在：${e.path}`, '确认是在仓库检出或完整的内容包里运行');
       throw e;
     }
+    if (!verb) data.problems.push(...dangling(ROOT, data.items));
     if (data.problems.length) throw new CliError('contract.data', `登记有 ${data.problems.length} 处矛盾：${data.problems.join('；')}`, '先按提示修登记表，再重跑');
 
     if (verb === 'find') {
@@ -229,6 +240,7 @@ export const command = defineCommand({
       ctx.out(`取出 ${item.id}：${files.length} 个文件 → ${to}`);
       ctx.out(`   这一条在 ${item.path}${item.license ? `；许可 ${item.license}，署名文件已一并带上` : ''}`);
       if (needs.length) ctx.out(`   其中有文件用到 npm 包 ${needs.join('、')}，要跑它们先在目标目录装上`);
+      if (item.mount) ctx.out(`   这是路线模版：里面的引用按 ${item.mount}/ 的位置写，要先把模版目录复制到那里才能运行（仓库里用 npm run new）`);
       return { data: { id: item.id, to, files, needs } };
     }
 

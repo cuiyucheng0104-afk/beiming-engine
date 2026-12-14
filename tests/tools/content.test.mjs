@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { collect, find, get, KINDS, OUT, render, ROOT } from '../../tools/content.mjs';
+import { collect, dangling, filesOf, find, get, KINDS, OUT, render, ROOT } from '../../tools/content.mjs';
 
 const data = collect();
 const byId = id => data.items.find(it => it.id === id);
@@ -17,6 +17,12 @@ test('登记没有矛盾，每一类都有条目，自研风格都带出片入�
   const own = data.items.filter(it => it.kind === 'style' && it.sub === 'bm');
   assert.ok(own.length >= 33);
   for (const s of own) assert.ok(fs.existsSync(path.join(ROOT, s.entry)), `${s.id} 缺 ${s.entry}`);
+});
+
+test('自家内容引用的文件都在：风格卡、卡、路线模版、影片顺着引用走不到缺失的文件', () => {
+  assert.deepEqual(dangling(ROOT, data.items), []);
+  // 路线模版的引用按“复制到 films/<名字>/ 之后”的位置解析，所以能走到引擎文件
+  assert.ok(filesOf(ROOT, byId('template:a')).files.includes('engine/core/clock.js'));
 });
 
 test('提交的总目录与登记表一致', () => {
