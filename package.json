@@ -121,6 +121,8 @@
     "cases:restore": "node tools/env/py.mjs tools/casebook.py restore",
     "cases:index": "node tools/env/py.mjs tools/casebook.py index",
     "cases:rights": "node tools/env/py.mjs tools/casebook.py rights --check",
+    "content": "node tools/content.mjs",
+    "content:check": "node tools/content.mjs --check",
     "site:build": "node tools/env/py.mjs tools/build-showcase.py",
     "site:serve": "node engine/render/serve.mjs --root out/site --port 8090",
     "site:qa": "node tools/site-qa.mjs"

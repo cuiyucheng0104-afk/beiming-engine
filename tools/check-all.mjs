@@ -12,6 +12,7 @@
 //   tests      测试           node tools/run-tests.mjs --json                   阻塞
 //   styles     风格索引       node tools/c-styles.mjs --check                   阻塞
 //   cases      案例库         <python> tools/casebook.py check                  阻塞
+//   content    内容总目录     node tools/content.mjs --check                    阻塞
 //   directing  导演规范       <python> tools/check_directing_docs.py routes/directing（工具不在时跳过）
 //   syntax     语法           node --check 全部 .js/.mjs/.cjs，Python 全部 .py 做 ast 解析，全部 .json 解析，sh -n 全部 .sh（cases/ 除外）
 //   changelog  更新日志       node tests/ci/changelog.mjs check（Keep a Changelog 结构）
@@ -34,7 +35,7 @@ import {
 } from './run-tests.mjs';
 
 const HERE = ROOT;   // 本仓库（check-all 自己的工具：run-tests、changelog、语法检查）
-const STEP_IDS = ['repo', 'tests', 'styles', 'cases', 'directing', 'syntax', 'changelog', 'floorgate', 'eslint', 'ruff'];
+const STEP_IDS = ['repo', 'tests', 'styles', 'cases', 'content', 'directing', 'syntax', 'changelog', 'floorgate', 'eslint', 'ruff'];
 const GROUPS = { lint: ['eslint', 'ruff'] };
 
 // 每一步：title、blocking、tool（必须存在的文件，相对 --root）、build(ctx) → { cmd, args, parse? } 或 inline(ctx)
@@ -46,6 +47,7 @@ const STEPS = {
     details: j => j && { summary: j.summary, suites: (j.suites || []).map(s => ({ id: s.id, status: s.status, counts: s.counts, skipReason: s.skipReason })) },
   },
   styles: { title: '风格索引', blocking: true, tool: 'tools/c-styles.mjs', build: c => ({ cmd: process.execPath, args: [c.at('tools/c-styles.mjs'), '--check'] }) },
+  content: { title: '内容总目录', blocking: true, tool: 'tools/content.mjs', build: c => ({ cmd: process.execPath, args: [c.at('tools/content.mjs'), '--check'] }) },
   cases: { title: '案例库', blocking: true, tool: 'tools/casebook.py', python: true, build: c => ({ cmd: c.py.cmd, args: [...c.py.pre, c.at('tools/casebook.py'), 'check'], env: pythonEnv({}, { root: c.root }) }) },
   directing: {
     title: '导演规范', blocking: true, tool: 'tools/check_directing_docs.py', optional: true, python: true,
