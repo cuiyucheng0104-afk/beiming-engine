@@ -21,6 +21,8 @@ import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, sha256 } from './lib/cli.mjs';
+import { readFilmDocument } from './lib/film-json.mjs';
+import { readRegistry } from './lib/routes.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const OUT = 'content/catalog.json';
@@ -89,7 +91,9 @@ export function collect(root = ROOT) {
     add({ id: `manual:${f.slice('routes/directing/'.length, -'.md'.length)}`, kind: 'manual', title, summary: clip(first), path: f });
   }
 
-  for (const r of readJson(root, 'routes/routes.json').routes) {
+  const registry = readRegistry(root);
+  if (registry.error) problems.push(registry.error);
+  for (const r of registry.raw?.routes ?? []) {
     add({ id: `template:${r.id}`, kind: 'template', sub: r.slug, title: r.label, summary: clip(r.summary), tags: strs([...(r.aliases ?? []), r.backend]), path: r.template, doc: r.manual, mount: 'films/<名字>' });
   }
 
@@ -102,7 +106,7 @@ export function collect(root = ROOT) {
 
   for (const name of fs.readdirSync(path.join(root, 'films')).sort()) {
     if (!fs.existsSync(path.join(root, 'films', name, 'film.json'))) continue;
-    const f = readJson(root, `films/${name}/film.json`);
+    const f = readFilmDocument(path.join(root, 'films', name, 'film.json')).value;
     add({ id: `film:${name}`, kind: 'film', sub: f.route, title: f.title, path: `films/${name}` });
   }
 
