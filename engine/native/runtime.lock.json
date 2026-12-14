@@ -1,8 +1,0 @@
-{
-  "$note": "北冥原生 · BNE 仓内源码运行时锁：绑定 packages/raea 的 git tree 哈希，由 node engine/native/runtime.mjs build 构建到仓库外缓存目录。出片前与 env:doctor 核对可执行文件是否由当前提交的 packages/raea 构建。",
-  "schemaVersion": 2,
-  "sourceDir": "packages/raea",
-  "binaryName": "beiming-raea",
-  "version": "0.1.0-checkout",
-  "sourceTree": "80ae3af6ee159c765ecb5e6ce5da574b65620922"
-}
