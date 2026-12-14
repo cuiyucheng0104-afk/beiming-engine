@@ -171,7 +171,7 @@ films/<名>/out/
 
 ## 7. 退出码与 --json（附录 C1、C2）
 
-`0` 成功 · `1` 运行失败 · `2` 用法错误 · `3` 环境或依赖缺失（ffmpeg、Python 包、浏览器、RAEA_BIN、软件渲染、QA 缺环境）· `4` 契约 / QA / 闸门不通过 · `5` 作品被占用 · `124` 超时（单步超时或连续无输出的看门狗，已结束整棵进程树）· `130` / `143` 收到 SIGINT / SIGTERM（已结束子进程、还原旧位置、写好 run.json、放锁）。
+`0` 成功 · `1` 运行失败 · `2` 用法错误 · `3` 环境或依赖缺失（ffmpeg、Python 包、浏览器、软件渲染、QA 缺环境），或作品是不在本仓库运行的 B 路线· `4` 契约 / QA / 闸门不通过 · `5` 作品被占用 · `124` 超时（单步超时或连续无输出的看门狗，已结束整棵进程树）· `130` / `143` 收到 SIGINT / SIGTERM（已结束子进程、还原旧位置、写好 run.json、放锁）。
 
 `--json` 时 stdout 只有一个对象 `{ schemaVersion: 1, ok, exitCode, command, error: {code, message, hint} | null, outputs: [{path, sha256, kind}], runJson, warnings[], data }`，过程日志全部走 stderr。`error.code` 的前缀与退出码对应（`usage.` 2、`env.` 3、`contract.` 4、`busy.` 5、`timeout.` 124、`signal.` 130 / 143、其余 1）。build 的 `outputs` 列出成片、网页版、播放页、联系表、QA 报告与 run.json（仓库相对路径、带 sha256，`tools/remote` 据此取回并核对）；`data` 有 `runId`、`runDir`、`status`、`technicalAcceptance`、`steps`；接了逐帧计量的命令另有 `cost: { gpuSeconds, renderedFrames }`，是这一轮实际花的显卡秒（口径见 [engine/render/README.md](../../engine/render/README.md)「显卡秒的口径」）。哪些命令接了计量只登记在 `lib/session.mjs` 的 `METERED_COMMANDS`：`build`、`animatic`、`stills`、`render`（覆盖页面型、离屏、原生 B、光追 D 全部路线）；它们没走到逐帧渲染或复用缓存时报 0，渲染器走常驻守护进程、缺少逐帧分段计时、未写出定稿、累计数值溢出（`usage-overflow`）或强杀后子进程树未确认退出时一律省略 `cost` 并附 `costGap`（经远程工具派发时据此标不完整、进待补账）。多批次或分段渲染里只要有部分批次已定稿、另一批次失败或未定稿，编排器仍将整轮标为不完整并省略 `cost`，同时把已核验批次小计与逐批明细保留在 `run.json` 的 `usage`、`--json` 信封的 `data.partialCost` / `data.usageRecords` 以及 `BEIMING_USAGE_RECEIPT` 中，供待补账复核。不渲帧的命令（`mix`、`assemble`、`qa`、`check` 等）既不带 `cost` 也不带 `costGap`。
 
@@ -185,7 +185,6 @@ films/<名>/out/
 | `FFMPEG` / `FFPROBE` | 指定 FFmpeg（≥ 7，带 libx264、aac、ebur128）；与 `tools/env/lib/ffmpeg.mjs` 同口径 |
 | `BEIMING_SH` | 过渡期的 POSIX sh（`mux.sh`、`.sh` 声音脚本）；Windows 上自动找 Git for Windows 的 `bin\sh.exe` |
 | `BEIMING_ANGLE` / `BEIMING_CHROME` / `BEIMING_READY_TIMEOUT` / `BEIMING_FRAME_TIMEOUT` | 页面渲染器的 GPU 后端、浏览器、等就绪与单帧上限（见 `engine/render/page.mjs`） |
-| `RAEA_BIN` | B 路线原生运行时可执行文件（运行时已移出本仓库，仅兼容保留名）；B 的命令在本仓库一律退出码 3 |
 | `BEIMING_PT_BIN` | D 路线路径追踪运行时 `threert-render` 可执行文件（默认查找 `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`，D13） |
 | `BEIMING_CJK_FONT` | 联系表标注用的中文字体文件（与声音自检图共用这一个设置）；不设时找系统里同时含中文与拉丁字母的字体 |
 | `BEIMING_DEBUG=1` | 编排器自身的内部错误（退出码 1、`failure.internal`）另在 stderr 打印堆栈 |

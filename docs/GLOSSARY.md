@@ -18,8 +18,8 @@
 | ThreeRT | 上游路径追踪运行时（meshy-dev/ThreeRT，MIT）。D 路线调用它的运行包，运行包不随仓库提交，由 `BEIMING_PT_BIN` 或本地缓存指向；核心帧源的路径追踪内核是它一个固定提交的分叉（D14；该源码已移出本仓库） | 限定 | [THIRD-PARTY.md](../THIRD-PARTY.md) |
 | Lemo / lemo-opuscar | 第三方风格库（LemoLab，MIT），快照在 `cases/vendor/lemo-opuscar`，固定提交 `bebbbe1`；66 种风格 | 限定 | [THIRD-PARTY.md](../THIRD-PARTY.md) |
 | SY / sy-style-100 | 第三方风格库（肖雄 XIAOXIONG，MIT），快照在 `cases/vendor/sy-style-100`，固定提交 `e41dee3`；20 种风格 | 限定 | [THIRD-PARTY.md](../THIRD-PARTY.md) |
-| RAEA / `beiming-raea` | B 路线原生运行时（`beiming-raea`）的源码已移出本仓库，由 `RAEA_BIN` 指向其可执行文件（D21 的历史记录）；早期文档中的 `RAEA` 指代其历史外部运行时阶段 | 限定 | [D21](decisions/2026-12-07-b-route-own-runtime.md) |
-| 上游项目名（内部目录沿用） | `RAEA_BIN` 这类保留兼容名的内部变量，以及已移出本仓库的 `packages/raea/`、`examples/raea/`、`docs/raea/` 目录名（旧文档里的旧称已停用） | 内部 | [AGENTS.md「命名」](../AGENTS.md#命名) |
+| RAEA / `beiming-raea` | B 路线的原生运行时，源码和构建在引擎所在的仓库里，本仓库没有；由 `RAEA_BIN` 指向它的可执行文件 | 限定 | [D22](decisions/2026-12-14-content-first-main-repo.md) |
+| 上游项目名（内部目录沿用） | `RAEA_BIN` 这类保留兼容名的内部变量（对应的 `packages/raea/`、`examples/raea/`、`docs/raea/` 在本仓库里都没有；旧文档里的旧称已停用） | 内部 | [AGENTS.md「命名」](../AGENTS.md#命名) |
 | `0.1.0-checkout` / `sourceTree`（历史曾用 `v0.1.4`） | B 路线运行时的锁文件（`schemaVersion: 2`，已随运行时移出本仓库）锁定源码的 40 位 git 树哈希（`sourceTree`）与版本 `0.1.0-checkout`；历史实验记录里的 `v0.1.4` / `canary.2` 仅指早期外部发行包 | 内部 | [THIRD-PARTY.md 第 7 节](../THIRD-PARTY.md) |
 | FSL-1.1-ALv2 | Functional Source License 1.1：每个版本发布满两年后转为 Apache-2.0，在此之前排除「竞争性使用」 | 限定 | [fsl-boundary.md](rights/fsl-boundary.md) |
 | RTX 工作站、shared5090 | 执行环境，不是路线名或产品名；shared5090 是共享 RTX 5090 工作站的执行目标名称，不是仓库自带的调度服务 | 内部 | [RTX工作站.md](RTX工作站.md)、[validation-and-rtx.md](routes/validation-and-rtx.md) |

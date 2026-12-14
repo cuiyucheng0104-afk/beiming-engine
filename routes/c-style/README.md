@@ -126,7 +126,7 @@ films/<名字>/
 
 **把一式的方法落到 C 模版 / A / B**（按上游 STYLE.md 的 11 节对照）
 
-| STYLE.md 节 | C 模版里写在哪 | 落到 A（`engine/` 九层） | 落到 B（`engine/native/`，已移出本仓库） |
+| STYLE.md 节 | C 模版里写在哪 | 落到 A（`engine/` 九层） | 落到 B（原生运行时，在引擎所在的仓库里，本仓库没有） |
 |---|---|---|---|
 | §2 材质与渲染 | 作品目录里的画法模块（模版的 `brush.js`、`paper.js`），Canvas 2D 合成 | `engine/paint`（ink、wash、path、light）、`engine/look`（纸纹、颗粒、Kuwahara、墨线）、`engine/shade` | `post.ts` 的 `paperPass` / `gradePass`、`surface.ts`、`toon.tsx`；页面画法整段烘成图集用 `sequence.mjs` + `<SequencePlane>` |
 | §3 色彩逻辑 | `film.js` 顶部的色板常量（模版：朱红只给印） | `engine/look` 调色与色彩脚本 | `palette.ts`（色板从 palette.json 读） |
