@@ -4,6 +4,8 @@
 >
 > **2026-11-10 起统一口径**：交付规格以 [D07 交付档位](../decisions/2026-11-10-industrial-baseline.md)为准（默认 `web-1080p24`，《北冥》样片 `beiming-1040p24`；数值见 `node tools/qa/cli.mjs profiles`）；技术验收（S5）由机器 QA 门判定：`node tools/qa/cli.mjs report <成片>`，硬门不通过 exit 4，说明见 [docs/quality/QA-GATE.md](../quality/QA-GATE.md)；评分口径见 [docs/quality/RUBRIC.md](../quality/RUBRIC.md)；已知问题见 [docs/quality/known-issues.json](../quality/known-issues.json)。本页其余部分保留为 5090 工作站的执行与取证手册；与 D07、QA 门冲突时以它们为准。A、B、C 三条路线（D01）共用这套验收：C 与 A 共用页面渲染器，按 A 的页面检查执行。
 
+> 文中 RAEA 例片、实验记录与 `npm run b:*` 命令对应的 B 路线运行时和例片已移出本仓库，随新内核维护，这些路径只作历史记录。
+
 本页把[路线选择](../../routes/README.md)落实到输入、执行证据、失败定位和交付门槛。适用组合是 `beiming + three`、`raea + raea`，以及尚需风格适配的 `beiming + raea`。路线决定视觉目标，实际后端、设备和编码器另行记录。
 
 核对基线：北冥提交 `21ed1b10164a94a4fc0d7cf3973934d0f21f301f`；RAEA 源码提交 `fb3f70844e03cc40185e3a06c394060d26c5cd38`；运行包 `0.1.0-canary.2`。本页编写只做源码和已有产物的只读检查，没有启动 GPU、重跑 5090 或产生新的性能结果。执行命令供后续任务使用，未运行的命令不能登记为已通过。
@@ -15,10 +17,10 @@
 | 分类 | 已落实的内容 | 不能据此宣称 |
 |---|---|---|
 | 已实现：Three 执行 | [`openFilm`](../../engine/render/page.mjs) 等待 `window.READY`；[`video.mjs`](../../engine/render/video.mjs) 按 `f / FPS` 调用 `window.render`，独立浏览器分段截图，libx264 编码后拼接 | 任意有状态影片都能分段；软件图形回退会强制失败；`npm run video` 已有声音 |
-| 已实现：资产准备 | [`prepare.mjs`](../../examples/raea/tools/prepare.mjs) 复制底板、调用导出和声音生成、两遍 loudnorm，生成 `prepared.json`；[`roundTrip`](../../examples/raea/tools/export-kun-browser.mjs) 回读 GLB 动作 | 所有输入和 SDK 都已做哈希；底板已成为完整三维城市；全部材质和墨线已迁移 |
-| 已实现：RAEA 包装 | [`render.mjs`](../../examples/raea/tools/render.mjs) 校验 VERSION、工具可启动、9 项媒体存在；渲染前查询队列和 GPU，保存日志、渲染清单、输出 SHA256，校验部分音视频规格 | 资产存在检查等于哈希检查；队列查询等于独占锁；`technical.json.backend` 是实际 adapter 检测结果 |
-| 已实测：历史 Windows | [原实验记录](../raea/experiment-qa.json)：5090、Vulkan、240 帧、OpenH264；47.74fps 含编码且有其他负载 | 同内容同画质受控跑分；NVENC；新版 Node 包装脚本已在 Windows 复测 |
-| 已实测：入库后 macOS | [路径迁移记录](../raea/publication-validation.json)：完整解码 240 帧、音轨、响度与资产哈希复核 | 新的 5090 结果；全部艺术验收已通过。已有云片截断边问题见[实验说明](../raea/experiment.md) |
+| 已实现：资产准备 | `prepare.mjs`（`examples/raea/tools/prepare.mjs`）复制底板、调用导出和声音生成、两遍 loudnorm，生成 `prepared.json`；`roundTrip`（`examples/raea/tools/export-kun-browser.mjs`）回读 GLB 动作 | 所有输入和 SDK 都已做哈希；底板已成为完整三维城市；全部材质和墨线已迁移 |
+| 已实现：RAEA 包装 | `render.mjs`（`examples/raea/tools/render.mjs`）校验 VERSION、工具可启动、9 项媒体存在；渲染前查询队列和 GPU，保存日志、渲染清单、输出 SHA256，校验部分音视频规格 | 资产存在检查等于哈希检查；队列查询等于独占锁；`technical.json.backend` 是实际 adapter 检测结果 |
+| 已实测：历史 Windows | 原实验记录（`docs/raea/experiment-qa.json`）：5090、Vulkan、240 帧、OpenH264；47.74fps 含编码且有其他负载 | 同内容同画质受控跑分；NVENC；新版 Node 包装脚本已在 Windows 复测 |
+| 已实测：入库后 macOS | 路径迁移记录（`docs/raea/publication-validation.json`）：完整解码 240 帧、音轨、响度与资产哈希复核 | 新的 5090 结果；全部艺术验收已通过。已有云片截断边问题见实验说明（`docs/raea/experiment.md`） |
 | 建议、待实现 | 统一验收报告、跨后端色彩基准、状态回放用例、分项性能报告、任务占用记录 | 自动排队、互斥锁、断点续跑、检查点恢复或统一 `BackendAdapter` 已上线 |
 
 `native.mjs` 的 `--check-only` 分支在队列查询前返回，**不检查共享机是否空闲**。渲染包装的队列请求失败、非成功响应或 `nvidia-smi` 不可用，当前都可能继续执行；其 GPU 门槛仅为一次采样中任一显卡利用率 `>10%` 时退出。这是现有实现，不能当作可靠的共享资源预约机制。
@@ -31,9 +33,9 @@
 
 | 项目 | 建议约定与检查 | 当前实现入口/限制 |
 |---|---|---|
-| 时间 | 帧率取档位（默认 24/1 fps）；整数全局帧 `[0,frameCount)`（《北冥》例片 `[0,240)`、10 秒），`frameCount = round(dur×fps)` 写在 film.json；镜头边界使用含头不含尾。最后一帧时间是 `(frameCount−1)/fps`，不是片长 | Three 总帧数为 `round(DUR*FPS)`，场景 fps 与 CLI 必须一致；RAEA [`Composition`](../../examples/raea/film.tsx) 固定 240 帧 |
+| 时间 | 帧率取档位（默认 24/1 fps）；整数全局帧 `[0,frameCount)`（《北冥》例片 `[0,240)`、10 秒），`frameCount = round(dur×fps)` 写在 film.json；镜头边界使用含头不含尾。最后一帧时间是 `(frameCount−1)/fps`，不是片长 | Three 总帧数为 `round(DUR*FPS)`，场景 fps 与 CLI 必须一致；RAEA `Composition`（`examples/raea/film.tsx`）固定 240 帧 |
 | 尺寸 | 按档位（D07）：默认 `web-1080p24` 1920×1080；《北冥》样片与本页例片 `beiming-1040p24` 1920×1040；方形像素、宽高为偶数。改变尺寸时复查构图、字幕、线宽和 shader 中硬编码的像素尺度（`qa texts` 的安全区、`qa plates --size` 的贴图密度） | `--size` 只影响 Three；RAEA 固定 Composition 不能假定可被任意 CLI 尺寸参数覆盖 |
-| 时钟 | 全局帧、镜头局部帧、角色动作起点分别记录。角色一拍三为 `floor(f/3)*3/24`；摄影和水面仍每帧更新 | [`Piece`](../../examples/raea/film.tsx) 的 `t`、`q` 已区分；统一 FrameState 仍为设计接口 |
+| 时钟 | 全局帧、镜头局部帧、角色动作起点分别记录。角色一拍三为 `floor(f/3)*3/24`；摄影和水面仍每帧更新 | `Piece`（`examples/raea/film.tsx`）的 `t`、`q` 已区分；统一 FrameState 仍为设计接口 |
 | 色彩 | 交付（D07）：H.264、8-bit `yuv420p`、BT.709 原色/传递函数/矩阵、有限范围 `tv`，四项标注齐全，像素也确实落在 16–235（`qa delivery` 的 `delivery.color`、`delivery.range-pixels`）；保留经确认的 sRGB 静帧基准 | 三维线性工作空间、屏幕 sRGB、YUV 矩阵、传递函数、容器标签是不同环节，必须分别确认 |
 | 色彩转换 | 用灰阶、肤色/鲲体色、墨线黑位和高光样张核对。先确认输入 transfer/range，再执行一次明确的转换并写标签 | Three [`createFilm`](../../engine/stage/film.js) 输出 sRGB，浏览器固定 sRGB；[RAEA NV12 内核][raea-nv12]实现 BT.709 有限范围矩阵，不独自证明 transfer 正确 |
 | Alpha / 后期 | 记录直通或预乘 alpha、雾/遮罩参与、tone mapping、描边、颗粒和二维叠层顺序；最终 MP4 无 alpha | 不用全局改曝光掩盖预乘黑边；北冥的 OutputPass 后 Kuwahara 与原生 FramePass 不自动等价 |
@@ -65,7 +67,7 @@ node examples/raea/tools/export-kun-validate.mjs examples/raea/media/kun.glb
 node examples/raea/tools/export-kun-validate.mjs examples/raea/media/ferry.glb --static
 ```
 
-[`validateGLB`](../../examples/raea/tools/export-kun-validate.mjs) 的现有断言含有限数值/缓冲区范围、内嵌纹理、骨骼和 morph、`Swim` 10 秒 clip、首尾误差 `<1e-6`；浏览器 `roundTrip` 另检查尾部/胸鳍运动、眼睑闭合、头部无全局漂移和回读循环缝 `<1e-5`。这些是**此资产的既有断言**，不是人物骨骼通用阈值，也不是本页新增实测。
+`validateGLB`（`examples/raea/tools/export-kun-validate.mjs`）的现有断言含有限数值/缓冲区范围、内嵌纹理、骨骼和 morph、`Swim` 10 秒 clip、首尾误差 `<1e-6`；浏览器 `roundTrip` 另检查尾部/胸鳍运动、眼睑闭合、头部无全局漂移和回读循环缝 `<1e-5`。这些是**此资产的既有断言**，不是人物骨骼通用阈值，也不是本页新增实测。
 
 ## 4. shared5090 操作顺序
 

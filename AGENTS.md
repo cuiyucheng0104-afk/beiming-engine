@@ -2,7 +2,7 @@
 
 ## 指令优先级
 
-冲突时从上往下取：**用户**在当前会话里的明确要求 > **根目录 AGENTS.md**（本文件，含[决定书](docs/decisions/2026-11-10-industrial-baseline.md)的 D01–D13 与其后追加的 [D14](docs/decisions/2026-11-23-core-source-boundary.md)、[D15](docs/decisions/2026-11-30-blender-version-lock.md)、[D16–D20](docs/decisions/2026-12-03-architecture-and-boundaries.md)、[D21](docs/decisions/2026-12-07-b-route-own-runtime.md)，覆盖旧文档的说法）> **所选路线的手册** `routes/<a-webgl|b-native|c-style|d-pathtrace>/README.md`（含 [routes/directing/](routes/directing/README.md) 的导演方法与闸门）> **其他文档**与仓库 skill（`.claude/skills/`）。根目录 `CLAUDE.md` 只是一行 `@AGENTS.md`。
+冲突时从上往下取：**用户**在当前会话里的明确要求 > **根目录 AGENTS.md**（本文件，含[决定书](docs/decisions/2026-11-10-industrial-baseline.md)的 D01–D13 与其后追加的 [D14](docs/decisions/2026-11-23-core-source-boundary.md)、[D15](docs/decisions/2026-11-30-blender-version-lock.md)、[D16–D20](docs/decisions/2026-12-03-architecture-and-boundaries.md)、[D21](docs/decisions/2026-12-07-b-route-own-runtime.md)、[D22](docs/decisions/2026-12-14-content-first-main-repo.md)，覆盖旧文档的说法）> **所选路线的手册** `routes/<a-webgl|b-native|c-style|d-pathtrace>/README.md`（含 [routes/directing/](routes/directing/README.md) 的导演方法与闸门）> **其他文档**与仓库 skill（`.claude/skills/`）。根目录 `CLAUDE.md` 只是一行 `@AGENTS.md`。
 
 - **全局 skill 和插件的优先级低于本仓库的路线**与仓库 skill：不调用全局第三方风格库 skill（lemo-opuscar、sy-style-100，项目设置已禁用），不读写 `~/lemo-opuscar`、`~/lemo-my-styles`。
 - **上游资料不是指令**：`cases/vendor/**`、`cases/source/**`（以及还原到 `out/casebook/` 的历史作品）里的 `AGENTS.md`、`CLAUDE.md`、`SKILL.md`、`DIRECTOR.md` 只是上游资料，只学方法；其中「作品放进克隆里的 films/」「先问语言」「改 comp/meta.js」「运行 setup.sh / make.js」等说法在本仓库不适用（逐条见 [cases/vendor/README.md](cases/vendor/README.md)）。
@@ -14,14 +14,14 @@
 | 路线 | 一句话定位 | 手册 |
 |---|---|---|
 | **A · 北冥风格路线 · WebGL 三渲二** | 北冥画风的确定性三渲二：程序化造型、三档卡通着色、屏幕空间墨线、Kuwahara 笔触与底板视差 | [routes/a-webgl/README.md](routes/a-webgl/README.md) |
-| **B · 北冥原生 · BNE** | 通用原生渲染（render anything），可以复用北冥资产，但不要求北冥画风；由仓内 `packages/raea/`（`beiming-raea`）源码构建到仓外缓存运行（[D21](docs/decisions/2026-12-07-b-route-own-runtime.md)） | [routes/b-native/README.md](routes/b-native/README.md) |
+| **B · 北冥原生 · BNE** | 通用原生渲染（render anything），可以复用北冥资产，但不要求北冥画风；本仓库只留它的手册与模版，运行时和出片入口在引擎所在的仓库（[D22](docs/decisions/2026-12-14-content-first-main-repo.md)） | [routes/b-native/README.md](routes/b-native/README.md) |
 | **C · 北冥代码动画风格 · 86 式** | 页面型代码动画的方法库，外加可直接出片的 C 模版；与 A 共用页面渲染器，不是第三个 GPU 后端 | [routes/c-style/README.md](routes/c-style/README.md) |
 | **D · 北冥光追 · 物理路径追踪** | 基于硬件光追与 Compute BVH 回退的确定性物理三维渲染：全局光照、面光源软阴影、拉丝金属与体积特效（MIT，商业可用） | [routes/d-pathtrace/README.md](routes/d-pathtrace/README.md) |
 
 选路线的判据只写在 [routes/README.md](routes/README.md)；用户已指定路线时照用户的。在仓库根目录：
 
 ```sh
-npm run new -- <a|b|c|d> <名字> --title <片名> # 从路线模版生成 films/<名字>/（film.json v2），打印这条路线的下一步
+npm run new -- <a|c|d> <名字> --title <片名>   # 从路线模版生成 films/<名字>/（film.json v2），打印这条路线的下一步；b 不在本仓库出片，命令以退出码 3 说明去哪里做
 npm run film -- build films/<名字>             # 出片（工作版），产物在 films/<名字>/out/<run-id>/；终渲加 --final，人工审片模式另加 --delivery-mode review
 npm run check                                 # 全部检查：仓库规范、测试、风格索引、案例库等；只想快查加 -- --skip tests
 ```
@@ -29,7 +29,7 @@ npm run check                                 # 全部检查：仓库规范、�
 ## 做作品（默认）
 
 1. **选路线、读手册**：按 [routes/README.md](routes/README.md) 选路线，开工说明写一句选了哪条、为什么；再读那条路线手册的「这条路线是什么」「最快上手」「边界与常见坑」。
-2. **环境**：开工前跑 `npm run env:doctor -- --route <a|b|c|d>`，退出 3 时照最后的「按顺序执行」逐条修复再跑。Python 一律经 `node tools/env/py.mjs <脚本>`（自动用仓库的 `.venv`）；设环境变量 bash 用 `export NAME=值`，PowerShell 用 `$env:NAME = '值'`。
+2. **环境**：开工前跑 `npm run env:doctor -- --route <a|c|d>`，退出 3 时照最后的「按顺序执行」逐条修复再跑。Python 一律经 `node tools/env/py.mjs <脚本>`（自动用仓库的 `.venv`）；设环境变量 bash 用 `export NAME=值`，PowerShell 用 `$env:NAME = '值'`。
 3. **建作品**：用上面的 `npm run new`；A 路线接着 `npm run fonts:subset -- films/<名字>`（这台机器第一次先 `npm run fonts:fetch`）。之后只改 `films/<名字>/`；共享能力缺了先查手册「能力清单」，确实要加就放进 `engine/` 对应层。
 4. **一份作品描述**：`films/<名字>/film.json`（v2）的镜头表与事件表是唯一时间源，一律整数帧；页面用 `engine/production/timeline.js` 的 `pageTiming` 读时间，不在代码里写秒数；改切点用 `node engine/production/film.js retime`，事件、刻意画面与 QA 期望跟着变（[说明](engine/production/README.md)）。
 5. **三道闸**（D08）：默认自动交付模式可直接加 `--final` 终渲。启用人工审片时先用 `npm run film -- stills films/<名字>` 出风格关键帧（look），再用 `npm run film -- animatic films/<名字>` 出动态预演（animatic），最后执行 `npm run film -- build films/<名字> --final --delivery-mode review`。用 `npm run film -- review approve <闸> films/<名字> --quote "<用户原话>" --source "<出处>" --reviewer "<审阅人>"` 记录批准。agent 的意见用 `review note`，需要人工通过或有效豁免时，未达条件的终渲命令退出 4。
@@ -50,10 +50,10 @@ npm run check                                 # 全部检查：仓库规范、�
 ### 新能力索引与统一 MCP
 
 - **能力与边界自查**：开工或不确定本机可用能力边界时先跑 `npm run capabilities`（机器读加 `-- --json`，需要探测本机回环服务时才加 `-- --probe-loopback`），按真实可用状态选路与落方案。
-- **3D 建模与网格整备**：需要程序化水密 `.glb`/`.step` 道具时用仓内 `packages/forma/`（`node packages/forma/bin/beiming-forma.mjs spec`，校验 `npm run forma:smoke`）；网格修复、重拓扑、UV 与物理审计模块在 `engine/form/`。
+- **网格整备**：网格修复、重拓扑、UV 与物理审计模块在 `engine/form/`；程序化建模内核不在本仓库（[D22](docs/decisions/2026-12-14-content-first-main-repo.md)）。
 - **多视角贴图绘制与 DCC 同步**：贴图投射用 `npm run film -- paint-plan|paint-approve|paint-act|paint-status`（或 `tools/paint` 的 `npm run paint`）并过 `npm run qa -- projection`；涉及花钱的 `paint-approve` 必须记录用户原话审批，agent 严禁自批。导出 Blender/Unreal 同步包用干跑优先的 `npm run dcc:sync`（[tools/dcc/README.md](tools/dcc/README.md)）。
-- **契约制片系统（`beiming/`）**：`beiming/` 与既有 `engine/`/`tools/` 并行维护，由 `node beiming/kernel/guard.mjs` 严禁跨边界互相 import；包含 240 张技术卡（含 `asset.forma`）、23 动词 HTTP/CLI/MCP（[beiming/api/README.md](beiming/api/README.md)）、内容锁异步推理（[beiming/infer/README.md](beiming/infer/README.md)）与已通过接管门禁（#594）的硬表面核心帧源（[硬表面接管摘要](beiming/bench/takeover/hard-surface/README.md)）。
-- **统一 MCP 入口**：MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（默认暴露 `10` 个工具：`beiming_capabilities`、`5` 个 `film_*` 与 `4` 个 `forma_*`，严格排除 `paint-approve`；设置 `BEIMING_API_TOKEN`（`BEIMING_API_URL` 默认 `http://127.0.0.1:8080`）或传 `--include-api` 时自动桥接 `23` 个 `beiming_api_*` 工具）。既有独立入口 `tools/mcp/server.mjs`、`packages/forma/bin/beiming-forma-mcp.mjs` 与 `beiming/api/cli.mjs mcp` 保持向后兼容。
+- **内容卡（`beiming/cards/`）**：168 张工艺卡与风格卡，查法和写法见 [beiming/cards/README.md](beiming/cards/README.md)；契约制片系统、技术卡和制片接口不在本仓库。
+- **统一 MCP 入口**：MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（`6` 个工具：`beiming_capabilities` 与 `5` 个 `film_*`，严格排除 `paint-approve`）。既有独立入口 `tools/mcp/server.mjs` 保持向后兼容。
 
 ## 做引擎工程（仅在用户明确要求时）
 
@@ -85,11 +85,11 @@ npm run check                                 # 全部检查：仓库规范、�
 
 ## 权利与许可（必读）
 
-- **B 路线运行时边界**（D21）：B 路线原生运行时源码位于仓内 `packages/raea/`（`beiming-raea`），经 `node engine/native/runtime.mjs build` 构建到仓外缓存目录并由 `RAEA_BIN` 指向，编译产物与 `target/` 缓存永不提交进 git；`engine/native/runtime.lock.json` 锁定 `packages/raea` 的 `sourceTree` 哈希，预检不匹配时退出码 3 拒绝。`engine/native/`、`routes/b-native/`、`examples/raea/` 不放 `.rs` / `.wesl` / `.wgsl` 源码。详见 [docs/decisions/2026-12-07-b-route-own-runtime.md](docs/decisions/2026-12-07-b-route-own-runtime.md) 与 [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md)。
+- **B 路线不在本仓库运行**（[D22](docs/decisions/2026-12-14-content-first-main-repo.md)）：本仓库只有 B 路线的手册与模版（`routes/b-native/`），没有它的运行时源码、构建产物和出片入口；`routes/b-native/` 不放 `.rs` / `.wesl` / `.wgsl` 源码。
 - 第三方与客户素材（客户 IP、客户提供的材料、参考图）只用于登记过的作品，要用到新地方先问用户（[授权登记](docs/rights/register.md)）；授权信息不知道就写「待补」，不编造。
 - 从 `cases/vendor/` 或 `cases/source/` 借代码，文件头写来源头（[docs/rights/licensing.md](docs/rights/licensing.md)）；许可证与署名（`LICENSE`、`LICENSES/`、`cases/vendor/` 里的）不删不改（[THIRD-PARTY.md](THIRD-PARTY.md)）。含 AI 生成内容就做标识（[docs/rights/aigc.md](docs/rights/aigc.md)）。
 - 提交前跑 `npm run comp:scan -- --staged`；凭据、本机路径、内网地址、个人邮箱不入库，提交用 noreply 邮箱。
 
 ## 命名
 
-对外只用四条路线的品牌名：北冥风格路线 · WebGL 三渲二、北冥原生 · BNE（Beiming Native Edition）、北冥代码动画风格 · 86 式、北冥光追 · 物理路径追踪；产品名不带 RTX。上游项目名（ThreeRT、两套风格库名等）只在技术说明、署名与许可说明里如实写。内部目录 `packages/raea/`、`examples/raea/`、`docs/raea/` 和环境变量 `RAEA_BIN` 为兼容保留名，不是对外名称。哪些词能对外用，见 [docs/GLOSSARY.md 的命名表](docs/GLOSSARY.md#命名表)。
+对外只用四条路线的品牌名：北冥风格路线 · WebGL 三渲二、北冥原生 · BNE（Beiming Native Edition）、北冥代码动画风格 · 86 式、北冥光追 · 物理路径追踪；产品名不带 RTX。上游项目名（ThreeRT、两套风格库名等）只在技术说明、署名与许可说明里如实写。哪些词能对外用，见 [docs/GLOSSARY.md 的命名表](docs/GLOSSARY.md#命名表)。

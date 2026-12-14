@@ -1,6 +1,6 @@
 # 出片编排命令 · tools/film
 
-> 一条 Node 命令依据作品描述 `film.json` 出片：四条路线、三个平台同一套参数、同一套退出码与运行记录。新作品一律用它出片；
+> 一条 Node 命令依据作品描述 `film.json` 出片：A、C、D 三条路线、三个平台同一套参数、同一套退出码与运行记录。新作品一律用它出片；
 > 《北冥》10 秒样片的 `npm run beiming:build`（`sh build.sh` 是它的兼容壳）也只是它的一层包装。
 > 入口：`npm run film -- <子命令>`，等价 `node tools/film/cli.mjs <子命令>`。参数、`--help`、`--json` 与退出码遵守 [docs/CLI.md](../../docs/CLI.md)（实现是 `tools/lib/cli.mjs`）。
 
@@ -10,7 +10,7 @@
 
 ```sh
 npm run new -- c my-film --title 晨渡                 # 1 新建（也可 npm run film -- new c my-film --title 晨渡）
-npm run film -- check films/my-film                   # 2 只读检查：作品描述、页面契约 / 原生预检、档位与镜头表
+npm run film -- check films/my-film                   # 2 只读检查：作品描述、页面契约、档位与镜头表
 npm run film -- stills films/my-film                  # 3 风格关键帧 + 联系表 → 给用户看
 npm run film -- review approve look films/my-film --quote "<用户原话>" --source "<会话 / 日期 / 第几条>" --reviewer "<审阅人>"
 npm run film -- animatic films/my-film                # 4 半分辨率动态预演（时长、切点同正片）→ 给用户看
@@ -31,13 +31,13 @@ npm run film -- status films/my-film                  # 任何时候：闸门、
 | 子命令 | 做什么 | 产物（都在运行目录里） |
 |---|---|---|
 | `new <a\|b\|c\|d> <名字> [--title] [--profile] [--backend] [--dry-run]` | 参数先按同一套规则检查，再转调 `tools/new-film.mjs`；信封转交它的结果，另给下一步命令 | `films/<名字>/` |
-| `check <作品>` | 只读：作品描述校验（`engine/production/film.js check`；没有时用 `tools/lib/filmspec.mjs` 做结构自检）、页面契约探测或离屏 `offscreen probe` 或原生预检或 D 光追运行时锁与场景入口检查、档位、切点、闸门要求 | 无（不建运行目录） |
+| `check <作品>` | 只读：作品描述校验（`engine/production/film.js check`；没有时用 `tools/lib/filmspec.mjs` 做结构自检）、页面契约探测或离屏 `offscreen probe` 或 D 光追运行时锁与场景入口检查、档位、切点、闸门要求 | 无（不建运行目录） |
 | `plan <作品> [--profile] [--workers N]` | 开渲前估算（A、C、D）：A、C 转调渲染器 v2 的 `video.mjs --plan` 试渲几帧、试编码；D 试渲 2 帧光追估算整片耗时与磁盘；磁盘不够 1.5 倍余量退出码 3。B 没有估算接口（用法错误，先出 `animatic`） | 无（试编码的临时文件放系统临时目录，结束即删） |
 | `stills <作品> [--frames … \| --times …] [--renderer]` | 风格关键帧：缺省每个镜头取中间一帧，单镜头取片长 1/6、1/2、5/6；`--renderer offscreen`（`backend=webgpu` 时默认）经 `offscreen stills` 输出无损 PNG；D 经 `threert-render serve` 输出无损 PNG 并写入单帧缓存 | `stills/` `frames.json` `contact.jpg` |
-| `animatic <作品> [--renderer] [--encoder] [--mode]` | 半分辨率预演：页面加 `previs=1`（`--renderer offscreen` 时同一个查询串交给离屏入口）；临时声用作品混音，没有声音就按事件与切点生成提示音；B 用原生 `--quality draft`；D 用半分辨率 `preview` 预设（默认 `animaticSpp = 4`）；离屏预演可用 `--mode fast` 走 NVENC | `animatic.mp4` `contact.jpg` `player.html` |
+| `animatic <作品> [--renderer] [--encoder] [--mode]` | 半分辨率预演：页面加 `previs=1`（`--renderer offscreen` 时同一个查询串交给离屏入口）；临时声用作品混音，没有声音就按事件与切点生成提示音；D 用半分辨率 `preview` 预设（默认 `animaticSpp = 4`）；离屏预演可用 `--mode fast` 走 NVENC | `animatic.mp4` `contact.jpg` `player.html` |
 | `build <作品> [--final] [--profile] [--size] [--renderer] [--encoder] [--mode]` | 整条出片链（§4）；`--renderer offscreen`（A、C 路线，`backend=webgpu` 时默认）把逐帧渲染换成离屏出片（`engine/offscreen/cli.mjs` 渲作品目录的 `offscreen.mjs`，默认 `--mode pro`：x264 High + rgba 读回，终渲交付；`--mode fast` 为 NVENC 预览档，无 NVENC 时退回 pro，见 `docs/offscreen/README.md` 7.11、7.19）；D 路线经 `pathtrace-steps.mjs` 直出无损 PNG 序列封装成片（D13）；`--encoder x264\|nvenc` 可显式覆盖编码器（`nvenc` 同时让光追封装与网页版编码走 NVIDIA 硬件编码）；`--from` / `--to` 只跑一段；输入没变的步骤复用缓存；`--profile` 换档位（画幅或帧率与 film.json 不同时 QA 读生效描述，§4）；`--size` 出改画幅的工作版（不是交付件，不跑交付 QA） | `master.mp4` `web.mp4` `player.html` `contact.jpg` `poster.jpg` `qa/`（换了档位另有 `film.effective.json`） |
-| `mix <作品>` | 只做声音：A、C、D 跑到声画拍点核对（`build --to cuecheck`，A/C 含可选遥测探测、`dialogue.json` 自动配音与前置声音 QA），B 跑原生素材准备（`--to prepare`） | `audio/mix.wav` `audio/stems/` `audio/qa.json` `audio/cuecheck.txt`（有对白另有 `audio/dialogue/`，开遥测另有 `kinematics.json`） |
-| `assemble <作品>` | 画面与声音复用缓存，只重做封装及之后（A、C、D `build --from mux`，B `--from web`） | 同 build |
+| `mix <作品>` | 只做声音：A、C、D 跑到声画拍点核对（`build --to cuecheck`，A/C 含可选遥测探测、`dialogue.json` 自动配音与前置声音 QA） | `audio/mix.wav` `audio/stems/` `audio/qa.json` `audio/cuecheck.txt`（有对白另有 `audio/dialogue/`，开遥测另有 `kinematics.json`） |
+| `assemble <作品>` | 画面与声音复用缓存，只重做封装及之后（`build --from mux`） | 同 build |
 | `render <作品> --frames a:b \| --shot S [--clip] [--renderer] [--final]` | 只渲指定帧段或镜头，逐帧缓存（同一命令第二次 0 帧重渲）；支持 `--renderer offscreen` 与 D 路线光追单帧缓存；`--final --delivery-mode review` 先查闸门，不给帧段时等于 `build --final` | `frames/` `frames.json` `contact.jpg`（`--clip` 另有 `range.mp4`） |
 | `qa <作品> [--run <id>]` | 对已出的片子补跑机器 QA 门，回写那次的 run.json；作品描述与出片时同一口径（用那次的 `film.effective.json`）；`--size` 的工作版不审（用法错误） | `qa/` |
 | `review approve\|reject\|waive\|note\|status …` | 闸门审阅记录（§6）；`approve …` 是 `review approve …` 的简写 | `films/<名>/review/<闸>-<日期>.json`（随作品源码提交） |
@@ -77,7 +77,6 @@ films/<名>/out/
     checks/output.json      编排器对主产物的核对（完整解码计帧、画幅、帧率、音轨）
     events.json timeline.json kinematics.json   页面导出的事件表与可选逐帧画面遥测（A / C）
     audio/mix.wav audio/stems/ audio/dialogue/ audio/qa.json   混音、分轨、自动合成对白与前置声音 QA 报告（A / C）
-    native/ technical.json  B 的原生清单与原生入口的核对
     logs/<步骤>.log         每一步的完整输出
     work/                   中间件（work/video.mp4 是逐帧中间件）；work/tmp 是子进程的 TMPDIR，运行结束删除
   latest                    指针文件：最近一次整条链跑完且没失败的 build（含 --no-qa、--size 的工作版，run.json 分别记 blocked、
@@ -95,13 +94,13 @@ films/<名>/out/
 | 路线 | 步骤（`--from` / `--to` 用这些名字） | 调用的现有工具（编排器不重写它们） |
 |---|---|---|
 | A、C（页面型 / 离屏） | `probe → mix → cuecheck → video → mux → web → label → poster → contact → player → qa` | `engine/render/events.mjs`（页面契约 + 事件表 + 可选 `--telemetry`，或离屏 `offscreen probe`）、可选 `engine.audio.voice`（`dialogue.json`）、film.json 的声音脚本或 wav、`python -m engine.audio.qa`（前置硬门）、`python -m engine.audio.cuecheck`、`engine/render/video.mjs`（或 `engine/offscreen/cli.mjs`）、`engine/render/mux.sh` / `lib/mux.mjs` |
-| B（原生） | `prepare → preflight → native → web → label → poster → contact → player → qa` | `engine/native/prepare.mjs`、`engine/render/native.mjs --check-only`、`native.mjs --mux copy --out …` |
+| B（原生） | 本仓库不出片：运行时与出片入口不在这里，对 B 作品的 `film` 命令会直接说明并以退出码 3 结束 | 无 |
 | D（物理光追） | `preflight → bundle → mix → cuecheck → pathtrace → mux → web → label → poster → contact → player → qa` | `engine/pathtrace/runtime.mjs`、`engine/pathtrace/bundle.mjs`（打包 + `work/texts.json` 探测）、声音脚本与 `cuecheck`、`threert-render serve` 热驻留光追、`engine/render/lib/mux.mjs` |
-| 预演 | A、C：`probe → mix → video → preview → label → contact → player`；B：`prepare → preflight → native(draft) → label → contact → player`；D：`preflight → bundle → mix → pathtrace(preview) → preview → label → contact → player` | 同上 |
+| 预演 | A、C：`probe → mix → video → preview → label → contact → player`；D：`preflight → bundle → mix → pathtrace(preview) → preview → label → contact → player` | 同上 |
 
-- 页面型（与离屏切换）步骤定义在 `engine/render/build.mjs`，B 的在 `tools/film/lib/native-steps.mjs`，D 的在 `tools/film/lib/pathtrace-steps.mjs`，四条路线共用的交付步骤（网页版、AIGC 标识、海报、联系表、播放页、QA）在 `tools/film/lib/deliver.mjs`。
-- **开工前预检**：建运行目录后、渲染第一帧之前调 `tools/env/preflight.mjs`（约 1 秒，不启动浏览器）：全部要 ffmpeg、python（另查 Pillow）、browser；A / C 出片有声时要 sh（`mux.sh`）；要跑声音脚本、拍点核对或 B 的素材准备时要 `python:audio`；B 要 `raea`。缺什么一次说清，退出码 3。
-- **缓存**：带输入哈希的步骤（mix、cuecheck、video、mux、web、prepare、native）输入没变就复用。video 的键包括作品目录、页面会 import 的 engine 层（core、form、shade、stage、look、paint、overlay、assets）、fonts、assets、src、渲染器文件、传给 video.mjs 的参数、Playwright 与浏览器版本、`BEIMING_ANGLE`、平台。`--no-cache` 全部重跑；`--from X` 从 X 起强制重跑，X 之前带哈希的步骤必须能复用（否则用法错误并说明是哪一步）。
+- 页面型（与离屏切换）步骤定义在 `engine/render/build.mjs`，D 的在 `tools/film/lib/pathtrace-steps.mjs`，三条路线共用的交付步骤（网页版、AIGC 标识、海报、联系表、播放页、QA）在 `tools/film/lib/deliver.mjs`。
+- **开工前预检**：建运行目录后、渲染第一帧之前调 `tools/env/preflight.mjs`（约 1 秒，不启动浏览器）：全部要 ffmpeg、python（另查 Pillow）、browser；A / C 出片有声时要 sh（`mux.sh`）；要跑声音脚本或拍点核对时要 `python:audio`。缺什么一次说清，退出码 3。
+- **缓存**：带输入哈希的步骤（mix、cuecheck、video、mux、web）输入没变就复用。video 的键包括作品目录、页面会 import 的 engine 层（core、form、shade、stage、look、paint、overlay、assets）、fonts、assets、src、渲染器文件、传给 video.mjs 的参数、Playwright 与浏览器版本、`BEIMING_ANGLE`、平台。`--no-cache` 全部重跑；`--from X` 从 X 起强制重跑，X 之前带哈希的步骤必须能复用（否则用法错误并说明是哪一步）。
 - **页面帧率**：video.mjs 按 `window.FPS`（没声明按 24）量化一拍二 / 一拍三。与档位帧率不同时，终渲退出码 4；工作版告警并加 `--any-fps`。
 - **软件渲染**：WebGL 落到 SwiftShader / llvmpipe / WARP 时，`--gpu required`（默认）退出码 3；`--gpu any` 或 `software-ok`（CI 冒烟）放行并在 run.json 记 `softwareFallback`。
 - **画面遥测、自动对白与前置声音 QA（A、C）**：
@@ -109,7 +108,7 @@ films/<名>/out/
   - **自动对白构建（`dialogue.json`）**：`audio.mode = "script"` 且作品目录存在 `dialogue.json`（未设 `audio.dialogue = false`）时，`mix` 将其纳入缓存键，在跑声音脚本前自动执行 `python -m engine.audio.voice build` 输出到 `<运行目录>/audio/dialogue/`（缓存于 `<outRoot>/cache/voice`，`animatic` 自动切 `--provider synthetic`），并通过 `BEIMING_DIALOGUE_DIR` 传给声音脚本。配乐可在开工阶段用 `npm run audio:music -- build <作品>` 生成导引轨或 ACE-Step 1.5 Cover 配乐（含 AIGC 标识描述符）。
   - **分轨收集与前置声音 QA 快败门（`audio/qa.json`）**：声音脚本直写 `BEIMING_AUDIO_OUT` 与 `BEIMING_AUDIO_STEMS`（或旧约定 `<作品>/out/{mix.wav,stems/}` 回拷）；`build`（未设 `--no-qa`、`--size` 或 `audio.qa = false`）在 `mix` 末尾自动运行 `python -m engine.audio.qa --report <运行目录>/audio/qa.json --json`，遇到响度、真峰值、首尾爆音、严重掩蔽或对白清晰度（`audio.dialogue`）硬门失败时立即以退出码 4（`contract.audio-qa-failed`）拦截，避免白跑耗时的 `video` 逐帧渲染；软告警记入 `run.json` 的 `warnings`。
 - **响度**：mux.sh 固定归一到 −14 LUFS、真峰值 ≤ −1.2 dBTP。档位要别的目标（broadcast −23）时终渲退出码 4，工作版告警（渲染器 v2 的 Node 封装合入后按档位归一）。
-- **网页版**：从逐帧中间件（A、C、D）或原生母版（B）编一次 H.264 High@4.1、crf 19 + maxrate 14 Mbps、GOP 2 秒、faststart，色彩一次性转成 BT.709 有限范围并写全四个标签；长边超过 1920 时缩到 1920；声音直接复制母版的 AAC（不二次编码，响度与母版一致）。`web` 步骤会在 `steps[].meta`（同步写入 `run.json` 与步骤缓存）记下来源画面源与母版指纹：`from`、`fromSha256`、`master`、`masterSha256`（写隐式 AIGC 标识前的母版容器文件哈希；当 `aigc.contains = true` 时，后续 `label` 步骤会重写母版容器元数据，最终交付母版的文件哈希以 `run.json` 的 `outputs` 为准）与母版首个视频流指纹 `masterVideoStreamSha256`（与 `engine/render/README.md` 的 `videoStreamSha256` 同口径，跨无损写入隐式 AIGC 标识保持不变）。
+- **网页版**：从逐帧中间件（A、C、D）编一次 H.264 High@4.1、crf 19 + maxrate 14 Mbps、GOP 2 秒、faststart，色彩一次性转成 BT.709 有限范围并写全四个标签；长边超过 1920 时缩到 1920；声音直接复制母版的 AAC（不二次编码，响度与母版一致）。`web` 步骤会在 `steps[].meta`（同步写入 `run.json` 与步骤缓存）记下来源画面源与母版指纹：`from`、`fromSha256`、`master`、`masterSha256`（写隐式 AIGC 标识前的母版容器文件哈希；当 `aigc.contains = true` 时，后续 `label` 步骤会重写母版容器元数据，最终交付母版的文件哈希以 `run.json` 的 `outputs` 为准）与母版首个视频流指纹 `masterVideoStreamSha256`（与 `engine/render/README.md` 的 `videoStreamSha256` 同口径，跨无损写入隐式 AIGC 标识保持不变）。
 - **AIGC 标识（D11）**：film.json 的 `aigc.contains = true` 时，`label` 步骤用 `tools/compliance/lib/aigc.mjs` 的 `ffmpegMetadataArgs`（制作方「北冥引擎 Beiming Engine」，ProduceID = `<作品 id>@<run-id>`，类别取 `aigc.kinds`，缺省 visual；生成工具取 `aigc.tools`）给 master.mp4、web.mp4（预演是 animatic.mp4）写 mp4 comment；只改容器元数据、码流逐位不变；写完读回核对，run.json 的 `aigc.comment` 记下写入的字符串。播放页另写显式标识。
 - **联系表**：只取本次运行的帧（从本次视频按帧号解码，不会混进旧静帧）。概览约 20 格（24 fps × 240 帧时每 12 帧一格，含片尾帧），每个切点另有前 3 后 3 的逐帧条；每格标帧号、时间码、镜头号，切点帧用橙色标出。
 - **播放页**：`tools/make_html.py`，标题、画幅、时长、镜头分段与切点来自 film.json 与本次运行；逐帧步进（← →）、跳切点（Shift + ← →）、时间码与帧号。40 MB 以内内嵌成单文件，更大的引用同目录视频（`--embed`）。
@@ -137,7 +136,6 @@ films/<名>/out/
 | 镜像 | `mirror.{paths: "repo", outDir}` | 路径相对仓库根；运行目录在 outDir |
 | 海报帧 | `posterFrame`（帧） | 缺省片长 60% 处 |
 | 拍点核对 | `cuecheck.{grid,tolMs,silence,quietDb}` | 写了才跑，超差退出码 4 |
-| 原生 | `native.*` | 原样交给 `engine/native/prepare.mjs` 与 `engine/render/native.mjs` |
 | 物理光追 | `pathtrace.{preset,spp,animaticSpp,denoise,seed,shotSpp,overlay}` | D 路线专用：采样、降噪与按镜头 ID 升采样配置（D13） |
 | AIGC | `aigc.{contains,note,kinds?,tools?}` | 成片隐式标识 + 播放页显式标识（D11） |
 
@@ -187,18 +185,17 @@ films/<名>/out/
 | `FFMPEG` / `FFPROBE` | 指定 FFmpeg（≥ 7，带 libx264、aac、ebur128）；与 `tools/env/lib/ffmpeg.mjs` 同口径 |
 | `BEIMING_SH` | 过渡期的 POSIX sh（`mux.sh`、`.sh` 声音脚本）；Windows 上自动找 Git for Windows 的 `bin\sh.exe` |
 | `BEIMING_ANGLE` / `BEIMING_CHROME` / `BEIMING_READY_TIMEOUT` / `BEIMING_FRAME_TIMEOUT` | 页面渲染器的 GPU 后端、浏览器、等就绪与单帧上限（见 `engine/render/page.mjs`） |
-| `RAEA_BIN` | B 路线仓内 `packages/raea/`（`beiming-raea`）构建到仓外缓存的原生运行时可执行文件（D21）；没设时 B 的命令退出码 3 并提示运行 `node engine/native/runtime.mjs build` |
+| `RAEA_BIN` | B 路线原生运行时可执行文件（运行时已移出本仓库，仅兼容保留名）；B 的命令在本仓库一律退出码 3 |
 | `BEIMING_PT_BIN` | D 路线路径追踪运行时 `threert-render` 可执行文件（默认查找 `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`，D13） |
 | `BEIMING_CJK_FONT` | 联系表标注用的中文字体文件（与声音自检图共用这一个设置）；不设时找系统里同时含中文与拉丁字母的字体 |
 | `BEIMING_DEBUG=1` | 编排器自身的内部错误（退出码 1、`failure.internal`）另在 stderr 打印堆栈 |
 
 ## 9. 跨平台
 
-- macOS（Apple Silicon，Metal）：全部命令实测（单元、契约、端到端 A / B / C、真 QA 的竖屏口径）。
+- macOS（Apple Silicon，Metal）：全部命令实测（单元、契约、端到端 A / C、真 QA 的竖屏口径）。
 - Linux：设计上全部命令可用（只用 Node、ffmpeg、Python 与无头 Chrome，不依赖 shell 语法），**尚未实测**，交给 P09 的 CI（ubuntu 作业）跑 `node --test tests/film/*.test.mjs` 与 `node tests/film/e2e-run.mjs`。
 - Windows（PowerShell）：**尚未实测**（交给 P09 的 CI）。设计上编排器本身、页面渲染、联系表、播放页、QA 都不经 shell；**音画封装 `engine/render/mux.sh` 与 `.sh` 声音脚本（如《北冥》的 `audio/build.sh`）目前仍要 POSIX sh**，预检会说清；Git for Windows 装在默认位置时自动找到，不用改 PATH。渲染器 v2 的 Node 封装合入后去掉这个依赖。PowerShell 设环境变量：`$env:PYTHON="<盘符>:\<路径>\python.exe"; npm run film -- build films\my-film`。
 - 子进程整棵树清理：POSIX 上按进程组与父子关系结束（含 Playwright 自建进程组的浏览器），Windows 上 `taskkill /T /F`。子进程的 TMPDIR 指到运行目录（`work/tmp`，结束整体删除），浏览器配置目录也在其中。
-- B 路线的作品目录必须**真实位于**仓库的 `films/` 下：原生运行时按真实路径打包 `film.tsx`，指向仓库外的链接会找不到 `../../engine/native`，编排器提前以用法错误拒绝。
 
 ## 10. 与其它工作包的接口
 
@@ -220,7 +217,7 @@ films/<名>/out/
 
 ```sh
 node --test tests/film/lib.test.mjs tests/film/cli.test.mjs tests/film/rules.test.mjs   # 秒级：参数、运行目录、缓存、档位、闸门记录、命令契约、规范检查
-node tests/film/e2e-run.mjs                                                            # 真渲染：A / C（设了 RAEA_BIN 再加 B）按 G1 命令出片、复用、帧段缓存、终渲与认可、中断清理
+node tests/film/e2e-run.mjs                                                            # 真渲染：A / C 按 G1 命令出片、复用、帧段缓存、终渲与认可、中断清理
 node tools/repo-check.mjs --only film                                                  # 出片相关的仓库规范检查
 ```
 
@@ -228,6 +225,5 @@ node tools/repo-check.mjs --only film                                           
 
 ## 13. 已知限制
 
-- `render` 现在是逐帧静帧（still.mjs / native.mjs --at）加帧缓存；整片按镜头局部重渲（渲染器 v2 的 `shots.mjs` 镜头缓存）还没接进 `build` 的 video 步骤：现在整片的逐帧视频按输入哈希整体复用，改了一个镜头就整片重渲。
-- 原生静帧（`native.mjs --at`）不保存运行时日志，记不到实际设备：这类运行的 status 是 blocked（look 闸照样能审，因为审的是画面）。
+- `render` 现在是逐帧静帧（still.mjs）加帧缓存；整片按镜头局部重渲（渲染器 v2 的 `shots.mjs` 镜头缓存）还没接进 `build` 的 video 步骤：现在整片的逐帧视频按输入哈希整体复用，改了一个镜头就整片重渲。
 - 软件渲染判定只看 WebGL 渲染器字符串；GPU 占用、共享工作站槽位、显存预算属于渲染器 v2。

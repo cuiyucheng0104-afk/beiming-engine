@@ -22,7 +22,7 @@
 | 标记 | 含义 | 本路线的证据 |
 |---|---|---|
 | 已实现 | 找到真实导出、参数检查和执行代码；不代表本项目已运行 | 下文固定提交源码链接 |
-| 已实测 | 已有平台、版本与产物记录；只覆盖记录中的场景 | [原实验](../../raea/experiment.md)、[5090 检查记录](../../raea/experiment-qa.json)、[macOS 入库复现](../../raea/publication-validation.json) |
+| 已实测 | 已有平台、版本与产物记录；只覆盖记录中的场景 | 原实验（`docs/raea/experiment.md`）、5090 检查记录（`docs/raea/experiment-qa.json`）、macOS 入库复现（`docs/raea/publication-validation.json`） |
 | 建议／待验证 | 本文提出的工程组织、短例和任务；尚未有运行证据 | 新工程模板、四类演示、R01–R08 |
 
 已有 10 秒实验验证了模型资产桥、`Swim` 动画、绘画面片、Toon、水面／尾迹 WESL 和场景后期；输出为 1920×1040、24fps、240 帧及 AAC。5090 的 Vulkan 原实验与 macOS 的入库复现是两次记录，不能混成新的 Windows 包装脚本验证。人物接触、完整三维城市、原版 ID 墨线／Kuwahara 等价仍未验证。macOS 复现还留有部分云片截断边缘的美术问题。
@@ -122,7 +122,7 @@ registerRoot(() => <Composition id="native-orbit" component={Piece}
   durationInFrames={output.frameCount} />);
 ```
 
-调用方式与[现有 film.tsx](../../../examples/raea/film.tsx)相同，入口验证在[注册器][注册器]。先取得这个无资产画面的首、中、末帧，再逐项加字体、GLB 和材质；新增一层就保留对应诊断帧。
+调用方式与现有 film.tsx（`examples/raea/film.tsx`）相同，入口验证在[注册器][注册器]。先取得这个无资产画面的首、中、末帧，再逐项加字体、GLB 和材质；新增一层就保留对应诊断帧。
 
 ### 3.2 帧时间必须有三个名字
 
@@ -214,7 +214,7 @@ Character 必须用自身 `position / yaw / scale` 放置，不能套 Group 来�
 
 ## 4. 现有例片的准备、检查、渲染
 
-完整说明见 [examples/raea/README.md](../../../examples/raea/README.md)；以下命令从仓库根运行（2026-11-10 在 macOS 实跑通过，见[实测记录](../../raea/experiment.md)末节）。
+完整说明见 examples/raea/README.md；以下命令从仓库根运行（2026-11-10 在 macOS 实跑通过，见实测记录（`docs/raea/experiment.md`）末节）。
 
 ```sh
 npm run setup                                          # node 依赖、无头 Chromium、仓库内 .venv（声音脚本的 numpy / scipy / soundfile / numba）
@@ -231,26 +231,26 @@ node engine/render/native.mjs examples/raea            # 产物在 examples/raea
 
 | 阶段／文件与函数 | 输入与步骤 | 输出及失败判断 |
 |---|---|---|
-| 准备：[prepare.mjs](../../../examples/raea/tools/prepare.mjs) 的 `run` 与主流程 | 检查 Python numpy/scipy/soundfile 和 FFmpeg；复制 6 张底板；导出鲲／船；生成声音；两遍 loudnorm；计算哈希 | `media/kun.glb / ferry.glb / sound.wav / mix.wav / prepared.json` 与底板。缺依赖、缺底板、响度非有限值立即失败 |
-| 资产回读：[export-kun-browser.mjs](../../../examples/raea/tools/export-kun-browser.mjs)、[validateGLB](../../../examples/raea/tools/export-kun-validate.mjs) | 程序几何转蒙皮／morph，GLTFLoader 回读；检查动画轨道、纹理内嵌及循环 | 导出／回读报告。源码 GLSL 形变不会随 GLB 自动带出；导出完成也要看实际动作 |
-| 无渲染预检：[render.mjs](../../../examples/raea/tools/render.mjs) 的 `--check-only` 分支 | 核对 canary.2、FFmpeg／ffprobe 可调用、9 个必需输入存在 | 控制台通过或异常；不启动 RAEA、不查 GPU 队列、不检查 shader 编译、字体和素材内容正确性 |
+| 准备：prepare.mjs（`examples/raea/tools/prepare.mjs`）的 `run` 与主流程 | 检查 Python numpy/scipy/soundfile 和 FFmpeg；复制 6 张底板；导出鲲／船；生成声音；两遍 loudnorm；计算哈希 | `media/kun.glb / ferry.glb / sound.wav / mix.wav / prepared.json` 与底板。缺依赖、缺底板、响度非有限值立即失败 |
+| 资产回读：export-kun-browser.mjs（`examples/raea/tools/export-kun-browser.mjs`）、validateGLB（`examples/raea/tools/export-kun-validate.mjs`） | 程序几何转蒙皮／morph，GLTFLoader 回读；检查动画轨道、纹理内嵌及循环 | 导出／回读报告。源码 GLSL 形变不会随 GLB 自动带出；导出完成也要看实际动作 |
+| 无渲染预检：render.mjs（`examples/raea/tools/render.mjs`）的 `--check-only` 分支 | 核对 canary.2、FFmpeg／ffprobe 可调用、9 个必需输入存在 | 控制台通过或异常；不启动 RAEA、不查 GPU 队列、不检查 shader 编译、字体和素材内容正确性 |
 | 渲染前占用检查：同文件的队列检查与 `runOptionalGpu` | 查询 `COMFY_URL` 或本机默认队列；可用时查询 nvidia-smi；队列有任务或利用率超过 10% 则退出 | 不终止其他任务。查询不可用只表示未知；它不是 GPU 锁，也无法排除启动后出现的新负载 |
 | 原生渲染：同文件的 `run / requireSuccess` | 以例片目录为 cwd，运行 `render film.tsx --quality master --manifest …` | `out/native-10s.mp4 / render.json / render.stdout.log / render.stderr.log`；非零退出就不继续封装 |
 | 封装与校验：同文件的 FFmpeg／ffprobe 分支 | 复制视频轨，混入 `mix.wav` 编 AAC，截到 10 秒；完整解码计数 | `delivery/beiming-raea-10s.mp4 / technical.json`；核对 1920×1040、24/1、240 帧、AAC、时长误差 ≤0.05 秒，再记录 SHA256 |
 
-不要把预检（`npm run b:preflight -- <作品>`）与上游 `raea check` 混为一谈：前者只是本仓库的文件／工具预检；上游的成片检查现在由出片入口自动运行，结果在 `out/<run-id>/check.json`，P0 / P1 问题判失败。技术通过后仍需检查整片、切点、黑场／意外静帧、声音起止和响度。历史实测的视觉与声音证据见[实验记录](../../raea/experiment.md)，不能由本次预检推导。
+不要把预检（`npm run b:preflight -- <作品>`）与上游 `raea check` 混为一谈：前者只是本仓库的文件／工具预检；上游的成片检查现在由出片入口自动运行，结果在 `out/<run-id>/check.json`，P0 / P1 问题判失败。技术通过后仍需检查整片、切点、黑场／意外静帧、声音起止和响度。历史实测的视觉与声音证据见实验记录（`docs/raea/experiment.md`），不能由本次预检推导。
 
 ## 5. 为什么不能只改 Composition 就复用包装
 
 | 固定点 | 精确位置 | 新工程必须做的事 |
 |---|---|---|
-| 例片目录与命令目标 | [package.json](../../../package.json) 的 `raea:*`；[prepare.mjs](../../../examples/raea/tools/prepare.mjs)、[render.mjs](../../../examples/raea/tools/render.mjs) 从脚本位置求 `project` | 根命令仍操作 `examples/raea`；切换 cwd 或复制 film.tsx 不会改变它。新工程使用独立命令或新参数包装 |
-| 240 帧／24fps／1920×1040 | [film.tsx](../../../examples/raea/film.tsx) 的 `Piece / Composition` | 时间不再写死 `f/24`；所有尺寸、帧数与目标记录一致 |
+| 例片目录与命令目标 | [package.json](../../../package.json) 的 `raea:*`；prepare.mjs（`examples/raea/tools/prepare.mjs`）、render.mjs（`examples/raea/tools/render.mjs`）从脚本位置求 `project` | 根命令仍操作 `examples/raea`；切换 cwd 或复制 film.tsx 不会改变它。新工程使用独立命令或新参数包装 |
+| 240 帧／24fps／1920×1040 | film.tsx（`examples/raea/film.tsx`）的 `Piece / Composition` | 时间不再写死 `f/24`；所有尺寸、帧数与目标记录一致 |
 | 镜头与片名时码 | `Piece` 中 3.5 秒、6 秒切镜，8.1 秒片名，最后段分母 4 | 按新 `film.board` 重排镜头，不让新时长超出旧摄影曲线 |
 | 十秒循环与一拍三 | `Piece` 中 `q=floor(f/3)*3/24`、`time={(q+2)%10}` | clip 时长与影片时长独立记录；不是所有角色都一拍三，也不能用 `%10` 截断新动作 |
-| GLB 的 10 秒／30Hz 采样 | [export-kun-browser.mjs](../../../examples/raea/tools/export-kun-browser.mjs) 中 `DURATION=10, FPS=30`、`Swim`、blinkTimes 及 morph 相位；[validateGLB](../../../examples/raea/tools/export-kun-validate.mjs) 断言 clip 为 Swim 且 10 秒 | 该导出器和验证器是鲲专用，不是通用角色工具。更换资产需新导出／检查；30Hz 烘焙、24fps 输出、一拍三是三件事 |
-| 音频时长与事件 | [sound.py](../../../examples/raea/tools/sound.py) 的 `sr*10`、`(10-t)` 淡出和 3.7／5.9／8.1 秒提示 | 新声音按帧时码制作；修改总样本数同时修改淡出和事件位置 |
-| 封装和验收硬编码 | [render.mjs](../../../examples/raea/tools/render.mjs) 的 `-t 10`、`native-10s`、输出名和 240 帧断言 | 新包装从本工程设置计算时长／帧数；短片、长片和竖屏都要重新校验，不沿用例片阈值 |
+| GLB 的 10 秒／30Hz 采样 | export-kun-browser.mjs（`examples/raea/tools/export-kun-browser.mjs`）中 `DURATION=10, FPS=30`、`Swim`、blinkTimes 及 morph 相位；validateGLB（`examples/raea/tools/export-kun-validate.mjs`）断言 clip 为 Swim 且 10 秒 | 该导出器和验证器是鲲专用，不是通用角色工具。更换资产需新导出／检查；30Hz 烘焙、24fps 输出、一拍三是三件事 |
+| 音频时长与事件 | sound.py（`examples/raea/tools/sound.py`）的 `sr*10`、`(10-t)` 淡出和 3.7／5.9／8.1 秒提示 | 新声音按帧时码制作；修改总样本数同时修改淡出和事件位置 |
+| 封装和验收硬编码 | render.mjs（`examples/raea/tools/render.mjs`）的 `-t 10`、`native-10s`、输出名和 240 帧断言 | 新包装从本工程设置计算时长／帧数；短片、长片和竖屏都要重新校验，不沿用例片阈值 |
 | 画幅相关画面参数 | `PAPER` 的 1920×1040 噪声坐标，背景图 2040×1105、标题位置与字号 | 改分辨率／比例时检查像素尺度、裁切和安全区；自动缩放未实现 |
 | 固定资产和字体 | prepare／render 的底板名、kun/ferry/mix 清单，film.tsx 内嵌字体 | 新工程声明自己的资产依赖和字体；不要借北冥准备脚本覆盖独立作品 |
 
@@ -288,17 +288,17 @@ ffmpeg -v error -i delivery/native-orbit.mp4 -f null -
 
 | 现象 | 优先诊断与修复步骤 | 定位源码／证据 | 复验要求 |
 |---|---|---|---|
-| `raea/*` 导入失败、版本检查失败 | 核对外部完整发行包和 RAEA_BIN；读取 package VERSION；不要用 npm 同名包代替。确认入口由 RAEA 执行 | [本仓库 render.mjs](../../../examples/raea/tools/render.mjs)、[公开导出][公开导出] | 预检通过，再做无资产 TSX 单帧；预检本身不执行 RAEA |
-| GLB／图片找不到 | `staticFile('actor.glb')` 返回媒体根 URL，不是磁盘绝对路径；检查 cwd、大小写、空格／中文路径及 `.gltf` 外部依赖。ShaderMesh 纹理先用项目相对 `media/river.png`，这是例片验证过的写法 | [`staticFile`][素材路径]、[`Model`][模型]、[`await_models`][模型载入]、[历史路径问题](../../raea/experiment.md) | 离线重开可加载，资源哈希对应清单；不把默认占位画面当成功 |
-| 字体缺字／悄悄替换 | 使用实际字体文件和显式 font-family；检查正文、标点、字重与行宽。例片在 Windows 中文路径失败后用内嵌 TTF；内嵌是该例的处理，不是所有字体唯一方案 | [例片字体与实测](../../raea/experiment.md)、[字体注册][字体注册]、[网页字体规则][字体规则] | 目标平台的中文测试句和片名截图与字形基准一致；不能只看文本存在 |
-| 透明 PNG 带黑边／雾中出现矩形 | 先关闭 Fog／Bloom／FramePass，放纯色底看 alpha；图片卡的 mip_chain 将直通 alpha 在线性空间预乘，输入不要重复预乘。检查透明区颜色与缩放边缘。例片关闭距离雾并把天空放页面底层；本次没有修复上游 alpha | [历史实测](../../raea/experiment.md)、[图片采样与预乘][图片预乘]、[材质 alpha 映射][材质贴图]、[层叠实现][画布] | 深／浅背景、远／近机位和运动全程不露卡边。layered 场景透明不等于 H.264 成片带透明通道 |
+| `raea/*` 导入失败、版本检查失败 | 核对外部完整发行包和 RAEA_BIN；读取 package VERSION；不要用 npm 同名包代替。确认入口由 RAEA 执行 | 本仓库 render.mjs（`examples/raea/tools/render.mjs`）、[公开导出][公开导出] | 预检通过，再做无资产 TSX 单帧；预检本身不执行 RAEA |
+| GLB／图片找不到 | `staticFile('actor.glb')` 返回媒体根 URL，不是磁盘绝对路径；检查 cwd、大小写、空格／中文路径及 `.gltf` 外部依赖。ShaderMesh 纹理先用项目相对 `media/river.png`，这是例片验证过的写法 | [`staticFile`][素材路径]、[`Model`][模型]、[`await_models`][模型载入]、历史路径问题（`docs/raea/experiment.md`） | 离线重开可加载，资源哈希对应清单；不把默认占位画面当成功 |
+| 字体缺字／悄悄替换 | 使用实际字体文件和显式 font-family；检查正文、标点、字重与行宽。例片在 Windows 中文路径失败后用内嵌 TTF；内嵌是该例的处理，不是所有字体唯一方案 | 例片字体与实测（`docs/raea/experiment.md`）、[字体注册][字体注册]、[网页字体规则][字体规则] | 目标平台的中文测试句和片名截图与字形基准一致；不能只看文本存在 |
+| 透明 PNG 带黑边／雾中出现矩形 | 先关闭 Fog／Bloom／FramePass，放纯色底看 alpha；图片卡的 mip_chain 将直通 alpha 在线性空间预乘，输入不要重复预乘。检查透明区颜色与缩放边缘。例片关闭距离雾并把天空放页面底层；本次没有修复上游 alpha | 历史实测（`docs/raea/experiment.md`）、[图片采样与预乘][图片预乘]、[材质 alpha 映射][材质贴图]、[层叠实现][画布] | 深／浅背景、远／近机位和运动全程不露卡边。layered 场景透明不等于 H.264 成片带透明通道 |
 | 阴影缺失／轮廓投出错误影子 | 检查光源 `shadow_maps_enabled`、接收面与物体尺度、Shadows 的 distance／firstCascade／mapSize，确认未使用关闭阴影的预览路径。图片卡不需投影时 `shadow={false}` | [灯光执行][灯光]、[阴影配置][相机配置]、[Toon 外壳不投影][卡通执行] | 固定模型与相机，只移动光源；接触阴影正确且外壳不额外投影。不是给后期加深就算阴影修复 |
 | Toon 颜色不变／参数报错 | 检查材质名与全局覆盖关系；用 `base_color / shadow_color`；移除 roughness／metal 和 Toon 贴图 sampler 对象。不要把 StandardMaterial 参数全部透传 | [`toon / ToonMaterial`][卡通接口]、[`toon_models`][模型载入] | 单材质与多材质各一帧；模型转动时色阶、轮廓和阴影符合基准 |
 | 贴图发糊、闪烁或 wrap 不对 | 在支持处设置 `filter / mipmap / wrap / anisotropy`；nearest 会关闭各向异性。同一纹理以不同 sampler 加载会以后者为准，需分离资产身份或统一策略；ImagePlane 没有公开 sampler 属性 | [`SamplerSpec / samplerSpec`][采样接口]、[`Sampling::over / sync_samplers`][采样执行] | 棋盘纹理近景与倾斜远景对照；确认预期像素边界，而非盲目提高分辨率 |
 | WESL 编译失败／效果静止 | 保留 stderr；检查 `VertexOutput` 与 `FullscreenVertexOutput` 是否混用，shade 签名、纹理名、uniform 类型／数量；先单色再加纹理。ShaderMesh 动画先用 globals.time | [ShaderMesh 参数检查][着色网格]、[shader 构建][着色执行]、[FramePass 构建][帧后期执行] | shader 日志无错误；两帧间预期区域变化。普通 CPU 类型检查不能替代 GPU shader 编译 |
 | 后期没有影响字幕／开 prepass 后边缘改变 | FramePass 在场景相机内执行，页面叠字在后；需要整页后期应另立合成任务。prepass 会改变多重采样条件，重新检查边缘，不同时调所有后期 | [FramePass 接口][帧后期]、[导出合成][合成执行] | 同帧分离三维、页面和后期的诊断图，确认每层的处理范围 |
 | 动画不动／切镜重启／蒙皮爆开 | 查真实 clip 名、time 秒值和局部时钟；对照独立 GLB 回读。Character 查骨架命名、资产目录、唯一实例名、scale、是否错误套 Group | [Model 检查][模型]、[动画执行][动画执行]、[Character][角色] | 局部关节有变化；切点连续；手／脚／视线按事件验收，不只检查包围盒位置 |
-| 视频变成 10 秒／没声音／帧数错误 | 检查是否误调旧例片包装脚本；查旧 `-t 10`、240 帧断言与新音轨长度。先看原生输出，再看封装，定位在哪一段改变 | [包装脚本](../../../examples/raea/tools/render.mjs)、[软件编码][软件编码] | ffprobe 完整计数、FFmpeg 全解码通过；时长、尺寸、fps、音轨均匹配新项目 |
+| 视频变成 10 秒／没声音／帧数错误 | 检查是否误调旧例片包装脚本；查旧 `-t 10`、240 帧断言与新音轨长度。先看原生输出，再看封装，定位在哪一段改变 | 包装脚本（`examples/raea/tools/render.mjs`）、[软件编码][软件编码] | ffprobe 完整计数、FFmpeg 全解码通过；时长、尺寸、fps、音轨均匹配新项目 |
 
 ## 7. R01–R08：可分派的本手册实施步骤
 

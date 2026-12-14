@@ -7,7 +7,7 @@
 | 想做的事 | 命令 | 说明 |
 |---|---|---|
 | 跑全部测试 | `node tools/run-tests.mjs`（`npm test`） | 退出码 0 通过；1 有失败；3 环境缺依赖；124 超时 |
-| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志、阈值与回归集（`floorgate`） |
+| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志 |
 | 只看 lint 告警 | `node tools/check-all.mjs --only lint`（`npm run lint`） | 只报告，不影响退出码 |
 | 无显卡冒烟出片 | `node tests/ci/smoke-render.mjs` | 四条路线的模版与《北冥》都真出一遍（无外部运行时或无 GPU 时 b-render / d-render 自动跳过） |
 | 路径与编码检查 | `node tests/ci/windows-paths.mjs` | 目录联接、中文与空格路径、GBK 管道 |
@@ -95,11 +95,10 @@ python3.12 -m venv /tmp/bm-lint && /tmp/bm-lint/bin/python -m pip install --requ
 node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
 node tools/fonts/subset.mjs films/wonderx-m0
 node tools/fonts/subset.mjs films/wonderx
-node beiming/kernel/guard.mjs
 PATH="/tmp/bm-lint/bin:$PATH" node tools/check-all.mjs --skip tests
 ```
 
-干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集（依赖 `requirements.lock` 中的 `fonttools` / `brotli`）会在 `repo` 步骤触发 `route-a.film-fonts` 报错。CI 还会先跑 `node beiming/kernel/guard.mjs` 检查 `beiming/` 的目录归属、模块引用边界、求值核纯度与体量预算。`check-all` 的阻塞步骤包含 `floorgate`（阈值与回归集，运行 `merge-base` 上的 `beiming/verify/floorguard.mjs`）：默认以 `origin/main` 为基准；推到 `main` 时 `origin/main` 已指向 `HEAD`，CI 通过环境变量 `BEIMING_FLOORGATE_BASE` 传入推前提交（PR 下留空，全零提交号亦按未设处理），本机需要换基准比对时可设 `BEIMING_FLOORGATE_BASE=<提交或引用>`。`package.json` 的 `devDependencies` 已登记 `eslint`、`@eslint/js`、`globals`，`npm ci` 会一并装上；未安装时 `eslint` 这一步显示「跳过」，并写明原因。
+干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集（依赖 `requirements.lock` 中的 `fonttools` / `brotli`）会在 `repo` 步骤触发 `route-a.film-fonts` 报错。`package.json` 的 `devDependencies` 已登记 `eslint`、`@eslint/js`、`globals`，`npm ci` 会一并装上；未安装时 `eslint` 这一步显示「跳过」，并写明原因。
 
 ### render 与 smoke-render（无显卡、软件渲染）
 
@@ -124,15 +123,14 @@ node tests/ci/smoke-render.mjs --out out/ci/smoke
 |---|---|---|
 | a | `new-film a` → `tools/fonts/subset.mjs`（按本片文字生成字体子集）→ `film build --size 384x216 --gpu software-ok` | 尺寸、帧数 = film.json 的 output.frameCount、帧率、H.264 yuv420p、BT.709 有限范围且四项标注齐全、AAC 48 kHz 立体声、−14 ± 1 LUFS、真峰值 ≤ −1.0 dBTP、中段一帧不是黑屏或纯色、联系表 |
 | c | `new-film c` → `film build --size 320x180 --gpu software-ok` | 同上，外加海报 |
-| b | `new-film b` → `engine/native/prepare.mjs`（资产桥） | 声明的素材齐全、GLB 有效、prepared.json 的哈希与文件一致；再准备一遍，产物逐字节相同 |
-| b-render | 只在设了 `RAEA_BIN` 时运行：`film build --gpu software-ok`（B 的画幅只来自 film.json，按模版原尺寸出） | 与 a、c 相同的成片核对 |
+| b | 不再有：B 路线的运行时和出片入口已移出本仓库，`new-film b` 与对 B 作品的 `film` 会说明并以退出码 3 结束 | 无 |
 | d-render | 只在本机有光追运行时缓存（或设了 `BEIMING_PT_BIN`）且 GPU 探测可用时运行：`new-film d` → `film build --size 384x216` | 与 a、c 相同的成片核对与中段静帧接触印 |
 | beiming | 《北冥》1.5、4.0、7.6 秒与 lab 自测页 look 的静帧 | 不是黑屏或纯色 |
 | golden | 有 `tools/baseline/golden.mjs` 时：清单在就比对，缺失时默认跳过采集（首次采集需显式传 `--golden capture`） | 与金标准一致（退出码 4 表示像素变了） |
 
 临时作品建在 `films/ci-smoke-*/`（页面服务只认仓库内的目录），结束、出错或被中断时都会删掉；加 `--keep` 可以保留下来排查。产物、报告和接触印 `contact.jpg` 放在 `--out` 指定的目录。`--plan` 只打印每段要跑的命令，不执行。
 
-B 路线原生运行时需从仓内 `packages/raea/` 构建并依赖硬件 GPU（D21），D 路线外部运行时不随仓库分发（D13），所以无显卡 CI 上的 b-render 与 d-render 总是跳过；在工作站上构建并设好 `RAEA_BIN` 与光追运行时缓存（或 `BEIMING_PT_BIN`），就能把四条路线都完整走一遍。
+D 路线外部运行时不随仓库分发（D13），所以无显卡 CI 上的 d-render 总是跳过；在工作站上设好光追运行时缓存（或 `BEIMING_PT_BIN`），就能把 A、C、D 三条路线都完整走一遍。
 
 ### env-smoke（Linux、macOS、Windows 三平台）
 
@@ -185,34 +183,6 @@ node --test 'beiming/sources/blender/*.test.mjs'
 ```
 
 要编好的核心渲染程序的几项实渲对照（`core-parity.test.mjs` 等）在这个任务里照旧以「没有编好的核心渲染程序」一类原因跳过，在名单上放行。
-
-### conformance-5090（帧源一致性，RTX 5090 自托管运行器，限 10 分钟）
-
-工作流在 `.github/workflows/conformance-5090.yml`，与 ci.yml 分开，不进 ci.yml 的必需检查。
-
-- **PR**：先跑轻量 `filter`（托管 runner，限 5 分钟），`tests/ci/conformance-filter.mjs` 判定变更路径是否触及帧源与一致性边界：`beiming/sources/`、`beiming/host/`、`beiming/kernel/conformance/`、`beiming/kernel/contracts/source/`、`beiming/kernel/contracts/meta/`、`beiming/calib/`（按整段目录匹配，`beiming/sources-notes/` 不算；路径原样比较，前导空格的顶层目录 ` beiming/sources/` 不算；`--null` 时 `\` 是文件名里的普通字符，根目录的 `beiming\sources\notes.txt` 不算，不带 `--null` 手工传 Windows 路径时才把 `\` 当分隔符）。差异用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA"`：`-z` 配 `--null`，中文与制表符路径不会被 git 转义成引号串；三点差异看整个 PR，不只最后一个提交。只改 `beiming/api` 等其他目录、`docs/`、`site/` 的 PR 输出 `frame_sources_changed=false`，不排显卡队。
-- **信任边界**：显卡任务与夜间重建跑在自托管机器上，只接同仓分支的 PR（`github.event.pull_request.head.repo.full_name == github.repository`）；fork 来的 PR 只跑 `filter`，显卡任务跳过，要跑由维护者把分支推到本仓库。
-- **夜间**（schedule，北京时间 02:00；也可 workflow_dispatch / workflow_call）：`exam`（考试）→ `conformance-5090` → `nightly-rebuild`（夜间重建），一致性排在考试之后、夜间重建之前。`nightly-rebuild` 的条件显式写 `!cancelled() && needs['conformance-5090'].result == 'success'`：不写状态函数会被套上隐式 `success()`，夜间链里祖先 `filter` 是 skipped，会把夜间重建连带跳过。考试（`node beiming/bench/exam.mjs`）与夜间重建（`node tools/nightly/rebuild.mjs`）均无条件真实执行，不再使用 `hashFiles` 假绿跳过：入口缺失、题库为空或契约/评测不通过、无头浏览器不可用（exit 3）或重建哈希失配时直接以非零退出码失败。`workflow_call` 有输入 `mode`（默认 `nightly`）：调用方即使是 PR 也走夜间链，且调用方须显式授予只读 `permissions: { contents: read, actions: read }`（被调用工作流无法提升调用方令牌权限）；传 `mode: pr` 才走 `filter` 分支。从 PR 调用 `workflow_call` 时 `github.event_name` 也是 `pull_request`，所以另有内部布尔输入 `from_call`（默认 `true`，调用方不要传；直接由 `pull_request` 触发时没有 inputs，为假）区分两者，传 `mode: ''` 也走夜间链。
-- **显卡任务跑什么**：先确认无头浏览器可用，再真起停一次 three 帧源（只有空的浏览器版本目录时第一步也会过，而 `render.test.mjs` 起不了帧源就 `t.skip`、整步照绿；两步任一不过都 exit 3），再跑一致性套件、校准检查和帧源实渲测试（`beiming/sources/three`、`beiming/sources/blender`、`beiming/host/page`）；three 实渲测试用 TAP 报告单独跑并落盘，再由 Node 读回核对：读不到文件、没有用例、汇总里跳过数非零或出现 `# SKIP` 都不过（exit 3；预检之后测试自己再起帧源仍可能起不来而 `t.skip`，`node --test` 照样退出 0；不用 `tee` / `grep`，缺命令或文件读不了时 `if grep` 会当成没有跳过放行；Blender 测试在没有 Blender 的机器上可以跳过，不查）；只读表的测试把 Three 的 `render()` 改坏也全绿，实渲测试会红。
-- **显卡队**：运行器标签 `[self-hosted, linux, x64, rtx5090]`，`concurrency: gpu-5090` 串行、不取消进行中的任务。仓库变量 `BEIMING_5090_RUNNER` 设为 `true`（运行器注册好之后由维护者设置）之前，显卡任务一律跳过，不会卡在排队里。同组最多一个在跑、一个在排（pending），再来的会顶掉排着的那个，所以只有 `conformance-5090` 进这个组。
-
-- **夜间治理采集与跨夜预算缓存**：`exam` 具备只读 `actions: read` 权限，启动即通过 `tools/nightly/ci-workflow.mjs resolve-window` 读取 GitHub 运行不可变的原始 `created_at` 锁定最近一个已结束的 UTC 日历日，写入 `out/exam/nightly-date.txt` 并随 `nightly-exam-report` 产物保留 **30 天**（覆盖 GitHub 完整 30 天重跑窗口，跨午夜排队、重跑失败作业与整轮重跑均不漂移）。`nightly-rebuild` 具备独立串行并发组 `nightly-rebuild-${{ github.ref }}`（按完整引用隔离同名分支与标签，且不占 `gpu-5090`）与只读 `actions: read`，先按完整 `GITHUB_REF`（仅对 `refs/heads/*` 与 `refs/tags/*` 执行查询并逐项要求 `item.ref === fullRef`，PR `workflow_call` 下的 `refs/pull/*` 直接跳过缓存恢复与保存）从隔离前缀 `nightly-rebuild-state-v2-` 中挑选不晚于本次采集日的最新精确键恢复缓存，并在 `nightly` 步骤入口紧跟 `set -euo pipefail`（早于 `npm ci` 与所有缓存读写）逐字核对 `cache-matched-key == restore_key`（非精确前缀命中立即清除 `.nightly-state` 退出读写路径），再经 `ci-workflow.mjs preflight-git` 静默核验完整历史与 `--since-as-filter`（不透传 Git stderr），并显式传 `--date "$NIGHTLY_DATE" --governance` 采集该日窗全部非合并提交（报告通过 `governanceSources` 区分未接入、文件缺失、截至采集日无记录、历史行缺少通过题数与显式实测为零，文件与显式历史输入均按采集日截断）。产物落于 `out/nightly-rebuild/`（`report.json`、`report.md`、`board-controllability.json`、`controllability.jsonl`）随 `nightly-rebuild-report` 上传；跨夜预算状态通过独立的 `actions/cache/save`（保存键为 `nightly-rebuild-state-v2-${{ github.ref_name }}-${{ steps.prep.outputs.nightly_date }}-${{ github.run_id }}-${{ github.run_attempt }}`）经 `ci-workflow.mjs check-prev-cache / update-budget-cache` 共享同一份严格交叉自洽判定（限定 `exitCode ∈ {0, 1}`、先于帧数检查核对同层状态与生产截止时间下界、并在保存前完整枚举同 `GITHUB_REF` 远端缓存确认无更新采集日，分页超限时 fail-closed）。
-
-```sh
-git diff -z --name-only --no-renames origin/main...HEAD | node tests/ci/conformance-filter.mjs --null   # 本 PR 会不会排显卡队
-node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt                       # 锁定最近一个已结束 UTC 日历日（跨午夜重现可加 --now <ISO> 或 --date <YYYY-MM-DD>）
-node beiming/bench/exam.mjs --out out/exam                                                              # 夜间第一步：公开题库校验与离线基准考试核验
-node --input-type=module -e "const { startSource } = await import('./beiming/host/page/host.mjs'); const s = await startSource(); await s.stop();"   # 预检先确认帧源起得来；跑套件时再由 Node 核对 Three 的 TAP 报告 0 跳过
-node --test 'beiming/kernel/conformance/*.test.mjs' 'beiming/calib/*.test.mjs' \
-  'beiming/sources/blender/*.test.mjs' 'beiming/host/page/*.test.mjs'   # 显卡任务跑的套件（three 实渲测试单独跑，见下面几行）
-# three 实渲测试：TAP 落盘后由 Node 读回核对，读不到、没有用例、有跳过都 exit 3；测试自己失败按它的退出码（与工作流同一段；包在子 shell 里，exit 不会关掉终端）
-( TAP=/tmp/conformance-5090-three.tap; rc=0
-  node --test --test-reporter=tap 'beiming/sources/three/*.test.mjs' > "$TAP" || rc=$?
-  TAP="$TAP" node --input-type=module -e "import fs from 'node:fs'; const tap = fs.readFileSync(process.env.TAP, 'utf8'); process.stdout.write(tap); if (!/^# tests [1-9]/m.test(tap) || /^# skipped [1-9]/m.test(tap) || /# SKIP\b/.test(tap)) { console.error('::error::5090 上 three 实渲测试有被跳过或未产出有效 TAP，不能当绿灯'); process.exit(3); }" || exit $?
-  test "$rc" -eq 0 || exit "$rc" )
-NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
-node tools/nightly/rebuild.mjs --date "$NIGHTLY_DATE" --governance --out out/nightly-rebuild            # 夜间第三步：按锁定日期文件执行加锁探针重建与治理遥测（完整 5 阶段另加 --run-pipeline --published --backend linux-vulkan-5090 --stage-results ...）
-```
 
 ## 金标准首次采集
 

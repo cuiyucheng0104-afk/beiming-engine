@@ -27,7 +27,6 @@ npm run env:doctor -- --route a
 | 无头浏览器 | chromium-headless-shell r1243（153.0.8010.12） | playwright-core 1.63.0 自带的版本表；setup 用仓库里的 playwright-core 安装 | `browser.headless-shell`、`browser.launch`、`gpu.renderer` |
 | FFmpeg 与 ffprobe | 7 以上；必须有 libx264、aac 编码器，loudnorm、ebur128、apad、aresample、scale、format、fps、noise 滤镜，mp4 封装，concat 与 image2pipe 读入 | 系统安装（各平台命令见下文） | `ffmpeg.version`、`ffmpeg.components`、`ffprobe.version` |
 | Python | 3.12 | `.python-version`；`requirements.in` → `requirements.lock`（macOS arm64、Windows x64、Linux x64，带哈希，只用二进制轮子） | `python.interpreter`、`python.packages` |
-| 原生运行时（B 路线） | `0.1.0-checkout`（仓内 `packages/raea/` 源码构建，需 Cargo 与 Bun） | `node engine/native/runtime.mjs build` 构建到仓外缓存并用 `RAEA_BIN` 指向 `bin/beiming-raea`；`engine/native/runtime.lock.json` 锁定 `packages/raea` 的 `sourceTree` git 树哈希，核对 `.beiming-runtime.json`、`share/beiming_raea/VERSION` 与可执行文件及动态库 sha256 | `raea.runtime`（`--route b`） |
 | 路径追踪运行时（D 路线） | 0.1.1-beiming.1 | `BEIMING_PT_BIN` 或默认缓存 `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`；可执行文件的 sha256 与 `engine/pathtrace/runtime.lock.json` 按平台锁定值核对 | `pathtrace.runtime`（`--route d`） |
 | Blender（帧源 / 标准答案机 / 资产工具） | 5.2.3（LTS 主锁）；历史参考 4.5.16（5090 OIDN 2.3.3 档所用；01 重制片当时出片用 4.5.11，仅作历史记录，见 [D15](decisions/2026-11-30-blender-version-lock.md)） | `BEIMING_BLENDER`、macOS `/Applications/Blender.app` 或 PATH；可执行文件的 sha256 与 `tools/env/spec.json` 的 `blender.knownBinaries` 按平台登记值核对（未采集或不一致则告警）；Linux x64 可用 `node tools/env/fetch-blender.mjs --dir <目录>` 取官方包并核对包与主程序两个 sha256（CI 的 `blender` 任务就这样装） | `blender.runtime` |
 
@@ -139,7 +138,9 @@ npm run env:doctor -- --route a
 
 ## 环境变量
 
-doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_`、`RAEA_`、`THREERT_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；生产代码（含 `beiming/`、`engine/`、`tools/`、`routes/`、`.githooks/` 等目录以及 Rust `.rs` 源码）新读一个变量而没有登记，`repo-check` 会报错。
+B 路线、北冥 API 与代理、北冥沙箱与基准、北冥核心光追内核这几类变量对应的代码已移出本仓库，它们的变量不再登记在这里。
+
+doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；生产代码（含 `beiming/`、`engine/`、`tools/`、`routes/`、`.githooks/` 等目录以及 Rust `.rs` 源码）新读一个变量而没有登记，`repo-check` 会报错。
 
 | 变量 | 归属 | 作用 | 默认 |
 |---|---|---|---|
@@ -206,15 +207,6 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_SFX_OFFLINE` | 声音 | 设为 `1` 时强制统一声源路由层离线运行，跳过 `tier2_freesound` 等在线拉取源并平滑回退 | 不设（默认仅在显式提供在线源时触发） |
 | `BEIMING_FONT_CACHE` | 字体（tools/fonts） | 原始 OFL 字体的缓存目录（`fetch` 下载、`subset` 子集化都读它）；多个检出可以共用一份 | 仓库根的 `.cache/fonts`（已被 git 忽略） |
 | `BEIMING_SH` | 过渡期 sh | POSIX sh 的完整路径（Windows 上 Git for Windows 装在非默认位置时用）；常规出片已默认走 Node / Python，仅直接调用 `.sh` 兼容壳或 `.sh` 声音脚本时需要 | PATH 里的 sh；Windows 上自动查找 Git for Windows 的 `bin\sh.exe` |
-| `RAEA_BIN` | B 路线 | 仓内 `packages/raea/`（`beiming-raea`）经 `node engine/native/runtime.mjs build` 构建到仓外缓存的可执行文件完整路径；安装目录含 `bin/`、`share/beiming_raea/VERSION` 与 `.beiming-runtime.json` | 不设（B 路线必需） |
-| `BEIMING_RAEA_AUDIO_MUTE` | B 路线 | 原生运行时静音开关；`native.mjs` 默认传 `1` 使渲染与测试保持静音，设 `0` 取消静音 | `1`（由 `native.mjs` 补全） |
-| `BEIMING_RAEA_GOAL_RENDER` | B 路线 | 原生渲染结束后的目标检查开关；`native.mjs` 渲染无声中间视频 `native.mp4` 时设为 `0`，成片检查由 `beiming-raea floor` 单独执行 | `0`（由 `native.mjs` 设置） |
-| `CARGO_TARGET_DIR` | B 路线（Cargo） | `node engine/native/runtime.mjs build` 的 Cargo 编译缓存目录（`--target-dir` 优先）；默认落仓库外缓存 | `<缓存>/beiming/raea/target` |
-| `BNE_ALLOW_VERSION` | B 路线 | 临时放行光追外部后端 rt 与外置网格整备工具 cond 的未验证版本（B 路线原生运行时已改用源码树锁，不读取此变量） | 不设 |
-| `BNE_RT_BIN` | B 路线 | 光追外部后端 rt（实验）的渲染器可执行文件的完整路径；渲染器不随仓库分发，版本与哈希按 `engine/native/rt.lock.json` 核对 | 不设（只有用 `npm run b:rt` 时需要） |
-| `BNE_COND_BIN` | B 路线 | 外置网格整备工具 cond（实验）的可执行文件的完整路径；工具不随仓库分发，版本按 `engine/native/cond-cli.lock.json` 核对 | 不设（只有用 `npm run b:cond`、在 `film.json` 的外部模型上写 `condition`，或 `npm run eval:stress -- --cond-pipe` 时需要） |
-| `VORK_CACHE_DIR` | B 路线 | 光追外部渲染器自己的着色器缓存目录（变量名是上游渲染器定的）；`npm run b:rt -- render` 没设时替它设成本机缓存下的 ASCII 路径 | 不设 |
-| `WGPU_BACKEND` | B 路线（wgpu） | 原生运行时的图形后端；与 `BEIMING_ANGLE` 是两套设置 | Windows 上 native.mjs 设为 vulkan |
 | `COMFY_URL` | B 路线 | 共享 GPU 检查时查询的 ComfyUI 队列地址；绘制贴图命令没设 `BEIMING_PAINT_LOCAL_URL` 时也用它当本机出图服务地址；出片编排的 `film paint-plan`、`paint-act` 不读它，只认命令行选项 | `http://127.0.0.1:8188` |
 | `BEIMING_PAINT_BACKEND` | 绘制贴图（tools/paint） | 绘制贴图命令的出图后端：`comfyui`（本机出图服务，AI 生成）或 `procedural`（程序化纹理，不用 AI）；`--backend` 优先；出片编排的 `film paint-plan`、`paint-act` 不读它，只认命令行选项 | `comfyui` |
 | `BEIMING_PAINT_LOCAL_URL` | 绘制贴图（tools/paint） | 绘制贴图命令连的本机出图服务地址，只收 `127.0.0.1` 或 `[::1]` 的字面量；`--local-url` 优先，没设再退到 `COMFY_URL`；出片编排的 `film paint-plan`、`paint-act` 不读它，只认命令行选项 | `http://127.0.0.1:8188` |
@@ -226,54 +218,8 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BNE_OUT` | B 路线 | prepare 传给作品 `sound.py` 的输出 wav 路径，不要手动设 | 由 prepare 设置 |
 | `BNE_DUR` | B 路线 | prepare 传给 `sound.py` 的片长（秒） | 由 prepare 设置 |
 | `BNE_FILM` | B 路线 | prepare 传给 `sound.py` 的作品目录 | 由 prepare 设置 |
-| `RAEA_EXPORT_CACHE` | B 路线（原生运行时） | 运行时的导出缓存开关；验收时设 0 | 运行时默认 |
-| `RAEA_BAKE_WORKERS` | B 路线（原生运行时） | 运行时的烘焙并发；逐帧比对时设 1 | 运行时默认 |
 | `BEIMING_PT_BIN` | D 路线（北冥光追） | 路径追踪运行时 `threert-render` 可执行文件的完整路径；版本与 sha256 按 `engine/pathtrace/runtime.lock.json` 核对 | `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`（Windows 下 `.exe`） |
 | `BEIMING_BLENDER` | Blender（帧源 / 标准答案机 / 资产工具） | 指定 Blender 5.2.3 可执行文件的完整路径；版本与 sha256 按 `tools/env/spec.json` 的 `blender` 段核对 | macOS 优先 `/Applications/Blender.app/Contents/MacOS/Blender`，再找 PATH 里的 `blender`；Linux / Windows 找 PATH 里的 `blender` |
-| `BLENDER_BIN` | Blender（帧源 / 标准答案机 / 资产工具） | 装配烘焙工具（`beiming/sources/blender/bake.mjs`）兼容读取的 Blender 可执行路径别名，优先透传为 `BEIMING_BLENDER` | 不设（未设时回退到 `BEIMING_BLENDER` 与系统查找） |
-| `BEIMING_WORLD_ENV_SIZE` | Blender（帧源 / 标准答案机 / 资产工具） | Blender 场景包导出器（`beiming/sources/blender/export_pack.py`）烘焙连线程序化/HDRI 世界环境贴图的默认等距分辨率（如 `1024x512`）；`job.worldEnvSize` 优先 | `1024x512` |
-| `BEIMING_API_URL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 薄壳默认连接的服务地址；`--url` 优先 | `http://127.0.0.1:8080` |
-| `BEIMING_API_TOKEN` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 会话的鉴权令牌；`--token` 优先 | 不设 |
-| `BEIMING_AGENT_ENDPOINT` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环调用的模型接口地址 | 不设 |
-| `BEIMING_AGENT_API_KEY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环调用的模型接口密钥 | 不设 |
-| `BEIMING_AGENT_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环使用的默认模型名 | 不设 |
-| `BEIMING_DIRECTOR_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式中导演角色专用模型名；未设时回退到 `BEIMING_AGENT_MODEL` | 同 `BEIMING_AGENT_MODEL` |
-| `BEIMING_WORKER_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式中镜头工角色专用模型名；未设时回退到 `BEIMING_AGENT_MODEL` | 同 `BEIMING_AGENT_MODEL` |
-| `BEIMING_REVIEW_ENDPOINT` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端的模型接口地址；与 `BEIMING_REVIEW_API_KEY`、`BEIMING_REVIEW_MODEL` 齐备时启用 | 不设（未齐备时审片记 `not-run`） |
-| `BEIMING_REVIEW_API_KEY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端的模型接口密钥 | 不设 |
-| `BEIMING_REVIEW_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端使用的模型名 | 不设 |
-| `BEIMING_REVIEW_CONCURRENCY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片投票并发数上限（`1..16` 的安全整数；非法值抛参数错误） | `1` |
-| `BEIMING_DENY_READ_DIRS` | 北冥沙箱与基准（`beiming/bench`、`beiming/jobs`） | 基准评测隔离执行时额外禁止读取的目录列表（按系统路径分隔符分隔） | 不设 |
-| `BEIMING_APP` | 北冥沙箱与基准（`beiming/bench`、`beiming/jobs`） | 沙箱执行层（`beiming/jobs/sandbox.mjs`）注入给受隔离进程的只读引擎目录路径，供隔离核验读取（不要手动设） | 由沙箱层设置（容器内为 `/app`） |
-| `BEIMING_CORE_RENDER` | 北冥核心光追内核（`beiming/sources/core`） | 核心路径追踪渲染程序 `core-render` 可执行文件的完整路径；未设时查找 `chassis/build.mjs` 按当前源码编好的版本 | 不设（按源码哈希查找已编译程序） |
-| `BEIMING_OIDN_LIB` | 北冥核心光追内核（`beiming/sources/core`） | 构建和校验带 OIDN 降噪的 `core-render` 时指定的 OIDN 动态库目录；未设时从 Blender 安装目录查找 | 不设（从 `BEIMING_BLENDER` 或系统 Blender 查找） |
-| `BEIMING_CORE_LADDER_ROOT` | 北冥核心光追内核（`beiming/sources/core`） | 核心对拍阶梯（第 3–6 级与光路通道对拍）参考包根目录；`--root` 优先 | 不设 |
-| `BEIMING_CORE_TEST_PACKS` | 北冥核心光追内核（`beiming/sources/core`） | 核心同帧重渲一致性核对（`rerender.mjs`）使用的外部场景包目录列表（按系统路径分隔符分隔） | 不设 |
-| `BEIMING_CHASSIS_E2E` | 北冥核心光追内核（`beiming/sources/core`） | 设 `1` 时核心底盘解析量具自动现编 `core-render` 且渲不出时直接失败；否则仅复用已编好的程序并按环境跳过 | 不设 |
-| `BEIMING_CORE_BATCH` | 北冥核心光追内核（`beiming/sources/core`） | 固定核心路径追踪单次提交的采样批大小（`1..64` 的整数）；非法值直接报错 | 不设（由内核按步长自动调度） |
-| `BEIMING_CORE_FILM_DUMP` | 北冥核心光追内核（`beiming/sources/core`） | 调试开关：设为文件路径时把读回的原始输出缓冲（小端 f32）写盘，并旁写同名前缀的 `.params` | 不设 |
-| `CARGO_NET_OFFLINE` | 北冥核心光追内核（Cargo） | 设为 `true` 或 `1` 时，`chassis/build.mjs` 调 `cargo` 构建显式附带 `--offline`，禁止访问 crates.io | 不设 |
-| `CXX` | 北冥核心光追内核（C++ 编译器） | 编译 Cycles 对拍参考程序（`beiming/sources/core/fncheck/cycles/build.mjs`）使用的 C++20 编译器 | macOS 为 `clang++`，其余平台为 `g++` |
-| `THREERT_LOOP_GUARD` | 北冥核心光追内核（ThreeRT） | 着色器遍历循环保护步数上限（`0` 关闭，正整数覆写上限） | 软件遍历与浏览器默认 `65536`，桌面硬件光追默认不设 |
-| `THREERT_UNIFORM_TABLES` | 北冥核心光追内核（ThreeRT） | 是否把有界表（纹理页、物体、实例、介质）改放 uniform 缓冲：`1` 开启、`0` 关闭 | Android 开启，其余平台关闭 |
-| `THREERT_TABLE_VIEWS` | 北冥核心光追内核（ThreeRT） | 内核是否按独立缓冲视图绑定七张场景表：`1` 开启、`0` 走整块偏移 | 非合并布局下桌面开启、Android 关闭 |
-| `THREERT_PIPELINE_CACHE` | 北冥核心光追内核（ThreeRT） | 跨次运行复用已编译管线的磁盘缓存目录 | 不设（不落盘缓存） |
-| `THREERT_LAST_DIRECT` | 北冥核心光追内核（ThreeRT） | 路径末顶点的直接光采样模式：`1` 全部直接光、`0` 关闭、`sun` 仅方向光 | Android 为 `1`，其余平台为 `0` |
-| `THREERT_KERNEL_STRICT` | 北冥核心光追内核（ThreeRT） | 是否开启严格射线有效性守卫（拦截非有限射线或负长度射线）：`1` 开启、`0` 关闭 | Android 为 `1`，其余平台为 `0` |
-| `THREERT_CUTOUT_LITE` | 北冥核心光追内核（ThreeRT） | 硬件光追下透明镂空遍历简化档位：`0` 完整、`1` 阴影/次级射线视作不透明、`2` 主射线限最多 4 层镂空 | Android 为 `1`，其余平台为 `0` |
-| `THREERT_LIGHT_PICK` | 北冥核心光追内核（ThreeRT） | 次级顶点是否改按数量加权随机挑一类光源采样（减少每顶点阴影射线数）：`1` 开启、`0` 关闭 | `0` |
-| `THREERT_CHECKED` | 北冥核心光追内核（ThreeRT） | 驱动诊断开关：启用 naga 着色器运行时检查（`0` 关闭、`1` 全开，或位掩码 `2` 越界 / `4` 循环 / `8` 光追初始化） | `0` |
-| `THREERT_LIGHT_TILES` | 北冥核心光追内核（ThreeRT） | 多局域光场景是否启用灯光分块表（`F_LISTS`）：`1` 开启、`0` 关闭 | 桌面开启，Android 关闭 |
-| `THREERT_FEATURES` | 北冥核心光追内核（ThreeRT） | 性能分析用位掩码：按位限制编译进内核的可选特性集 | 不设（按场景实际需要启用） |
-| `THREERT_FEATURES_ON` | 北冥核心光追内核（ThreeRT） | 性能分析用位掩码：强制把指定特性位编译进内核（即便场景未用到） | 不设 |
-| `THREERT_MERGED` | 北冥核心光追内核（ThreeRT） | 设为 `1` 时在原生端强制使用与浏览器相同的合并存储缓冲布局（仅软件遍历，限 8 个存储缓冲） | wasm32 默认开启，原生端关闭 |
-| `THREERT_HWRT` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时禁用硬件光追查询，改走软件 Compute BVH 求交 | 设备支持且未启用合并布局时开启 |
-| `THREERT_SEED` | 北冥核心光追内核（ThreeRT） | 路径追踪内核随机数种子（32 位无符号整数），用于多独立种子噪声地板测量 | `24301`（`0x5eed`） |
-| `THREERT_LIGHT_GROUPS` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭局域光分组包围球剔除，改对全部局域光逐一测试（A/B 对照用） | 开启 |
-| `THREERT_ENV_NEE` | 北冥核心光追内核（ThreeRT） | 烘焙环境贴图（HDRI / 大气天空）是否启用直接光源采样（NEE）：`1` 开启、`0` 关闭 | 桌面开启，Android 关闭 |
-| `THREERT_LTREE` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭发光体灯光树重要性采样，退回全局功率 CDF（A/B 对照用） | 开启 |
-| `THREERT_INSTANCING` | 北冥核心光追内核（ThreeRT） | 静态重复模型实例化开关：`0` 全部展平为独立网格，`log` 打印实例化统计 | 开启 |
-| `THREERT_POSE_SHARE` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭同姿态蒙皮模型网格共享，改对每个实例单独蒙皮（A/B 对照用） | 开启（需开启实例化） |
 | `LEMO_ANGLE` | C 路线历史复刻 | 风格库甲（`cases/vendor/lemo-opuscar`）渲染核心的 ANGLE 后端，作用同 `BEIMING_ANGLE` | 该库默认 |
 | `PLAYWRIGHT_CHROME` | C 路线历史复刻 | 风格库甲渲染核心的浏览器可执行文件，作用同 `BEIMING_CHROME` | 该库默认 |
 | `RENDER_SLOTS` | C 路线历史复刻 | 整机渲染并发名额：`engine/render`（`--slots` 的默认值）与风格库甲的渲染核心都认 | 不设不限（风格库甲按该库默认） |
@@ -296,7 +242,6 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_TEST_GREP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的用例过滤关键字（对应 `--grep`），不要手动设 | 由 `run-tests` 设置 |
 | `BEIMING_TEST_SKIP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的跳过模式列表（JSON 数组），不要手动设 | 由 `run-tests` 设置 |
 | `BEIMING_SYNTAX_ROOT` | 测试与 CI（内部） | `npm run check` 传给语法检查子进程的仓库根，不要手动设 | 由 check-all 设置 |
-| `BEIMING_FLOORGATE_BASE` | 测试与 CI | `npm run check` 的「阈值与回归集」一步取 merge-base 用的基准；CI 推到 main 时设成推之前的提交，全零的提交号当没设 | `origin/main` |
 | `BEIMING_EVAL_ROOT` | 评测（tools/eval） | 评测根：被测检出、会话记录与报告都在这里；必须在仓库外，且各级上级目录里没有 `CLAUDE.md`、`AGENTS.md`（见 [evals/agent/README.md](../evals/agent/README.md)「会话隔离」）；`--root` 优先 | `~/.cache/beiming/evals`；家目录里有个人指令文件时会被拒绝，正式评测设到家目录之外 |
 | `BEIMING_EVAL_CLAUDE` | 评测（tools/eval） | 驱动被测会话的 claude 可执行文件（也可以是 `cli.js` 或测试桩 `.mjs`）；`--claude` 优先 | PATH 里的 `claude` |
 | `BEIMING_EVAL_HOME` | 评测（tools/eval） | 评测工具当作家目录的位置；测试用，在假家目录里构造个人指令文件 | 系统家目录 |

@@ -5,7 +5,7 @@
 
 ## 开跑前（评测方）
 
-- 本机先用 `node engine/native/runtime.mjs build` 从仓内 `packages/raea/` 构建原生运行时到仓外缓存，并在启动评测的终端里设置 `RAEA_BIN`（指向构建产物 `bin/beiming-raea` 的完整路径）。`run.mjs prepare` 会检查这个变量，没设就以 exit 3 停下；编译产物不提交进 git（D21）。
+- B 路线原生运行时已移出本仓库：先在新内核所在的仓库构建，并在启动评测的终端里设置 `RAEA_BIN`（指向 `bin/beiming-raea` 的完整路径）。`run.mjs prepare` 会检查这个变量，没设就以 exit 3 停下。
 - 可以选做：在 RTX 工作站上按同样步骤再跑一次，结果单独记录，不和 macOS 的成绩混算。
 
 ## 发给代理的原文

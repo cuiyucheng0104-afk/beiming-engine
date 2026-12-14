@@ -1,5 +1,7 @@
 # B · 北冥原生 · BNE 路线手册
 
+> 本仓库不带 B 路线的运行时和出片入口：`npm run new -- b` 与对 B 作品的 `npm run film` 会直接说明并以退出码 3 结束。下文的命令和路径适用于新内核所在的仓库（B 路线的上游与运行时登记见 `routes/routes.json` 里 B 路线的条目）。手册正文保持原样，作为内容保留。
+
 终渲默认自动交付模式：`npm run film -- build films/<名字> --final` 无需 look / animatic 用户原话，机器 QA 照常执行。需要逐步人工审阅时加 `--delivery-mode review`，沿用 look → animatic → final 记录；只有真实成片认可才可写 accepted。
 
 ## 这条路线是什么
@@ -153,4 +155,4 @@ films/<名字>/
 
 - `routes/b-native/template/`：最小作品——程序化浮标（Idle）+ 天空底板 + 前后两层云海（软边、截断端在画外）+ 灯晕 + 纸纹 + 逐字片名 + 声音，新作品从这里复制。
 - `examples/raea/`：《北冥》10 秒例片——三个镜头、骨骼鲲（配方导出）、渡船（通用导出、朝速度方向）、绘画水面与尾迹着色器、按镜头摆的云、天空跟镜头、毛笔片名、事件表驱动的声音；资产桥细节见 `examples/raea/ASSET-BRIDGE.md`。
-- 深入资料：[原生运行时模块详解（已归档）](../../docs/routes/archive/raea-native.md)、[源码对照、实验记录与集成设计](../../docs/raea/README.md)；仓内运行时文档与写作指引见 `packages/raea/docs/manual/` 与 `packages/raea/sdk/guides/`。
+- 深入资料：[原生运行时模块详解（已归档）](../../docs/routes/archive/raea-native.md)、源码对照、实验记录与集成设计（`docs/raea/README.md`）；运行时文档与写作指引见 `packages/raea/docs/manual/` 与 `packages/raea/sdk/guides/`。这几处都已移出本仓库，随新内核维护。

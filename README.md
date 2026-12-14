@@ -40,22 +40,22 @@
 
 | 支柱 | 仓内真实能力 | 核心位置与入口 |
 |---|---|---|
-| **1. 确定性代码动画与四条出片路线** | A/B/C/D 四条独立验收路线 + 画面引擎九层 + Node 与 Dawn 离屏 WebGPU/TSL 宿主（D12）；B 路线原生运行时源码位于仓内 `packages/raea/` 并在仓外构建锁哈希（D21）；硬表面片型路径追踪核心帧源已于 2026-12-08 通过接管门禁（28 天并行对照期至 2027-01-05） | [routes/](routes/README.md)、[engine/](engine/render/README.md)、[docs/offscreen/](docs/offscreen/README.md)、[packages/raea/](packages/raea/README.md)、[硬表面接管摘要](beiming/bench/takeover/hard-surface/README.md) |
-| **2. 程序化 3D 建模与网格整备** | 仓内纯 Rust/WASM 无头多面体建模内核 `beiming-forma-3d`（约 2.8 MB 原生 / 约 1.1 MB WASM，声明式 `Forma-Pipe` 管线、流形布尔、QEM 减面、零 GPU 4 视角预览、GLB/STEP/3MF/STL/SVG 导出）+ `engine/form/` 网格修复、重拓扑、BVH、SDF/AO、UV、物理审计与事务回滚 | [packages/forma/](packages/forma/README.md)、[`engine/form/`](engine/form)、`npm run forma:smoke` |
+| **1. 确定性代码动画与四条路线** | A、C、D 三条路线可在仓内出片；B 路线（北冥原生 · BNE）的手册与模版作为内容保留，原生运行时和出片入口已移出本仓库，随新内核维护。另有画面引擎九层与 Node 加 Dawn 离屏 WebGPU/TSL 宿主（D12） | [routes/](routes/README.md)、[engine/](engine/render/README.md)、[docs/offscreen/](docs/offscreen/README.md) |
+| **2. 网格整备** | `engine/form/` 的网格修复、重拓扑、BVH、SDF/AO、UV、物理审计与事务回滚。程序化三维建模内核 `beiming-forma-3d`（`packages/forma`）已移出本仓库，随新内核维护 | [`engine/form/`](engine/form) |
 | **3. 多视角贴图绘制、PBR/KTX2 与 DCC 同步** | 本机可断点续画的逐视角投射绘制（程序化回退或本地 ComfyUI `127.0.0.1:8188` 回环直连），输出 `atlas.png`、`provenance.json` 与投影质检 `projection.json`；实验性干跑优先 DCC 同步包导出 Blender 与 Unreal 导入脚本 | [`tools/paint/cli.mjs`](tools/paint/cli.mjs)、[tools/dcc/](tools/dcc/README.md)、`npm run paint`、`npm run dcc:sync` |
 | **4. 确定性声音、拟音、配音与声源路由** | 统一声源路由 `resolve_sfx.py` 与 `audio.lock.json` 哈希锁（本地 BYO、参数 `.bne`、CC0 与程序化回退）、96 带 ERB 合成、本机 GPU 声源铸造、配音字幕口型（`dialogue.json`）、响度质检与声画拍点核对 | [`engine/audio/resolve_sfx.py`](engine/audio/resolve_sfx.py)、[配音与字幕](engine/audio/voice/README.md)、`npm run audio:qa` |
-| **5. 自动质检、像素基线与 Agent 控制面** | 统一出片编排与交付 QA 门（`tools/film/`、`tools/qa/`）、回归金标准像素锁、131 部展示成片与 96 条可还原归档；独立维护的契约制片系统 `beiming/`（含 240 张技术卡含 `asset.forma`、23 动词 HTTP/CLI/MCP、异步推理内容锁 `beiming/infer/` 与作业账本） | [beiming/](beiming/README.md)、[beiming/api/](beiming/api/README.md)、[beiming/infer/](beiming/infer/README.md)、[QA 判据](docs/quality/QA-GATE.md) |
+| **5. 自动质检、像素基线与 Agent 控制面** | 统一出片编排与交付 QA 门（`tools/film/`、`tools/qa/`）、回归金标准像素锁、131 部展示成片与 96 条可还原归档；`beiming/cards/` 的 168 张内容卡（契约制片系统与技术卡已移出本仓库，随新内核维护） | [`beiming/cards/`](beiming/cards/README.md)、[QA 判据](docs/quality/QA-GATE.md) |
 
-**一条典型的端到端衔接链路**：先用 `packages/forma` 生成水密 `.glb` 道具模型 → 经 `npm run film -- paint-plan` / `paint-approve` / `paint-act`（或 `npm run paint`）完成多视角贴图投射与 `npm run qa -- projection` 质检 → 按需通过 `npm run dcc:sync` 同步给 Blender/Unreal，或直接放进 `films/<名字>/` 用 `npm run film -- build` 与 `engine/audio/` 合成出片，也可以经 `beiming/api` 走契约化 Agent 制片闭环。
+**一条典型的端到端衔接链路**：先准备好水密 `.glb` 道具模型 → 经 `npm run film -- paint-plan` / `paint-approve` / `paint-act`（或 `npm run paint`）完成多视角贴图投射与 `npm run qa -- projection` 质检 → 按需通过 `npm run dcc:sync` 同步给 Blender/Unreal，或直接放进 `films/<名字>/` 用 `npm run film -- build` 与 `engine/audio/` 合成出片。
 
 ## 能力边界与前置条件
 
 | 维度 | 现在就能做到 | 明确边界与前置条件 |
 |---|---|---|
 | **执行形态与托管** | 全部能力在本地工作站或自建 CI 上确定性离线运行；支持 `npm run serve` 本地回环预览 | 仓库不提供云端托管服务，也不是 60fps 桌面交互剪辑或 3D 拖拽雕塑编辑器 |
-| **新旧两套体系并存** | 四条既有出片路线（`routes/` + `engine/` + `tools/film/`）与契约制片系统（`beiming/`）均可独立运行 | 两套体系当前并行维护，由 [`beiming/kernel/guard.mjs`](beiming/kernel/guard.mjs) 严格隔离依赖；`beiming/sources/core/` 目前面向草稿与基准场景包，硬表面片型接管处于 2026-12-08 起 28 天并行对照窗口 |
-| **渲染运行时与硬件** | A、C 路线默认只需 Node 22+、FFmpeg 7+ 与锁定的无头浏览器（可选 Node + Dawn 离屏 WebGPU）；`packages/forma` 内置 WASM 零 GPU 可跑 | B 路线需本机编译仓内 `packages/raea/`（Rust、Bun 与 GPU 驱动，产出在仓外并由 `RAEA_BIN` 指向，D21）；D 路线需另备 MIT 运行时 `BEIMING_PT_BIN`（ThreeRT）；Blender 帧源与 `dcc:sync --live blender` 需锁定版 Blender 5.2.3（D15） |
-| **AI 绘制、声源与审片** | `tools/paint` 默认支持纯程序化或仅连本机回环 `127.0.0.1:8188` 的 ComfyUI（不外发提示词）；`beiming/infer/` 支持内容锁缓存复现 | 涉及收费云端绘制的 `film paint-approve` 必须记录人类原话审批单，Agent MCP 入口刻意不暴露该动词；`audio:foundry` 需至少 18 GiB 空闲显存；视觉审片（L5）未配视觉模型时诚实记为未运行，绝不冒充通过 |
+| **出片路线与契约制片** | A、C、D 三条路线（`routes/` + `engine/` + `tools/film/`）可在仓内出片 | B 路线的运行时和出片入口不在本仓库，`npm run new -- b` 与对 B 作品的 `npm run film` 会直接说明并以退出码 3 结束；契约制片系统与程序化三维建模同样随新内核维护 |
+| **渲染运行时与硬件** | A、C 路线默认只需 Node 22+、FFmpeg 7+ 与锁定的无头浏览器（可选 Node + Dawn 离屏 WebGPU） | B 路线的原生运行时不在本仓库；D 路线需另备 MIT 运行时 `BEIMING_PT_BIN`（ThreeRT）；Blender 帧源与 `dcc:sync --live blender` 需锁定版 Blender 5.2.3（D15） |
+| **AI 绘制、声源与审片** | `tools/paint` 默认支持纯程序化或仅连本机回环 `127.0.0.1:8188` 的 ComfyUI（不外发提示词） | 涉及收费云端绘制的 `film paint-approve` 必须记录人类原话审批单，Agent MCP 入口刻意不暴露该动词；`audio:foundry` 需至少 18 GiB 空闲显存；视觉审片（L5）未配视觉模型时诚实记为未运行，绝不冒充通过 |
 | **创作闸门与权利红线** | 支持三态分离（已输出 / 技术检查通过 / 用户认可）与全自动机器 QA 校验 | D08 三道创作闸门（风格关键帧、动态预演、终渲）只能由用户原话放行；归档中标记内部权利的素材禁止用于新作品或对外物料；含 AI 生成内容须按 [docs/rights/aigc.md](docs/rights/aigc.md) 标识 |
 
 ## 四条出片路线
@@ -63,7 +63,7 @@
 | 路线 | 定位 | 手册 |
 |---|---|---|
 | **A · 北冥风格路线 · WebGL 三渲二** | 北冥画风的确定性三渲二：程序化造型、三档卡通着色、屏幕空间墨线、Kuwahara 笔触与底板视差（新片可选 `--renderer offscreen` 离屏 WebGPU） | [routes/a-webgl](routes/a-webgl/README.md) |
-| **B · 北冥原生 · BNE** | 通用原生渲染（render anything），可复用北冥资产而不限北冥画风；作品写成 TSX 编排文件，由仓内 `packages/raea/` 构建到仓外缓存的原生 GPU 运行时逐帧渲出（D21） | [routes/b-native](routes/b-native/README.md) |
+| **B · 北冥原生 · BNE** | 通用原生渲染（render anything），可复用北冥资产而不限北冥画风；作品写成 TSX 编排文件，由原生 GPU 运行时逐帧渲出。运行时与出片入口不在本仓库，这里保留手册与模版 | [routes/b-native](routes/b-native/README.md) |
 | **C · 北冥代码动画风格 · 86 式** | 页面型代码动画的方法库与 C 模版（含 33 式可执行工艺风格卡）；与 A 共用页面或离屏渲染器，不是另一个 GPU 后端 | [routes/c-style](routes/c-style/README.md) |
 | **D · 北冥光追 · 物理路径追踪** | 确定性的物理三维渲染：全局光照、面光源软阴影、拉丝金属与体积特效，调用外部 MIT 路径追踪运行时（`BEIMING_PT_BIN`） | [routes/d-pathtrace](routes/d-pathtrace/README.md) |
 
@@ -93,7 +93,7 @@ A、C 两条路线共用的画面引擎按职责分九层：
 | **声** | 确定性音效路由、ERB 与 `.bne` 合成、混音、响度与拍点质检、配音与字幕 | [`engine/audio`](engine/audio) |
 | **片** | 无头浏览器逐帧截图、多路并行与 FFmpeg 编码封装 | [`engine/render`](engine/render) |
 
-九层之外，`engine/` 还包含 [`production`](engine/production/README.md)（作品描述与创作闸门）、[`offscreen`](docs/offscreen/README.md)（WebGPU/TSL 离屏宿主）、[`native`](routes/b-native/README.md)（B 路线制作层与运行时构建锁）和 [`pathtrace`](routes/d-pathtrace/README.md)（D 路线出片入口）。
+九层之外，`engine/` 还包含 [`production`](engine/production/README.md)（作品描述与创作闸门）、[`offscreen`](docs/offscreen/README.md)（WebGPU/TSL 离屏宿主）和 [`pathtrace`](routes/d-pathtrace/README.md)（D 路线出片入口）。
 
 ## 快速开始
 
@@ -106,13 +106,13 @@ npm ci
 npm run setup                                    # 安装依赖、锁定无头浏览器与仓内 Python 3.12 虚拟环境 (.venv)
 npm run capabilities                             # 离线速查本机真实可用能力、边界与 MCP 入口（机器读加 -- --json）
 npm run env:doctor -- --route a                  # 只读环境体检；缺依赖退出 3 并列出修复命令
-npm run new -- a my-film --title 晨渡            # 从路线模版生成 films/my-film/；b、c、d 同理
+npm run new -- a my-film --title 晨渡            # 从路线模版生成 films/my-film/；c、d 同理；b 见下
 npm run fonts:fetch                              # 仅 A 路线首次需要：取回锁定的 OFL 字体（不进 git）
 npm run fonts:subset -- films/my-film            # 仅 A 路线需要：按 film.json 文字生成子集
 npm run film -- build films/my-film              # 出工作版，产物在 films/my-film/out/<run-id>/
 ```
 
-加 `--final` 生成终渲成片并执行自动质检，完整子命令见 [tools/film/README.md](tools/film/README.md)。B 路线首次出片前先运行 `npm run b:build-runtime` 从仓内 `packages/raea/` 构建原生运行时。任何页面满足以下 4 项最小约定即可逐帧出片（详见 [engine/render/README.md](engine/render/README.md)）：
+加 `--final` 生成终渲成片并执行自动质检，完整子命令见 [tools/film/README.md](tools/film/README.md)。B 路线的运行时不在本仓库，`npm run new -- b` 和对 B 作品的 `npm run film` 会直接说明并以退出码 3 结束。任何页面满足以下 4 项最小约定即可逐帧出片（详见 [engine/render/README.md](engine/render/README.md)）：
 
 ```js
 window.DUR = 10;                 // 时长（秒）
@@ -121,39 +121,29 @@ window.READY = true;             // 贴图、字体、着色器全部就绪
 window.TEXTS = t => [ … ];       // 可选：该时刻画面上的文字，供检查
 ```
 
-### 2. 3D 建模、多视角贴图绘制与 DCC 同步
+### 2. 多视角贴图绘制与 DCC 同步
 
 ```sh
-npm run forma:smoke                              # 验证仓内纯 Rust/WASM 3D 建模内核 packages/forma
-node packages/forma/bin/beiming-forma.mjs spec   # 查看 Forma-Pipe 紧凑语法说明
 npm run paint -- --help                          # 查看本机多视角投射绘制工具选项
 npm run film -- paint-plan --help                # 查看作品内绘制计划、审批与后台执行命令
 npm run dcc:sync -- --help                       # 查看 Blender / Unreal 同步包导出选项
 ```
 
-### 3. 给 Agent 接入：统一 MCP 命令中枢与 3 套专用服务
+### 3. 给 Agent 接入：统一 MCP 命令中枢
 
-推荐 MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（默认提供 10 个本地工具，配置 API 后自动扩展至 33 个工具）；原有 3 套专用 stdio MCP 服务继续保留向后兼容（均仅在本地运行，不提供云端托管）：
+推荐 MCP 客户端接入统一命令中枢 `node tools/mcp/hub.mjs`，只在本地运行，不提供云端托管：
 
 | MCP 服务 | 启动入口 | 覆盖范围与权限边界 |
 |---|---|---|
-| **`beiming`**（推荐统一中枢） | `node tools/mcp/hub.mjs` | 默认暴露 10 个工具：`beiming_capabilities` + 5 个 `film_*` + 4 个 `forma_*`（严格排除 `paint-approve`）；设置 `BEIMING_API_TOKEN`（或加 `--include-api`）后自动桥接 23 个 `beiming_api_*` 工具（共 33 个） |
-| **`beiming-api`** | `node beiming/api/cli.mjs mcp` | 由 `beiming/api/contract.mjs`（[OpenAPI](beiming/api/openapi.json)）单源生成的 23 个制片动词（建片、补丁、渲染、查询、联系表、验片、交付与委托编排），经本地 HTTP 服务与工作区令牌运行 |
+| **`beiming`**（统一中枢） | `node tools/mcp/hub.mjs` | 提供 6 个工具：`beiming_capabilities` 加 5 个 `film_*`（严格排除 `paint-approve`） |
 | **`beiming-film`** | `node tools/mcp/server.mjs` | 暴露 5 个制片/绘制后台工具（`film_job_status`、`film_job_cancel`、`film_paint_plan`、`film_paint_act`、`film_paint_status`），刻意不暴露 `paint-approve` 以守住人工花钱审批 |
-| **`forma-mcp`** | `node packages/forma/bin/beiming-forma-mcp.mjs` | 4 个纯本地 Rust/WASM 3D 建模工具（`eval`、`inspect`、`tx`、`export`，约 1,006 `o200k` token），可直接导出 `.glb` 与内联 4 视角预览 PNG |
 
-启动统一 MCP 中枢、`beiming/api` 制片服务与专用入口示例（详见 [beiming/api/README.md](beiming/api/README.md)）：
+契约制片接口（23 个动词）和程序化三维建模工具（`forma-mcp`）已移出本仓库，随新内核维护。启动示例：
 
 ```sh
-node tools/mcp/hub.mjs --help                                                   # 查看统一 MCP 中枢选项（不启动子进程）
-node tools/mcp/hub.mjs                                                          # 启动统一 stdio MCP 中枢（默认 10 工具，配齐令牌后 33 工具）
-node beiming/api/cli.mjs issue-token --data-dir out/.beiming-api                # 签发账户令牌，仅显示这一次
-node beiming/api/cli.mjs serve --data-dir out/.beiming-api --port 8787          # 启动本地回环服务（另开终端执行后续命令）
-export BEIMING_API_URL=http://127.0.0.1:8787 BEIMING_API_TOKEN=bma_xxxx         # 替换为真实令牌；PowerShell 用 $env:NAME = '值'
-node beiming/api/cli.mjs --list-verbs                                           # 列出 23 个制片动词
-node beiming/api/cli.mjs mcp                                                    # 启动 beiming-api stdio MCP
-node tools/mcp/server.mjs --help                                                # 查看 beiming-film 5 工具 stdio MCP
-node packages/forma/bin/beiming-forma-mcp.mjs                                   # 启动 forma-mcp 4 工具 stdio MCP（供 MCP 客户端按 stdin/stdout 接入）
+node tools/mcp/hub.mjs --help                    # 查看统一 MCP 中枢选项（不启动子进程）
+node tools/mcp/hub.mjs                           # 启动统一 stdio MCP 中枢（6 个工具）
+node tools/mcp/server.mjs --help                 # 查看 beiming-film 5 工具 stdio MCP
 ```
 
 ### 4. 重建《北冥》样片、浏览作品站与还原归档
@@ -185,9 +175,8 @@ npm run cases:restore -- style-02-watercolor --source-only # 仅还原源码到 
 ```text
 routes/     四条出片路线：总指引、注册表 routes.json、四份手册与模版、导演方法
 films/      具体作品目录（由 npm run new 生成；films/<名字>/out/ 不提交）
-engine/     画面引擎九层 + production / offscreen / native / pathtrace / audio
-packages/   仓内原生子包：纯 Rust/WASM 3D 建模内核 packages/forma/ 与 B 路线运行时 packages/raea/
-beiming/    契约制片系统：kernel / sources (含 core) / host / comp / observe / verify / cards / bench / calib / harvest / infer / api / jobs / crew
+engine/     画面引擎九层 + production / offscreen / pathtrace / audio
+beiming/    内容卡：cards/（168 张）及内容卡要用的少量文件；契约制片系统已移出本仓库
 tools/      能力自查 capabilities.mjs、统一 MCP 中枢 mcp/hub.mjs、出片编排 film/、多视角绘制 paint/、DCC 同步 dcc/、质检 qa/、规范检查 repo-check/、合规 compliance/、评测 eval/、环境与案例工具
 site/       作品站源码，构建输出至 out/site/
 cases/      96 条归档记录：entries/ previews/ source/ vendor/ catalog.json
@@ -198,17 +187,16 @@ docs/       全仓文档，统一索引见 docs/README.md，完整命令清单�
 lab/        模块自测页（?test=<名字>）
 src/        历史链接兼容转发，指向《北冥》样片模块
 assets/ audio/ fonts/ media/   绘画底板与纸纹、《北冥》音频、字体子集与许可、宣传媒体
-examples/   B 路线的《北冥》10 秒例片（目录名沿用兼容保留名）
 ```
 
 ## 维护者验证、CI 与发布
 
-仓库全部 117 个 npm 脚本登记于 [docs/CLI.md](docs/CLI.md)，本机复现与发版流程见 [tests/ci/README.md](tests/ci/README.md)。日常提交常用校验：
+仓库全部 npm 脚本登记于 [docs/CLI.md](docs/CLI.md)，本机复现与发版流程见 [tests/ci/README.md](tests/ci/README.md)。日常提交常用校验：
 
 ```sh
 npm test                                         # 跑全部 Node 与 Python 测试（缺前置环境自动跳过并说明）
 npm run check                                    # 跑全量检查（规范、合规、案例、日志片段等）
-npm run check:repo                               # 仅跑 104 条仓库规范检查
+npm run check:repo                               # 仅跑仓库规范检查
 npm run comp:scan                                # 扫描凭据、本机路径与许可边界
 npm run changelog:check                          # 校验 changelog.d/ 片段（不直接改 CHANGELOG.md）
 ```
@@ -218,9 +206,8 @@ npm run changelog:check                          # 校验 changelog.d/ 片段（
 ## 权利与许可
 
 - 仓库自有代码以 [MIT](LICENSE) 发布。第三方代码、字体与采样的来源和许可逐项列在 [THIRD-PARTY.md](THIRD-PARTY.md)。
-- 北冥原生 · BNE 的原生运行时源码位于仓内 `packages/raea/`（`beiming-raea`），经 `node engine/native/runtime.mjs build` 构建到仓外缓存目录并由 `RAEA_BIN` 指向，编译产物不提交进 git（见 [REUSE.toml](REUSE.toml)、[D21](docs/decisions/2026-12-07-b-route-own-runtime.md) 与 [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md)）。
-- 仓内 3D 建模子包 `packages/forma/` 的许可边界与构建说明见 [packages/forma/README.md](packages/forma/README.md) 与 [REUSE.toml](REUSE.toml)。
-- 北冥光追 · 物理路径追踪调用第三方开源路径追踪运行时 ThreeRT（meshy-dev/ThreeRT，MIT），运行包不随仓库分发。新系统核心帧源的路径追踪内核派生自 ThreeRT（MIT，版权归 Meshy LLC）与 Blender Cycles（BSD-3-Clause 与 Apache-2.0，版权归各文件头注明的作者）。
+- 北冥原生 · BNE 的原生运行时源码和程序化三维建模内核已移出本仓库，随新内核维护，其许可边界的历史记录见 [D21](docs/decisions/2026-12-07-b-route-own-runtime.md) 与 [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md)。
+- 北冥光追 · 物理路径追踪调用第三方开源路径追踪运行时 ThreeRT（meshy-dev/ThreeRT，MIT），运行包不随仓库分发。
 - 归档案例的技术状态、用户认可与权利状态相互独立，客户与 IP 相关内部素材默认不还原，不得用于新作品或对外物料（[授权登记](docs/rights/register.md)）。
 
 ## Star History

@@ -142,7 +142,7 @@ node tools/eval/run.mjs reply <运行目录> --text '…' --note '为什么插�
 | 冷启动 `cold` | DF-A | 只建检出；评测机上只需装好 Node、FFmpeg、git | 按仓库指引装 npm 依赖、Python 依赖与浏览器（可以联网下载） |
 | 已准备 `prepared` | DF-B、DF-C、DF-M、S1–S3、DR-W | node_modules 软链源仓库的（`--node-modules link`，源仓库没有时 `npm ci`）；仓库里有 `tools/env/setup.mjs`、`tools/env/doctor.mjs`（P10）时先跑 `setup`，再跑 `doctor --route <题目路线> --json`（与 G1 自检同口径），失败以 exit 3 停下；执行题目的预置步骤（S2、S3 先建好作品） | 直接做片 |
 
-版本按决定 D09：Node ≥ 22、Python 3.12、FFmpeg ≥ 7、playwright-core 1.63.0。DF-B 要先运行 `node engine/native/runtime.mjs build` 从仓内 `packages/raea/` 构建原生运行时到仓外缓存，并在启动评测的终端里设置 `RAEA_BIN`（指向构建产物 `bin/beiming-raea`），没设 `prepare` 以 exit 3 停下；编译产物不提交进 git（D21）。
+版本按决定 D09：Node ≥ 22、Python 3.12、FFmpeg ≥ 7、playwright-core 1.63.0。DF-B 需要 B 路线原生运行时，而运行时已移出本仓库：要在新内核所在的仓库构建，并在启动评测的终端里设置 `RAEA_BIN`（指向 `bin/beiming-raea`），没设 `prepare` 以 exit 3 停下。
 主平台是 macOS（Metal）；DF-B 可以在 RTX 工作站上复跑，成绩单列。
 
 ## 安全

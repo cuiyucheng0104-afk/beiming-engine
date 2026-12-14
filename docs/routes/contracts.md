@@ -2,7 +2,7 @@
 
 > 读者：维护旧生产链（`engine/production/`）四路线共用数据与接口的工程师｜状态：旧链实施规格；作品描述 `film.json` v2、交付档位、创作闸门、`ProjectSpec` 与 `RenderResult` 的校验已实现，ShotSpec / FrameState / BackendAdapter 仍是设计｜依据：2026-11-06，2026-11-18 按决策 D01–D13 修订，2026-12-03 按[架构与边界决定书](../decisions/2026-12-03-architecture-and-boundaries.md)（D16–D20）标注新旧契约归属
 >
-> **新旧契约边界说明**：本页与 `docs/routes/templates/` 仅约束**旧生产链（`engine/production/` 与 `tools/film/`）**的作品描述与交付记录；新架构（`beiming/`）的冻结契约与统一校验位于 [`beiming/kernel/contracts/`](../../beiming/kernel/contracts/CONVENTIONS.md)（由 `beiming/kernel/contracts/validate.mjs` 独立校验），两者不混用。
+> **新旧契约边界说明**：本页与 `docs/routes/templates/` 仅约束**旧生产链（`engine/production/` 与 `tools/film/`）**的作品描述与交付记录；新架构的冻结契约与统一校验（`beiming/kernel/contracts/`）已移出本仓库，随新内核维护，两者不混用。
 
 本页是实施规格。已经实现、可以直接调用的部分：
 

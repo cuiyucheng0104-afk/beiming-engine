@@ -302,7 +302,7 @@
 
 [2195aa6c8596a26ea072771529feb51236ffafda](https://github.com/FunTechInc/character-model/tree/2195aa6c8596a26ea072771529feb51236ffafda)
 
-[上游资产规格与许可](https://github.com/FunTechInc/character-model#files) · [预览器代码](https://github.com/FunTechInc/character-model/blob/2195aa6c8596a26ea072771529feb51236ffafda/viewer/viewer.js) · [北冥回读](../../engine/native/bridge/browser.mjs#L112) · [北冥扩展校验](../../engine/native/bridge/validate.mjs#L60)
+[上游资产规格与许可](https://github.com/FunTechInc/character-model#files) · [预览器代码](https://github.com/FunTechInc/character-model/blob/2195aa6c8596a26ea072771529feb51236ffafda/viewer/viewer.js) · 北冥回读（`engine/native/bridge/browser.mjs` 第 112 行）· 北冥扩展校验（`engine/native/bridge/validate.mjs` 第 60 行），两处已随 B 路线运行时移出本仓库
 
 | 功能 | 上游源码行为 | 北冥对应 | 已记录的上游或既有实验结果 | 北冥视频 ID |
 |---|---|---|---|---|
