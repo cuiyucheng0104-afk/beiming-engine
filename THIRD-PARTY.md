@@ -90,7 +90,7 @@ node tools/env/py.mjs -m unittest discover -s tools -p test_casebook.py
 
 本仓库只有 B 路线的手册与模版（`routes/b-native/`），没有它的运行时、建模内核与出片入口，也就没有随它们而来的第三方材料；这些都在引擎所在的仓库里维护。
 
-## 8. 派生代码（LemoLab MIT）
+## 8. 派生代码（LemoLab、XIAOXIONG，均为 MIT）
 
 本仓库主体中以下文件的部分代码改写自 LemoLab 的 lemo-opuscar（固定提交 `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00`，MIT，Copyright (c) 2026 LemoLab，许可全文 [docs/rights/third-party-notices/LemoLab-MIT.txt](docs/rights/third-party-notices/LemoLab-MIT.txt)）。改写部分的版权归 LemoLab，按其 MIT 许可使用；文件头写明了具体函数与上游路径（`@provenance`）。
 
