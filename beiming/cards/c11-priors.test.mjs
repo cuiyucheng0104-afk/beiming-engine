@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   C11_COLLECTIONS,
@@ -1147,7 +1147,7 @@ test('三审冻结的 184 张独立票按原算法重抽，各份与合并分歧
   t.diagnostic(`三份合并三审原票分歧 ${differences}/${total}`);
 });
 
-test('M0-B 回归：id 前缀与目录名不一致的 6 张已实现卡 exists 为 true，规划卡仍为 false，挂卡总记录数不变', () => {
+test('M0-B 回归：挂卡在不在按卡名认、不按目录名认（6 张前缀与目录不一致的卡），规划卡仍为 false，挂卡总记录数不变', async () => {
   const expectedTrue = {
     'arch-scene': ['shade.px-lod'],
     'motion-rig': ['blender.state-keys'],
@@ -1163,14 +1163,45 @@ test('M0-B 回归：id 前缀与目录名不一致的 6 张已实现卡 exists �
     'motion-rig': { existsTrue: 6, existsFalse: 18, cardPriors: 455 },
     'light-cam': { existsTrue: 13, existsFalse: 14, cardPriors: 326 },
   };
+  // 主仓已移出全部技术卡：现卡库里这些挂卡都不在，总数不变。
   each((c, { cardPriors, manifest: m }) => {
-    const byId = new Map(m.cards.map((x) => [x.cardId, x]));
-    for (const id of expectedTrue[c]) assert.equal(byId.get(id)?.exists, true, `${c} ${id}`);
-    assert.equal(byId.get(expectedFalse[c])?.exists, false, `${c} ${expectedFalse[c]}`);
-    assert.equal(m.cards.filter((x) => x.exists).length, expectedCounts[c].existsTrue, `${c} exists:true`);
-    assert.equal(m.cards.filter((x) => !x.exists).length, expectedCounts[c].existsFalse, `${c} exists:false`);
+    const { existsTrue, existsFalse } = expectedCounts[c];
+    assert.equal(m.cards.length, existsTrue + existsFalse, `${c} cards`);
+    assert.equal(m.cards.filter((x) => x.exists).length, 0, `${c} exists:true`);
     assert.equal(cardPriors.length, expectedCounts[c].cardPriors, `${c} cardPriors`);
     assert.equal(m.cards.reduce((n, x) => n + x.count, 0), expectedCounts[c].cardPriors, `${c} cards.count`);
   });
+  // 临时卡库按移出前的目录放回已实现卡，6 张卡名前缀与目录名不一致的也要认得。
+  const implemented = {
+    'asset.bbox-proxy': 'asset/bbox-proxy', 'shade.px-lod': 'shading/px-lod', 'time.bake': 'time/bake',
+    'time.seeded': 'time/seeded', 'blender.state-keys': 'mechanism/blender-state-keys', 'camera.shake': 'camera/shake',
+    'motion.impulse': 'motion/impulse', 'motion.sweep-body': 'motion/sweep-body', 'motion.swim': 'motion/swim',
+    'time.envelope': 'time/envelope', 'atmo.height-fog': 'atmosphere/height-fog', 'blender.cycles': 'mechanism/blender-cycles',
+    'camera.cue-kf': 'camera/cue-kf', 'camera.drift': 'camera/drift', 'camera.fit': 'camera/fit',
+    'camera.spline': 'camera/spline', 'light.emit-pool': 'lighting/emit-pool', 'light.studio': 'lighting/studio',
+    'post.ao': 'post/ao', 'post.bloom': 'post/bloom', 'post.volumetric': 'post/volumetric',
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'c11-exists-'));
+  try {
+    cpSync(new URL('./priors.mjs', import.meta.url), join(dir, 'priors.mjs'));
+    cpSync(new URL('./priors-batch2.mjs', import.meta.url), join(dir, 'priors-batch2.mjs'));
+    cpSync(dataDir, join(dir, 'priors-data'), { recursive: true });
+    for (const [id, rel] of Object.entries(implemented)) {
+      const file = join(dir, rel, 'card.json');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ id }));
+    }
+    const mod = await import(pathToFileURL(join(dir, 'priors-batch2.mjs')).href);
+    for (const c of C11_COLLECTIONS) {
+      const m = mod.getBatch2MigrationManifest(c);
+      const byId = new Map(m.cards.map((x) => [x.cardId, x]));
+      for (const id of expectedTrue[c]) assert.equal(byId.get(id)?.exists, true, `${c} ${id}`);
+      assert.equal(byId.get(expectedFalse[c])?.exists, false, `${c} ${expectedFalse[c]}`);
+      assert.equal(m.cards.filter((x) => x.exists).length, expectedCounts[c].existsTrue, `${c} exists:true`);
+      assert.equal(m.cards.filter((x) => !x.exists).length, expectedCounts[c].existsFalse, `${c} exists:false`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

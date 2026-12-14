@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import manifest from './c14-craft-manifest.json' with { type: 'json' };
-import { loadCardLibrary } from '../api/runtime.mjs';
-import { createCardRegistry, scanCardLeaks, validateCard } from './index.mjs';
+import { createCardRegistry, loadCardLibrary, scanCardLeaks, validateCard } from './index.mjs';
 
 const library = loadCardLibrary();
 const registry = createCardRegistry(Object.values(library).map(({ card }) => card));

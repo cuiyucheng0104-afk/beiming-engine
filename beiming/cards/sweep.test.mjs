@@ -4,11 +4,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as cards from './index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TITLE_CARD = JSON.parse(fs.readFileSync(path.join(HERE, 'two-d/overlay-title/card.json'), 'utf8'));
+// 扫参的轴与默认值都来自卡的参数表。这张夹具照搬已移出主仓的 overlay.title 的参数表，
+// 实现落在帧源（不是 data），所以每次都要调用方给 evaluateCell。
+const TITLE_CARD = {
+  format: 'card/0.1', id: 'fixture.title', version: '1.0.0', kind: 'two-d', title: '扫参夹具', livesIn: ['source:three'],
+  params: {
+    text: { type: 'text', unit: 'none', default: 'TITLE', coupling: 'none' },
+    enter: { type: 'time', unit: 'frame', default: 0, coupling: 'fps' },
+    settleFrames: { type: 'integer', unit: 'frame', range: [0, 240], default: 24, coupling: 'fps' },
+    ink: { type: 'color', unit: 'none', space: 'display', default: '#F4F0E9', coupling: 'view-transform' },
+    heightFrac: { type: 'number', unit: 'none', range: [0.02, 0.5], default: 0.12, coupling: 'none' },
+    distance: { type: 'number', unit: 'm', range: [0.2, 50], default: 1, coupling: 'scene-scale' },
+    motion: { type: 'string', unit: 'none', default: 'rise', coupling: 'none' },
+  },
+  impl: [{ livesIn: 'source:three', entry: 'cards/two-d/fixture-title/three.js', shape: 'create', hosts: [{ host: 'page', version: '0.187.0' }], selftest: 'cards/sweep.test.mjs' }],
+};
 
 test('C6-1 cards.sweepCard 按参数轴笛卡尔积返回「参数值对量测值」表且严格 <= 800 token', async () => {
   assert.equal(typeof cards.sweepCard, 'function');
@@ -36,7 +50,31 @@ test('C6-1 cards.sweepCard 按参数轴笛卡尔积返回「参数值对量测�
   assert.deepEqual(res.rows, [[0.08, 0.16, 0.4], [0.12, 0.24, 0.6], [0.16, 0.32, 0.8]]);
 });
 
-const CAMERA = JSON.parse(fs.readFileSync(path.join(HERE, 'camera/spline/card.json'), 'utf8'));
+// 卡库里真有的 data 卡：风格卡，求值入口直跑。
+const STYLE = JSON.parse(fs.readFileSync(path.join(HERE, 'camera/craft-style-log-scale-voyage/card.json'), 'utf8'));
+// 带 data 参数（按卡目录里登记的 schema 校验）的卡，主仓现在没有：在临时卡库里放一张照 camera.spline 参数表写的夹具卡，
+// 把扫参模块复制过去跑；入口用 index.mjs，另放一个不导出 evaluate 的 index.mjs。
+const KEYS = [{ f: 0, pos: [0, 0, 1], look: [0, 0, 0] }];
+const CAMERA = {
+  ...TITLE_CARD, id: 'camera.fixture', kind: 'camera', livesIn: ['data'],
+  params: {
+    keys: { type: 'data', unit: 'none', schema: 'keys.schema.json', default: KEYS, coupling: 'scene-scale' },
+    fovDeg: { type: 'number', unit: 'deg', range: [1, 170], default: 40, coupling: 'none' },
+  },
+  impl: [{ livesIn: 'data', entry: 'cards/camera/fixture/index.mjs', shape: 'evaluate', hosts: [], selftest: 'cards/sweep.test.mjs' }],
+};
+const KEYS_SCHEMA = {
+  type: 'array', minItems: 1,
+  items: {
+    type: 'object', required: ['f', 'pos', 'look'], additionalProperties: false,
+    properties: {
+      f: { type: 'integer', minimum: 0 },
+      pos: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+      look: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+    },
+  },
+};
+const SWEEP_MODULES = ['sweep.mjs', 'sweep-artifacts.mjs', 'sweep-metrics.mjs', 'sweep-schema.mjs', 'registry.mjs', 'runtime.mjs', 'status.mjs'];
 const request = { params: { distance: [1] }, metrics: ['value'] };
 const evaluate = { evaluateCell: () => ({ value: 1 }) };
 const hash = (data) => createHash('sha256').update(data).digest('hex');
@@ -45,6 +83,21 @@ function directory(t) {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cards-sweep-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+async function fixtureSweep(t) {
+  const root = directory(t), lib = path.join(root, 'cards');
+  const write = (rel, text) => {
+    fs.mkdirSync(path.dirname(path.join(lib, rel)), { recursive: true });
+    fs.writeFileSync(path.join(lib, rel), text);
+  };
+  for (const name of SWEEP_MODULES) write(name, fs.readFileSync(path.join(HERE, name)));
+  fs.symlinkSync(path.join(HERE, '../../node_modules'), path.join(root, 'node_modules'), 'junction');
+  write('camera/fixture/card.json', JSON.stringify(CAMERA));
+  write('camera/fixture/keys.schema.json', JSON.stringify(KEYS_SCHEMA));
+  write('camera/fixture/index.mjs', 'export const evaluate = (inputs, p, f) => ({ camera: { fovDeg: p.fovDeg, pos: p.keys.at(-1).pos }, value: inputs.gain * f });\n');
+  write('camera/no-eval/index.mjs', 'export const create = () => ({});\n');
+  return import(pathToFileURL(path.join(lib, 'sweep.mjs')).href);
 }
 
 test('字符串轴保留复合 JSON 的分隔与转义，坏写法带用法错误码', () => {
@@ -68,28 +121,28 @@ test('双轴逐格按同样的时刻求值，区分给定参数、默认值与�
     calls.push([cellIndex, frame, resolvedParams.enter]);
     return { readings: { f: frame }, f: -1 };
   } });
-  assert.equal(res.card, 'overlay.title@1');
+  assert.equal(res.card, 'fixture.title@1');
   assert.deepEqual(res.columns, ['distance', 'enter', 'frame', 'f']);
   assert.deepEqual(calls, [[0, 0, 10], [0, 12, 10], [1, 0, 12], [1, 12, 12], [2, 0, 10], [2, 12, 10], [3, 0, 12], [3, 12, 12]]);
   assert.deepEqual(res.rows.at(-1), [2, 22, 12, 12]);
   assert.equal(res.truncated, false);
 });
 
-test('数据层 camera.spline 直跑，按秒选帧并从轨道读取数值', async () => {
-  const res = await cards.sweepCard(CAMERA, { params: { fovDeg: [30, 60] }, times: [0, 0.5], fps: 24,
-    baseParams: { keys: [{ f: 0, pos: [0, 0, 1], look: [0, 0, 0] }, { f: 12, pos: [0, 0, 2], look: [0, 0, 0] }] },
-    metrics: ['camera.fovDeg', 'camera.pos.2'] });
-  assert.deepEqual(res.rows, [[30, 0, 30, 1], [30, 0.5, 30, 2], [60, 0, 60, 1], [60, 0.5, 60, 2]]);
+test('数据层风格卡直跑，按秒选帧并从轨道读取数值', async () => {
+  const res = await cards.sweepCard(STYLE, { params: { minExponent: [-6, -3] }, times: [0, 0.5], fps: 24,
+    baseParams: { parallaxWeight: 0.3 }, metrics: ['styleState.params.minExponent', 'styleState.params.parallaxWeight', 'styleState.frame'] });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.rows, [[-6, 0, -6, 0.3, 0], [-6, 0.5, -6, 0.3, 12], [-3, 0, -3, 0.3, 0], [-3, 0.5, -3, 0.3, 12]]);
   assert.equal((await cards.sweepCard(TITLE_CARD, request)).error.code, 'usage.bad-argument');
 
-  const defaults = await cards.sweepCard(CAMERA, { params: { fovDeg: [45] }, metrics: ['camera.pos.2'] });
-  assert.deepEqual(defaults.rows, [[45, 1]]);
+  const defaults = await cards.sweepCard(STYLE, { params: { maxExponent: [20] }, metrics: ['styleState.log10Meters'] });
+  assert.deepEqual(defaults.rows, [[20, -6]]);
 });
 
 test('数据卡入口在装载前核对卡目录', async () => {
   const entry = '../escape.mjs';
-  const card = { ...CAMERA, files: { entry }, impl: [{ ...CAMERA.impl[0], entry }] };
-  const res = await cards.sweepCard(card, { params: { fovDeg: [45] }, metrics: ['camera.fovDeg'] });
+  const card = { ...STYLE, files: { entry }, impl: [{ ...STYLE.impl[0], entry }] };
+  const res = await cards.sweepCard(card, { params: { minExponent: [-6] }, metrics: ['styleState.frame'] });
   assert.equal(res.ok, false);
   assert.deepEqual(res.error, { code: 'usage.bad-argument', message: '此卡需要提供 evaluateCell' });
 });
@@ -116,14 +169,22 @@ test('无效请求在第一个求值前拒绝，含第 64 格越界与 data 内�
     assert.equal(res.ok, false);
     assert.equal(res.error.code, 'usage.bad-argument');
   }
+  assert.equal(calls, 0);
+});
+
+test('data 参数里的非 JSON 值在第一个求值前拒绝', async (t) => {
+  const sweep = await fixtureSweep(t);
+  let calls = 0;
+  const options = { evaluateCell() { calls++; return { value: 0 }; } };
   for (const keys of [null, 1n, NaN, new Map(), new Date(), [{ pos: Array(3) }], [{ f: null }]]) {
-    const res = await cards.sweepCard(CAMERA, { params: { keys: [CAMERA.params.keys.default, keys] }, metrics: ['value'] }, options);
+    const res = await sweep.sweepCard(CAMERA, { params: { keys: [CAMERA.params.keys.default, keys] }, metrics: ['value'] }, options);
     assert.equal(res.error?.code, 'usage.bad-argument');
   }
   assert.equal(calls, 0);
 });
 
-test('data 的显式取值与默认值均在第一格前按卡目录的 schema 校验', async () => {
+test('data 的显式取值与默认值均在第一格前按卡目录的 schema 校验', async (t) => {
+  const cards = await fixtureSweep(t);
   const valid = CAMERA.params.keys.default;
   const invalid = [{ ...valid[0], f: -1 }];
   let calls = 0;
@@ -309,9 +370,10 @@ test('文件系统错误不暴露绝对路径', async t => {
   assert.ok(cards.estimateTokens(res) <= 800);
 });
 
-test('C6-R2-Red: outDir 前置校验（非法 outDir 求值 0 次，未 realpath 的 os.tmpdir()/sub 正常落盘）且错误码全部来自 errors.json', async () => {
+test('C6-R2-Red: outDir 前置校验（非法 outDir 求值 0 次，未 realpath 的 os.tmpdir()/sub 正常落盘）且错误码只用登记的两个', async () => {
   const os = await import('node:os');
-  const ERRORS = new Set(JSON.parse(fs.readFileSync(path.join(HERE, '../kernel/contracts/errors/errors.json'), 'utf8')).codes.map((c) => c.code));
+  // 原错误码登记表随旧平台移出主仓；扫参只许报这两个码。
+  const ERRORS = new Set(['usage.bad-argument', 'contract.bad-value']);
   let calls = 0;
   const badOut = await cards.sweepCard(TITLE_CARD, { params: { settleFrames: [0, 1] }, metrics: ['a'], outDir: '' }, {
     evaluateCell: () => { calls += 1; return { a: 1 }; },
@@ -340,36 +402,22 @@ test('C6-R2-Red: outDir 前置校验（非法 outDir 求值 0 次，未 realpath
   assert.ok(ERRORS.has(budgetErr.error.code), `unregistered code: ${budgetErr.error.code}`);
 });
 
-test('入口为 index.mjs 的合法 data 卡可无第三参直跑，缺 evaluate 导出仍拒绝', async () => {
-  const postStateCard = JSON.parse(fs.readFileSync(path.join(HERE, 'time/fx-post-state/card.json'), 'utf8'));
-  const postRes = await cards.sweepCard(postStateCard, {
-    params: { exposure: [0.8, 1.2] },
-    inputs: { fps: '60/1', shot: { in: 0 } },
-    frames: [0],
-    metrics: ['postState.exposure'],
+test('入口为 index.mjs 的合法 data 卡可无第三参直跑，输入原样传入，缺 evaluate 导出仍拒绝', async (t) => {
+  const sweep = await fixtureSweep(t);
+  const res = await sweep.sweepCard(CAMERA, {
+    params: { fovDeg: [30, 60] },
+    baseParams: { keys: [...KEYS, { f: 12, pos: [0, 0, 2], look: [0, 0, 0] }] },
+    inputs: { gain: 3 },
+    frames: [0, 4],
+    metrics: ['camera.fovDeg', 'camera.pos.2', 'value'],
   });
-  assert.equal(postRes.ok, true, JSON.stringify(postRes));
-  assert.deepEqual(postRes.columns, ['exposure', 'postState.exposure']);
-  assert.deepEqual(postRes.rows, [[0.8, 0.8], [1.2, 1.2]]);
-
-  const impulseCard = JSON.parse(fs.readFileSync(path.join(HERE, 'motion/impulse/card.json'), 'utf8'));
-  const impulseRes = await cards.sweepCard(impulseCard, {
-    params: { arclength: [0, 12] },
-    inputs: { fps: '24/1' },
-    frames: [12],
-    metrics: ['offsetNormM'],
-  });
-  assert.equal(impulseRes.ok, true, JSON.stringify(impulseRes));
-  assert.equal(impulseRes.rows.length, 2);
-  assert.ok(impulseRes.rows[0][1] > impulseRes.rows[1][1] && impulseRes.rows[1][1] > 0);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.columns, ['fovDeg', 'frame', 'camera.fovDeg', 'camera.pos.2', 'value']);
+  assert.deepEqual(res.rows, [[30, 0, 30, 2, 0], [30, 4, 30, 2, 12], [60, 0, 60, 2, 0], [60, 4, 60, 2, 12]]);
 
   // 指向合法 index.mjs 但未导出 evaluate 函数时必须报 usage.bad-argument
-  const noEvalCard = {
-    ...TITLE_CARD,
-    kind: 'two-d',
-    impl: [{ livesIn: 'data', shape: 'evaluate', entry: 'cards/two-d/overlay-anchored/index.mjs', hosts: [] }],
-  };
-  const noEvalRes = await cards.sweepCard(noEvalCard, { params: { distance: [1] }, metrics: ['value'] });
+  const noEvalCard = { ...CAMERA, impl: [{ ...CAMERA.impl[0], entry: 'cards/camera/no-eval/index.mjs' }] };
+  const noEvalRes = await sweep.sweepCard(noEvalCard, { params: { fovDeg: [45] }, metrics: ['value'] });
   assert.equal(noEvalRes.ok, false);
   assert.equal(noEvalRes.error.code, 'usage.bad-argument');
 });

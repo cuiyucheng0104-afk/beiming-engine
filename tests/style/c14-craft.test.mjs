@@ -5,8 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import manifest from '../../beiming/cards/c14-craft-manifest.json' with { type: 'json' };
-import { loadCardLibrary } from '../../beiming/api/runtime.mjs';
-import { createCardRegistry, scanCardLeaks, validateCard } from '../../beiming/cards/index.mjs';
+import { createCardRegistry, loadCardLibrary, scanCardLeaks, validateCard } from '../../beiming/cards/index.mjs';
 
 const root = new URL('../../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
