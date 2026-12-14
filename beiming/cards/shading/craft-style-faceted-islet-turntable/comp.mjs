@@ -1124,8 +1124,8 @@ export function create(ctx = {}, params = {}) {
   let sub = 0;
   let layer = null;
   const getLayer = (W, H) => {
-    if (typeof OffscreenCanvas === 'undefined') return null;
-    if (!layer || layer.width !== W || layer.height !== H) layer = new OffscreenCanvas(W, H);
+    if (typeof globalThis.OffscreenCanvas === 'undefined') return null;
+    if (!layer || layer.width !== W || layer.height !== H) layer = new globalThis.OffscreenCanvas(W, H);
     return layer;
   };
 

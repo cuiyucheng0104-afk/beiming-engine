@@ -938,10 +938,10 @@ export function create(ctx = {}, params = {}) {
   let nearLayer = null;
 
   const layers = (W, H) => {
-    if (typeof OffscreenCanvas === 'undefined') return null;
+    if (typeof globalThis.OffscreenCanvas === 'undefined') return null;
     if (!farLayer || farLayer.width !== W || farLayer.height !== H) {
-      farLayer = new OffscreenCanvas(W, H);
-      nearLayer = new OffscreenCanvas(W, H);
+      farLayer = new globalThis.OffscreenCanvas(W, H);
+      nearLayer = new globalThis.OffscreenCanvas(W, H);
     }
     return [farLayer.getContext('2d'), nearLayer.getContext('2d')];
   };

@@ -1063,7 +1063,7 @@ function overlayFoam(st, W, H, depth, hdr) {
         if (tw > depth[i] + 0.4) continue;
         const px = cam.eye[0] + dx * tw;
         const pz = cam.eye[2] + dz * tw;
-        let a = 0;
+        let a;
         if (bx.kind === 'wake') {
           const w = bx.data;
           const rx = px - w.sx;

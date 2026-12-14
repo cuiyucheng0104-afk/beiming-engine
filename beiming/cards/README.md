@@ -1,6 +1,6 @@
 # 内容卡
 
-卡在 `cards/<类>/<名>/`，卡文件写法见[卡文件契约](../kernel/contracts/card-file/CONTRACT.md)。现有 168 张，都是导演手册的工艺卡：五章工艺 122 张、手册其他章节补充 13 张、同化风格可执行卡 33 张（清单见 [C14-CRAFT.md](C14-CRAFT.md) 与 `c14-craft-manifest.json`）。技术卡和调用它们的契约制片系统已移出本仓库。
+卡在 `cards/<类>/<名>/`，卡文件写法见[卡文件契约](../kernel/contracts/card-file/CONTRACT.md)。现有 254 张，都是导演手册的工艺卡：五章工艺 122 张、手册其他章节补充 13 张、同化风格可执行卡 119 张（清单见 [C14-CRAFT.md](C14-CRAFT.md) 与 `c14-craft-manifest.json`）。技术卡和调用它们的契约制片系统已移出本仓库。
 
 `loadCardLibrary()` 从磁盘读整个卡库，`createCardRegistry(cards)` 按卡名和主版本取卡、按条件检索，`validateCard(card)` 过卡文件契约与泄露检查，都从 `index.mjs` 导出。
 

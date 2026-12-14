@@ -223,7 +223,7 @@ function shadeStudioPoint(matType, worldPos, worldNormal, camEye, st, extra = {}
   const fresnel = Math.pow(1 - ndv, 4.4);
   const ao = clamp(0.42 + 0.58 * smoothstep(-0.78, 1.80, worldPos[1]) + (extra.isRim ? 0.14 : 0), 0.34, 1.0);
 
-  let r = 0, g = 0, b = 0;
+  let r, g, b;
 
   if (matType === 'fresnel-glass') {
     // Deep smoked optical Fresnel glass: continuous curved softbox reflection with subtle precision prism grooves
@@ -565,14 +565,14 @@ function buildBeaconParts(e) {
 // ---------- Offscreen Static Backdrop Caches ----------
 
 function makeOffscreenCanvas(w, h) {
-  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
-    const cv = document.createElement('canvas');
+  if (typeof globalThis.document !== 'undefined' && typeof globalThis.document.createElement === 'function') {
+    const cv = globalThis.document.createElement('canvas');
     cv.width = w;
     cv.height = h;
     return cv;
   }
-  if (typeof OffscreenCanvas !== 'undefined') {
-    return new OffscreenCanvas(w, h);
+  if (typeof globalThis.OffscreenCanvas !== 'undefined') {
+    return new globalThis.OffscreenCanvas(w, h);
   }
   return null;
 }

@@ -1,0 +1,1 @@
+- 两套外部风格库（LemoLab、XIAOXIONG）的 86 式全部有了北冥自己的风格卡，自研风格从 33 式增到 119 式、卡库增到 254 张（`routes/directing/craft/styles/` 六篇分册与 `catalog.json`、`beiming/cards/*/craft-style-*`）。其中 3 式按净室流程写成，83 式看着上游演示代码改写，按派生代码处理：卡的文件头写明来源、MIT 许可与上游版权，许可清单那两行保留。每张卡自带自检。对已有作品画面与混音无影响。

@@ -8,8 +8,8 @@
 
 | 来源 | 许可 | 在本仓库里是什么 | 详见 |
 |---|---|---|---|
-| lemo-opuscar（LemoLab），固定提交 `bebbbe1` | 代码与文档 MIT；例片与静帧 CC BY 4.0 | 风格库快照（66 种），只读；另有少量自有文件的部分代码改写自它 | 第 1、8 节 |
-| sy-style-100（肖雄 XIAOXIONG），固定提交 `e41dee3` | MIT | 风格库快照（20 种），只读 | 第 1 节 |
+| lemo-opuscar（LemoLab），固定提交 `bebbbe1` | 代码与文档 MIT；例片与静帧 CC BY 4.0 | 风格库快照（66 种），只读，不进 npm 内容包；64 张自研风格卡与少量自有文件的部分代码改写自它 | 第 1、8 节 |
+| sy-style-100（肖雄 XIAOXIONG），固定提交 `e41dee3` | MIT | 风格库快照（20 种），只读，不进 npm 内容包；19 张自研风格卡的部分代码改写自它 | 第 1、8 节 |
 | three.js `0.170.0` 与 `0.187.0` | MIT | 随片依赖、作品站、离屏出片 | 第 2、6、12 节 |
 | GSAP `3.15.1`（含两个插件） | GSAP 标准免费许可（商业项目可用；不得用于与 Webflow 竞争的无代码动画搭建工具） | 只进作品站的构建产物 | 第 6 节 |
 | Dawn 的 Node 绑定 `webgpu` `0.6.2` | 发行包里实际是 BSD-3-Clause | 离屏出片的可选依赖 | 第 12 节 |
@@ -107,6 +107,7 @@ node tools/env/py.mjs -m unittest discover -s tools -p test_casebook.py
 
 - 其他来源：`engine/shade/noise.glsl.js` 的 toonHash33、toonHash13 公式取自 David Hoskins「Hash without Sine」（2014，MIT，<https://www.shadertoy.com/view/4djSRW>），版权与许可原文写在文件头。
 - 只借做法、没有搬代码（不列入上表）：`engine/core/stroke.js` 只借用了 perfect-freehand（Steve Ruiz，MIT）的参数约定和三条默认公式，文件头已注明；`engine/render/lib/lock.mjs`、`engine/render/lib/slots.mjs` 的输出锁与渲染槽位借鉴 lemo-opuscar `core/render/video.mjs`、`core/render/slot.mjs` 的做法，代码是独立实现。
+- 风格卡：`beiming/cards/*/craft-style-*/` 里有 83 张卡的 `comp.mjs`、`evaluate.mjs` 看着两套风格库快照的演示代码改写，步骤与结构多有沿用，按派生代码处理：64 张改写自 lemo-opuscar（同上，固定提交 `bebbbe1`），19 张改写自 XIAOXIONG 的 sy-style-100（固定提交 `e41dee31a5c05dffa12b2f241378e648d2a22df6`，MIT，许可全文 [docs/rights/third-party-notices/XIAOXIONG-MIT.txt](docs/rights/third-party-notices/XIAOXIONG-MIT.txt)）。每个文件头的 `@provenance` 写明对应的上游式样与路径，改写部分的版权归原作者，按其 MIT 许可使用；这些卡随 npm 内容包分发时，两份许可全文一并带上。
 - 新增派生文件时在上表加一行；判定办法见 [docs/rights/licensing.md](docs/rights/licensing.md)。
 
 ## 9. 署名区块（对外物料的固定写法）

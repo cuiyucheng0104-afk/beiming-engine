@@ -10,8 +10,8 @@
 // 退出码：0 成功；2 用法错误；3 缺数据源；4 核对不通过（总目录过期或登记有矛盾）。
 //
 // 数据来源（只读）：
-//   routes/c-style/styles.json                      外部 86 式（由 tools/c-styles.mjs 生成）
-//   routes/directing/craft/styles/catalog.json      自研 33 式；每式的代码在同名卡目录 beiming/cards/*/craft-style-<名字>/
+//   routes/c-style/styles.json                      外部 86 式快照（由 tools/c-styles.mjs 生成；只在仓库里，不进 npm 内容包）
+//   routes/directing/craft/styles/catalog.json      自研 119 式；每式的代码在同名卡目录 beiming/cards/*/craft-style-<名字>/
 //   beiming/cards/**/card.json                      卡
 //   routes/directing/**/*.md                        导演与工艺手册
 //   routes/routes.json                              四条路线与模版
@@ -212,6 +212,9 @@ export function get(root, item, to) {
 export const PACKAGE_NAME = 'beiming-engine';
 export const REPO_URL = 'https://github.com/cuiyucheng0104-afk/beiming-engine';
 const PACKED_KINDS = new Set(['style', 'card', 'manual', 'template']); // 案例走 cases:restore 按授权范围还原；影片工程只在仓库里
+// 两套外部风格库的快照只留在仓库里（作品站与案例要用）；包里用自研替身，派生卡引用的上游 MIT 全文在 docs/rights/third-party-notices/。
+const SNAPSHOTS = 'cases/vendor/';
+const inPackage = it => PACKED_KINDS.has(it.kind) && !String(it.path ?? '').startsWith(SNAPSHOTS);
 const PACK_TOOLS = ['tools/content.mjs', 'tools/lib/cli.mjs', 'tools/lib/film-json.mjs', 'tools/lib/routes.mjs'];
 const PACK_NOTICES = ['LICENSE', 'THIRD-PARTY.md', 'cases/NOTICES.md'];
 
@@ -219,7 +222,7 @@ const PACK_NOTICES = ['LICENSE', 'THIRD-PARTY.md', 'cases/NOTICES.md'];
 export function packFiles(root, items) {
   const files = new Set([OUT, ...PACK_TOOLS, ...PACK_NOTICES, ...walk(root, 'LICENSES'), ...walk(root, 'docs/rights/third-party-notices')]);
   for (const it of items) {
-    if (!PACKED_KINDS.has(it.kind)) continue;
+    if (!inPackage(it)) continue;
     for (const f of filesOf(root, it).files) if (!f.startsWith('node_modules/')) files.add(f);
     for (const f of it.notice ?? []) files.add(f);
   }
@@ -240,8 +243,12 @@ export function pack(root, to, { version } = {}) {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(path.join(root, f), dst);
   }
+  // 包里的总目录去掉快照条目：搜不到也就不会排在自研替身前面却取不到；案例与影片照旧列出，标成只在仓库里
+  const kept = data.items.filter(it => !String(it.path ?? '').startsWith(SNAPSHOTS) || !PACKED_KINDS.has(it.kind));
+  const keptCounts = Object.fromEntries(KINDS.map(k => [k, kept.filter(it => it.kind === k).length]));
+  fs.writeFileSync(path.join(to, OUT), render({ items: kept, counts: keptCounts }));
   const rootPkg = readJson(root, 'package.json');
-  const counts = Object.fromEntries([...PACKED_KINDS].map(k => [k, data.counts[k]]));
+  const counts = Object.fromEntries([...PACKED_KINDS].map(k => [k, data.items.filter(it => it.kind === k && inPackage(it)).length]));
   const pkg = {
     name: PACKAGE_NAME,
     version: version ?? rootPkg.version,
@@ -280,7 +287,7 @@ export function pack(root, to, { version } = {}) {
     '',
     '路线模版在包里只当脚手架看（带着它的路线手册）：出片要的渲染器、页面运行时读的样式清单与字体、声音工具都在仓库里，要出片到仓库检出里用 `npm run new`。',
     '',
-    '这一版带着两套外部风格库的快照（`cases/vendor/` 下，原许可与署名随附），包的大头是它们的样张和海报；自研的净室版替换完以后，后续版本会去掉它们。',
+    '两套外部风格库（LemoLab、XIAOXIONG）的快照只留在仓库里，包里是北冥自己的风格卡；其中由它们的演示代码改写的卡，文件头写着来源与上游版权，MIT 许可全文在 `docs/rights/third-party-notices/`。',
     '',
   ].join('\n'));
   return { files, pkg };

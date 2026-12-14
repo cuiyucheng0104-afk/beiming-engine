@@ -1039,7 +1039,6 @@ function filterToCuts(rgba, w, h, st, pal) {
       }
       if (isRed) {
         R = pal.red[0]; G = pal.red[1]; B = pal.red[2];
-        kk = 1;
       }
       out[o] = R; out[o + 1] = G; out[o + 2] = B; out[o + 3] = 255;
     }

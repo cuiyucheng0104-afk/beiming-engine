@@ -31,6 +31,116 @@ const FORBIDDEN_UPSTREAM_SLUGS = new Set([
   'thermal-camera', 'vintage-collage',
 ]);
 
+
+// 两套第三方风格库快照的目录名（含去掉数字前缀的写法）：重写进来的 86 式不许沿用
+const FORBIDDEN_SNAPSHOT_DIRS = new Set([
+  '01-handdrawn',
+  '02-isometric',
+  '03-flat',
+  '04-lineart',
+  '05-3d',
+  '06-morph',
+  '07-sticker',
+  '08-hud',
+  '09-collage',
+  '10-glass',
+  '11-bauhaus',
+  '12-synthwave',
+  '13-pixel',
+  '14-liquid',
+  '15-variety',
+  '16-pagecam',
+  '17-editorial',
+  '18-ink',
+  '19-clay',
+  '20-blueprint',
+  '3d',
+  'archive-lighttable',
+  'art-deco',
+  'ascii-crt',
+  'backrooms',
+  'bauhaus',
+  'blueprint',
+  'brick-toy',
+  'briefing-board',
+  'caption-news',
+  'cel-anime-80s',
+  'chalkboard',
+  'circuit-board',
+  'city-symphony',
+  'clay',
+  'collage',
+  'countdown',
+  'crayon-book',
+  'dark-keynote',
+  'data-physical',
+  'dataviz',
+  'desktop-flythrough',
+  'editorial',
+  'engraving',
+  'flat',
+  'game-show',
+  'glass',
+  'glass-product',
+  'halftone-dossier',
+  'handdrawn',
+  'hd-2d',
+  'hologram-hud',
+  'hud',
+  'impasto',
+  'ink',
+  'ink-wash',
+  'iso-infographic',
+  'isometric',
+  'isometric-picture-book',
+  'kino-montage',
+  'lidar-survey',
+  'lineart',
+  'liquid',
+  'living-screencast',
+  'lowpoly-island',
+  'memphis-diorama',
+  'microgame',
+  'microscope',
+  'midcentury-toon',
+  'morph',
+  'news-package',
+  'newsreel',
+  'one-line',
+  'pagecam',
+  'paper-lantern',
+  'paper-popup',
+  'papercut-red',
+  'pictogram-motion',
+  'pixel',
+  'pixel-rpg',
+  'printed-long-take',
+  'risograph',
+  'rubber-hose',
+  'satellite-briefing',
+  'scifi-toon',
+  'shadow-puppet',
+  'silent-film',
+  'silkscreen-poster',
+  'spy-titles',
+  'stained-glass',
+  'sticker',
+  'swiss-motion',
+  'synthwave',
+  'teardown',
+  'telestrator',
+  'tilt-shift',
+  'transit-map',
+  'ukiyoe',
+  'urban-sketch',
+  'variety',
+  'visual-investigation',
+  'watercolor',
+  'white-model',
+  'whiteboard',
+  'woodcut',
+]);
+
 // 全目录（含目录 JSON 与全部 7 篇手册全文）严格零泄露禁词表
 const STRICT_FORBIDDEN = [
   /lemo\s?lab/i,
@@ -73,11 +183,11 @@ const STRICT_FORBIDDEN = [
   /\/private\/tmp\//,
 ];
 
-test('33 式同化风格目录完整、标识符脱敏、锚点有效且引擎路径真实存在', () => {
+test('119 式同化风格目录完整、标识符脱敏、锚点有效且引擎路径真实存在', () => {
   const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
   assert.equal(catalog.schema, 'beiming.assimilated-styles/1');
-  assert.equal(catalog.count, 33);
-  assert.equal(catalog.styles.length, 33);
+  assert.equal(catalog.count, 119);
+  assert.equal(catalog.styles.length, 119);
 
   const ids = new Set();
   const names = new Set();
@@ -88,6 +198,7 @@ test('33 式同化风格目录完整、标识符脱敏、锚点有效且引擎�
     const slug = s.id.slice('bm/'.length);
     assert.equal(FORBIDDEN_UPSTREAM_SLUGS.has(slug), false, `风格 ID 撞用上游目录名: ${s.id}`);
     assert.equal(FORBIDDEN_UPSTREAM_SLUGS.has(s.anchor), false, `锚点撞用上游目录名: ${s.anchor}`);
+    assert.equal(FORBIDDEN_SNAPSHOT_DIRS.has(slug), false, `风格 ID 沿用了第三方快照目录名 ${s.id}：换成北冥自己的名字（材料或工具-画面机制）`);
     assert.ok(!ids.has(s.id), `重复风格 ID: ${s.id}`);
     ids.add(s.id);
     names.add(s.name);

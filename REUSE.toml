@@ -151,7 +151,7 @@ precedence = "closest"
 SPDX-FileCopyrightText = "Universal Category System (https://universalcategorysystem.com)"
 SPDX-License-Identifier = "CC0-1.0"
 
-# ── 33 式同化风格可执行卡、共享原语库、成片渲染工具与纯代码展示海报（自有原创，MIT）──
+# ── 119 式同化风格可执行卡、共享原语库、成片渲染工具与纯代码展示海报（MIT；由外部风格库改写的卡以文件头里的上游版权为准）──
 [[annotations]]
 path = [
   "site/data/posters/bm-*.jpg",

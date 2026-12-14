@@ -325,7 +325,7 @@ function compositeLayer(S, W, L, cocFn = null, L1 = null, L2 = null, s1 = 1, s2 
         const c = cocFn(x, y);
         let A = L.d;
         let B = L1.d;
-        let w = 0;
+        let w;
         if (c <= s1) {
           w = c / s1;
         } else {

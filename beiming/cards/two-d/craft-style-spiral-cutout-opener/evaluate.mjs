@@ -325,7 +325,7 @@ function titleFisher(hf) {
   if (hf < TITLE_FISHER.drop[0]) return null;
   const roof = titleRoofY();
   let y = roof;
-  let pose = 'stand';
+  let pose;
   if (hf < TITLE_FISHER.drop[1]) {
     y = lerp(roof - 260, roof, easeInCubic(span(hf, TITLE_FISHER.drop[0], TITLE_FISHER.drop[1])));
     pose = 'drop';

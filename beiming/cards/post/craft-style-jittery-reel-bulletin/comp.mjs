@@ -239,7 +239,7 @@ function greaseArrow(c, x0, y0, x1, y1, u, lw) {
 }
 
 function offscreen(w, h) {
-  return typeof OffscreenCanvas === 'undefined' ? null : new OffscreenCanvas(Math.ceil(w), Math.ceil(h));
+  return typeof globalThis.OffscreenCanvas === 'undefined' ? null : new globalThis.OffscreenCanvas(Math.ceil(w), Math.ceil(h));
 }
 
 // ---- 1. Ident: sunburst, two searchlights, a wire globe with an orbit ring, the silver name. ----

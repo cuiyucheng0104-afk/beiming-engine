@@ -197,7 +197,7 @@ function pieceState(p, idx, f, params) {
   const heft = p.hero ? 1.15 : 1;
   const settle = settleAt((age - DROP_FRAMES) / FPS);
   const turn = idx % 2 ? -1 : 1;
-  let sheen = null;
+  let sheen;
   if (age < SHEEN_FRAMES) sheen = -0.25 + (1.5 * age) / SHEEN_FRAMES;
   else sheen = glintCentre(f, p);
   return {

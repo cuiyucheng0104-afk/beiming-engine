@@ -36,7 +36,7 @@ test('提交的总目录与登记表一致', () => {
 test('找：按题材词搜，排第一的是对应风格', () => {
   assert.equal(find(data.items, ['绘图仪'])[0].id, 'style:bm/flatbed-pen-plotter');
   assert.equal(find(data.items, ['双重曝光'])[0].id, 'style:bm/darkroom-double-exp');
-  assert.equal(find(data.items, ['水墨'])[0].id, 'style:lemo/ink-wash');
+  assert.equal(find(data.items, ['水墨'], { kind: 'style' })[0].id, 'style:lemo/ink-wash'); // 仓库里快照仍在；包里见下面打包那条
   assert.deepEqual(find(data.items, ['水墨'], { kind: 'film' }), []);
 });
 
@@ -80,11 +80,20 @@ test('打包：内容包里在空目录装好后，找和取直接读总目录�
   assert.ok(!pkg.dependencies && !pkg.optionalDependencies && !pkg.peerDependencies, '内容包不声明依赖：出片工具的依赖不许写进来，取出的东西用到哪个包由 get 报出来');
   for (const f of ['LICENSE', 'THIRD-PARTY.md', 'cases/NOTICES.md', OUT, 'tools/content.mjs']) assert.ok(files.includes(f), `包里缺 ${f}`);
   assert.ok(!files.some(f => f.startsWith('cases/source/') || f.startsWith('films/') || f.startsWith('node_modules/')), '案例归档、影片工程和依赖不进包');
+  // 两套外部风格库的快照不进包，也不进包里的总目录；派生卡引用的上游 MIT 全文要在
+  assert.ok(!files.some(f => f.startsWith('cases/vendor/')), '外部风格库快照不进包');
+  const packed = JSON.parse(fs.readFileSync(path.join(to, OUT), 'utf8'));
+  assert.ok(!packed.items.some(it => it.path.startsWith('cases/vendor/')), '包里的总目录不列快照条目');
+  assert.equal(pkg.beimingContent.counts.style, packed.items.filter(it => it.kind === 'style').length);
+  for (const f of ['docs/rights/third-party-notices/LemoLab-MIT.txt', 'docs/rights/third-party-notices/XIAOXIONG-MIT.txt']) assert.ok(files.includes(f), `包里缺 ${f}`);
   assert.throws(() => pack(ROOT, to), /不是空的/);
   const cli = (...args) => spawnSync(process.execPath, [path.join(to, 'tools/content.mjs'), ...args], { cwd: tmp(), encoding: 'utf8' });
   const found = cli('find', '绘图仪', '--json');
   assert.equal(found.status, 0, found.stderr);
   assert.equal(JSON.parse(found.stdout).data.candidates[0].id, 'style:bm/flatbed-pen-plotter');
+  const ink = JSON.parse(cli('find', '水墨', '--kind', 'style', '--json').stdout).data.candidates[0].id;
+  assert.match(ink, /^style:bm\//, '包里搜水墨，排第一的是自研风格');
+  assert.equal(cli('get', 'style:sy/18-ink', '--to', path.join(tmp(), 'sy')).status, 2, '快照条目在包里查无此号（用法错误）');
   const out = path.join(tmp(), 'got');
   const got = cli('get', 'manual:judgment/speaking-face', '--to', out);
   assert.equal(got.status, 0, got.stderr);

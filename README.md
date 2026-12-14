@@ -64,7 +64,7 @@
 |---|---|---|
 | **A · 北冥风格路线 · WebGL 三渲二** | 北冥画风的确定性三渲二：程序化造型、三档卡通着色、屏幕空间墨线、Kuwahara 笔触与底板视差（新片可选 `--renderer offscreen` 离屏 WebGPU） | [routes/a-webgl](routes/a-webgl/README.md) |
 | **B · 北冥原生 · BNE** | 通用原生渲染（render anything），可复用北冥资产而不限北冥画风；作品写成 TSX 编排文件，由原生 GPU 运行时逐帧渲出。运行时与出片入口不在本仓库，这里保留手册与模版 | [routes/b-native](routes/b-native/README.md) |
-| **C · 北冥代码动画风格 · 86 式** | 页面型代码动画的方法库与 C 模版（含 33 式可执行工艺风格卡）；与 A 共用页面或离屏渲染器，不是另一个 GPU 后端 | [routes/c-style](routes/c-style/README.md) |
+| **C · 北冥代码动画风格 · 86 式** | 页面型代码动画的方法库与 C 模版（含 119 式可执行工艺风格卡）；与 A 共用页面或离屏渲染器，不是另一个 GPU 后端 | [routes/c-style](routes/c-style/README.md) |
 | **D · 北冥光追 · 物理路径追踪** | 确定性的物理三维渲染：全局光照、面光源软阴影、拉丝金属与体积特效，调用外部 MIT 路径追踪运行时（`BEIMING_PT_BIN`） | [routes/d-pathtrace](routes/d-pathtrace/README.md) |
 
 选路线的唯一判据见 [routes/README.md](routes/README.md)，各路线执行面与进展见 [docs/TRACKS.md](docs/TRACKS.md)。四条路线分别验收，证据不混用。

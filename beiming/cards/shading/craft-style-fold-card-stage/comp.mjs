@@ -319,7 +319,7 @@ const LINE = 0.15;
 const FINE = 0.075;
 
 function smoothLoop(pts) {
-  const path = new Path2D();
+  const path = new globalThis.Path2D();
   const n = pts.length;
   const mid = (i) => [(pts[i % n][0] + pts[(i + 1) % n][0]) / 2, (pts[i % n][1] + pts[(i + 1) % n][1]) / 2];
   const m0 = mid(n - 1);
@@ -344,7 +344,7 @@ function wobblyEllipse(cx, cy, rx, ry, seed, amp = 0.05, n = 36) {
 }
 
 function polyPath(pts, closed = true) {
-  const path = new Path2D();
+  const path = new globalThis.Path2D();
   path.moveTo(pts[0][0], pts[0][1]);
   for (let i = 1; i < pts.length; i++) path.lineTo(pts[i][0], pts[i][1]);
   if (closed) path.closePath();
@@ -352,7 +352,7 @@ function polyPath(pts, closed = true) {
 }
 
 function roundRect(x, y, w, h, r) {
-  const p = new Path2D();
+  const p = new globalThis.Path2D();
   p.moveTo(x + r, y);
   p.arcTo(x + w, y, x + w, y + h, r);
   p.arcTo(x + w, y + h, x, y + h, r);
@@ -466,7 +466,7 @@ const PAINT = {
     g.lineWidth = FINE;
     g.strokeStyle = k.ink;
     g.stroke();
-    const dome = new Path2D();
+    const dome = new globalThis.Path2D();
     dome.moveTo(4.3, 3.55);
     dome.quadraticCurveTo(4.4, 2.1, 5.5, 2.0);
     dome.quadraticCurveTo(6.6, 2.1, 6.7, 3.55);
@@ -474,7 +474,7 @@ const PAINT = {
     fillInk(g, dome, PAL.towerRed, PAL.towerRedShade, k.ink, -0.2, -0.15);
     const knob = wobblyEllipse(5.5, 1.75, 0.3, 0.3, 9, 0.02, 16);
     fillInk(g, knob, PAL.towerRed, PAL.towerRedShade, k.ink, -0.08, -0.08);
-    const door = new Path2D();
+    const door = new globalThis.Path2D();
     door.moveTo(5.0, 15.3);
     door.lineTo(5.0, 14.2);
     door.quadraticCurveTo(5.5, 13.6, 6.0, 14.2);
@@ -501,7 +501,7 @@ const PAINT = {
       const body = polyPath([[x0, base + 0.4], [x0, wallTop], [x1, wallTop], [x1, base + 0.4]]);
       fillInk(g, body, wall, wallShade, k.ink, -0.3, 0);
       const mid = (x0 + x1) / 2;
-      const roofPath = new Path2D();
+      const roofPath = new globalThis.Path2D();
       roofPath.moveTo(x0 - 0.55, wallTop + 0.2);
       roofPath.quadraticCurveTo(mid - 0.8, apex + 0.6, mid, apex);
       roofPath.quadraticCurveTo(mid + 0.8, apex + 0.6, x1 + 0.55, wallTop + 0.2);
@@ -580,8 +580,8 @@ const PAINT = {
     const base = amp + 0.15;
     const phase = hash1d(idx, 41) * period;
     const profile = [];
-    const fill = new Path2D();
-    const edge = new Path2D();
+    const fill = new globalThis.Path2D();
+    const edge = new globalThis.Path2D();
     let x = -phase;
     fill.moveTo(x, h + 0.5);
     fill.lineTo(x, base);
@@ -666,7 +666,7 @@ const PAINT = {
     }
   },
   hull(g, w, h, k) {
-    const hull = new Path2D();
+    const hull = new globalThis.Path2D();
     hull.moveTo(0.1, 0.55);
     hull.quadraticCurveTo(4.6, 1.05, w - 0.05, 0.05);
     hull.quadraticCurveTo(w - 0.6, 2.5, w - 2.0, h - 0.1);
@@ -676,7 +676,7 @@ const PAINT = {
     crescent(g, hull, PAL.hull, PAL.hullShade, -0.3, -0.25);
     g.save();
     g.clip(hull);
-    const band = new Path2D();
+    const band = new globalThis.Path2D();
     band.moveTo(0, 1.25);
     band.quadraticCurveTo(4.6, 1.7, w, 0.75);
     band.lineTo(w, 1.25);
@@ -698,7 +698,7 @@ const PAINT = {
   sail(g, w, h, k) {
     const mast = roundRect(w / 2 - 0.2, 0.2, 0.4, h - 0.2, 0.1);
     fillInk(g, mast, PAL.wood, PAL.woodShade, k.ink, -0.1, 0);
-    const sail = new Path2D();
+    const sail = new globalThis.Path2D();
     sail.moveTo(0.7, 0.9);
     sail.quadraticCurveTo(3.1, 0.2, w - 0.6, 0.45);
     sail.lineTo(w - 0.1, h - 1.6);
@@ -725,7 +725,7 @@ const PAINT = {
     textPx(g, SCREEN_TEXT.sailNo, NUMBER_FACE, 1.45, w / 2 - 0.1, 3.95, k.ink, k.ink, 0);
   },
   fisher(g, w, h, k) {
-    const body = new Path2D();
+    const body = new globalThis.Path2D();
     body.moveTo(0.85, 3.05);
     body.quadraticCurveTo(1.8, 2.75, 2.75, 3.05);
     body.lineTo(3.15, h);
@@ -773,7 +773,7 @@ const PAINT = {
     g.lineWidth = FINE;
     g.strokeStyle = k.ink;
     g.stroke();
-    const hat = new Path2D();
+    const hat = new globalThis.Path2D();
     hat.moveTo(0.05, 1.72);
     hat.quadraticCurveTo(1.0, 0.75, 1.8, 0.08);
     hat.quadraticCurveTo(2.6, 0.75, 3.55, 1.72);
@@ -850,7 +850,7 @@ const PAINT = {
     h = 4.8;
     const weeds = [[1.0, 0.3], [2.3, 1.2], [6.9, 0.7], [8.4, 1.4]];
     for (const [x, top] of weeds) {
-      const frond = new Path2D();
+      const frond = new globalThis.Path2D();
       frond.moveTo(x - 0.35, h);
       frond.quadraticCurveTo(x - 0.9, (h + top) / 2, x, top);
       frond.quadraticCurveTo(x + 0.5, (h + top) / 2, x + 0.35, h);
@@ -866,7 +866,7 @@ const PAINT = {
     fillInk(g, big, PAL.rock, PAL.rockShade, k.ink, -0.35, -0.3);
     fillInk(g, small, PAL.rock, PAL.rockShade, k.ink, -0.25, -0.22);
     g.restore();
-    const star = new Path2D();
+    const star = new globalThis.Path2D();
     for (let i = 0; i < 10; i++) {
       const a = -Math.PI / 2 + (i * Math.PI) / 5;
       const r = i % 2 === 0 ? 0.72 : 0.3;
@@ -880,7 +880,7 @@ const PAINT = {
   },
   sign(g, w, h, k) {
     for (const ex of [2.2, w - 2.2]) {
-      const ring = new Path2D();
+      const ring = new globalThis.Path2D();
       ring.arc(ex, 0.65, 0.45, 0, TAU);
       g.lineWidth = 0.18;
       g.strokeStyle = '#9a8a6a';
@@ -941,9 +941,9 @@ const PAINT = {
       crescent(g, cloud, 'rgba(255, 214, 196, 0.85)', 'rgba(214, 150, 160, 0.85)', -0.2, -0.25);
     }
     g.restore();
-    const moon = new Path2D();
+    const moon = new globalThis.Path2D();
   moon.arc(31, 10.5, 2.1, 0, TAU);
-  const bite = new Path2D();
+  const bite = new globalThis.Path2D();
   bite.arc(31.9, 9.8, 1.75, 0, TAU);
   g.save();
   g.clip(sheet);
@@ -956,7 +956,7 @@ const PAINT = {
   g.stroke(bite);
   g.restore();
   g.save();
-  const outside = new Path2D();
+  const outside = new globalThis.Path2D();
   outside.rect(-1, -1, w + 2, h + 2);
   outside.arc(31.9, 9.8, 1.75, 0, TAU);
   g.clip(outside, 'evenodd');
@@ -965,7 +965,7 @@ const PAINT = {
     ink(g, polyPath(edge, false), k.ink);
   },
   beam(g, w, h, k) {
-    const fan = new Path2D();
+    const fan = new globalThis.Path2D();
     fan.moveTo(0.3, h / 2 - 0.25);
     fan.lineTo(w - 0.6, 0.2);
     fan.quadraticCurveTo(w + 0.2, h / 2, w - 0.6, h - 0.2);

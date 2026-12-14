@@ -140,7 +140,7 @@ function lighthouseAt(b, clock, amp) {
   let eyes = 'open';
   let look = [0, 0];
   let brows = 'none';
-  let mouth = 'smile';
+  let mouth;
   let lid = 0;
   let cheeks = 0;
   if (b < CUE.wake) { eyes = 'sleep'; mouth = 'sleep'; }

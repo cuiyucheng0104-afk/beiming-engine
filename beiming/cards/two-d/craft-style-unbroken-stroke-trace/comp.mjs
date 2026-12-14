@@ -27,7 +27,7 @@ const sheetCache = new Map();
 
 function surface(w, h) {
   if (typeof globalThis.OffscreenCanvas === 'function') return new globalThis.OffscreenCanvas(w, h);
-  throw new Error(`${CARD_ID}: renderCanvas needs OffscreenCanvas (run it in a browser host)`);
+  throw new Error(`${CARD_ID}: renderCanvas needs globalThis.OffscreenCanvas (run it in a browser host)`);
 }
 
 /** Periodic lattice value noise so sheet tiles repeat without seams. */
@@ -132,7 +132,7 @@ function layTile(ctx, img, tileSize, worldSize, view, op, alpha) {
   const pat = ctx.createPattern(img, 'repeat');
   const s = worldSize / tileSize;
   const [a, b, c, d, e, f] = view.m;
-  pat.setTransform(new DOMMatrix([a * s, b * s, c * s, d * s, e, f]));
+  pat.setTransform(new globalThis.DOMMatrix([a * s, b * s, c * s, d * s, e, f]));
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalCompositeOperation = op;
@@ -461,8 +461,8 @@ function inkFrame(rgba, w, h, state, p) {
   const progress = state.t < trace.T[0] ? 0 : clamp(state.arc / trace.length, 0, 1);
   const bands = Math.max(3, Math.round(h / 12));
   const out = new Uint8ClampedArray(rgba.length);
-  let nibX = 0;
-  let nibY = 0;
+  let nibX;
+  let nibY;
   {
     const band = Math.min(bands - 1, Math.floor(progress * bands));
     const along = progress * bands - band;

@@ -202,8 +202,8 @@ const SEED = 20261204;
 const rnd = (seed => () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; })(SEED);
 const pick = xs => xs[Math.floor(rnd() * xs.length)];
 const POOLS = [
-  ['测试文件', 30, () => pick(ORACLE.tests)],
-  ['区域代码', 25, () => pick(AREA_CODE)],
+  ['测试文件', 30, () => pick(pick(TEST_GROUPS))],
+  ['区域代码', 25, () => pick(pick(AREA_CODE))],
   ['未知目录', 12, () => pick(['unknown-pkg/x.mjs', 'newdir/deep/nested/file.py', 'tools2/x.mjs', 'beiming/newdir/x.mjs', 'tests/ci/new-helper.mjs', 'films/x/src/a.mjs', 'routes/c-style/x.mjs', 'lab/x.mjs', 'x/y/z/w/deep/file.ts'])],
   ['根配置', 10, () => pick(['package.json', 'package-lock.json', 'requirements.in', 'requirements.lock', 'requirements.txt', '.gitattributes', '.npmrc'])],
   ['工作流与共享脚本', 6, () => pick(['.github/workflows/ci.yml', '.github/workflows/release.yml', 'tools/run-tests.mjs', 'tests/ci/helpers.mjs', 'tests/ci/shards.mjs', 'tests/audio/suite.json'])],
@@ -211,7 +211,10 @@ const POOLS = [
   ['区域非代码', 4, () => pick(['audio/README.md', 'audio/requirements.in', 'beiming/api/README.md', 'beiming/jobs/contracts/x.json', 'beiming/calib/data.json'])],
   ['纯文档', 7, () => pick(['docs/a.md', 'site/a.js', 'changelog.d/x.changed.md', 'README.md', 'cases/INDEX.md'])],
 ];
-const AREA_CODE = Object.keys(ROUTABLE).flatMap(a => [...ORACLE.tracked].filter(f => f.startsWith(a) && (ROUTABLE[a].fileRe ?? /\.(?:mjs|js|cjs|py)$/i).test(f)));
+// 测试文件按所在目录分组（tests/ 下按测试域，卡自带的自测按卡类），同样先等概率挑组
+const TEST_GROUPS = Object.values(Object.groupBy(ORACLE.tests, f => (f.startsWith('tests/') ? f.split('/').slice(0, 2) : f.split('/').slice(0, 3)).join('/')));
+// 先等概率挑区域、再在区域里挑文件：哪个区域文件一多（比如卡库一次加了上百张卡），也不会把别的区域挤出抽样
+const AREA_CODE = Object.keys(ROUTABLE).map(a => [...ORACLE.tracked].filter(f => f.startsWith(a) && (ROUTABLE[a].fileRe ?? /\.(?:mjs|js|cjs|py)$/i).test(f))).filter(fs => fs.length);
 const flat = pools => pools.flatMap(([, w, gen]) => Array(w).fill(gen));
 const OK = flat(POOLS.filter(([tag]) => ['测试文件', '区域代码', '纯文档'].includes(tag))), BAD = flat(POOLS.filter(([tag]) => !['测试文件', '区域代码', '纯文档'].includes(tag))), ALL = flat(POOLS);
 const CASES = Array.from({ length: 160 }, (_, i) => {
@@ -266,6 +269,6 @@ for (const c of CASES) test(`Property-Based Test #${c.i}：${c.paths.join(' ')}`
 
 test(`Property-Based Test 汇总：种子 ${SEED}，${CASES.length} 组`, () => {
   assert.deepEqual([STATS.cases, STATS.missed, STATS.downgraded], [CASES.length, 0, 0]);
-  assert.ok(STATS.full >= 40 && STATS.routed >= 40 && STATS.testOnly >= 10, '生成的用例要同时覆盖到全量回退、分流与只改测试');
+  assert.ok(STATS.full >= 40 && STATS.routed >= 40 && STATS.testOnly >= 10, `生成的用例要同时覆盖到全量回退、分流与只改测试：全量 ${STATS.full}、分流 ${STATS.routed}、只改测试 ${STATS.testOnly}`);
   console.log(`Property-Based Test：${STATS.cases} 组 / ${STATS.paths} 条路径（种子 ${SEED}）：分流 ${STATS.routed}（其中只改测试文件 ${STATS.testOnly}）、全量回退 ${STATS.full}；漏检 ${STATS.missed}，误降级 ${STATS.downgraded}；${CASES.length} 组全部执行`);
 });

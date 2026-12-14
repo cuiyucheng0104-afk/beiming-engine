@@ -838,7 +838,7 @@ export function renderHarbor(st, W, H) {
           const hx = ex + dx * best;
           const hy = ey + dy * best;
           const hz = ez + dz * best;
-          let cr = 0; let cg = 0; let cb = 0;
+          let cr; let cg; let cb;
 
           if (hit === null) {
             // 海面：按 12 格/米台阶取样的起伏法线，灯与月的高光自然拉成朝镜头的光柱。
@@ -951,8 +951,8 @@ export function renderHarbor(st, W, H) {
             cr = lr; cg = lg; cb = lb;
           } else {
             let nx = 0; let ny = 0; let nz = 0;
-            let map = null;
-            let u = 0; let v = 0;
+            let map;
+            let u; let v;
             let er = 0; let eg = 0; let eb = 0;
             let tint = 1;
             if (hit.kind === KUN) {

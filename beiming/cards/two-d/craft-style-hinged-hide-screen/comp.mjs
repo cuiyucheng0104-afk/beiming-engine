@@ -891,7 +891,7 @@ const PATHS = new WeakMap();
 function pathOf(pc) {
   let p = PATHS.get(pc);
   if (p) return p;
-  p = { body: new Path2D(), paints: pc.paints.map(() => new Path2D()) };
+  p = { body: new globalThis.Path2D(), paints: pc.paints.map(() => new globalThis.Path2D()) };
   const addPoly = (path, poly) => {
     path.moveTo(poly[0][0], poly[0][1]);
     for (let i = 1; i < poly.length; i++) path.lineTo(poly[i][0], poly[i][1]);
@@ -908,7 +908,7 @@ function pathOf(pc) {
 /** 皮纹：斑驳的厚薄与几缕纤维，接近白，正片叠底后只让皮色深浅不匀。 */
 function hideTexture() {
   const N = 256;
-  const c = new OffscreenCanvas(N, N);
+  const c = new globalThis.OffscreenCanvas(N, N);
   const g = c.getContext('2d');
   const img = g.createImageData(N, N);
   const rng = makeRng('hinged-hide-screen/hide');
@@ -1282,7 +1282,7 @@ export function create(ctx = {}, params = {}) {
   const resources = (W, H) => {
     if (res && res.W === W && res.H === H) return res;
     const texCanvas = res?.texCanvas ?? hideTexture();
-    const c = new OffscreenCanvas(W, H);
+    const c = new globalThis.OffscreenCanvas(W, H);
     const pats = new WeakMap();
     res = {
       W, H, texCanvas,

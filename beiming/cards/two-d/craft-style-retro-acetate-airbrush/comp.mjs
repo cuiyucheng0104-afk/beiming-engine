@@ -112,7 +112,7 @@ function makeLayer(ref, w, h) {
  * points flagged with a third entry 1 are hard corners (hair tips, chins, fin points).
  */
 function curvePath(pts, closed = true) {
-  const P = new Path2D();
+  const P = new globalThis.Path2D();
   const n = pts.length;
   if (n < 2) return P;
   const mid = (a, b) => [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
@@ -137,7 +137,7 @@ function curvePath(pts, closed = true) {
 }
 
 function ovalPath(cx, cy, rx, ry, rot = 0) {
-  const P = new Path2D();
+  const P = new globalThis.Path2D();
   P.ellipse(cx, cy, rx, ry, rot, 0, TAU);
   return P;
 }
@@ -168,7 +168,7 @@ function lockPoints(x0, y0, x1, y1, width, bend = 0, steps = 6) {
 const FAR = 1e5;
 /** Everything except P moved by (dx, dy): clipping to it inside P leaves the crescent on the far side. */
 function outsideShifted(P, dx, dy) {
-  const Q = new Path2D();
+  const Q = new globalThis.Path2D();
   Q.rect(-FAR, -FAR, 2 * FAR, 2 * FAR);
   Q.addPath(P, { a: 1, b: 0, c: 0, d: 1, e: dx, f: dy });
   return Q;
@@ -564,7 +564,7 @@ function drawSkiff(g, x, y, roll, book, st, rim, lanternLit) {
   g.rotate(roll);
   // reflection broken into ripple strips
   g.save();
-  const strips = new Path2D();
+  const strips = new globalThis.Path2D();
   for (let sy = 4; sy < 70; sy += 5) strips.rect(-150 + ((sy / 5) % 2) * 4, sy, 300, 2.6);
   g.clip(strips);
   g.scale(1, -0.55);
@@ -1155,7 +1155,7 @@ function shotBreach(kit, st, p) {
   flushCels(kit);
   // the sea in front of the body: the plate again, below a swelling waterline
   const wl = WATERLINE + oy;
-  const front = new Path2D();
+  const front = new globalThis.Path2D();
   front.moveTo(-10, DH + 20);
   for (let x = -10; x <= DW + 10; x += 20) {
     const swell = Math.exp(-Math.pow((x - 560) / 260, 2)) * 26 * (0.4 + st.rise * 0.6);

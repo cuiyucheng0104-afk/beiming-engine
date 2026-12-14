@@ -483,7 +483,7 @@ function shadeMercurySurface(px, py, pz, rdx, rdy, rdz, nx, ny, nz, sc, rig, pea
   const frG = f0G + (1 - f0G) * f5;
   const frB = f0B + (1 - f0B) * f5;
 
-  let reflR = 0, reflG = 0, reflB = 0;
+  let reflR, reflG, reflB;
   let t2 = -1;
   if (allowBounce) {
     t2 = marchMercury(px + nx * 0.028, py + ny * 0.028, pz + nz * 0.028, rx, ry, rz, sc, 30, scratch.box2, 0.032);

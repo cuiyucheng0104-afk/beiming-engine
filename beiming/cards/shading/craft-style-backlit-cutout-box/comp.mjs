@@ -927,7 +927,7 @@ function glyphAt(x, y) {
 function bloomAdd(buf, W, H) {
   const bw = Math.ceil(W / 4);
   const bh = Math.ceil(H / 4);
-  let small = new Float32Array(bw * bh * 3);
+  const small = new Float32Array(bw * bh * 3);
   for (let y = 0; y < H; y++) {
     const sy = (y >> 2) * bw;
     for (let x = 0; x < W; x++) {
@@ -939,7 +939,7 @@ function bloomAdd(buf, W, H) {
     }
   }
   for (let i = 0; i < small.length; i++) small[i] /= 16;
-  let tmp = new Float32Array(small.length);
+  const tmp = new Float32Array(small.length);
   const pass = (src, dst, horiz, r) => {
     const n = horiz ? bw : bh;
     const lines = horiz ? bh : bw;
@@ -960,7 +960,6 @@ function bloomAdd(buf, W, H) {
     pass(small, tmp, true, 4);
     pass(tmp, small, false, 4);
   }
-  tmp = null;
   for (let y = 0; y < H; y++) {
     const fy = clamp((y + 0.5) / 4 - 0.5, 0, bh - 1);
     const y0 = fy | 0;
@@ -981,7 +980,6 @@ function bloomAdd(buf, W, H) {
       }
     }
   }
-  small = null;
 }
 
 const shoulder = (v) => (v < 0.78 ? v : 0.78 + 0.22 * (1 - Math.exp(-(v - 0.78) / 0.22)));

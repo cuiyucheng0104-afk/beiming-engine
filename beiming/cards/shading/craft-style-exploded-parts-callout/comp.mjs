@@ -351,7 +351,7 @@ function hitLathes(ox, oy, oz, dx, dy, dz, best, any) {
         const qc = C - a0 * a0;
         const ya = Math.min(y0, segs[o + 4]);
         const yb = Math.max(y0, segs[o + 4]);
-        let r1t = Infinity;
+        let r1t;
         let r2t = Infinity;
         if (Math.abs(qa) < 1e-12) {
           if (Math.abs(qb) < 1e-12) continue;
@@ -792,7 +792,7 @@ function samplePixel(view, sx, sy) {
     r = SHADE[0]; g = SHADE[1]; b = SHADE[2];
   } else {
     // 背景以负值标记：在色调映射后按屏幕坐标补上渐变
-    r = -1; g = -1; b = -1;
+    r = -1; b = -1; // g 在下面两个分支里都会赋值
     id = 0;
     if (dy < 0) {
       const tf = -oy / dy;
