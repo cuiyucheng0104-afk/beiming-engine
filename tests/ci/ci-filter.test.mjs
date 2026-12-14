@@ -47,9 +47,9 @@ test('纯文档与作品站白名单路径判 docs_or_site_only=true（run_rende
 test('任何代码、测试、契约、工作流、基线或敏感文档变更一律 fail-closed（run_render=true）', () => {
   const mustRun = [
     'engine/render/video.mjs',
-    'beiming/jobs/remote.mjs',
-    'beiming/observe/README.md',                   // M7 组件文档单测会校验 token 上限
-    'beiming/kernel/contracts/source/0.2.0-draft.md',
+    'beiming/cards/x.mjs',
+    'beiming/cards/x.md',                          // 内容卡的说明文档同样保守跑全套
+    'beiming/kernel/contracts/x.md',
     'docs/style-baselines/POLICY.md',              // 基线政策与参照目录保守跑全套渲染 CI
     'docs/style-baselines/beiming-original@v1/darwin-metal.json',
     'docs/Style-Baselines/POLICY.md',              // macOS/Windows 大小写不敏感，必须拦截
@@ -140,11 +140,11 @@ test('Windows CI 安全跳过白名单：纯文档、许可文本、REUSE、作�
 
 test('Windows CI 必跑场景（fail-closed）：跨平台代码、脚本、构建、测试、工作流与 routes/films 入口一律判 run_windows=true', () => {
   const mustRunWin = [
-    'beiming/jobs/remote.mjs',
-    'beiming/kernel/guard.mjs',
-    'beiming/observe/README.md',
-    'beiming/sources/core/path/Cargo.toml',
-    'beiming/sources/core/path/src/lib.rs',
+    'beiming/cards/x.mjs',
+    'beiming/kernel/contracts/x.md',
+    'beiming/cards/x.md',
+    'beiming/newdir/Cargo.toml',
+    'beiming/newdir/src/lib.rs',
     'engine/render/video.mjs',
     'tools/env/doctor.mjs',
     'tools/casebook.py',
@@ -385,13 +385,13 @@ test('空变更列表 fail-closed：输出 run_render=true 与 run_windows=true�
 test('env-smoke 门控（run_env_smoke）：仅纯文档/作品站或未触及环境/依赖/工作流/根配置的可分流/仅测试 PR 为 false，其余一律 Fail-Closed true', () => {
   for (const paths of [
     ['README.md', 'docs/CLI.md', 'site/index.html'],
-    ['beiming/api/x.mjs'],
+    ['beiming/cards/x.mjs'],
     ['tools/offscreen/x.mjs'],
     ['audio/x.py'],
     ['routes/a-webgl/template/x.js'],
     ['.claude/skills/demo/SKILL.md'],
     ['tools/repo-check/rules/agent/x.mjs'],
-    ['beiming/jobs/x.test.mjs'],
+    ['beiming/cards/x.test.mjs'],
     ['tests/ci/x.test.mjs'],
   ]) {
     const r = classifyCiPaths(paths, { gitNull: true });
@@ -406,7 +406,7 @@ test('env-smoke 门控（run_env_smoke）：仅纯文档/作品站或未触及�
   for (const p of mustRunEnv) {
     assert.equal(isEnvSmokeSensitivePath(p, { gitNull: true }), true, `应判 env-smoke 敏感：${p}`);
     assert.equal(classifyCiPaths([p], { gitNull: true }).run_env_smoke, true, `单独变更须 run_env_smoke=true：${p}`);
-    assert.equal(classifyCiPaths(['beiming/infer/x.mjs', p], { gitNull: true }).run_env_smoke, true, `混入可分流路径仍须 run_env_smoke=true：${p}`);
+    assert.equal(classifyCiPaths(['beiming/cards/x.mjs', p], { gitNull: true }).run_env_smoke, true, `混入可分流路径仍须 run_env_smoke=true：${p}`);
   }
   for (const r of [
     classifyCiPaths([], { gitNull: true }),

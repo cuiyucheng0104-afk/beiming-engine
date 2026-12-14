@@ -12,7 +12,7 @@
 //   文件：*.test.{mjs,js,cjs} 是 Node 测试，test_*.py 是 Python unittest。
 //   范围：git 跟踪的文件加上未跟踪、未被忽略的文件（不是 git 检出时遍历目录）。
 //   不发现：cases/、films/、packages/ 整个目录（packages/ 下是并入的独立包，测试用各包自己的命令跑）；任何一级名为 fixtures、__fixtures__、node_modules、out、__pycache__ 或以点开头的目录。
-//   域：tests/<域>/… → <域>；engine/audio/… → audio（与 audio/、tests/audio/ 同属声音链路）；beiming/api/… → beiming-api；beiming/bench/… → beiming-bench；其余按第一级目录
+//   域：tests/<域>/… → <域>；engine/audio/… → audio（与 audio/、tests/audio/ 同属声音链路）；其余按第一级目录
 //       （engine、lab、audio、tools…），根目录下的文件 → root。同名的 tests/<域>/ 与同名目录里的测试合成一个域。
 // 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行（加 `--parallel` 或 `--py-workers <n>` 时，
 // 多文件 Python 域按文件分片并发执行，受 `suite.json` 的 `concurrency` 约束）；域之间顺序执行。
@@ -141,7 +141,7 @@ export const escapeRegExp = t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'
 
 export const inActions = () => process.env.GITHUB_ACTIONS === 'true';
 // --json 契约：stdout 只能有 finish() 写出的那一个 JSON 信封。注解改走 stderr——GitHub Actions 同样识别 stderr 里的 ::error::，
-// 所以注解与步骤汇总一个都不少，但 tools/nightly/rebuild.mjs 之类按 JSON.parse(stdout) 取结果的调用方不会再被注解文本打断。
+// 所以注解与步骤汇总一个都不少，但按 JSON.parse(stdout) 取结果的调用方不会再被注解文本打断。
 let jsonStdoutOnly = false;
 export function setJsonStdoutOnly(on) { jsonStdoutOnly = on === true; }
 const escData = s => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
@@ -409,8 +409,6 @@ export function domainOf(rel) {
   if (parts.length === 1) return 'root';
   if (parts[0] === 'tests') return parts.length > 2 ? parts[1] : 'root';
   if (parts[0] === 'engine' && parts[1] === 'audio') return 'audio';
-  if (parts[0] === 'beiming' && parts[1] === 'api') return 'beiming-api';
-  if (parts[0] === 'beiming' && parts[1] === 'bench') return 'beiming-bench';
   return parts[0];
 }
 

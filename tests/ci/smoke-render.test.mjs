@@ -16,7 +16,6 @@ test('--help 只打印用法、exit 0', async () => {
   const r = await runNode(TOOL, ['--help']);
   assert.equal(r.code, 0);
   assert.match(r.stdout, /用法：node tests\/ci\/smoke-render\.mjs/);
-  assert.match(r.stdout, /b-render/);
   assert.match(r.stdout, /d-render/);
   assert.match(r.stdout, /--golden-jobs/);
 });
@@ -45,13 +44,12 @@ test('参数错误 exit 2，信封里写明原因', async () => {
 
 test('--plan：列出每段的命令，不建作品、不建输出目录', async () => {
   const out = tmpOut(), before = smokeFilms();
-  const r = await runNode(TOOL, ['--plan', '--out', out, '--json'], { env: { BEIMING_ANGLE: 'swiftshader', RAEA_BIN: '', BEIMING_PT_BIN: '' } });
+  const r = await runNode(TOOL, ['--plan', '--out', out, '--json'], { env: { BEIMING_ANGLE: 'swiftshader', BEIMING_PT_BIN: '' } });
   assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(r.json.phases.map(p => p.id), ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden']);
+  assert.deepEqual(r.json.phases.map(p => p.id), ['a', 'c', 'd-render', 'beiming', 'golden']);
   assert.match(r.json.phases[0].commands.join('\n'), /node tools\/new-film\.mjs a ci-smoke-a-[0-9a-f]{6}/);
-  assert.match(r.json.phases[3].commands[0], /跳过：没有设 RAEA_BIN/);
-  assert.match(r.json.phases[4].commands[0], /跳过：软件渲染模式/);
-  assert.match(r.json.phases[6].commands[0], /tests\/golden\/(darwin|linux|win)-swiftshader\/manifest\.json/);
+  assert.match(r.json.phases[2].commands[0], /跳过：软件渲染模式/);
+  assert.match(r.json.phases[4].commands[0], /tests\/golden\/(darwin|linux|win)-swiftshader\/manifest\.json/);
   assert.equal(fs.existsSync(out), false);
   assert.deepEqual(smokeFilms(), before);
   const gpu = await runNode(TOOL, ['--plan', '--only', 'golden', '--json'], { env: { BEIMING_ANGLE: 'metal' } });
@@ -326,15 +324,15 @@ test('--parallel / -j：支持默认并发 2、显式数值与串行退路 1，�
   }
 });
 
-test('runPhaseSchedule：真并发不超过上限、严格保 b -> b-render 顺序、规范 PHASES 序输出且单阶段失败隔离不吞错', async () => {
-  // 1) buildExecutionUnits：b 与 b-render 同在时编入同一串行链；缺其一时各自成单元素单元；parallel=1 保原序
+test('runPhaseSchedule：真并发不超过上限、规范 PHASES 序输出且单阶段失败隔离不吞错', async () => {
+  // 1) buildExecutionUnits：每个阶段各自成单元；并发 > 1 时按重量降序（LPT），parallel=1 保原序
   const unitsPar = buildExecutionUnits(PHASES, { parallel: 2 });
-  assert.ok(unitsPar.some(u => u.length === 2 && u[0] === 'b' && u[1] === 'b-render'), 'b 与 b-render 必须编在同一串行单元');
+  assert.ok(unitsPar.every(u => u.length === 1));
   assert.deepEqual(unitsPar.flat().sort(), [...PHASES].sort());
-  assert.deepEqual(buildExecutionUnits(['b-render', 'beiming'], { parallel: 2 }).map(u => u.join(',')).sort(), ['b-render', 'beiming']);
-  assert.deepEqual(buildExecutionUnits(PHASES, { parallel: 1 }), [['a'], ['c'], ['b', 'b-render'], ['d-render'], ['beiming'], ['golden']]);
+  assert.deepEqual(unitsPar.map(u => u[0]), ['golden', 'a', 'c', 'beiming', 'd-render'], '并发时按预估重量降序排队');
+  assert.deepEqual(buildExecutionUnits(PHASES, { parallel: 1 }), PHASES.map(id => [id]));
 
-  // 2) 握手屏障验证真并发（零墙钟上界断言）：首批进入的 2 个独立阶段互相放行，且最大并发数恰为 2、b 一定先于 b-render 完成
+  // 2) 握手屏障验证真并发（零墙钟上界断言）：首批进入的 2 个独立阶段互相放行，且最大并发数恰为 2
   let active = 0;
   let maxActive = 0;
   const started = [];
@@ -354,28 +352,13 @@ test('runPhaseSchedule：真并发不超过上限、严格保 b -> b-render 顺�
     } else {
       await Promise.resolve();
     }
-    if (id === 'b-render') {
-      assert.ok(finished.includes('b'), 'b-render 启动与完成必须在 b 完成之后');
-    }
     finished.push(id);
     active--;
     return { id, status: 'pass' };
   }, { parallel: 2 });
 
   assert.equal(maxActive, 2, 'parallel=2 时独立阶段必须真正并发且不超过并发上限 2');
-  assert.ok(finished.indexOf('b') < started.indexOf('b-render'), 'b 必须在 b-render 启动前完成');
   assert.deepEqual(out.map(p => p.id), PHASES, '返回结果必须严格按规范 PHASES 顺序排列');
-
-  // 3) 高并发（parallel=4）下同样严格保 b -> b-render 顺序
-  const events4 = [];
-  const out4 = await runPhaseSchedule(['b', 'b-render', 'a', 'c', 'beiming'], async id => {
-    events4.push(`start:${id}`);
-    await Promise.resolve();
-    events4.push(`end:${id}`);
-    return { id };
-  }, { parallel: 4 });
-  assert.ok(events4.indexOf('end:b') < events4.indexOf('start:b-render'), 'parallel=4 下 b 仍必须在 b-render 启动前完成');
-  assert.deepEqual(out4.map(p => p.id), ['b', 'b-render', 'a', 'c', 'beiming']);
 
   // 4) 单阶段失败隔离：其他阶段照常完成，且错误绝不被吞掉
   const ran = [];

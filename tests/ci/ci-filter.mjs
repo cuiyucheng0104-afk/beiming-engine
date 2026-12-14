@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, isGoldenPixelPath, planCi, beimingHalf, domainOf } from './shards.mjs';
+import { ROUTABLE, TEST_ALWAYS_FULL_RE, TESTS_READ_BY_OTHERS, isGoldenPixelPath, planCi, domainOf } from './shards.mjs';
 
 export const ROOT_PURE_DOCS = new Set([
   'README.md',
@@ -245,7 +245,7 @@ export function isEnvSmokeSensitivePath(raw, { gitNull = false } = {}) {
 // 其余任何一条路径（根配置、工作流、共享脚本、未知目录、tests/ 下的非测试文件、区域里的非受控文件、读不出规范路径的条目）都返回 null
 export function routeChanges(blocking, { gitNull = false } = {}) {
   if (!blocking.length) return null;
-  const domains = new Set(), halves = new Set();
+  const domains = new Set();
   let testOnly = true;
   let needGolden = false;
   for (const raw of blocking) {
@@ -254,16 +254,14 @@ export function routeChanges(blocking, { gitNull = false } = {}) {
     if (p && DISCOVERED_TEST_RE.test(p)) {
       if (TEST_ALWAYS_FULL_RE.test(p) || TESTS_READ_BY_OTHERS.includes(p)) return null;
       domains.add(domainOf(p));
-      if (domainOf(p) === 'beiming') halves.add(beimingHalf(p));
     } else if (p && area && (ROUTABLE[area].fileRe ?? ROUTABLE_CODE_RE).test(p)) {
       testOnly = false;
       const spec = ROUTABLE[area];
       spec.domains.forEach(d => domains.add(d));
-      if (spec.domains.includes('beiming')) (spec.halves ?? ['a', 'b']).forEach(h => halves.add(h));
       if (spec.golden !== false || isGoldenPixelPath(p)) needGolden = true;
     } else return null;
   }
-  return { domains: [...domains].sort(), halves: halves.size === 1 ? [...halves] : null, testOnly, needGolden };
+  return { domains: [...domains].sort(), testOnly, needGolden };
 }
 
 const FULL_PLAN = planCi({ full: true });
