@@ -9,13 +9,6 @@
 // 退出码：0 ★ 后端落在硬件 GPU 上；3 ★ 后端落到软件渲染（SwiftShader / llvmpipe / WARP）或起不来（结果里列出可用的硬件后端）；
 //   2 用法错误；130 / 143 被中断（已关掉浏览器）。--help 不启动浏览器。
 //
-// 来源：WebGL 全屏三角形的编译与绑定写法改写自 LemoLab 的 lemo-opuscar
-// （cases/vendor/lemo-opuscar/styles/urban-sketch/demo/engine.js，固定提交 bebbbe1），按其 MIT 许可使用并保留版权声明，许可全文见
-// docs/rights/third-party-notices/LemoLab-MIT.txt；其余部分为北冥引擎原创。
-// @provenance lemo-opuscar@bebbbe1:styles/urban-sketch/demo/engine.js
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 import { isMain, runCli } from '../lib/cli.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
 import { renderCommand } from '../../engine/render/lib/command.mjs';

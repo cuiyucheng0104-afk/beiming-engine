@@ -221,6 +221,69 @@
       "reason": "盒式模糊的滑动窗口累加（从半径之前起步，进窗的加、出窗的减）是公开的通用写法，任何实现都是这个形状；只有六行、占本文件 3%，上游那行还带除以窗口宽度，本文件的铺贴、取样与混合都不同（集成时人工判定）",
       "owner": "paint",
       "added": "2026-12-07"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/core/math.js",
+      "match": "core/lib.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：区间、插值、缓动与 Fritsch–Carlson 单调样条是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/form/curves.js",
+      "match": "rubber-hose/demo/toon.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：Catmull-Rom 样条加密是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/form/sdf.js",
+      "match": "woodcut/demo/engine/hatch.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：Felzenszwalb–Huttenlocher 距离变换的两趟扫描是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/overlay/brush.js",
+      "match": "chalkboard/demo/js/chalk.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：两趟倒角距离是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/paint/affine.js",
+      "match": "impasto/demo/film.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：Canvas 2D 仿射矩阵相乘是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "engine/paint/curve.js",
+      "match": "urban-sketch/demo/engine.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：Catmull-Rom 样条是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
+    },
+    {
+      "rule": "comp.provenance",
+      "path": "tools/rtx/gpucheck.mjs",
+      "match": "urban-sketch/demo/engine.js",
+      "kind": "false-positive",
+      "reason": "负责人 2026-12-15 判定：WebGL 全屏三角形的着色器编译与绑定样板是教科书写法，不按派生处理，去掉来源头",
+      "owner": "负责人",
+      "added": "2026-12-15"
     }
   ]
 }
