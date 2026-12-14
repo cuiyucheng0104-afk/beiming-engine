@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 09-collage 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/09-collage/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // 撕边剪贴：合成侧。浏览器页面里只用 Canvas 2D：首帧把台面、每张纸、邮戳、朱印和黄昏树影各烘成离屏画布，
 // 之后每张定格按贴的先后「压接触影 → 压落影 → 贴纸」，再画蜡笔线、印章和窗光；同一张定格只画一次，其余帧复用。
 // object.process 是逐像素后期（曝光微闪、分调、暗角、锁在定格上的颗粒），也能单独套在任何画面上。

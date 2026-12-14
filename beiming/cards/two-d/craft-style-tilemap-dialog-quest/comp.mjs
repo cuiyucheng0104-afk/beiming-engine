@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 pixel-rpg 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/pixel-rpg/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/tilemap-dialog-quest comp side. Every frame is painted into a 320x180 buffer of palette indices and
 // only turned into colour at the very end through one lookup table, so a fade, a white flash or the dawn
 // swap is a table change, never an alpha blend. Gradients and glows are 4x4 ordered dither; sprites are

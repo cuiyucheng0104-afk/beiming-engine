@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 brick-toy 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/brick-toy/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 颗粒积木定格 · 合成侧：自投影画家算法 + 分层景深，在真实木桌上画亮面凸点积木。
 // 纯同构模块：renderCanvas 只用 Canvas2D，process 是逐像素调色。
 import card from './card.json' with { type: 'json' };

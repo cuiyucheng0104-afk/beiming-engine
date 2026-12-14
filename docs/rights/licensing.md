@@ -48,9 +48,9 @@
 
 <!-- REUSE-IgnoreStart -->
 ```js
-// 来源：clamp、lerp、seg、ss、ei、eo、eio 与 monotone 改写自 LemoLab lemo-opuscar 的 core/lib.js，
+// 来源：<函数或段落> 改写自 LemoLab lemo-opuscar 的 <上游路径>，
 // 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；其余部分为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:core/lib.js
+// @provenance lemo-opuscar@bebbbe1:<上游路径>
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
@@ -78,18 +78,7 @@
 
 ## 已登记的派生文件
 
-2026-11-10 扫描结果。阻断级的前三项在 [allowlist.json](../../tools/compliance/allowlist.json) 里登记为 `pending`（暂不阻断，`--strict` 可见），其余五项照常显示为提示；属主加好来源头后，提示自动消失，对应的 `pending` 条目会提示删除：
-
-| 文件 | 上游（lemo-opuscar@bebbbe1） | 相同程度 | 判定 | 由谁加来源头 |
-|---|---|---|---|---|
-| `engine/core/math.js` | `core/lib.js` | 连续 502 记号，占本文件 73% | 派生（审计 COMP-09） | P13 |
-| `engine/form/curves.js` | `styles/rubber-hose/demo/toon.js`（spline） | 连续 244 记号 | 派生 | P13 |
-| `engine/paint/affine.js` | `styles/papercut-red/demo/rig.js` | 连续 132 记号，占 45% | 按派生（从严） | P13 |
-| `engine/paint/curve.js` | `styles/urban-sketch/demo/engine.js` | 连续 135 记号（提示级） | 派生（Catmull-Rom 写法连多余括号都一致） | P13 |
-| `engine/form/sdf.js` | `styles/woodcut/demo/engine/hatch.js` | 连续 156 记号（提示级） | 派生（距离变换的分配与两趟循环逐句一致） | P13 |
-| `engine/overlay/brush.js` | `styles/chalkboard/demo/js/chalk.js` | 连续 148 记号（提示级） | 派生（倒角距离两趟循环逐句一致） | P13 |
-| `tools/contact_sheet.py` | `core/render/sheet.py` | 连续 71 记号，占 32%（提示级） | 派生（参数名与默认值相同） | P06 |
-| `tools/rtx/gpucheck.mjs` | `styles/urban-sketch/demo/engine.js` | 连续 155 记号（提示级） | 派生（WebGL 样板连变量名都相同） | P04 |
+目前没有。2026-11-10 的扫描把 `engine/core/math.js`、`engine/form/curves.js`、`engine/form/sdf.js`、`engine/overlay/brush.js`、`engine/paint/affine.js`、`engine/paint/curve.js`、`tools/contact_sheet.py`、`tools/rtx/gpucheck.mjs` 判为派生、加过来源头。这 8 个文件借的是区间、插值、缓动、Catmull-Rom 样条、距离变换、仿射矩阵、联系表排法和 WebGL 全屏三角形这类教科书写法，负责人 2026-12-15 改判为通用写法，去掉了来源头，在 [allowlist.json](../../tools/compliance/allowlist.json) 里登记为 `false-positive`。
 
 判为通用写法、登记为 `false-positive` 的：`engine/audio/dsp.py`（SciPy 标准滤波写法）、`engine/core/stroke.js` 与 `engine/paint/ink.js`（法线偏移）、`engine/overlay/widgets.js`（arcTo 圆角矩形）、`site/js/main.js`（记号形状巧合）。理由逐条写在允许清单里。
 

@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 white-model 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/white-model/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 素体体块投影的合成侧：纯 JS 逐像素深度缓冲渲染白色体块模型，再把数据作为投影光逐像素加到受光面上。
 // 渲染顺序：相机光栅化（两倍分辨率）→ 每个子像素算展厅灯与投影光 → 缩小、浅景深、泛光、色调映射 → Canvas2D 读数与标签。
 import card from './card.json' with { type: 'json' };

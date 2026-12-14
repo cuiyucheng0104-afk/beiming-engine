@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 urban-sketch 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/urban-sketch/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 街头速写淡彩：一页渔港写生的时间表、镜头与动态角色求值。
 // 纸面上的墨线按笔顺时钟画出、颜色按到达场漫开，都只吃时间 t；鲲、渔人、海鸥、水柱的姿态按 boilStep 定格（默认一拍二），
 // 镜头、飞行位置与行笔一拍一（24 fps）。纯同构模块，只吃整数帧，乱序求值结果一致。

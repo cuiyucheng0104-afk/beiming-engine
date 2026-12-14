@@ -280,8 +280,7 @@ test(`${ID}: no upstream style name in any file of this card`, () => {
   const dir = new URL('./', import.meta.url);
   const banned = ['count', 'down'].join('');
   for (const name of fs.readdirSync(dir)) {
-    // 文件头的派生来源注释按仓库规则必须写上游名，不算泄露
-    const text = fs.readFileSync(new URL(name, dir), 'utf8').split('\n').filter((l) => !/^\/\/ (来源：|按其 MIT|@provenance |SPDX-)/.test(l)).join('\n').toLowerCase();
+    const text = fs.readFileSync(new URL(name, dir), 'utf8').toLowerCase();
     assert.ok(!text.includes(banned), `${name} names the upstream style`);
   }
 });

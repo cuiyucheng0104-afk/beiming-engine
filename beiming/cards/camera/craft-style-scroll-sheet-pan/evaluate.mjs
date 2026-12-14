@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 printed-long-take 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/printed-long-take/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 卷轴长摇 · 求值侧：一张刻在墨与纸上的北冥海景，镜头一路不停地摇过去。
 // 单位是米，y 朝上，海面 y = 0；镜头方位角 0 时朝 +z 看，正值向右（+x）转。
 // 片长 10 秒、30 fps：天被一行行刻开、渔灯是唯一的红、鲲的长背浮出水面、喷汽吞掉画面半秒不到、

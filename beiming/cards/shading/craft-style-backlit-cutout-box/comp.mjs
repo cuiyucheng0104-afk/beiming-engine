@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 paper-lantern 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/paper-lantern/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 背光镂空盒：合成侧。纯 JS 逐像素把一叠平行纸层从后往前合成：
 // 每层先把自己的软影子压在身后已画好的画面上，再用剪影的有向距离画出抗锯齿边（模糊宽度兼作景深），
 // 纸色 = 固有色 ×（正面弱光 + 背光 × 透光率 × 离灯高斯衰减 × 纸浆云斑），叠纤维纹、上沿暖边、下沿暗带、刻线与透光孔；

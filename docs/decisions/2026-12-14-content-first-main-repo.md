@@ -8,7 +8,7 @@
 
 ## 1. 留下什么
 
-- **内容**：风格（两套第三方风格库快照 86 式与自研 119 式，其中 86 式由快照改写，快照本身不进 npm 内容包）、内容卡 254 张（`beiming/cards/`）、导演与各路线的手册、四条路线的模版、案例、影片，统一登记在 [content/catalog.json](../../content/catalog.json)。
+- **内容**：风格（两套第三方风格库快照 86 式与自研 119 式，其中 86 式参考快照重写，快照本身不进 npm 内容包）、内容卡 254 张（`beiming/cards/`）、导演与各路线的手册、四条路线的模版、案例、影片，统一登记在 [content/catalog.json](../../content/catalog.json)。
 - **出片工具**：画面引擎 `engine/`、出片编排与质检 `tools/`、声音栈、作品站。A、C、D 三条路线可以在本仓库出片，仓库里的影片都能重录。
 - **B 路线只留手册与模版**（`routes/b-native/`）。`npm run new -- b` 和对 B 作品的 `npm run film` 以退出码 3 结束，并指向 [routes/routes.json](../../routes/routes.json) 里 B 路线的 `runsElsewhere` 登记的仓库。
 

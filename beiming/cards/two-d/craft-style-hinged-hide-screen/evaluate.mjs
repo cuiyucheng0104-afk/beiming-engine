@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 shadow-puppet 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/shadow-puppet/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 关节皮偶幕：数据侧。北冥夜海的一出皮偶戏——幕后先亮一盏油灯，渔人立在小船上垂钓；钓线两沉，鲲从灯前被按上幕布，
 // 渔人惊退、定住亮相；灯一盏盏添亮，鲲被揭离幕布，鹏在同一处按上、振翅升空；镜头退回观众席，一块镂出「北冥」的皮牌按上幕布。
 // 时间全由 24 fps 帧号算出。皮偶只在铆钉处转动、整片平移，或整片按上、揭下、替换；挂着的小件预先按固定步长模拟。

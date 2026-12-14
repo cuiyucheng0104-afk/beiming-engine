@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 game-show 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/game-show/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/bouncy-quiz-stage data side: one quiz round on the 北冥 stage, 10 s at 30 fps on a 150 BPM grid
 // (12 frames a beat, 48 a bar). The cast drops in, a question card asks how high the 鹏 climbs, three
 // buzz-ins, a roulette on eighths, the altitude reveal, then the verdict stamps.

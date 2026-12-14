@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 09-collage 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/09-collage/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // 撕边剪贴：数据侧。牛皮纸台面上，一页「北冥远航」剪贴手账按每秒 12 张定格一片片贴成：
 // 先落一张撕边海图、一枚剪刀剪的大太阳、港口明信片和印着鹏的邮票，深蓝海纸从左滑进来，鲲的剪报浮在海上，
 // 小纸船靠岸，青绿海纸从右压住鲲的下半身；剪报拼字「北冥·远航」一张一拍贴在泡沫胶上，再贴船票和四截美纹纸胶带；

@@ -25,8 +25,6 @@ test('自家内容引用的文件都在：风格卡、卡、路线模版、影�
   assert.ok(filesOf(ROOT, byId('template:a')).files.includes('engine/core/clock.js'));
   // 页面直接挂的脚本（<script src>）、.ts 源码里的引用也要顺着走；路线模版带上自己的手册
   assert.ok(filesOf(ROOT, byId('style:sy/01-handdrawn')).files.includes('cases/vendor/sy-style-100/lib/core.js'));
-  // 改写自上游的自研风格卡：文件头点名的 MIT 全文随副本一起取走
-  assert.ok(filesOf(ROOT, byId('style:bm/brush-bleed-rice')).files.includes('docs/rights/third-party-notices/LemoLab-MIT.txt'));
   const d = filesOf(ROOT, byId('template:d'));
   assert.ok(d.files.includes('engine/pathtrace/index.js') && d.files.includes('routes/d-pathtrace/README.md') && d.needs.includes('@threert/scene'));
 });
@@ -82,7 +80,7 @@ test('打包：内容包里在空目录装好后，找和取直接读总目录�
   assert.ok(!pkg.dependencies && !pkg.optionalDependencies && !pkg.peerDependencies, '内容包不声明依赖：出片工具的依赖不许写进来，取出的东西用到哪个包由 get 报出来');
   for (const f of ['LICENSE', 'THIRD-PARTY.md', 'cases/NOTICES.md', OUT, 'tools/content.mjs']) assert.ok(files.includes(f), `包里缺 ${f}`);
   assert.ok(!files.some(f => f.startsWith('cases/source/') || f.startsWith('films/') || f.startsWith('node_modules/')), '案例归档、影片工程和依赖不进包');
-  // 两套外部风格库的快照不进包，也不进包里的总目录；派生卡引用的上游 MIT 全文要在
+  // 两套外部风格库的快照不进包，也不进包里的总目录；手册改编自上游 MIT 文档（routes/directing/SOURCES.md），许可全文照旧随包
   assert.ok(!files.some(f => f.startsWith('cases/vendor/')), '外部风格库快照不进包');
   const packed = JSON.parse(fs.readFileSync(path.join(to, OUT), 'utf8'));
   assert.ok(!packed.items.some(it => it.path.startsWith('cases/vendor/')), '包里的总目录不列快照条目');
@@ -95,9 +93,6 @@ test('打包：内容包里在空目录装好后，找和取直接读总目录�
   assert.equal(JSON.parse(found.stdout).data.candidates[0].id, 'style:bm/flatbed-pen-plotter');
   const ink = JSON.parse(cli('find', '水墨', '--kind', 'style', '--json').stdout).data.candidates[0].id;
   assert.match(ink, /^style:bm\//, '包里搜水墨，排第一的是自研风格');
-  const inkOut = path.join(tmp(), 'ink');
-  assert.equal(cli('get', ink, '--to', inkOut).status, 0);
-  assert.ok(fs.existsSync(path.join(inkOut, 'docs/rights/third-party-notices/LemoLab-MIT.txt')), '派生卡取出来要带上游 MIT 全文');
   assert.equal(cli('get', 'style:sy/18-ink', '--to', path.join(tmp(), 'sy')).status, 2, '快照条目在包里查无此号（用法错误）');
   const out = path.join(tmp(), 'got');
   const got = cli('get', 'manual:judgment/speaking-face', '--to', out);

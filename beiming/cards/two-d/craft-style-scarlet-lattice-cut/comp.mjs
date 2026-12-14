@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 papercut-red 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/papercut-red/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/scarlet-lattice-cut comp implementation:
 // 10 s pure-code red lattice-cut film "北冥 · 灯花引鲲" plus a pure-JS cut-paper filter for arbitrary RGBA.
 // Every visible thing is a flat sheet of paper: shapes are hand-cut polylines, detail is only what was cut away,

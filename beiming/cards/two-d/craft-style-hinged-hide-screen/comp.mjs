@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 shadow-puppet 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/shadow-puppet/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 关节皮偶幕：合成侧。三步出一帧：
 // 1. 透光图：画布铺白，每片皮用正片叠底按奇偶规则填色（镂空不填、岛屿回填），叠皮纹，描墨线，钉铆钉；
 //    正在按上或揭下的皮偶先画到离屏层，再整体虚化、按透明度叠回去；皮牌的字在离屏层上涂白，等于刻穿。

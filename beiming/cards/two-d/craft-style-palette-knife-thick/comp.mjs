@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 impasto 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/impasto/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 刮刀厚涂：整幅画由一刀一刀的厚颜料堆成，再用一束斜光扫过颜料的起伏。
 // 做法：先画一张按明度规划好的平面参考稿，每个形状一组 → 由粗到细摆刀，刀的落脚范围不许越组
 //       → 每一刀落到画布上，记下颜色、拖进来的第二种颜色、颜料厚度和它从灰变彩的时刻

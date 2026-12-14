@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 hd-2d 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/hd-2d/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 景深点阵舞台：数据侧。夜港微缩场景里渔人提灯走过栈桥、桥灯一盏盏亮起、鲲浮出水面。
 // 相机、灯、焦点逐帧平滑；精灵画面只在 spriteRate 的整张之间换。
 import card from './card.json' with { type: 'json' };

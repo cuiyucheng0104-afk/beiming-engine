@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 10-glass 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/10-glass/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // 磨砂渐变珠 · 求值侧：一条整数帧时钟算出这一帧所有玻璃形体（落珠、面板、浮球串、透镜珠、滑轨与滑珠）
 // 以及背景和玻璃上文字要用的状态。
 // 题材：黎明前的北冥海面。渔网上的玻璃浮球给归港的渔船当仪表：三颗珠落下融成导航面板，

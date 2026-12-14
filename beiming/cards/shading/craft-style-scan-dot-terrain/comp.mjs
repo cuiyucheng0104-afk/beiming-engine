@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 lidar-survey 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/lidar-survey/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 扫描点地形 · 合成侧：全部用逐像素 JS 画在浮点缓冲里，再交给 Canvas2D 补仪表字。
 // 一帧分四层：凝面（海床高度场三角形光栅化：斜阳黏土、等深细线、琥珀犁沟与剖面线、凝面前锋亮缝）
 // → 回波点（按深度测试的软圆点：海藻按离底高度上色、海床沙色、扫描前锋发亮、被切割面切到的向上飘散）

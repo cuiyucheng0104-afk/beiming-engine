@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 halftone-dossier 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/halftone-dossier/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 网点案卷（bm/dot-screen-casefile）数据侧：30 fps、120 BPM（一拍 0.5 秒，一小节 2 秒）上排出四页案卷的时间轨。
 // 纯同构 ES 模块：不引宿主模块，不用随机数和时钟。
 

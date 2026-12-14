@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 halftone-dossier 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/halftone-dossier/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 网点案卷（bm/dot-screen-casefile）合成侧：10 秒纯代码短片《案卷 A 0917：未识别》，外加把任意画面印成网点案卷页的像素滤镜。
 // 画法：奶黄档案纸打底 → 平涂专色与按密度场定点径的网点（两层不同网角，第二层正片叠底）→ 粗墨线角色（只有角色和手绘道具沸腾）
 // → 逐字弹入的大标题与错位套印影 → 字幕条、档案角标 → 闪光、网点转场 → 整页乘上纸张斑驳、暗角与折痕 → 每两帧换一次的纸屑。

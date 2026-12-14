@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 watercolor 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/watercolor/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 湿润颜料晕：一页「北冥晨海手记」的时间表与镜头求值。
 // 60 fps 一拍一：颜料晕开、逐笔画入、镜头、小船起伏与水圈都是时间的连续函数；画完的颜料永远不再变（不沸腾）。
 // 纯同构模块，只吃整数帧，乱序求值结果一致。

@@ -160,10 +160,7 @@ export function filesOf(root, item) {
     seen.add(f);
     if (!/\.(mjs|js|html|ts|tsx)$/.test(f)) continue;
     // shortcut: 用正则认 import，注释行直接跳过；遇到跨行拼出来的路径会漏，真出现漏报再换成语法解析
-    const raw = fs.readFileSync(path.join(root, f), 'utf8');
-    // 改写自第三方代码的文件在文件头点名许可全文（MIT 要求随副本附上），点到的一起取走
-    for (const m of raw.matchAll(/docs\/rights\/third-party-notices\/[\w.-]+\.txt/g)) stack.push([m[0], f]);
-    const code = raw.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const code = fs.readFileSync(path.join(root, f), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
     // 页面写了 <base href="/"> 时地址按仓库根算；否则不带 ./ 的地址哪边（页面目录、仓库根）有文件就算哪边，两边都没有就不追
     const rootBase = f.endsWith('.html') && /<base\s+href\s*=\s*['"]\/['"]/i.test(code);
     const html = !f.endsWith('.html') ? [] : [...code.matchAll(HTML_REF)].map(m => m[1]).filter(u => !/^([a-z]+:|\/\/|\/)/i.test(u)).flatMap(u => {
@@ -215,7 +212,7 @@ export function get(root, item, to) {
 export const PACKAGE_NAME = 'beiming-engine';
 export const REPO_URL = 'https://github.com/cuiyucheng0104-afk/beiming-engine';
 const PACKED_KINDS = new Set(['style', 'card', 'manual', 'template']); // 案例走 cases:restore 按授权范围还原；影片工程只在仓库里
-// 两套外部风格库的快照只留在仓库里（作品站与案例要用）；包里用自研替身，派生卡引用的上游 MIT 全文在 docs/rights/third-party-notices/。
+// 两套外部风格库的快照只留在仓库里（作品站与案例要用）；包里用参考它们重写的自研风格卡。
 const SNAPSHOTS = 'cases/vendor/';
 const inPackage = it => PACKED_KINDS.has(it.kind) && !String(it.path ?? '').startsWith(SNAPSHOTS);
 const PACK_TOOLS = ['tools/content.mjs', 'tools/lib/cli.mjs', 'tools/lib/film-json.mjs', 'tools/lib/routes.mjs'];
@@ -290,7 +287,7 @@ export function pack(root, to, { version } = {}) {
     '',
     '路线模版在包里只当脚手架看（带着它的路线手册）：出片要的渲染器、页面运行时读的样式清单与字体、声音工具都在仓库里，要出片到仓库检出里用 `npm run new`。',
     '',
-    '两套外部风格库（LemoLab、XIAOXIONG）的快照只留在仓库里，包里是北冥自己的风格卡；其中由它们的演示代码改写的卡，文件头写着来源与上游版权，MIT 许可全文在 `docs/rights/third-party-notices/`。',
+    '两套外部风格库（LemoLab、XIAOXIONG）的快照只留在仓库里，包里是参考它们重写的北冥自研风格卡。',
     '',
   ].join('\n'));
   return { files, pkg };

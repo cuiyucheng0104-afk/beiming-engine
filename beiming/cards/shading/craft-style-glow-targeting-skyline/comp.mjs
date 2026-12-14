@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 08-hud 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/08-hud/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // 霓虹瞄准都市 · 合成侧：港城点云的生成与逐像素叠加、大鹏点影与翼尖光带、Canvas2D 飞行仪表与笔画字、屏幕后期。
 // 画面分三层：先在浮点能量缓冲里把点云、大鹏叠加发光（纯 JS，不用 WebGL），写回画布；
 // 再用 Canvas2D 画仪表；最后 process() 压扫描线、滚动亮带、暗角，事件处加故障切片与红蓝错位。

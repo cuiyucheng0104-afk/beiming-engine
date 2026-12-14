@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 living-screencast 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/living-screencast/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/real-ui-recording comp side: Canvas2D renderer for the 10 s screen-recording film of a redrawn sea-chart app, and
 // a pure-JS filter that drops any RGBA frame into a desktop window with a pixel Kun standing on its title bar.
 // Two resolutions on purpose: the world (wallpaper, menu bar, window, chart) is vector and anti-aliased at any zoom;

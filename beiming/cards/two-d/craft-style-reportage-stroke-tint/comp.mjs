@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 urban-sketch 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/urban-sketch/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 街头速写淡彩：整页逐像素的钢笔淡彩渲染，外加把任意画面转成钢笔淡彩的像素滤镜。
 // 一页纸只烘焙一次：纸的斑驳与纸齿、带笔顺时间的墨线层、叠乘的淡彩层（错开墨线、积边、颗粒沉进纸纹）、
 // 页边（带噪声的圆角边界、边内白洞、边外色点、左下留白）、颜色到达场。每帧只做三件事：

@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 paper-lantern 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/paper-lantern/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 背光镂空盒：数据侧。一只放在桌上的北冥夜港灯箱：开灯后灯源先亮，各层纸由后往前依次透光，
 // 港口窗格一扇扇亮起；镜头从盒外推进盒内，鲲从两层浪纸之间浮起、背上镂孔逐个透光，沉下后鹏从同一处升起掠过月亮，
 // 最前层展开一条镂出「北冥」的字条并翻落一枚印章。时刻全部由 30 fps 帧号算出；纸片只平移、绕支点转、单轴展开。

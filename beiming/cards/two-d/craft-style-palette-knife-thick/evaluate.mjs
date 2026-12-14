@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 impasto 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/impasto/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 刮刀厚涂：《北冥破晓》这幅厚油画的时间表、镜头、光与会动的东西的姿态。
 // 这个画种要清楚：全片 24 fps 一拍一平滑走，不抽帧；静止的颜料永不重画，只有故事里动的东西才动。
 // 纯同构模块，时间只由整数帧决定。

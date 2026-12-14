@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 kino-montage 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/kino-montage/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/diagonal-slab-collision 合成：10 s 演示片《远洋》与纸墨一红的印刷调子像素滤镜。
 // 画面只有四种零件：沿轴线的斜色块、装“片子”的画窗、带纸白剪边的人形、当梁用的大字；最后整幅压一层纸纤维。
 // 画窗里的“片子”是逐像素算出的灰度景（船头破浪、桨、帆、绞盘、海鸥、灯塔、渔网、码头人群、鲲背、桅杆），

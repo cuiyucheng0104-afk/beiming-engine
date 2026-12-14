@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 city-symphony 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/city-symphony/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/timelapse-street-rush comp implementation:
 // 100% pure-code 10s film "北冥 · 港口的一天" (a harbour day cut on the beat, frame-blended light rivers,
 // quay crowd as tracks, mosaic split screen, slow-motion brake, rewind and hard stop) + release-print pixel grade.

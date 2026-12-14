@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 kino-montage 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/kino-montage/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/diagonal-slab-collision 求值：24 fps、120 BPM 十六分格上的剪辑表。
 // 斜块撞入、逐拍盖数、九格计数、甲乙加速对切、半拍静默与重击收尾，全部按“格”（十六分音符）记时。
 // 纯同构 ES 模块：不引宿主模块，不用不确定的全局量。

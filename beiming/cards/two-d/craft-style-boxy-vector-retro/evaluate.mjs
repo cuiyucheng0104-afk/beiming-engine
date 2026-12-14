@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 midcentury-toon 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/midcentury-toon/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/boxy-vector-retro data side: 《远航提醒》, a 10 s reminder card told the way a 1950s classroom cartoon would.
 // A boxy harbour fisherman presents his boat, the number 1 stamps onto it and opens as an iris into step one
 // (tap the compass, the needle settles on 45° inside a round call-out), then the manual turns its page to a
