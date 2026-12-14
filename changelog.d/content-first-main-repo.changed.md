@@ -1,0 +1,1 @@
+- 本仓库只留内容与出片工具（D22）：旧平台、72 张技术卡、B 路线的实现（`packages/raea/`、`engine/native/`）和程序化建模内核（`packages/forma/`）移到引擎所在的仓库。B 路线在这里只留手册与模版，`npm run new -- b` 和对 B 作品的 `npm run film` 以退出码 3 说明去哪里做；统一 MCP 中枢从 10 个工具变成 6 个；16 个 npm 脚本（`b:*`、`native:*`、`forma:*`、`build:wasm`、`test:native`）不再提供。第三方许可清单收成仓库里实际有的 15 项（见 THIRD-PARTY.md「许可清单一览」）。

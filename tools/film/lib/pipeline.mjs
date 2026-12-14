@@ -1,5 +1,5 @@
 // 北冥仓库 · 出片编排 · 步骤执行器：按顺序跑具名步骤，支持 --from / --to、输入哈希命中缓存时跳过、相邻分支并发与早停、逐步计时与日志。
-// 步骤定义（页面型在 engine/render/build.mjs，B 原生在 tools/film/lib/native-steps.mjs，D 光追在 tools/film/lib/pathtrace-steps.mjs，交付在 deliver.mjs）：
+// 步骤定义（页面型在 engine/render/build.mjs，D 光追在 tools/film/lib/pathtrace-steps.mjs，交付在 deliver.mjs）：
 //   { id, title, parallelGroup?, parallelBranch?, when?(ctx) → bool | 不跑原因, key?(ctx) → 输入哈希, outputs?(ctx) → { 产物名: 相对路径 },
 //     run(ctx) → meta?, restored?(ctx, meta), cacheHit?(ctx, key) → { runId } | null, cacheStore?(ctx, key) }
 //   parallelGroup + parallelBranch：相邻且同组的多分支均落在 [iFrom, iTo] 且未开启 BEIMING_PIPELINE_SERIAL=1 / parallel:false 时并发执行，

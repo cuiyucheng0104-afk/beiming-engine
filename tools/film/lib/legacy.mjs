@@ -1,6 +1,6 @@
 // 北冥仓库 · 出片编排 · 旧约定位置的临时工作区。
 // 现有脚本有写死的读写位置（C 模版 mix.py 读作品目录的 events.json / timeline.json、写 out/mix.wav；cuecheck 读 out/；
-// native.mjs 写 out/native.mp4、out/render.json、out/stills/）。编排器在用到这些位置前先登记、备份原有内容，
+// 早期出片入口写 out/ 下的固定文件）。编排器在用到这些位置前先登记、备份原有内容，
 // 运行结束（成功、失败、被中断都一样）后还原：原来没有的删掉，原来有的按备份写回。产物只留在 out/<run-id>/。
 //   const L = new Legacy(backupDir)
 //   L.protect(absPath, { move })   登记一个旧位置（文件或目录）；原来存在就先备份：默认复制，move = true 时改为移走

@@ -1,5 +1,7 @@
 # {{TITLE}}（北冥原生 · BNE）
 
+> 本仓库不带 B 路线的运行时和出片入口，下面的命令适用于新内核所在的仓库。
+
 - 构建原生运行时（首次或 `packages/raea/` 源码更新后，需 Cargo 与 Bun）：`node engine/native/runtime.mjs build`，按输出设置 `RAEA_BIN` 指向仓外缓存中的 `bin/beiming-raea`（Windows 为 `beiming-raea.exe`）。
 - 准备素材（仓库根目录；先 `npm run setup` 建好 `.venv`，声音脚本用它；要用别的解释器设 `BEIMING_PYTHON`）：`node engine/native/prepare.mjs films/{{NAME}}`
 - 先看几帧（`RAEA_BIN` 是仓内构建的原生运行时可执行文件）：`RAEA_BIN=<beiming-raea> node engine/render/native.mjs films/{{NAME}} --at 0,40,107`，PNG 在 `films/{{NAME}}/out/<run-id>/stills/f<帧号>.png`。

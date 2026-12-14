@@ -20,14 +20,14 @@
 
 | 项 | 内容 |
 |---|---|
-| 执行面 | 仓内 `packages/raea/`（`beiming-raea`，Rust + Bevy，原生 GPU）源码构建的运行时（`0.1.0-checkout`）；经 `node engine/native/runtime.mjs build` 输出到仓外缓存并由 `RAEA_BIN` 指向；编码器按实际记录 |
-| 代码入口 | `packages/raea/`（仓内原生运行时与 SDK 源码）、`engine/native/`（TSX 组件库、准备阶段、资产桥、交付、构建锁脚本）、`engine/render/native.mjs`（唯一出片入口）、`routes/b-native/template/`；`examples/raea/` 是《北冥》10 秒例片 |
-| 命令 | `npm run b:build-runtime`（`node engine/native/runtime.mjs build`）构建运行时；`npm run film -- build films/<名字>` 出片；底层 `npm run b:prepare`、`b:preflight`、`b:render`；`engine/native/runtime.lock.json` 锁定 `packages/raea` 的 `sourceTree` git 树哈希，`npm run b:runtime -- status` / `hash` 核对 |
+| 执行面 | 原生 GPU 运行时（`beiming-raea`，Rust + Bevy，`0.1.0-checkout`）。运行时源码和出片入口已移出本仓库，随新内核维护；本仓库不能出 B 路线的片 |
+| 代码入口 | 本仓库只留 `routes/b-native/`（手册、模版与配方样张）；运行时、TSX 组件库、准备阶段、资产桥和例片都在新内核所在的仓库 |
+| 命令 | 本仓库里 `npm run new -- b` 与对 B 作品的 `npm run film` 会直接说明并以退出码 3 结束；`b:*` 系列命令已不在本仓库 |
 | 资产桥 | 程序化造型 → GLB（几何、顶点色、骨骼或 morph 动画）→ 原生场景；外部 GLB、图片、视频、A / C 的页面作品也能进同一个场景 |
-| 已实现 | 仓内源码构建与源码树哈希锁；模版与例片出片；资产转换与回读验证 |
+| 已实现 | 手册与模版作为内容保留；运行时、构建锁、例片出片与资产转换在新内核所在的仓库 |
 | 验收 | 实际设备、图形后端、编码路径分别记录；不能用 WebGL 的 Vulkan 记录代替原生 GPU 证据 |
 | 未完成 | A 路线墨线、Kuwahara、卡通材质的原生等价；人物表演；Windows / 5090 上用新入口重跑（工程待办 T08、T10–T12） |
-| 归属与边界 | 依据 D21（[2026-12-07 决定书](decisions/2026-12-07-b-route-own-runtime.md)，取代 D18 迁出条款与 D03 对应限制），B 路线保留在主仓内，原生运行时源码置于 `packages/raea/`，编译产物落仓外缓存永不入库，逐路径许可标识见 [REUSE.toml](../REUSE.toml)，目录与构建边界见 [fsl-boundary.md](rights/fsl-boundary.md) 与 [THIRD-PARTY](../THIRD-PARTY.md)。目录 `packages/raea/`、`examples/raea/`、`docs/raea/` 与环境变量 `RAEA_BIN` 为兼容保留名，不是对外名称；TSX 作品统一 `import … from 'beiming-raea'` |
+| 归属与边界 | D21（[2026-12-07 决定书](decisions/2026-12-07-b-route-own-runtime.md)）当时把运行时源码放进主仓，该运行时现已移出本仓库，随新内核维护，决定书作历史记录；许可与构建边界的历史记录见 [fsl-boundary.md](rights/fsl-boundary.md) 与 [THIRD-PARTY](../THIRD-PARTY.md)。环境变量 `RAEA_BIN` 为兼容保留名，不是对外名称；TSX 作品统一 `import … from 'beiming-raea'` |
 
 ## C · 北冥代码动画风格 · 86 式
 
@@ -57,7 +57,7 @@
 
 1. **证据分路线**：A 的 WebGL / 离屏数据、B 的原生设备与编码器、C 的历史成片、D 的光追硬件与采样配置，四者不互相引用为对方成绩。四条路线共用同一道机器 QA 门；B 的原生片没有页面文字检查，D 的三维文字由 `work/texts.json` 与 `state.hideTexts` 去字对照帧实测安全区与对比度。
 2. **状态三分离**：已输出、技术检查通过、用户认可是三件事；归档里的历史成片不等于被认可，被否定的版本不进入作品站。
-3. **许可不可移除**：风格库与 [LICENSES](../LICENSES) 的许可证、署名必须保留；外部运行时按各自许可与登记册（R13、R14、R15）处理。
+3. **许可不可移除**：风格库与 [LICENSES](../LICENSES) 的许可证、署名必须保留；外部运行时按各自许可与登记册（R15）处理。
 4. **新作品独立目录**：作品放 `films/<名字>/`；《北冥》原版 `src/` 与基准帧不动。
 5. **整数帧驱动**：全局帧、镜头局部帧、动作相位分开；有状态模拟先验证顺序与跳帧（`npm run determinism`），再分段并行。
 

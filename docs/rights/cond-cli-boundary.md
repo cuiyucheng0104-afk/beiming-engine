@@ -12,7 +12,7 @@
 | 许可 | beiming-hull Source Available License（标识 `LicenseRef-beiming-hull`）；原文以工具源码所附的 `LICENSE` 为准 |
 | 实际运行的版本 | `0.4.0`（来源提交 `edf53bb`） |
 | 工具在哪 | 不随本仓库分发；每台机器从取得许可的源码自行构建，用环境变量 `BNE_COND_BIN` 指向可执行文件 |
-| 锁定记录 | [engine/native/cond-cli.lock.json](../../engine/native/cond-cli.lock.json)（版本、来源提交、实测到哪一步） |
+| 锁定记录 | `engine/native/cond-cli.lock.json`（版本、来源提交、实测到哪一步；已随 B 路线运行时移出本仓库） |
 
 ## 允许（我们正在做的）
 
@@ -42,4 +42,4 @@
 - 进程被强行杀掉（比如 Windows 上出片被取消时整组结束进程）来不及清理，输出目录里会留下一个 `.cond-` 开头的临时目录，可以直接删。
 - `npm run film -- build` 的素材准备缓存认工具文件本身：换了 `BNE_COND_BIN` 指向的可执行文件，用了 `condition` 的作品会重新整备。
 
-相关：[rt-boundary.md](rt-boundary.md)（B 路线光追外部后端的边界）、[fsl-boundary.md](fsl-boundary.md)、[授权登记](register.md) 的 R20、[THIRD-PARTY.md](../../THIRD-PARTY.md) 第 1 节。
+相关：[rt-boundary.md](rt-boundary.md)（B 路线光追外部后端的边界）、[fsl-boundary.md](fsl-boundary.md)。本页是历史记录：调用它的代码已随 B 路线的实现移出本仓库。

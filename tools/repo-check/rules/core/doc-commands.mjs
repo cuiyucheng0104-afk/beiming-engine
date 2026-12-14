@@ -9,7 +9,7 @@ import { isArchive, isDecisionDoc, routeTokens } from './_shared.mjs';
 /** 附录 C3 的命令面（含在建）：文档提前写到它们不算错。 */
 export const PLANNED_SCRIPTS = Object.freeze(['setup', 'env:doctor', 'env:gpu', 'serve', 'new', 'film', 'qa', 'golden', 'determinism',
   'test', 'check', 'lint', 'check:repo', 'plan:check', 'plan:next', 'cases:list', 'cases:check', 'cases:restore', 'cases:index',
-  'cases:ingest', 'cases:pack', 'c:styles', 'c:styles:check', 'c:setup', 'b:preflight', 'b:render', 'beiming:build']);
+  'cases:ingest', 'cases:pack', 'c:styles', 'c:styles:check', 'c:setup', 'beiming:build']);
 const NEW_RE = /(?:node\s+(?:\.\/)?tools\/new-film\.mjs|npm\s+run\s+new\s+--)\s+(\S+)\s+(\S+)/g;
 const RUN_RE = /npm\s+run\s+(?:-s\s+|--silent\s+)?([a-z0-9](?:[a-z0-9_-]|:(?=[a-z0-9]))*)(:\*)?/g;
 const isPlaceholder = t => /[<>|{}$…*]|\.\.\./.test(t) || t.startsWith('-');

@@ -45,12 +45,12 @@ const runIn = (repoDir, script, args, env = {}) => spawnSync(
   { cwd: repoDir, encoding: 'utf8', timeout: 360000, env: { ...process.env, ...env } },
 );
 
-test('--backend 参数校验：B 路线拒绝 webgpu（退出码 2），--dry-run 生成纯 offscreen 清单不写盘', () => {
-  const badNew = runIn(ROOT, 'tools/new-film.mjs', ['b', 'bad-webgpu', '--backend', 'webgpu', '--json']);
+test('--backend 参数校验：D 路线拒绝 webgpu（退出码 2；B 路线的出片入口已移出本仓库，改用 D 路线核对），--dry-run 生成纯 offscreen 清单不写盘', () => {
+  const badNew = runIn(ROOT, 'tools/new-film.mjs', ['d', 'bad-webgpu', '--backend', 'webgpu', '--json']);
   assert.equal(badNew.status, 2, badNew.stderr);
   assert.equal(JSON.parse(badNew.stdout).error.code, 'usage.bad-backend');
 
-  const badFilm = runIn(ROOT, 'tools/film/cli.mjs', ['new', 'b', 'bad-webgpu', '--backend', 'webgpu', '--json']);
+  const badFilm = runIn(ROOT, 'tools/film/cli.mjs', ['new', 'd', 'bad-webgpu', '--backend', 'webgpu', '--json']);
   assert.equal(badFilm.status, 2, badFilm.stderr);
   assert.equal(JSON.parse(badFilm.stdout).error.code, 'usage.bad-backend');
 

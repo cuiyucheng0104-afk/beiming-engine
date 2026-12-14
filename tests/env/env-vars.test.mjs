@@ -1,4 +1,4 @@
-// 生产环境变量登记、env.vars 扫描范围（含 beiming/、.githooks/ 与 .rs）、build.sh 替代命令与 Windows sh 说明一致性测试。
+// 生产环境变量登记、env.vars 扫描范围（含 .githooks/、Python 与 .rs）、build.sh 替代命令与 Windows sh 说明一致性测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,26 +12,6 @@ const loadSpec = () => JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/env/spe
 const loadDoc = () => fs.readFileSync(path.join(ROOT, 'docs/ENVIRONMENT.md'), 'utf8');
 
 const PROD_BEIMING_VARS = [
-  'BEIMING_API_URL',
-  'BEIMING_API_TOKEN',
-  'BEIMING_AGENT_ENDPOINT',
-  'BEIMING_AGENT_API_KEY',
-  'BEIMING_AGENT_MODEL',
-  'BEIMING_DIRECTOR_MODEL',
-  'BEIMING_WORKER_MODEL',
-  'BEIMING_REVIEW_ENDPOINT',
-  'BEIMING_REVIEW_API_KEY',
-  'BEIMING_REVIEW_MODEL',
-  'BEIMING_REVIEW_CONCURRENCY',
-  'BEIMING_DENY_READ_DIRS',
-  'BEIMING_APP',
-  'BEIMING_CORE_RENDER',
-  'BEIMING_OIDN_LIB',
-  'BEIMING_CORE_LADDER_ROOT',
-  'BEIMING_CORE_TEST_PACKS',
-  'BEIMING_CHASSIS_E2E',
-  'BEIMING_CORE_BATCH',
-  'BEIMING_CORE_FILM_DUMP',
   'BEIMING_MINIMAX_KEY',
   'BEIMING_SFX_CONFIG',
   'BEIMING_SFX_ROOT',
@@ -54,21 +34,23 @@ test('checkEnvVars：已登记的生产 BEIMING_* 变量不再误报拼错、敏
   for (const k of PROD_BEIMING_VARS) {
     assert.ok(ok.data.set.includes(k), `env.vars 应记录生效变量 ${k}`);
   }
-  for (const secret of ['BEIMING_API_TOKEN', 'BEIMING_AGENT_API_KEY', 'BEIMING_REVIEW_API_KEY', 'BEIMING_MINIMAX_KEY']) {
+  for (const secret of ['BEIMING_MINIMAX_KEY']) {
     assert.match(ok.found, new RegExp(`${secret}=（已隐藏）`), `${secret} 必须隐藏原值`);
     assert.doesNotMatch(ok.found, new RegExp(`${secret}=val-`), `${secret} 不得明文回显`);
   }
 
   const bad = checkEnvVars(spec, {
-    BEIMING_API_TOKN: 'x',
-    BEIMING_CORE_BTCH: '4',
+    BEIMING_MINIMAX_KY: 'x',
+    BEIMING_SFX_CONFG: '4',
     BNE_NOT_EXIST: '1',
-    RAEA_NOT_EXIST: '1',
+    // B 路线运行时与 ThreeRT 内核的变量归 zz8011/beiming-engine，同一个终端里设着也不当成本仓库的拼错
+    RAEA_BIN: '/x',
+    THREERT_HWRT: '1',
   });
   assert.equal(bad.status, 'warn');
-  assert.deepEqual(bad.data.unknown.sort(), ['BEIMING_API_TOKN', 'BEIMING_CORE_BTCH', 'BNE_NOT_EXIST', 'RAEA_NOT_EXIST']);
-  assert.match(bad.fix, /BEIMING_API_TOKN（是不是 .*BEIMING_API_TOKEN/);
-  assert.match(bad.fix, /BEIMING_CORE_BTCH（是不是 .*BEIMING_CORE_BATCH/);
+  assert.deepEqual(bad.data.unknown.sort(), ['BEIMING_MINIMAX_KY', 'BEIMING_SFX_CONFG', 'BNE_NOT_EXIST']);
+  assert.match(bad.fix, /BEIMING_MINIMAX_KY（是不是 .*BEIMING_MINIMAX_KEY/);
+  assert.match(bad.fix, /BEIMING_SFX_CONFG（是不是 .*BEIMING_SFX_CONFIG/);
 });
 
 test('envReadsInText：覆盖 Rust 生产代码（排除 #[cfg(test)]）、JS 解构/内嵌 Python/常量索引、Python 常量与密钥表', () => {
@@ -130,14 +112,10 @@ def f():
   );
 });
 
-test('env.vars 规则：扫描范围覆盖 beiming/、.githooks/ 与 .rs，拦住未登记变量且本仓零报错零告警', async () => {
+test('env.vars 规则：扫描范围覆盖 .githooks/、Python 与 .rs，拦住未登记变量且本仓零报错零告警', async () => {
   const reads = scanEnvReads(createContext(ROOT));
   for (const [name, expectedFile] of [
-    ['BEIMING_DIRECTOR_MODEL', 'beiming/api/server.mjs'],
-    ['BEIMING_REVIEW_CONCURRENCY', 'beiming/api/agents.mjs'],
-    ['BEIMING_CORE_BATCH', 'beiming/sources/core/path/src/gpu.rs'],
-    ['BEIMING_CORE_FILM_DUMP', 'beiming/sources/core/path/src/gpu.rs'],
-    ['THREERT_UNIFORM_TABLES', 'beiming/sources/core/path/src/gpu.rs'],
+    ['BNE_FILM', 'routes/b-native/template/sound.py'],
     ['BEIMING_MINIMAX_KEY', 'engine/audio/voice/providers.py'],
     ['MINIMAX_API_KEY', 'engine/audio/voice/providers.py'],
     ['BEIMING_SFX_ROOT', 'engine/audio/sfx_library.py'],
@@ -233,17 +211,4 @@ test('Windows sh 依赖与文档一致性：Node 封装与 audio/build.py 已默
   assert.equal(noSh.status, 'fail');
   assert.equal(noSh.required, true);
   assert.ok(noSh.fix && noSh.fix.length > 0);
-});
-
-test('checkEnvVars：THREERT_ 开头的拼错会被报出，已登记的 THREERT_* 不报', () => {
-  const spec = loadSpec();
-  const registered = spec.envVars.map(v => v.name).filter(n => n.startsWith('THREERT_'));
-  assert.ok(registered.includes('THREERT_HWRT'), 'spec.json 应登记 THREERT_HWRT');
-  const ok = checkEnvVars(spec, Object.fromEntries(registered.map(k => [k, '1'])));
-  assert.deepEqual(ok.data.unknown, []);
-  const bad = checkEnvVars(spec, { THREERT_HWTR: '1' });
-  assert.deepEqual(bad.data.unknown, ['THREERT_HWTR']);
-  assert.equal(bad.status, 'warn');
-  assert.match(bad.fix, /THREERT_HWTR（是不是 THREERT_HWRT/);
-  assert.match(loadDoc(), /`THREERT_` 开头/, 'docs/ENVIRONMENT.md 要写明 THREERT_ 前缀也会提示');
 });

@@ -1,6 +1,6 @@
 // 北冥仓库 · film stills / film render：逐帧静帧（风格关键帧、指定帧段或镜头），已渲过且输入没变的帧直接复用。
 //   A / C：先探测页面契约，再把要渲的帧分给 N 路 engine/render/still.mjs（每路一个无头 Chrome，t = 帧号 / fps，JPEG q92）
-//   B：    engine/render/native.mjs --at（PNG，按请求顺序命名，这里映射回帧号）
+//   D：    光追逐帧（tools/film/lib/pathtrace-steps.mjs）；B 不在本仓库运行，loadFilm 以退出码 3 拒绝
 // 帧缓存：<作品>/out/cache/frames/<输入哈希>/f000123.jpg —— 页面源码、画幅、查询串、渲染器任何一项变了就是新的一份。
 // 产物：<运行目录>/stills/（stills）或 frames/（render）+ frames.json（帧号、时刻、镜头、sha256、是否复用）+ contact.jpg + run.json；
 // render --clip 另把连续帧段按帧率拼成 range.mp4（看动作用，不是交付件）。
@@ -16,7 +16,6 @@ import { runSteps } from '../lib/pipeline.mjs';
 import { frameCacheDir, linkOrCopy } from '../lib/cache.mjs';
 import { writeContactSheet } from '../lib/deliver.mjs';
 import { imageSize } from '../lib/media.mjs';
-import { nativeStills, nativeKey, raeaInfo, prepare as nativePrepare } from '../lib/native-steps.mjs';
 import { renderPathtraceFrames } from '../lib/pathtrace-steps.mjs';
 import { probe as pageProbe, pageTrees } from '../../../engine/render/build.mjs';
 import { envelope } from '../lib/output.mjs';
@@ -74,7 +73,7 @@ export const RENDER_DOC = {
   summary: '只渲指定帧段或镜头（逐帧静帧，帧级复用：同一命令第二次 0 帧重渲）',
   usage: ['npm run film -- render <作品目录> (--frames a:b[,…] | --shot <镜头 id>) [--clip] [--final] [选项]'],
   description: [
-    'A / C 用 engine/render/still.mjs，B 用 native.mjs --at。帧号从 0 起，a:b 是半开区间（含 a 不含 b），与 film.json 的镜头表同口径。',
+    'A / C 用 engine/render/still.mjs，D 用光追逐帧。帧号从 0 起，a:b 是半开区间（含 a 不含 b），与 film.json 的镜头表同口径。',
     '产物：<作品>/out/<run-id>/frames/ frames.json contact.jpg run.json（--clip 时另有 range.mp4）；更新 out/latest-render。',
     '--final --delivery-mode review：先查 look / animatic 闸门，没有用户认可或用户豁免记录时退出码 4、一帧不渲；不给帧段时等于 build --final（整片终渲）。',
     '（整片按镜头局部重渲属于渲染器 v2，P04·R4 合入后这里改为转调 video.mjs --shots。）',
@@ -145,8 +144,8 @@ export async function runFrames(kind, opts, positionals) {
   if (kind === 'render' && !opts.frames && !opts.shot) throw usage('render 要给 --frames <帧段> 或 --shot <镜头 id>', '例：npm run film -- render films/my-film --frames 72:120；整片终渲用 npm run film -- build <作品目录> --final');
   const o = { gpu: 'required', ...opts };
   const plan = planSession({ kind, filmArg: positionals[0], opts: o });
-  if (o.renderer === undefined && plan.film.backend === 'webgpu' && plan.film.route !== 'b' && plan.film.route !== 'd') o.renderer = 'offscreen';
-  if (o.renderer === 'offscreen' && plan.film.route !== 'b' && plan.film.route !== 'd') {
+  if (o.renderer === undefined && plan.film.backend === 'webgpu' && plan.film.route !== 'd') o.renderer = 'offscreen';
+  if (o.renderer === 'offscreen' && plan.film.route !== 'd') {
     const entry = path.join(plan.film.dir, 'offscreen.mjs');
     if (!fs.existsSync(entry)) throw new FilmError(EXIT.USAGE, 'usage.no-offscreen-entry', `离屏渲染需要作品目录里有 offscreen.mjs：${rel(entry)} 不存在`, '作品要写成双实现（见 docs/offscreen/README.md 7.11）；只用页面渲染可加 --renderer page');
   }
@@ -172,19 +171,7 @@ export async function runFrames(kind, opts, positionals) {
     const dest = path.join(ctx.run.dir, destName);
     fs.mkdirSync(dest, { recursive: true });
     let rendered = 0, cacheKey;
-    if (ctx.film.route === 'b') {
-      const ext = 'png';
-      const r = raeaInfo();
-      if (r.ok) ctx.raea = r;
-      await runSteps(ctx, [nativePrepare]);   // 原生静帧也要求 media/ 齐全；输入没变时直接跳过
-      cacheKey = nativeKey(ctx);
-      const cdir = frameCacheDir(ctx.outRoot, cacheKey);
-      const todo = opts.noCache ? frames : frames.filter(f => !fs.existsSync(path.join(cdir, `f${String(f).padStart(6, '0')}.${ext}`)));
-      ctx.currentStep = 'native-stills';
-      if (todo.length) { await nativeStills(ctx, todo, cdir); rendered = todo.length; }
-      for (const f of frames) linkOrCopy(path.join(cdir, `f${String(f).padStart(6, '0')}.${ext}`), path.join(dest, `f${String(f).padStart(6, '0')}.${ext}`));
-      extra.ext = ext;
-    } else if (ctx.film.route === 'd') {
+    if (ctx.film.route === 'd') {
       const r = await renderPathtraceFrames(ctx, frames, dest);
       rendered = r.rendered;
       cacheKey = r.cacheKey;

@@ -12,9 +12,9 @@
 //              cuecheck, posterFrame, native, pageDir, pathBase, outRoot, mirror, warnings[] }
 //   镜像作品（mirror.paths = "repo"，如 films/beiming-10s 描述仓库根的《北冥》样片）：路径（entry、audio.script…）相对仓库根，
 //   页面目录是 entry 所在目录，运行目录默认在 mirror.outDir（《北冥》是 out/beiming）；普通作品都相对作品目录。
-//   ROUTE_INFO   路线 id → { slug, brand, defaultRenderer, renderer, renderers, backend, legacy, aliases }；经 tools/lib/routes.mjs 读取 routes/routes.json
+//   ROUTE_INFO   路线 id → { slug, brand, defaultRenderer, renderer, renderers, backend, legacy, aliases, runsElsewhere }；经 tools/lib/routes.mjs 读取 routes/routes.json
 import { readFilmDocument } from '../../lib/film-json.mjs';
-import { normalizeRouteEntry, readRegistry } from '../../lib/routes.mjs';
+import { normalizeRouteEntry, readRegistry, runsElsewhereMessage } from '../../lib/routes.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, FilmError } from './exit.mjs';
@@ -45,6 +45,7 @@ function loadRouteInfo() {
       renderers: r.renderers?.length ? [...r.renderers] : [...base.renderers],
       legacy: [...new Set([...(base.legacy || []), r.legacyId].filter(Boolean))],
       aliases: [...new Set([...(base.aliases || []), ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(Boolean))],
+      runsElsewhere: r.runsElsewhere ?? null,
     };
   }
   return Object.keys(out).length >= 3 ? { ...BUILTIN_ROUTES, ...out } : BUILTIN_ROUTES;
@@ -80,7 +81,11 @@ export function loadFilm(dirArg, { page = null } = {}) {
   }
   let raw;
   try { raw = readFilmDocument(file, { stripBom: true }).value; } catch (e) { throw bad(file, [`不是合法 JSON（${e.message}）`]); }
-  return parseFilm(raw, { dir, file, page });
+  const film = parseFilm(raw, { dir, file, page });
+  // 登记为「不在本仓库运行」的路线（B）：作品描述照样能解析与静态校验，但任何出片子命令都在这里拒绝
+  const elsewhere = runsElsewhereMessage({ id: film.route, ...ROUTE_INFO[film.route] });
+  if (elsewhere) throw new FilmError(EXIT.ENV, 'route-elsewhere', elsewhere, `作品描述的静态校验照常可用：node engine/production/film.js check ${rel(dir)}`);
+  return film;
 }
 
 // 不读文件的版本：raw 是已解析的 film.json，dir 是它所在的目录（声音脚本、页面按它解析）。

@@ -2,7 +2,7 @@
 // 北冥仓库 · 推送前双档硬包（Fail-Closed）：默认快档与 --with-affected 变更域快测档，任一条不过、或总耗时超预算，都退出 4。
 //   node tools/pre-push-check.mjs [--budget-ms <毫秒>] [--with-affected]
 //   npm run check:pre-push [-- --budget-ms <毫秒>] [--with-affected]
-// 纯 Node、零第三方依赖；不 import beiming/（守 no-reverse-import），架构守卫按子进程跑。
+// 纯 Node、零第三方依赖；不 import beiming/（守 no-reverse-import）。
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,7 +44,7 @@ const KINDS = ['command-exit', 'test-count', 'diff-stat', 'log-excerpt'];
 /** Track 1 的上限（docs/dev-pre-push-and-gpu-smoke.md）：策略里的值只能等于或低于它，调高即视为放宽轨道。 */
 const TRACK1_MAX = { max_files: 5, max_loc: 250, max_imports: 3 };
 /** 红线正则必须命中的代表路径：正则被改窄、漏掉核心目录时拒绝。 */
-const REDLINE_MUST_HIT = ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs'];
+const REDLINE_MUST_HIT = ['beiming/kernel/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs'];
 
 // 校验统一派单器的轨道策略：任何缺失、类型不对、正则不合法或被弱化、预算超限都算错误（Fail-Closed，不做「大概是」的兜底）。
 export function validateTrackPolicy(root = REPO) {
@@ -628,8 +628,7 @@ export function resolveAffectedDomains(files) {
 
 /** 把待检文件分派成要跑的检查（纯函数，便于单测）。每项是 { label, args }（起子进程）、{ label, run }（进程内异步快照检查）、{ label, skipped }（没有可查的，照实说）或 { label, fail }（Fail-Closed）。 */
 export function planChecks({ staged, pushed, deleted = [], stagedBlobs = null, pushedBlobs = null, base, mjs, py, eslintOk, pythonBin, withAffected = false, error = null, root = REPO }) {
-  const jobs = [{ label: '架构守卫', args: ['beiming/kernel/guard.mjs'] },
-    { label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed }];
+  const jobs = [{ label: 'CI 分流单测', args: ['--test', 'tests/ci/ci-plan.test.mjs', 'tests/ci/shards.test.mjs'], gate: ciPassed }];
   if (error) jobs.push({ label: '待检文件', fail: error });
   const isGit = fs.existsSync(path.join(root, '.git'));
   // 变更日志检查：Git 仓库按 index / HEAD 快照判定是否存在被跟踪变更日志（不读工作区），非 Git 目录才看工作区
@@ -837,7 +836,7 @@ export async function runChecks(ctx, { budgetMs, t0, deadline, root = REPO, file
 
 export const command = defineCommand({
   name: 'pre-push-check',
-  summary: '推送前双档硬包：默认快档（架构守卫、CI 分流单测、变更日志、合规扫描、ESLint、Python py_compile、env.vars 与轨道策略）与 --with-affected 变更域快测档，任一条不过或超预算即失败（Fail-Closed）',
+  summary: '推送前双档硬包：默认快档（CI 分流单测、变更日志、合规扫描、ESLint、Python py_compile、env.vars 与轨道策略）与 --with-affected 变更域快测档，任一条不过或超预算即失败（Fail-Closed）',
   usage: ['node tools/pre-push-check.mjs [--budget-ms <毫秒>] [--with-affected]', 'npm run check:pre-push [-- --budget-ms <毫秒>] [--with-affected]'],
   description: [`默认快档硬超时 ${DEFAULT_BUDGET_MS}ms，--with-affected 变更域快测档默认 ${DEFAULT_AFFECTED_BUDGET_MS}ms（显式传 --budget-ms 时以用户指定为准）；子进程到预算还没结束连同进程树一并终止并判失败。超过 ${WARN_MS}ms 快轨软告警线只告警（slowWarning），不影响退出码。`,
     '待检文件 = 暂存区（git diff --cached）∪ 待推送提交（基点取上游 @{u}，没有上游时取 origin/main，都没有时只看暂存区）：ESLint / Python py_compile / 合规扫描只读新增、复制、修改、改名（ACMR），env.vars 触发与 --with-affected 分流同时纳入已删除路径（--diff-filter=D）。合规扫描对暂存区走 --staged，对待推送提交枚举 <基点>..HEAD 逐提交 blob 分层扫描并剔除与暂存区完全相同 (file, blobSha) 的冗余条目；变更日志、ESLint、Python py_compile 与 env.vars 均只检查暂存区 / HEAD 的 Git 快照（不读工作区、不写 __pycache__ 到工作区）。',

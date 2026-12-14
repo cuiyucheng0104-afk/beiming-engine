@@ -12,10 +12,10 @@
       "contract": "页面约定 v1：window.DUR、window.render(t)、window.READY，可选 TEXTS / EV / TIMELINE"
     },
     "native": {
-      "title": "原生渲染入口",
+      "title": "原生渲染入口（不在本仓库）",
       "entry": "engine/render/native.mjs",
       "tools": ["engine/native/prepare.mjs", "engine/render/native.mjs"],
-      "runtime": "beiming-raea 仓内源码运行时 0.1.0-checkout（packages/raea，Rust + Bevy），由 node engine/native/runtime.mjs build 构建到仓库外缓存，用环境变量 RAEA_BIN 指向可执行文件",
+      "runtime": "beiming-raea 源码运行时 0.1.0-checkout（Rust + Bevy）。运行时源码、engine/native/ 与 engine/render/native.mjs 都在 zz8011/beiming-engine 仓库，本仓库没有；entry 与 tools 记的是那个仓库里的路径（见 B 路线的 runsElsewhere）",
       "contract": "作品 film.tsx 只读 useCurrentFrame()；素材由 prepare 放进作品的 media/"
     },
     "offscreen": {
@@ -76,6 +76,10 @@
       "brand": "北冥原生 · BNE",
       "label": "B · 北冥原生 · BNE",
       "abbr": { "BNE": "Beiming Native Edition，「北冥原生」的英文缩写，不表示自研运行时" },
+      "runsElsewhere": {
+        "repository": "zz8011/beiming-engine",
+        "note": "B 路线的原生运行时、出片入口（engine/native/、engine/render/native.mjs）与程序化建模内核都在这个仓库；本仓库只保留 routes/b-native/ 的手册与模版，npm run new -- b 和对 B 作品的 npm run film 一律以退出码 3 拒绝并指向这里"
+      },
       "summary": "通用原生渲染（render anything）：作品写成一个 TSX 编排文件，由原生 GPU 运行时逐帧确定性渲出；可以复用北冥资产，但不要求北冥画风。",
       "chooseWhen": "要原生 GPU、要把模型、图片、视频与页面作品放进同一个三维空间、要骨骼或 morph 动画，或作品不依赖 A 的屏幕墨线与 Kuwahara 笔触。",
       "aliases": ["b-native", "raea"],
@@ -92,9 +96,8 @@
           "pinned": "0.1.0-checkout",
           "distributed": false,
           "env": "RAEA_BIN",
-          "role": "原生 GPU 运行时（仓内源码位于 packages/raea/，由 node engine/native/runtime.mjs build 构建到仓库外缓存，见 2026-12-07 决定 D21）；BNE 是本仓库在其之上的通用原生层",
-          "use": "按 2026-12-07 决定 D21 保留在仓内 packages/raea/ 从源码构建，编译产物不入 git，由 engine/native/runtime.lock.json 锁定源码树哈希",
-          "internalDirs": ["examples/raea", "docs/raea", "packages/raea"],
+          "role": "原生 GPU 运行时；BNE 是在其之上的通用原生层。源码与构建入口在 zz8011/beiming-engine（packages/raea/、engine/native/runtime.mjs），本仓库没有",
+          "use": "按 2026-12-07 决定 D21 在 zz8011/beiming-engine 里从源码构建，编译产物不入 git；本仓库不放它的源码、构建产物与锁文件",
           "naming": "技术说明、署名与许可说明里如实写 RAEA；不得用作我方的产品名、路线名、目录名或文件名（D04 / D21）"
         },
         {
@@ -130,19 +133,19 @@
         ]
       },
       "next": [
-        { "stage": "build", "title": "准备素材：复制底板、导出道具 GLB（带 Idle 动作）、生成声音，写 media/prepared.json",
+        { "stage": "build", "title": "（在 zz8011/beiming-engine 执行）准备素材：复制底板、导出道具 GLB（带 Idle 动作）、生成声音，写 media/prepared.json",
           "run": ["node", "engine/native/prepare.mjs", "{dir}"],
           "env": { "PYTHON": { "describe": "装了 requirements.txt 的 Python（numpy、scipy、soundfile、numba）", "default": "python3" } },
           "requires": ["python", "chrome"] },
-        { "stage": "check", "title": "预检：运行时版本、命令与素材（不启动 GPU）",
+        { "stage": "check", "title": "（在 zz8011/beiming-engine 执行）预检：运行时版本、命令与素材（不启动 GPU）",
           "run": ["node", "engine/render/native.mjs", "{dir}", "--check-only"],
-          "env": { "RAEA_BIN": { "describe": "beiming-raea 原生运行时可执行文件的绝对路径（0.1.0-checkout，由 node engine/native/runtime.mjs build 构建到仓外缓存）", "required": true } },
+          "env": { "RAEA_BIN": { "describe": "beiming-raea 原生运行时可执行文件的绝对路径（0.1.0-checkout，在 zz8011/beiming-engine 里由 node engine/native/runtime.mjs build 构建到仓外缓存）", "required": true } },
           "requires": ["raea", "ffmpeg"] },
-        { "stage": "look", "title": "先渲三帧给用户定画风（D08 的 look 闸），PNG 在 {dir}/out/stills/",
+        { "stage": "look", "title": "（在 zz8011/beiming-engine 执行）先渲三帧给用户定画风（D08 的 look 闸），PNG 在 {dir}/out/stills/",
           "run": ["node", "engine/render/native.mjs", "{dir}", "--at", "0,{midFrame},{lastFrame}"],
           "env": { "RAEA_BIN": { "describe": "同上", "required": true } },
           "requires": ["raea", "gpu"] },
-        { "stage": "build", "title": "出片：原生渲染 → 封装 → ffprobe 核对，技术报告写到 out/technical.json",
+        { "stage": "build", "title": "（在 zz8011/beiming-engine 执行）出片：原生渲染 → 封装 → ffprobe 核对，技术报告写到 out/technical.json",
           "run": ["node", "engine/render/native.mjs", "{dir}"],
           "env": { "RAEA_BIN": { "describe": "同上", "required": true } },
           "requires": ["raea", "gpu", "ffmpeg"],

@@ -5,7 +5,7 @@
 > **状态口径**：`cases/source/` 下的条目，除特别注明外，在 `cases/catalog.json` 里都是 **historical-render——出过片，不等于用户认可**；这里的"好"只评阐述与工程写法。注明 support、experiment 的，按其状态理解。**rejected 的三件只出现在反例栏和 §4，不作任何正面依据。** `src/`、`engine/` 是《北冥》10 秒样片与引擎，样片只有间接认可痕迹（`cases/source/local-beiming-film-9min/docs/画风锁定.md:3`）。
 > **来源口径**：66 个 `style-*` 案例是按第三方风格库甲（`$甲`）的方法、在它的运行时上做的；表里"为什么好"说的是本案例的写法，技法本身的出处在标注里给出。
 > 本页每条都给出可直接打开的 `文件:行号`，均属【仓库实证】；"可能原因"一律是【推断】。
-> 路径缩写：`S/` = `cases/source/`。`$甲` 的展开见文末「出处与许可」。
+> 路径缩写：`S/` = `cases/source/`。`$甲` 的展开见文末「出处与许可」。 **B 路线的现状（2026-12-14，[D22](../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 0. 先读这十二份
 
@@ -164,7 +164,7 @@
 | [threejs](craft/threejs.md) | `engine/shade/patch.js:18-27`（锚点缺失即报错、程序缓存键）；`engine/shade/toon.js:260-276` 与 `engine/stage/outline.js:9-25`（形变在彩色、投影、墨线三处一致）；`src/kun.js:519-534`（阴影相机每帧贴合主体） | `src/kun_peng.js:900-904` 裸 `replace` 绕过锚点检查；`src/shotA.js:85` 鸽群画布没乘 K；`src/kun.js:531` 的 `radius` 在 PCFSoft 下不起作用 |
 | [sound](craft/sound.md) | `engine/audio/foley.py`（`composite_mechanism` 四层复合与 `precision_gear_turn` 拨齿落锁）；`engine/audio/director.py`（`hitech_laser_trace` 3.5 kHz 防扎耳凹槽、`hitech_micro_beep` 家族同构叠层、`SHOT_PAN_CAP` 景别声像上限）；`engine/audio/library.py`（`load_slice` 洁净增益门禁与 `sync_anchor` P-Center 标定） | <5 ms 针尖脉冲因 200 ms 响度积分听不见；低 `raw_pk` 切片峰值归一化放大底噪 +30～+50 dB；微距斜拍按几何底座算声像导致单耳偏重，而全片 `audio.mono` 仍达 0.97（sound §5） |
 
-运动模糊：A 路线页面出片已有整帧时间超采样，`--samples` 大于 1 时配合 `--shutter` 在线性光下累积子帧（`engine/render/lib/command.mjs:90-91`），`source:three` 帧源另有[线性子帧累积运动模糊](../../beiming/cards/mechanism/blur-subframe/card.json)；按屏幕速度自适应取样的写法 A 路线没有（[占位卡：相机运动的子帧模糊，只读过，尚未接入渲染](../../beiming/cards/mechanism/craft-motion-blur/card.json)），可以参照三件 C 路线作品：`S/keynote-B-kaitou/main.js:583-590`（按屏幕速度取 4–20 个子采样）；`S/style-52-hologram-hud/film.js:432-440` 与 `S/style-77-desktop-flythrough/src/main.js:39-50`（这两段代码来自 `$甲` 示例，见 SOURCES §3）。
+运动模糊：A 路线页面出片已有整帧时间超采样，`--samples` 大于 1 时配合 `--shutter` 在线性光下累积子帧（`engine/render/lib/command.mjs:90-91`），新内核的 `source:three` 帧源另有线性子帧累积运动模糊（技术卡，不在本仓库）；按屏幕速度自适应取样的写法 A 路线没有（[占位卡：相机运动的子帧模糊，只读过，尚未接入渲染](../../beiming/cards/mechanism/craft-motion-blur/card.json)），可以参照三件 C 路线作品：`S/keynote-B-kaitou/main.js:583-590`（按屏幕速度取 4–20 个子采样）；`S/style-52-hologram-hud/film.js:432-440` 与 `S/style-77-desktop-flythrough/src/main.js:39-50`（这两段代码来自 `$甲` 示例，见 SOURCES §3）。
 
 ## 4. 被否作品的技术备忘（不作范例，不可作依据）
 

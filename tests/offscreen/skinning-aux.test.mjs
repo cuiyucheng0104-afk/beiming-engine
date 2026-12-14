@@ -10,7 +10,6 @@ import { loadGpu } from '../../engine/offscreen/load.mjs';
 import { createHost } from '../../engine/offscreen/host.mjs';
 import { createIdPass } from '../../engine/offscreen/tsl/idpass.js';
 import { toonKind, makeToonShared, useR170Shadow } from '../../engine/offscreen/tsl/toon.js';
-import { RASTER_GATES } from '../../beiming/verify/raster-gate.mjs';
 
 const W = 256, H = 144;
 let gpu = null, host = null, why = null;
@@ -621,7 +620,8 @@ test('SkinnedMesh 阴影投射一致性：骨骼旋转及 toon vertexBegin 前�
 test('48 帧蒙皮实测与四通道 orderRuns：真实读回满足 Gate 2 蒙皮与确定性阈值，两条真实 GPU 负对照全部击穿阈值', { timeout: 180000 }, async t => {
   if (why) return t.skip(`离屏 WebGPU 不可用：${why}`);
   const { THREE, TSL } = gpu;
-  const g2 = RASTER_GATES.gates.gate2.thresholds;
+  // Gate 2 阈值：原锁在 beiming/verify/raster-gate.json（2026-12 整理时随旧平台移出仓库），数值原样抄在这里
+  const g2 = { skinning: { bbox2dIouMin: 0.95, depthRelErrorMax: 0.001, normalAngleRmsDegMax: 1 }, orderRunsDiffCountMax: 0 };
 
   const hashBytes = (tag, typedArray) => createHash('sha256')
     .update(tag)

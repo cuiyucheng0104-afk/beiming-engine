@@ -3,6 +3,7 @@
 同一个道具（模版的浮标灯，`../template/prop.js`）在四种配方下各一秒：Toon 三渲二、PBR 风格化、绘画卡片合成、水墨线描。配方的灯光、色板、材质与后期顺序写在 `film.tsx` 开头与 [B 路线手册](../README.md)「画面工艺」的配方表；要哪一种就把对应分支抄进自己的作品。
 
 ```sh
+# 以下命令适用于新内核所在的仓库，本仓库不带 B 路线的运行时和出片入口
 node engine/native/prepare.mjs routes/b-native/recipes
 node engine/render/native.mjs routes/b-native/recipes --at 12,36,60,84   # 四张样张：out/<run-id>/stills/f000012.png …
 ```

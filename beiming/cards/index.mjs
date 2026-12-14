@@ -1,5 +1,6 @@
 export { mergeOverlay, runCardParity, scanCardLeaks, validateCard } from './validate-card.mjs';
 export { createCardRegistry, estimateTokens } from './registry.mjs';
+export { loadCardLibrary } from './library.mjs';
 export {
   checkVersionBump,
   getCardStatus,

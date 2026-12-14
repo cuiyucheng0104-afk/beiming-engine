@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   loadAudioSubsPriorsStore,
@@ -894,13 +894,36 @@ test('十审：终审独立抽检判过的 11 条以终审判定为独立去向�
   assert.deepEqual(audit.disagreements, ['e359', 'e362', 'e314', 'e424', 'e432', 'e215', 'e375', 'e404', 'e330', 'e331', 'e374', 'e449']);
 });
 
-test('M0-B 回归：id 前缀与目录名不一致的已实现卡（overlay.subs）exists 为 true，规划卡仍为 false，挂卡总数不变', () => {
-  const byId = new Map(manifest.cards.map((c) => [c.cardId, c]));
-  assert.equal(byId.get('overlay.subs')?.exists, true);
-  assert.equal(byId.get('audio.dsp')?.exists, false);
-  assert.equal(manifest.cards.filter((c) => c.exists).length, 6);
-  assert.equal(manifest.cards.filter((c) => !c.exists).length, 6);
+test('M0-B 回归：挂卡在不在按卡名认、不按目录名认，规划卡仍为 false，挂卡总数不变', async () => {
+  // 主仓已移出全部技术卡：现卡库里 12 张挂卡都不在。
+  assert.equal(manifest.cards.length, 12);
+  assert.equal(manifest.cards.filter((c) => c.exists).length, 0);
   assert.equal(cardPriors.length, 309);
   assert.equal(manifest.cards.reduce((n, c) => n + c.count, 0), 309);
+  // 临时卡库按移出前的目录放回 6 张已实现卡，其中 overlay.subs 的卡名前缀与目录 two-d/ 不一致。
+  const implemented = {
+    'audio.align': 'audio/align', 'audio.drums': 'audio/drums', 'audio.event-mix': 'audio/event-mix',
+    'audio.master': 'audio/master', 'overlay.subs': 'two-d/overlay-subs', 'time.narration': 'time/narration',
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'c10-exists-'));
+  try {
+    cpSync(new URL('./priors.mjs', import.meta.url), join(dir, 'priors.mjs'));
+    cpSync(new URL('./priors-audio-subs.mjs', import.meta.url), join(dir, 'priors-audio-subs.mjs'));
+    cpSync(dataDir, join(dir, 'priors-data'), { recursive: true });
+    for (const [id, rel] of Object.entries(implemented)) {
+      const file = join(dir, rel, 'card.json');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ id }));
+    }
+    const mod = await import(pathToFileURL(join(dir, 'priors-audio-subs.mjs')).href);
+    const m = mod.getAudioSubsMigrationManifest();
+    const byId = new Map(m.cards.map((c) => [c.cardId, c]));
+    assert.equal(byId.get('overlay.subs')?.exists, true);
+    assert.equal(byId.get('audio.dsp')?.exists, false);
+    assert.equal(m.cards.filter((c) => c.exists).length, 6);
+    assert.equal(m.cards.filter((c) => !c.exists).length, 6);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 

@@ -1,0 +1,1 @@
+- 新增 npm 内容包 `beiming-engine`：`npm run content -- pack --to <空目录>` 生成发布目录，里面是风格、卡、手册、路线模版连同它们引用到的文件、内容总目录、许可与署名。装好后用 `npx beiming-engine find <关键词>` 找、`npx beiming-engine get <编号> --to <空目录>` 取，代码里可以 `import { find, get } from 'beiming-engine'`；案例归档和影片工程只在仓库里，取它们时会说明去哪里取。发布步骤见 `tests/ci/README.md`「发布」。

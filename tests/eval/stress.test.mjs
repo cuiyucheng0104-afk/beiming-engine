@@ -2,9 +2,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hashMesh, makeMesh, meshStats } from '../../engine/form/bvh.js';
 import { FAMILIES, STEPS, conditionMesh, makeStressCase, runStress, runStressCase, stressVerdict } from '../../tools/eval/stress.mjs';
@@ -49,18 +46,16 @@ test('单个网格：未达标照样往下走，报错让下游跳过，只给�
   assert.ok(!Object.hasOwn(steps, 'voxel'));
   assert.equal(steps.physics.outcome, 'error');
   assert.match(steps.physics.detail, /^RangeError: /);
-  assert.equal(steps.quantize.outcome, 'ok');
-  assert.deepEqual(steps.lod, { outcome: 'unmet', detail: '面数没有减少' });
 });
 
 function checkNine(r, k) {
-  assert.equal(r.path, 'js');
-  assert.equal(r.cond, null);
+  assert.equal(r.schema, 'beiming.eval-stress/2');
+  assert.ok(!Object.hasOwn(r, 'cond') && !Object.hasOwn(r, 'path'), '外置整备工具对照组已移出本仓库');
   assert.deepEqual(r.unexpected, []);
   assert.deepEqual(r.steps.map(s => s.step), STEPS.map(s => s.name));
-  assert.equal(r.steps.length, 18);
+  assert.equal(r.steps.length, 15);
   for (const s of r.steps) {
-    if (['topology', 'subdiv', 'glb', 'quantize'].includes(s.step)) continue;
+    if (['topology', 'subdiv'].includes(s.step)) continue;
     const n = s.step === 'voxel' ? 2 * k : 9 * k;
     assert.deepEqual(counts(s), { runs: n, ok: n, unmet: 0, error: 0, skipped: 0 }, s.step);
     assert.deepEqual(s.failures, [], s.step);
@@ -69,18 +64,10 @@ function checkNine(r, k) {
     assert.deepEqual(counts(step(r, name)), { runs: 9 * k, ok: 8 * k, unmet: k, error: 0, skipped: 0 }, name);
     assert.deepEqual(step(r, name).failures, [{ detail, count: k, families: ['selfx'] }], name);
   }
-  const glb = step(r, 'glb');
-  assert.deepEqual(counts(glb), { runs: 9 * k, ok: 8 * k, unmet: 0, error: k, skipped: 0 });
-  assert.equal(glb.failures.length, 1);
-  assert.equal(glb.failures[0].count, k);
-  assert.deepEqual(glb.failures[0].families, ['selfx']);
-  assert.match(glb.failures[0].detail, /^Error: /);
-  assert.deepEqual(counts(step(r, 'quantize')), { runs: 9 * k, ok: 8 * k, unmet: 0, error: 0, skipped: k });
-  assert.deepEqual(step(r, 'quantize').failures, [{ detail: '前一步没有结果', count: k, families: ['selfx'] }]);
   assert.deepEqual(r.families.map(f => f.family), FAMILIES);
   for (const f of r.families) {
     const selfx = f.family === 'selfx';
-    assert.deepEqual(f, { family: f.family, cases: k, clean: selfx ? 0 : k, expected: selfx ? 4 * k : 0, unexpected: 0 }, f.family);
+    assert.deepEqual(f, { family: f.family, cases: k, clean: selfx ? 0 : k, expected: selfx ? 2 * k : 0, unexpected: 0 }, f.family);
   }
 }
 
@@ -90,7 +77,6 @@ test('九个网格：只有自交族在预期的步骤失败', async () => {
   assert.deepEqual(Object.keys(r.timing), STEPS.map(s => s.name));
   for (const s of r.steps) assert.equal(r.timing[s.step].runs, s.runs - s.skipped, s.step);
   assert.equal(r.timing.voxel.runs, 2);
-  assert.equal(r.timing.quantize.runs, 8);
 });
 
 test('十八个网格：每族两个，数字都翻倍', async () => {
@@ -112,43 +98,13 @@ test('判定：没有不该失败的失败时为空，否则指出第一处', ()
   assert.equal(e.message, '2 处不该失败的失败，第一处：第 3 个网格（nonmanifold）的 holes：仍有边界边');
 });
 
-test('对照组用替身外置工具：只记错误码，不影响不该失败的失败', async () => {
-  const cond = { exe: 'fake', version: '9.9.9', verified: false };
-  const after = (args, flag) => args[args.indexOf(flag) + 1];
-  const copy = async (exe, args) => { copyFileSync(after(args, '--in'), after(args, '--out')); return { code: 0, stdout: '{}', stderr: '' }; };
-  const r = await runStress({ count: 9, seed: 1, condPipe: '| weld()', cond, spawn: copy });
-  assert.equal(r.path, 'js+cond');
-  assert.equal(r.cond.pipe, '| weld()');
-  assert.equal(r.cond.version, '9.9.9');
-  assert.equal(r.cond.verified, false);
-  assert.deepEqual(r.cond.families.map(f => f.family), FAMILIES);
-  for (const f of r.cond.families) {
-    assert.deepEqual(f, f.family === 'selfx'
-      ? { family: 'selfx', runs: 1, ok: 0, failures: [{ code: 'contract.cond-glb', count: 1 }] }
-      : { family: f.family, runs: 1, ok: 1, failures: [] }, f.family);
-  }
-  assert.equal(r.timing.cond.runs, 9);
-  assert.deepEqual(r.unexpected, []);
-
-  const rollback = await runStress({ count: 9, seed: 1, condPipe: '| weld()', cond, spawn: async () => ({ code: 3, stdout: '{}', stderr: '' }) });
-  for (const f of rollback.cond.families) assert.deepEqual(f.failures, [{ code: 'contract.cond-rollback', count: 1 }], f.family);
-
-  const crash = await runStress({ count: 2, seed: 1, condPipe: '| weld()', cond,
-    spawn: async () => ({ code: 9, stdout: '', stderr: 'boom ' + join(tmpdir(), 'x') }) });
-  for (const f of crash.cond.families.slice(0, 2)) assert.deepEqual(f.failures, [{ code: 'failure.cond-run', count: 1 }], f.family);
-  const text = JSON.stringify(crash);
-  assert.ok(!text.includes('boom'));
-  assert.ok(!text.includes(tmpdir()));
-});
-
-test('命令行：信封、范围检查、缺外置工具和人读输出', () => {
+test('命令行：信封、范围检查与人读输出', () => {
   const ok = cli(['--count', '9', '--strict', '--json']);
   assert.equal(ok.status, 0, ok.stderr);
   const env = JSON.parse(ok.stdout);
   assert.equal(env.ok, true);
   assert.equal(env.command, 'eval:stress');
   assert.equal(env.data.count, 9);
-  assert.equal(env.data.path, 'js');
   assert.deepEqual(env.data.unexpected, []);
 
   for (const args of [['--count', '0'], ['--count', '10001'], ['--seed', '2147483648']]) {
@@ -159,11 +115,11 @@ test('命令行：信封、范围检查、缺外置工具和人读输出', () =>
     if (args[1] === '10001') assert.equal(error.message, '--count 要在 1 到 10000 之间：10001');
   }
 
-  const noTool = cli(['--count', '1', '--cond-pipe', '| weld()', '--json']);
-  assert.equal(noTool.status, 3, noTool.stderr);
-  assert.equal(JSON.parse(noTool.stdout).error.code, 'env.no-cond');
+  const gone = cli(['--count', '1', '--cond-pipe', '| weld()', '--json']);
+  assert.equal(gone.status, 2, gone.stderr);
+  assert.equal(JSON.parse(gone.stdout).error.code, 'usage.unknown-option');
 
   const human = cli(['--count', '9']);
   assert.equal(human.status, 0, human.stderr);
-  assert.equal(human.stdout.trimEnd().split('\n').at(-1), '不该失败的失败 0 处（9 个网格，种子 1，路径 js）');
+  assert.equal(human.stdout.trimEnd().split('\n').at(-1), '不该失败的失败 0 处（9 个网格，种子 1）');
 });

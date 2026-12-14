@@ -65,7 +65,7 @@ three 只在 `requestAnimationFrame` 回调里推进节点帧号，场景 pass �
 | `webgpu`（Dawn 官方 Node 绑定） | 0.6.2 | npm 元数据 MIT；包内 LICENSE.md 实际为 BSD-3-Clause，按原文履行义务 | 出片宿主的 GPU 设备 |
 | `three-webgpu`（npm 别名，指向 `three@0.187.0`） | 0.187.0 | MIT | 作品模块的 THREE / TSL |
 
-两项都放 `optionalDependencies`，缺了只影响离屏出片（退出码 3，提示怎么装），不影响现有链路。`three` 仍锁 r170；两版不混用，预览页用自己的 import map 指向 `three-webgpu`。`webgpu` 包解压后约 131 MiB（五个平台的 `dawn.node` 都在包里）。链路上没有 RAEA 与 vork，也不 import `engine/native/`：以后若做「客户提交作品描述与参数、系统自动出片」的线上服务，这条链路不受它们的许可限制。
+两项都放 `optionalDependencies`，缺了只影响离屏出片（退出码 3，提示怎么装），不影响现有链路。`three` 仍锁 r170；两版不混用，预览页用自己的 import map 指向 `three-webgpu`。`webgpu` 包解压后约 131 MiB（五个平台的 `dawn.node` 都在包里）。链路上没有 RAEA 与 vork，本仓库也没有 `engine/native/`：以后若做「客户提交作品描述与参数、系统自动出片」的线上服务，这条链路不受它们的许可限制。
 
 ## 3. 单卡并发与读回
 
@@ -85,7 +85,7 @@ three 只在 `requestAnimationFrame` 回调里推进节点帧号，场景 pass �
 ## 5. 与现有链路的关系
 
 - 路线仍是 A、B、C 三条（D12）。`routes/routes.json` 的 `renderers` 已登记第三项 `offscreen`，A、C 的 `backends` 已加入 `webgpu`、`renderer` 已加入 `offscreen`；作品 `film.json` 写 `"backend": "webgpu"` 时，`npm run film -- build|animatic` 默认走 `offscreen`（仍可用 `--renderer page` 切回页面渲染器）。
-- 「原生」在仓库里专指 B 路线与 RAEA（`backend: native`、`engine/native/`）；离屏出片不叫原生。
+- 「原生」在仓库里专指 B 路线与 RAEA（`backend: native`；它们的运行时和出片入口不在本仓库）；离屏出片不叫原生。
 - 机器 QA 的文字检查靠探 Canvas 2D 的 `fillText`，WebGPU 画的字查不到；接进出片链时，作品要照页面约定给出 `TEXTS`。
 
 ## 6. 第一个里程碑
@@ -327,7 +327,7 @@ M3 的目标是让离屏出真片（计划见 [plan-m3.md](plan-m3.md)）。头�
 - **同源跨端运行时与真实作品同源化**（`engine/offscreen/io.mjs`、`film.mjs`、`c2d.mjs`、`paper.mjs`、`tsl/plates.js`，实施计划见 [plan-m7.md](plan-m7.md)）：新增零顶层 `node:*` 静态导入的 `io.mjs`（Node 走 `process.getBuiltinModule` + `@napi-rs/canvas`，浏览器走 `fetch` + `<canvas>` + `FontFace` + `DecompressionStream`），消除真实 A/C 作品模块在浏览器侧的 `node:*` 解析阻断。《晨渡》（`films/chendu/offscreen.mjs`）与工作区《化鹏闪羽》（`films/peng-glint/offscreen.mjs`）均已改为真同源模块：Node + Dawn 端关键帧哈希与改前逐字节一致；在 Chrome WebGPU 与 Node + Dawn 之间实测对拍（`msaa=0, notext=1`），《晨渡》四帧 PSNR **62.77–66.33 dB**、差 5 级以上像素 **0.018–0.034%**（全部过 M1 门），《化鹏闪羽》两帧**逐字节相同**。
 - **WebGPU 交互式审片工作台**（`engine/offscreen/preview.js`、`lab/offscreen/index.html`、`tools/offscreen/compare.mjs`）：`preview.js` 补齐 `await mod.build({ ..., query })`；沿用离屏 sRGB `RenderTarget` + 2D 显示画布呈现（避免 Linux Chromium Vulkan `OpaqueFD` 交换链外部内存尺寸不匹配错误，显示像素与 `renderFrame` 逐字节一致）；`lab/offscreen/index.html` 补齐 `three` importmap、自动探测同目录 `film.json`（带入片名、帧率、总帧数、镜头切点与事件刻度），提供实时 `fps` 播控、逐帧/切镜跳转、单镜循环及 8 种后期调试视图切换；`compare.mjs` 新增 `--query`。
 - **一等公民 `--backend webgpu` 新片脚手架与全链路免浏览器预检**（`tools/lib/webgpu-scaffold.mjs`、`tools/new-film.mjs`、`tools/film/commands/new.mjs`、`tools/film/lib/session.mjs`）：不触碰受金标准保护的路线模版，`npm run new -- <a|c> <名字> --backend webgpu`（或 `npm run film -- new <a|c> <名字> --backend webgpu`）直接生成可同时在 Chrome WebGPU 预览与 Node + Dawn 出片的同源新片；补齐 `canvas.mjs` 的 `Path2D`/`ImageData` 全局注入、`offscreen probe --events-out` 的 `{ dur, ev }` 契约对齐及离屏出片预检免 `browser` 要求。A、C 路线新建 `webgpu` 作品在无浏览器环境下 `new` → `check` → `stills` → `build`（含 `mix`、`cuecheck` 与 38 项机器 QA）全链路通过。
-- **分层风格化 TSL 离屏化**（`engine/offscreen/tsl/layers.js`）：严守 D03 / D12 / `rt-boundary.md`（纯自写宽松许可代码，不依赖 `engine/native/` 与外部专有渲染器），对照 `engine/look/layers.js` 实现同源 8/16 位 PNG 解码、`loadLayers` 与 `createLayerLook`（4 邻域 ID 轮廓 + `1/z` 二阶差分折痕 + 法线夹角内线、圆头笔域扭曲抖动、保色相色阶量化、Kuwahara、纸纹及 5 种视图 + `split`）。对 WebGL 版逐视图对拍：`color` / `ids` 逐字节相同，`edge` 最大差 1，`toon` PSNR **63.84 dB**（最大差 1），`final` PSNR **61.31 dB**（最大差 2、大差像素 0），`split` PSNR **64.10 dB**（最大差 2、大差像素 0）。
+- **分层风格化 TSL 离屏化**（`engine/offscreen/tsl/layers.js`）：严守 D03 / D12 / `rt-boundary.md`（纯自写宽松许可代码，不依赖外部专有渲染器），对照 `engine/look/layers.js` 实现同源 8/16 位 PNG 解码、`loadLayers` 与 `createLayerLook`（4 邻域 ID 轮廓 + `1/z` 二阶差分折痕 + 法线夹角内线、圆头笔域扭曲抖动、保色相色阶量化、Kuwahara、纸纹及 5 种视图 + `split`）。对 WebGL 版逐视图对拍：`color` / `ids` 逐字节相同，`edge` 最大差 1，`toon` PSNR **63.84 dB**（最大差 1），`final` PSNR **61.31 dB**（最大差 2、大差像素 0），`split` PSNR **64.10 dB**（最大差 2、大差像素 0）。
 
 ### 7.17 瓶颈剖析与 Kuwahara 展开（M7 之后）
 

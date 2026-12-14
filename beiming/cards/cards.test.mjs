@@ -10,7 +10,6 @@ import {
   makeStatusKey, mergeOverlay, runCardParity, scanCardLeaks, statusLevels, validateCard, verifyCardLock,
   verifyStatusUpdateAuthor,
 } from './index.mjs';
-import { evaluate as fitCamera } from './camera/fit/evaluate.mjs';
 import fullCard from '../kernel/contracts/card-file/examples/full.json' with { type: 'json' };
 import minimalCard from '../kernel/contracts/card-file/examples/minimal.json' with { type: 'json' };
 import typedCard from '../kernel/contracts/card-file/examples/typed-params.json' with { type: 'json' };
@@ -220,10 +219,10 @@ test('同一对拍用例在缺少实验室时由测试运行器标为跳过，�
   const dir = temporaryDir(t);
   // 合成盒子半宽 2、纵向视场角 90 度、前面深度 1、占幅 0.8，需要距离 3.5。
   const expected = new Map([[labUrl, 3.5]]);
+  // 对拍对象原是已移出主仓的 camera.fit 卡；这里按同一几何就地算，只测对拍流程本身。
   const compare = ({ verify }) => {
-    const camera = fitCamera({}, { bbox: { min: [-2, -1, -1], max: [2, 1, 1] },
-      aspect: 1, margin: 0.8, fovYDeg: 90, azimuthDeg: 0, elevationDeg: 0 }, 0);
-    assert.ok(Math.abs(camera.distance - expected.get(verify.parity.truth)) < 1e-6);
+    const distance = 2 / Math.tan(Math.PI / 4) / 0.8 + 1;
+    assert.ok(Math.abs(distance - expected.get(verify.parity.truth)) < 1e-6);
   };
   await t.test('缺少本卡覆盖层', (st) => runCardParity(st, fullCard, dir, assert.fail));
 

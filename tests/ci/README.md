@@ -7,9 +7,9 @@
 | 想做的事 | 命令 | 说明 |
 |---|---|---|
 | 跑全部测试 | `node tools/run-tests.mjs`（`npm test`） | 退出码 0 通过；1 有失败；3 环境缺依赖；124 超时 |
-| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志、阈值与回归集（`floorgate`） |
+| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志 |
 | 只看 lint 告警 | `node tools/check-all.mjs --only lint`（`npm run lint`） | 只报告，不影响退出码 |
-| 无显卡冒烟出片 | `node tests/ci/smoke-render.mjs` | 四条路线的模版与《北冥》都真出一遍（无外部运行时或无 GPU 时 b-render / d-render 自动跳过） |
+| 无显卡冒烟出片 | `node tests/ci/smoke-render.mjs` | A、C、D 三条路线的模版与《北冥》都真出一遍（无光追运行时或无 GPU 时 d-render 自动跳过）；B 路线不在本仓库出片，不在冒烟里 |
 | 路径与编码检查 | `node tests/ci/windows-paths.mjs` | 目录联接、中文与空格路径、GBK 管道 |
 | 校验更新日志 | `node tests/ci/changelog.mjs check` | Keep a Changelog 结构 |
 
@@ -36,11 +36,9 @@
 | `tests/<域>/…` | `<域>`（新测试优先放这里，一个工作包一个域；仓库根与 `tests/` 顶层文件属 `root`） |
 | `engine/audio/…`、`audio/…` | `audio` |
 | `engine/<其他层>/…` | `engine` |
-| `beiming/api/…` | `beiming-api`（不归入 `beiming`，只传 `--only beiming` 会漏跑） |
-| `beiming/bench/…` | `beiming-bench`（不归入 `beiming`，只传 `--only beiming` 会漏跑） |
-| `beiming/<其他目录>/…`、`lab/…`、`tools/…` 等其他目录 | 第一级目录名 |
+| `beiming/cards/…`、`lab/…`、`tools/…` 等其他目录 | 第一级目录名 |
 
-同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。`beiming/api` 与 `beiming/bench` 独立归属 `beiming-api`、`beiming-bench` 域，要连同 `beiming/` 其余测试一起跑时应传 `--only beiming,beiming-api,beiming-bench`。`eval`（`tests/eval/`）属于按需运行的域（`OPT_IN_DOMAINS`），不传 `--only eval` 时默认跳过（不列入默认 `node tools/run-tests.mjs --list` 表格，在 stderr 提示「默认不跑的域：eval」），显式传 `--only eval` 才列出或执行。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
+同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。`beiming/` 下只剩 `cards/` 和 `kernel/` 里卡要用的一小块（卡的契约与命名随机流），测试都属 `beiming` 域。`eval`（`tests/eval/`）属于按需运行的域（`OPT_IN_DOMAINS`），不传 `--only eval` 时默认跳过（不列入默认 `node tools/run-tests.mjs --list` 表格，在 stderr 提示「默认不跑的域：eval」），显式传 `--only eval` 才列出或执行。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
 
 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行；加上 `--parallel` 时，Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组（如 `audio:python`）会自动按文件分片并发执行（默认上限 4 进程，受 `tests/<域>/suite.json` 的 `concurrency` 约束，默认限制子进程 BLAS 单线程，也可通过 `--py-workers <n>` 显式指定或传 `1` 关闭分片）。域与域之间按顺序跑。
 
@@ -60,20 +58,20 @@
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：filter、unit-matrix（Node 22 四片并行）、unit（汇总 unit-matrix，检查名 unit (Node 22)）、unit-node24、check、render（tests-beiming-a、tests-beiming-b、tests-audio、tests-beiming-api、tests-beiming-bench、tests-engine、tests-render-env、tests-rest、smoke 九路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 五路并行：core + 四片测试）、windows-paths（汇总 windows-paths-matrix）、blender（独立检查，装锁定的 Blender 实跑 `beiming/sources/blender/` 的测试）。直接由 `pull_request` 触发（且 `inputs.from_call` 为空、`CI_FULL_ONLY` 不为 `true`）时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD` 计算路径过滤与分片计划输出：
+工作流在 `.github/workflows/ci.yml`：filter、unit-matrix（Node 22 四片并行）、unit（汇总 unit-matrix，检查名 unit (Node 22)）、unit-node24、check、render（golden、smoke、tests-engine、tests-render-env、tests-rest、tests-audio 六路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 十路并行：core + 九片测试）、windows-paths（汇总 windows-paths-matrix）、blender（独立检查，取锁定的 Blender 包并跑环境体检）。直接由 `pull_request` 触发（且 `inputs.from_call` 为空、`CI_FULL_ONLY` 不为 `true`）时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD` 计算路径过滤与分片计划输出：
 
 - `docs_or_site_only` / `run_render`：仅当全部变更路径均落入纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）时输出 `run_render=false`，跳过 `unit-node24`、`render` 与 `env-smoke-matrix`；
 - `run_windows`：仅当全部变更路径均落入非跨平台纯文档、许可与合规元数据（`REUSE.toml`、`LICENSE`、`LICENSES/*.{txt,md}`、`cases/licenses/*.{txt,md}`、`THIRD-PARTY.md`、`README.en.md`）、案例说明（`cases/README.md`、`cases/NOTICES.md`、`cases/INDEX.md`）、导演规范与样式元数据（`routes/directing/**` 非代码文档与元数据）、`docs/**`（非代码文档/元数据/图片）、`changelog.d/*.md`、PR/Issue 模板或作品站静态前端资源（`site/**` 排除 `site/dev/**` 与代码/脚本/测试扩展名）时输出 `run_windows=false`，跳过 `windows-paths-matrix`；在任何白名单判定之前先逐段拦截 Windows / Git for Windows 保留设备名（`CON`/`CONIN$`/`CONOUT$`/`PRN`/`AUX`/`NUL`/`COM0..9`/`COM¹²³`/`LPT0..9`/`LPT¹²³`）、非法路径字符（`<>:"|?*` 与控制字符）及段末空格/点，同时用 `--tree-ref HEAD` 读取目标树检查受变更影响路径与各级父目录是否存在大小写不敏感文件/目录冲突（无法读取树清单时亦 fail-closed，均同时强制 `run_render=true` 与 `run_windows=true`），并按文件名优先拦截任意目录下的构建/依赖/换行配置（`package*.json`/`npm-shrinkwrap.json`/`pnpm-lock.ya?ml`/`yarn.lock`/`tsconfig*.json`/`jsconfig*.json`/`Cargo.*`/`pyproject.toml`/`requirements*.txt`/`CMakePresets.json`/`CMakeUserPresets.json`/`CMakeLists.txt`/`Dockerfile*`/`.gitattributes`）；其余任何跨平台代码、脚本（`*.ps1`/`*.cmd`/`*.bat`/`*.py`/`*.rs`/`*.mjs`/`*.js`/`*.cjs`/`*.ts`）、工作流、测试以及 `routes/`（`directing` 除外）或 `films/` 入口变更与空差异一律 fail-closed 输出 `run_windows=true`。
-- `plan`：`unit-matrix`、`render`、`windows-paths-matrix` 三个矩阵的分片计划（分片表与可分流区域集中在 `tests/ci/shards.mjs`，汇总门 `EXPECTED_LEGS` 同步读取 `fromJSON(needs.filter.outputs.plan || '{}')`）。直接 PR 仅改测试文件或仅改可分流区域代码（`audio/`、`beiming/api|jobs|calib|infer/`）时只跑受影响分片（只改测试文件时不跑 `smoke`）；存在命中 `windows_blocking` 但不在 `blocking` 内的路径（如 `site/dev/` 下的 `.mjs` 混入可分流改动）时，`windows` 矩阵强制回退全量五路兜底；其余路径、空差异、大小写冲突、读不到目标树、非直接 PR（含任何非空 `inputs.from_call`）或仓库变量 `CI_FULL_ONLY=true` 一律 fail-closed 输出全量计划。
-- `use_isolated_render` / `use_isolated_unit`：`render` 九路与 `unit-matrix` 四片的运行器路由，默认 `false`（留在 GitHub 托管 `ubuntu-24.04`）。仓库变量 `ENABLE_ISOLATED_CI_RUNNERS` 设为字符串 `true` 后，仅**直接触发**（`inputs.from_call` 为空；任何非空值都按 `workflow_call` 复用处理）且来源可信时才把 `render` 与 `unit-matrix` 路由到隔离的自托管容器（中性标签 `[self-hosted, linux, x64, ci-isolated-cpu]`）：同仓维护者 PR（head 仓库与本仓完全同名、作者是 `User` 类型且关联为 `OWNER` / `MEMBER` / `COLLABORATOR`）、推 `main` 与 `workflow_dispatch`；`workflow_call`（`release.yml`）、fork PR、Bot 与其余事件一律留在托管运行器。判定是 `filter` 的**第一步**（`id: runner`，排在 `checkout` 与 `classify` 之前：判定时工作区零检出，没有 PR 代码先执行过、不可能先污染 `$GITHUB_ENV` / `$BASH_ENV`；纯内联 bash、不依赖检出，外部上下文先进 `env`，变量名避开平台保留的 `GITHUB_*`），`tests/ci/workflows.test.mjs` 会真实执行它核对整张真值表。路由到自托管容器时没有 `sudo`、不写 `/etc/apt`：Chromium 的系统依赖由镜像预装，只执行 `playwright-core install chromium-headless-shell`（不再 `--with-deps`），apt 缓存四步只在托管 runner 上跑；Playwright 浏览器缓存键带 `runner.environment`，托管与自托管不共用同一份缓存。
+- `plan`：`unit-matrix`、`render`、`windows-paths-matrix` 三个矩阵的分片计划（分片表与可分流区域集中在 `tests/ci/shards.mjs`，汇总门 `EXPECTED_LEGS` 同步读取 `fromJSON(needs.filter.outputs.plan || '{}')`）。直接 PR 仅改测试文件或仅改可分流区域代码（如 `audio/`、`beiming/cards/`）时只跑受影响分片（只改测试文件时不跑 `smoke`）；存在命中 `windows_blocking` 但不在 `blocking` 内的路径（如 `site/dev/` 下的 `.mjs` 混入可分流改动）时，`windows` 矩阵强制回退全量十路兜底；其余路径、空差异、大小写冲突、读不到目标树、非直接 PR（含任何非空 `inputs.from_call`）或仓库变量 `CI_FULL_ONLY=true` 一律 fail-closed 输出全量计划。
+- `use_isolated_render` / `use_isolated_unit`：`render` 六路与 `unit-matrix` 四片的运行器路由，默认 `false`（留在 GitHub 托管 `ubuntu-24.04`）。仓库变量 `ENABLE_ISOLATED_CI_RUNNERS` 设为字符串 `true` 后，仅**直接触发**（`inputs.from_call` 为空；任何非空值都按 `workflow_call` 复用处理）且来源可信时才把 `render` 路由到隔离的自托管容器（`unit-matrix` 固定留在托管 `ubuntu-24.04`，`use_isolated_unit` 只是兼容保留）（中性标签 `[self-hosted, linux, x64, ci-isolated-cpu]`）：同仓维护者 PR（head 仓库与本仓完全同名、作者是 `User` 类型且关联为 `OWNER` / `MEMBER` / `COLLABORATOR`）、推 `main` 与 `workflow_dispatch`；`workflow_call`（`release.yml`）、fork PR、Bot 与其余事件一律留在托管运行器。判定是 `filter` 的**第一步**（`id: runner`，排在 `checkout` 与 `classify` 之前：判定时工作区零检出，没有 PR 代码先执行过、不可能先污染 `$GITHUB_ENV` / `$BASH_ENV`；纯内联 bash、不依赖检出，外部上下文先进 `env`，变量名避开平台保留的 `GITHUB_*`），`tests/ci/workflows.test.mjs` 会真实执行它核对整张真值表。路由到自托管容器时没有 `sudo`、不写 `/etc/apt`：Chromium 的系统依赖由镜像预装，只执行 `playwright-core install chromium-headless-shell`（不再 `--with-deps`），apt 缓存四步只在托管 runner 上跑；Playwright 浏览器缓存键带 `runner.environment`，托管与自托管不共用同一份缓存。
 
   **信任边界**：公开仓 `pull_request` 的工作流文件取自 PR 合并树，能改 `.github/workflows/` 的 PR 同样能改这段判定，所以 `id: runner` 只是纵深防御，不是独立安全边界。打开 `ENABLE_ISOLATED_CI_RUNNERS=true` 之前必须三项并存：① 仓库 Actions 设置启用 *Require approval for all outside collaborators*；② 维护者审批外部 PR 前核验 `.github/workflows/` 未改；③ 自托管容器一次性即焚（`--ephemeral`）、非特权只读、零凭据，并在宿主机级做网络隔离。
 
-跳过对应矩阵时始终保留 `check` 与 `unit (Node 22)`；非矩阵汇总门 `smoke-render`、`env-smoke` 与 `windows-paths` 仍正常执行，在 `filter` 成功且对应上游按路径过滤跳过时打印清晰跳过原因并退出 0（绝不以 `skipped` 阻塞 `main` 分支保护），若上游任一依赖 `failure` 或 `cancelled` 仍强制失败。推送 `main`、定时 `schedule`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套（含 Windows）。四个汇总门（含 `unit (Node 22)`）在 `GITHUB_ACTIONS=true` 下都调用同一个脚本 `tests/ci/gate-legs.mjs`（门里只检出这一个文件）逐路核对矩阵真实结论；查询接口遇到 5xx、限流 429 或网络错误时，最多重试 3 次、间隔 5、10、20 秒（总时限 240 秒，低于门的 5 分钟上限），仍不行就打一条 `::warning::`「GitHub 接口不可用」并退回 `needs.<矩阵任务>.result`（前面已核对全为 success 才会走到这一步），汇总门不因接口故障变红；接口正常返回却查出缺失、失败或未完成时照旧拒绝；4xx（权限、找不到）与认不出的错误不重试，直接失败。核对时，仅当全部未通过项均为 `status` 未 `completed`（如 `in_progress`/`queued` 且 `conclusion` 为空）且无任何硬失败或缺失预期分片时，执行最多 5 次、每次间隔 5 秒（总上限 25 秒）的只读轮询复查以消除 GitHub REST API 2–10 秒最终一致性假红；一旦出现任意 `failure`/`cancelled`/`timed_out`/`action_required`、缺失预期分片或处于离线 `JOBS_JSON_FILE` 测试模式，立即退出 1、零重试。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
+跳过对应矩阵时始终保留 `check` 与 `unit (Node 22)`；非矩阵汇总门 `smoke-render`、`env-smoke` 与 `windows-paths` 仍正常执行，在 `filter` 成功且对应上游按路径过滤跳过时打印清晰跳过原因并退出 0（绝不以 `skipped` 阻塞 `main` 分支保护），若上游任一依赖 `failure` 或 `cancelled` 仍强制失败。推送 `main`、定时 `schedule`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套（含 Windows）。四个汇总门（含 `unit (Node 22)`）在 `GITHUB_ACTIONS=true` 下都调用同一个脚本 `tests/ci/gate-legs.mjs`（门里只检出这一个文件）逐路核对矩阵真实结论；查询接口遇到 5xx、限流 429 或网络错误时，最多重试 3 次、间隔 5、10、20 秒（总时限 240 秒，低于门的 5 分钟上限），仍不行就打一条 `::warning::`「GitHub 接口不可用」并退回 `needs.<矩阵任务>.result`（前面已核对全为 success 才会走到这一步），汇总门不因接口故障变红；接口正常返回却查出缺失、失败或未完成时照旧拒绝；4xx（权限、找不到）与认不出的错误不重试，直接失败。核对时，仅当全部未通过项均为 `status` 未 `completed`（如 `in_progress`/`queued` 且 `conclusion` 为空）且无任何硬失败或缺失预期分片时，执行最多 5 次、每次间隔 5 秒（总上限 25 秒）的只读轮询复查以消除 GitHub REST API 2–10 秒最终一致性假红；一旦出现任意 `failure`/`cancelled`/`timed_out`/`action_required`、缺失预期分片或处于离线 `JOBS_JSON_FILE` 测试模式，立即退出 1、零重试。下面每条命令都与 job 里的一致，在仓库根目录运行。`filter`、`check`、各矩阵的 `tests-rest`（`render` 还有 `golden`、`windows-paths-matrix` 还有 `core`）检出完整历史（`fetch-depth: 0`），其余 job 浅克隆：金标准清单的源提交要在本仓库里找得到，浅克隆会报「找不到」。
 
 ### unit（Node 22、Python 3.12）与 unit-node24（Node 24 纯单测域）
 
-`unit (Node 22)` 是汇总门，真正跑测试的是 `unit-matrix` 的四片（检查名 `unit-shard (tests-beiming)`、`(tests-audio)`、`(tests-media)`、`(tests-rest)`），合起来跑全部域，不装浏览器和 FFmpeg（需要浏览器或 FFmpeg 的测试会自己跳过，留到 `render (tests-*)` 里跑）。分片：`--only beiming`、`--only audio`、`--only env,beiming-bench,film`，其余一片用 `--skip` 这三片的并集（新增的域自动落进它，不会漏）；任一片失败、超时或被取消，汇总门都失败；文档类 PR 也始终跑。各片上传自己的报告 `unit-node22-<片名>`，不再有单一的 `unit-node22` 产物。Node 24 的 Linux 全量测试拆成两层：不依赖浏览器与 FFmpeg 的 9 个纯单测域（`agent-layer`、`assets`、`ci`、`cli`、`dcc`、`governance`、`lab`、`pathtrace`、`routes`）在轻量作业 `unit-node24` 里跑（不装浏览器、FFmpeg、apt 依赖与字体），其余 18 个实际依赖浏览器或 FFmpeg 的媒体/渲染域在 `render (tests-*)` 八片里跑，两者合起来不重不漏覆盖全部域，并由 `smoke-render` 统一汇总。
+`unit (Node 22)` 是汇总门，真正跑测试的是 `unit-matrix` 的四片（检查名 `unit-shard (tests-beiming)`、`(tests-audio)`、`(tests-media)`、`(tests-rest)`），合起来跑全部域，不装浏览器和 FFmpeg（需要浏览器或 FFmpeg 的测试会自己跳过，留到 `render (tests-*)` 里跑）。分片：`--only beiming`、`--only audio`、`--only env,film`，其余一片用 `--skip` 这三片的并集（新增的域自动落进它，不会漏）；任一片失败、超时或被取消，汇总门都失败；文档类 PR 也始终跑。各片上传自己的报告 `unit-node22-<片名>`，不再有单一的 `unit-node22` 产物。Node 24 的 Linux 全量测试拆成两层：不依赖浏览器与 FFmpeg 的 10 个纯单测域（`agent-layer`、`assets`、`beiming`、`ci`、`cli`、`dcc`、`governance`、`lab`、`pathtrace`、`routes`）在轻量作业 `unit-node24` 里跑（不装浏览器、FFmpeg、apt 依赖与字体），其余 15 个依赖浏览器或 FFmpeg 的媒体/渲染域在 `render (tests-*)` 四片里跑，两者合起来不重不漏覆盖全部域，并由 `smoke-render` 统一汇总。
 
 ```sh
 npm ci
@@ -95,15 +93,14 @@ python3.12 -m venv /tmp/bm-lint && /tmp/bm-lint/bin/python -m pip install --requ
 node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
 node tools/fonts/subset.mjs films/wonderx-m0
 node tools/fonts/subset.mjs films/wonderx
-node beiming/kernel/guard.mjs
 PATH="/tmp/bm-lint/bin:$PATH" node tools/check-all.mjs --skip tests
 ```
 
-干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集（依赖 `requirements.lock` 中的 `fonttools` / `brotli`）会在 `repo` 步骤触发 `route-a.film-fonts` 报错。CI 还会先跑 `node beiming/kernel/guard.mjs` 检查 `beiming/` 的目录归属、模块引用边界、求值核纯度与体量预算。`check-all` 的阻塞步骤包含 `floorgate`（阈值与回归集，运行 `merge-base` 上的 `beiming/verify/floorguard.mjs`）：默认以 `origin/main` 为基准；推到 `main` 时 `origin/main` 已指向 `HEAD`，CI 通过环境变量 `BEIMING_FLOORGATE_BASE` 传入推前提交（PR 下留空，全零提交号亦按未设处理），本机需要换基准比对时可设 `BEIMING_FLOORGATE_BASE=<提交或引用>`。`package.json` 的 `devDependencies` 已登记 `eslint`、`@eslint/js`、`globals`，`npm ci` 会一并装上；未安装时 `eslint` 这一步显示「跳过」，并写明原因。
+干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集（依赖 `requirements.lock` 中的 `fonttools` / `brotli`）会在 `repo` 步骤触发 `route-a.film-fonts` 报错。`package.json` 的 `devDependencies` 已登记 `eslint`、`@eslint/js`、`globals`，`npm ci` 会一并装上；未安装时 `eslint` 这一步显示「跳过」，并写明原因。
 
 ### render 与 smoke-render（无显卡、软件渲染）
 
-CI 里这一块是 matrix 九路并行（矩阵由 `filter.outputs.plan` 给出），按需准备环境（均装 FFmpeg；需浏览器的分片再装字体、Playwright headless shell 与按 runner 镜像版本缓存的 Chromium apt 依赖）：`render (tests-beiming-a)` 与 `render (tests-beiming-b)` 由 `tests/ci/shard-tests.mjs` 按一级子目录二分跑 `beiming:node`（浏览器 + FFmpeg；若出现 `beiming:python` 立即报错提示扩展），`render (tests-audio)` 跑 `--only audio`（浏览器 + FFmpeg），`render (tests-beiming-api)` 跑 `--only beiming-api`（浏览器 + FFmpeg），`render (tests-beiming-bench)` 跑 `--only beiming-bench`（仅 FFmpeg，免装浏览器与字体），`render (tests-engine)` 跑 `--only engine,qa`（浏览器 + FFmpeg），`render (tests-render-env)` 跑 `--only render,env`（浏览器 + FFmpeg），`render (tests-rest)` 跑 `--skip beiming,beiming-api,beiming-bench,audio,engine,qa,render,env,agent-layer,assets,ci,cli,dcc,governance,lab,pathtrace,routes`（剩余媒体/渲染域；新增的域自动落进这一片，不会漏），`render (smoke)` 跑 `smoke-render.mjs`（含金标准；只改测试文件时不跑）。`smoke-render` 汇总 `unit-node24` 与 `render` 各路，都通过才绿；检查名沿用拆分前，分支保护选它就不会漏掉任何一路。产物：`smoke` 一路上传 `smoke-render`（接触印、静帧、报告，`release.yml` 取它）与 `golden-capture-linux-swiftshader`，`unit-node24` 上传 `unit-node24`，八片 tests 各上传 `render-tests-beiming-a`、`render-tests-beiming-b`、`render-tests-audio`、`render-tests-beiming-api`、`render-tests-beiming-bench`、`render-tests-engine`、`render-tests-render-env`、`render-tests-rest`。`tests/ci/workflows.test.mjs` 的「分片不重不漏且按真实媒体依赖划分」用 `run-tests.mjs --list --json` 结合真实源码扫描核对：Node 24 各路测试文件两两不相交且并起来恰好等于全集，所有依赖浏览器或 FFmpeg 的域都留在具备对应能力的 `render` 分片，纯单测域统一归 `unit-node24`。各路互不依赖，本机想只验证其中一块就只跑对应那条命令。
+CI 里这一块是 matrix 六路并行（矩阵由 `filter.outputs.plan` 给出），按需准备环境（均装 FFmpeg；需浏览器的分片再装字体、Playwright headless shell 与按 runner 镜像版本缓存的 Chromium apt 依赖）：`render (golden)` 跑 `smoke-render.mjs --only golden`（金标准比对），`render (smoke)` 跑 `smoke-render.mjs --only a,c,d-render,beiming`（只改测试文件时这两路不跑），`render (tests-engine)` 跑 `--only engine,qa`，`render (tests-render-env)` 跑 `--only render,env`，`render (tests-audio)` 跑 `--only audio`（均为浏览器 + FFmpeg），`render (tests-rest)` 跑 `--skip beiming,audio,engine,qa,render,env,agent-layer,assets,ci,cli,dcc,governance,lab,pathtrace,routes`（剩余媒体/渲染域；新增的域自动落进这一片，不会漏）。`smoke-render` 汇总 `unit-node24` 与 `render` 各路，都通过才绿；检查名沿用拆分前，分支保护选它就不会漏掉任何一路。产物：`smoke` 一路上传 `smoke-render`（接触印、静帧、报告，`release.yml` 取它），`golden` 一路上传 `golden-capture-linux-swiftshader`，`unit-node24` 上传 `unit-node24`，四片 tests 各上传 `render-tests-engine`、`render-tests-render-env`、`render-tests-rest`、`render-tests-audio`。`tests/ci/workflows.test.mjs` 的「分片不重不漏且按真实媒体依赖划分」用 `run-tests.mjs --list --json` 结合真实源码扫描核对：Node 24 各路测试文件两两不相交且并起来恰好等于全集，所有依赖浏览器或 FFmpeg 的域都留在具备对应能力的 `render` 分片，纯单测域统一归 `unit-node24`。各路互不依赖，本机想只验证其中一块就只跑对应那条命令。
 
 需要 playwright-core 锁定版本自带的 headless shell，以及 FFmpeg ≥ 7（带 libx264、aac、ebur128）。
 
@@ -124,19 +121,17 @@ node tests/ci/smoke-render.mjs --out out/ci/smoke
 |---|---|---|
 | a | `new-film a` → `tools/fonts/subset.mjs`（按本片文字生成字体子集）→ `film build --size 384x216 --gpu software-ok` | 尺寸、帧数 = film.json 的 output.frameCount、帧率、H.264 yuv420p、BT.709 有限范围且四项标注齐全、AAC 48 kHz 立体声、−14 ± 1 LUFS、真峰值 ≤ −1.0 dBTP、中段一帧不是黑屏或纯色、联系表 |
 | c | `new-film c` → `film build --size 320x180 --gpu software-ok` | 同上，外加海报 |
-| b | `new-film b` → `engine/native/prepare.mjs`（资产桥） | 声明的素材齐全、GLB 有效、prepared.json 的哈希与文件一致；再准备一遍，产物逐字节相同 |
-| b-render | 只在设了 `RAEA_BIN` 时运行：`film build --gpu software-ok`（B 的画幅只来自 film.json，按模版原尺寸出） | 与 a、c 相同的成片核对 |
 | d-render | 只在本机有光追运行时缓存（或设了 `BEIMING_PT_BIN`）且 GPU 探测可用时运行：`new-film d` → `film build --size 384x216` | 与 a、c 相同的成片核对与中段静帧接触印 |
 | beiming | 《北冥》1.5、4.0、7.6 秒与 lab 自测页 look 的静帧 | 不是黑屏或纯色 |
 | golden | 有 `tools/baseline/golden.mjs` 时：清单在就比对，缺失时默认跳过采集（首次采集需显式传 `--golden capture`） | 与金标准一致（退出码 4 表示像素变了） |
 
 临时作品建在 `films/ci-smoke-*/`（页面服务只认仓库内的目录），结束、出错或被中断时都会删掉；加 `--keep` 可以保留下来排查。产物、报告和接触印 `contact.jpg` 放在 `--out` 指定的目录。`--plan` 只打印每段要跑的命令，不执行。
 
-B 路线原生运行时需从仓内 `packages/raea/` 构建并依赖硬件 GPU（D21），D 路线外部运行时不随仓库分发（D13），所以无显卡 CI 上的 b-render 与 d-render 总是跳过；在工作站上构建并设好 `RAEA_BIN` 与光追运行时缓存（或 `BEIMING_PT_BIN`），就能把四条路线都完整走一遍。
+D 路线外部运行时不随仓库分发（D13），所以无显卡 CI 上的 d-render 总是跳过；在工作站上设好光追运行时缓存（或 `BEIMING_PT_BIN`），就能把 A、C、D 三条路线都完整走一遍。
 
 ### env-smoke（Linux、macOS、Windows 三平台）
 
-按锁文件一键装环境，装 FFmpeg（Linux、Windows 用与 smoke-render 同一版 BtbN 静态构建并核对 sha256，macOS 用 Homebrew；`setup.mjs` 不装系统工具），再跑 A、C 两条路线的环境自检。B 路线要原生运行时，CI 上没有，所以不自检 B。这两个入口归环境工作包（`tools/env/`）：还没合入时，这两步自动跳过，job 照样是绿的。
+按锁文件一键装环境，装 FFmpeg（Linux、Windows 用与 smoke-render 同一版 BtbN 静态构建并核对 sha256，macOS 用 Homebrew；`setup.mjs` 不装系统工具），再跑 A、C 两条路线的环境自检。B 路线不在本仓库出片，所以不自检 B。这两个入口归环境工作包（`tools/env/`）：还没合入时，这两步自动跳过，job 照样是绿的。
 
 ```sh
 node tools/env/setup.mjs
@@ -148,17 +143,21 @@ env-smoke-matrix（三平台自检，由非矩阵汇总门 `env-smoke` 收口）
 
 ### windows-paths（Windows Server 2025、PowerShell、无 Git Bash）
 
-CI 里拆成五路并行（`windows-paths-matrix`：`core` + 四路测试，矩阵由 `filter.outputs.plan` 给出），按 GitHub Windows 机器上的实测耗时配平：Node 组各域顺序跑、Python 组与之并行，拆分前一个 job 的测试一步约 960 秒。
+CI 里拆成十路并行（`windows-paths-matrix`：`core` + 九路测试，矩阵由 `filter.outputs.plan` 给出，分片表在 `tests/ci/shards.mjs`）：Node 组各域顺序跑、Python 组与之并行。
 
-| 一路 | 内容 / 测试域 | 拆分前的耗时 |
-|---|---|---|
-| `windows-paths (core)` | 仅跑检查（`check-all.mjs --skip tests`）与路径编码（`windows-paths.mjs`），任何计划都必跑 | 检查约 72 秒、路径编码约 42 秒 |
-| `windows-paths (tests-audio)` | `--only audio` | Python 组约 414 秒 |
-| `windows-paths (tests-beiming)` | `--only beiming,offscreen` | 约 253 + 136 秒 |
-| `windows-paths (tests-bench)` | `--only beiming-bench,agent-layer` | 约 183 + 145 秒 |
-| `windows-paths (tests-rest)` | `--skip` 上面六个域（新增的域自动落进这一路） | 约 230 秒 |
+| 一路 | 内容 / 测试域 |
+|---|---|
+| `windows-paths (core)` | 仅跑检查（`check-all.mjs --skip tests`）与路径编码（`windows-paths.mjs`），任何计划都必跑 |
+| `windows-paths (tests-beiming)` | `--only beiming` |
+| `windows-paths (tests-rest)` | `--skip` 其余各路认领的域（新增的域自动落进这一路） |
+| `windows-paths (tests-core-media)` | `--only engine,film,render,env,cli,c-style,comp,style,site` |
+| `windows-paths (tests-audio-py-a)`、`(tests-audio-py-b)` | `audio:python` 的 38 个文件按路径奇偶二分 |
+| `windows-paths (tests-audio-node)` | `--only audio --kind node` |
+| `windows-paths (tests-offscreen)` | `--only offscreen` |
+| `windows-paths (tests-api-prod)` | `--only production,qa,governance,lab,assets,pathtrace,routes` |
+| `windows-paths (tests-agent-layer)` | `--only agent-layer` |
 
-非矩阵的 `windows-paths` 汇总各路：都通过才绿，PR 仅触及纯文档、许可文本、REUSE、作品站静态资源、导演规范或案例说明等非跨平台路径（`run_windows=false`）时按路径过滤跳过 `windows-paths-matrix`，并由 `windows-paths` 汇总门清晰打印跳过原因退出 0，必需检查名不变。按上述四路 `windows-2025` 分片实测耗时加上每路约 2 分钟环境准备（检出、`npm ci`、`pip` 与字体子集）估算，单次跳过可节省约 **34.5 分钟 Windows 机器时间**（按 GitHub Actions Windows 2× 计费倍率折合约 **69 分钟计费额度**，并缩短约 9–10 分钟 PR 等待耗时）。每一路各上传 `windows-paths-<一路>` 报告。分片同样由「分片不重不漏」守着。本机复现不必分片：
+非矩阵的 `windows-paths` 汇总各路：都通过才绿，PR 仅触及纯文档、许可文本、REUSE、作品站静态资源、导演规范或案例说明等非跨平台路径（`run_windows=false`）时按路径过滤跳过 `windows-paths-matrix`，并由 `windows-paths` 汇总门清晰打印跳过原因退出 0，必需检查名不变。每一路各上传 `windows-paths-<一路>` 报告。分片同样由「分片不重不漏」守着。本机复现不必分片：
 
 ```powershell
 npm ci
@@ -174,51 +173,20 @@ node tests/ci/windows-paths.mjs
 
 PowerShell 调 `npm.ps1` 时会吞掉单独的 `--`，参数传不到脚本里，所以要传参数时直接用 `node` 调入口。`windows-paths.mjs` 在 macOS 和 Linux 上也能跑，别名用符号链接代替目录联接。
 
-### blender（托管 Linux 上实跑 Blender 测试）
+### blender（托管 Linux 上取锁定的 Blender 并跑环境体检）
 
-独立检查，不进四个汇总门，也不按路径分流；每个 PR 与推 main 都跑，`release.yml` 经 `workflow_call` 复用时不跑（任务的 `if` 判 `inputs.from_call` 为空，与 filter 同一口径），免得给早于本任务的旧标签发布时检出的代码里没有取包脚本、挡住建草稿 Release。`node tools/env/fetch-blender.mjs --dir ~/.cache/beiming-blender` 从官方目录下载 `tools/env/spec.json` 登记的 linux-x64 包，先核对包的 SHA-256、解包后再核对主程序的 SHA-256，任一不符就删掉这次的文件并非零退出；目录里已有且主程序哈希相符时直接复用（CI 按包哈希缓存解包结果）。暂存目录用 `mkdtemp` 建在目标的上级、每次独占；只往不存在的路径或空目录里装，`--dir` 指到非空目录时（哪怕是以前装的旧版本）以退出码 2 拒绝；脚本任何时候都不删目标目录里的东西，换版本要换一个新目录。打印出的主程序路径写进 `BEIMING_BLENDER`，Blender 的用户配置隔离到 `$RUNNER_TEMP/blender-user`（`BLENDER_USER_RESOURCES`）。接着跑 `node tools/env/doctor.mjs --quick`，只认 `blender.runtime` 为 `pass`；最后实跑 `node --test 'beiming/sources/blender/*.test.mjs'`，TAP 报告由 `node tests/ci/blender-skips.mjs` 读回：没写原因的跳过（如 `{ skip: !BLENDER }`）、原因不在脚本里 `ALLOWED` 名单上的跳过（「本机没有 Blender」、版本不对、没有 Python 等都不在名单上）、报告读不到或零用例，都判失败。名单只放与 Blender 无关、在托管 Linux 上必然跳过的原因：核心渲染程序没编好或起不来、第 17 级标准答案目录没配、只在 Windows 上测、S19 场景脚本不在仓库里。另装了无头运行要的 X11 客户端库与 GL/EGL 加载器，以及与 render 同一份 FFmpeg（`s14.test.mjs` 要用）。任务汇总写冷、热缓存下取包与测试各自的耗时。本机复现（Linux x64）：
+独立检查，不进四个汇总门，也不按路径分流；每个 PR 与推 main 都跑，`release.yml` 经 `workflow_call` 复用时不跑（任务的 `if` 判 `inputs.from_call` 为空，与 filter 同一口径）。`node tools/env/fetch-blender.mjs --dir ~/.cache/beiming-blender` 从官方目录下载 `tools/env/spec.json` 登记的 linux-x64 包，先核对包的 SHA-256、解包后再核对主程序的 SHA-256，任一不符就删掉这次的文件并非零退出；目录里已有且主程序哈希相符时直接复用（CI 按包哈希缓存解包结果）。暂存目录用 `mkdtemp` 建在目标的上级、每次独占；只往不存在的路径或空目录里装，`--dir` 指到非空目录时（哪怕是以前装的旧版本）以退出码 2 拒绝；脚本任何时候都不删目标目录里的东西，换版本要换一个新目录。打印出的主程序路径写进 `BEIMING_BLENDER`，Blender 的用户配置隔离到 `$RUNNER_TEMP/blender-user`（`BLENDER_USER_RESOURCES`）。接着跑 `node tools/env/doctor.mjs --quick`，只认 `blender.runtime` 为 `pass` 且主程序已核对；这个任务不跑 Blender 的测试。另装了无头运行要的 X11 客户端库与 GL/EGL 加载器。任务汇总写冷、热缓存下取包的耗时。本机复现（Linux x64）：
 
 ```sh
 export BEIMING_BLENDER="$(node tools/env/fetch-blender.mjs --dir ~/.cache/beiming-blender)"
 node tools/env/doctor.mjs --quick
-node --test 'beiming/sources/blender/*.test.mjs'
-```
-
-要编好的核心渲染程序的几项实渲对照（`core-parity.test.mjs` 等）在这个任务里照旧以「没有编好的核心渲染程序」一类原因跳过，在名单上放行。
-
-### conformance-5090（帧源一致性，RTX 5090 自托管运行器，限 10 分钟）
-
-工作流在 `.github/workflows/conformance-5090.yml`，与 ci.yml 分开，不进 ci.yml 的必需检查。
-
-- **PR**：先跑轻量 `filter`（托管 runner，限 5 分钟），`tests/ci/conformance-filter.mjs` 判定变更路径是否触及帧源与一致性边界：`beiming/sources/`、`beiming/host/`、`beiming/kernel/conformance/`、`beiming/kernel/contracts/source/`、`beiming/kernel/contracts/meta/`、`beiming/calib/`（按整段目录匹配，`beiming/sources-notes/` 不算；路径原样比较，前导空格的顶层目录 ` beiming/sources/` 不算；`--null` 时 `\` 是文件名里的普通字符，根目录的 `beiming\sources\notes.txt` 不算，不带 `--null` 手工传 Windows 路径时才把 `\` 当分隔符）。差异用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA"`：`-z` 配 `--null`，中文与制表符路径不会被 git 转义成引号串；三点差异看整个 PR，不只最后一个提交。只改 `beiming/api` 等其他目录、`docs/`、`site/` 的 PR 输出 `frame_sources_changed=false`，不排显卡队。
-- **信任边界**：显卡任务与夜间重建跑在自托管机器上，只接同仓分支的 PR（`github.event.pull_request.head.repo.full_name == github.repository`）；fork 来的 PR 只跑 `filter`，显卡任务跳过，要跑由维护者把分支推到本仓库。
-- **夜间**（schedule，北京时间 02:00；也可 workflow_dispatch / workflow_call）：`exam`（考试）→ `conformance-5090` → `nightly-rebuild`（夜间重建），一致性排在考试之后、夜间重建之前。`nightly-rebuild` 的条件显式写 `!cancelled() && needs['conformance-5090'].result == 'success'`：不写状态函数会被套上隐式 `success()`，夜间链里祖先 `filter` 是 skipped，会把夜间重建连带跳过。考试（`node beiming/bench/exam.mjs`）与夜间重建（`node tools/nightly/rebuild.mjs`）均无条件真实执行，不再使用 `hashFiles` 假绿跳过：入口缺失、题库为空或契约/评测不通过、无头浏览器不可用（exit 3）或重建哈希失配时直接以非零退出码失败。`workflow_call` 有输入 `mode`（默认 `nightly`）：调用方即使是 PR 也走夜间链，且调用方须显式授予只读 `permissions: { contents: read, actions: read }`（被调用工作流无法提升调用方令牌权限）；传 `mode: pr` 才走 `filter` 分支。从 PR 调用 `workflow_call` 时 `github.event_name` 也是 `pull_request`，所以另有内部布尔输入 `from_call`（默认 `true`，调用方不要传；直接由 `pull_request` 触发时没有 inputs，为假）区分两者，传 `mode: ''` 也走夜间链。
-- **显卡任务跑什么**：先确认无头浏览器可用，再真起停一次 three 帧源（只有空的浏览器版本目录时第一步也会过，而 `render.test.mjs` 起不了帧源就 `t.skip`、整步照绿；两步任一不过都 exit 3），再跑一致性套件、校准检查和帧源实渲测试（`beiming/sources/three`、`beiming/sources/blender`、`beiming/host/page`）；three 实渲测试用 TAP 报告单独跑并落盘，再由 Node 读回核对：读不到文件、没有用例、汇总里跳过数非零或出现 `# SKIP` 都不过（exit 3；预检之后测试自己再起帧源仍可能起不来而 `t.skip`，`node --test` 照样退出 0；不用 `tee` / `grep`，缺命令或文件读不了时 `if grep` 会当成没有跳过放行；Blender 测试在没有 Blender 的机器上可以跳过，不查）；只读表的测试把 Three 的 `render()` 改坏也全绿，实渲测试会红。
-- **显卡队**：运行器标签 `[self-hosted, linux, x64, rtx5090]`，`concurrency: gpu-5090` 串行、不取消进行中的任务。仓库变量 `BEIMING_5090_RUNNER` 设为 `true`（运行器注册好之后由维护者设置）之前，显卡任务一律跳过，不会卡在排队里。同组最多一个在跑、一个在排（pending），再来的会顶掉排着的那个，所以只有 `conformance-5090` 进这个组。
-
-- **夜间治理采集与跨夜预算缓存**：`exam` 具备只读 `actions: read` 权限，启动即通过 `tools/nightly/ci-workflow.mjs resolve-window` 读取 GitHub 运行不可变的原始 `created_at` 锁定最近一个已结束的 UTC 日历日，写入 `out/exam/nightly-date.txt` 并随 `nightly-exam-report` 产物保留 **30 天**（覆盖 GitHub 完整 30 天重跑窗口，跨午夜排队、重跑失败作业与整轮重跑均不漂移）。`nightly-rebuild` 具备独立串行并发组 `nightly-rebuild-${{ github.ref }}`（按完整引用隔离同名分支与标签，且不占 `gpu-5090`）与只读 `actions: read`，先按完整 `GITHUB_REF`（仅对 `refs/heads/*` 与 `refs/tags/*` 执行查询并逐项要求 `item.ref === fullRef`，PR `workflow_call` 下的 `refs/pull/*` 直接跳过缓存恢复与保存）从隔离前缀 `nightly-rebuild-state-v2-` 中挑选不晚于本次采集日的最新精确键恢复缓存，并在 `nightly` 步骤入口紧跟 `set -euo pipefail`（早于 `npm ci` 与所有缓存读写）逐字核对 `cache-matched-key == restore_key`（非精确前缀命中立即清除 `.nightly-state` 退出读写路径），再经 `ci-workflow.mjs preflight-git` 静默核验完整历史与 `--since-as-filter`（不透传 Git stderr），并显式传 `--date "$NIGHTLY_DATE" --governance` 采集该日窗全部非合并提交（报告通过 `governanceSources` 区分未接入、文件缺失、截至采集日无记录、历史行缺少通过题数与显式实测为零，文件与显式历史输入均按采集日截断）。产物落于 `out/nightly-rebuild/`（`report.json`、`report.md`、`board-controllability.json`、`controllability.jsonl`）随 `nightly-rebuild-report` 上传；跨夜预算状态通过独立的 `actions/cache/save`（保存键为 `nightly-rebuild-state-v2-${{ github.ref_name }}-${{ steps.prep.outputs.nightly_date }}-${{ github.run_id }}-${{ github.run_attempt }}`）经 `ci-workflow.mjs check-prev-cache / update-budget-cache` 共享同一份严格交叉自洽判定（限定 `exitCode ∈ {0, 1}`、先于帧数检查核对同层状态与生产截止时间下界、并在保存前完整枚举同 `GITHUB_REF` 远端缓存确认无更新采集日，分页超限时 fail-closed）。
-
-```sh
-git diff -z --name-only --no-renames origin/main...HEAD | node tests/ci/conformance-filter.mjs --null   # 本 PR 会不会排显卡队
-node tools/nightly/ci-workflow.mjs resolve-window --out out/exam/nightly-date.txt                       # 锁定最近一个已结束 UTC 日历日（跨午夜重现可加 --now <ISO> 或 --date <YYYY-MM-DD>）
-node beiming/bench/exam.mjs --out out/exam                                                              # 夜间第一步：公开题库校验与离线基准考试核验
-node --input-type=module -e "const { startSource } = await import('./beiming/host/page/host.mjs'); const s = await startSource(); await s.stop();"   # 预检先确认帧源起得来；跑套件时再由 Node 核对 Three 的 TAP 报告 0 跳过
-node --test 'beiming/kernel/conformance/*.test.mjs' 'beiming/calib/*.test.mjs' \
-  'beiming/sources/blender/*.test.mjs' 'beiming/host/page/*.test.mjs'   # 显卡任务跑的套件（three 实渲测试单独跑，见下面几行）
-# three 实渲测试：TAP 落盘后由 Node 读回核对，读不到、没有用例、有跳过都 exit 3；测试自己失败按它的退出码（与工作流同一段；包在子 shell 里，exit 不会关掉终端）
-( TAP=/tmp/conformance-5090-three.tap; rc=0
-  node --test --test-reporter=tap 'beiming/sources/three/*.test.mjs' > "$TAP" || rc=$?
-  TAP="$TAP" node --input-type=module -e "import fs from 'node:fs'; const tap = fs.readFileSync(process.env.TAP, 'utf8'); process.stdout.write(tap); if (!/^# tests [1-9]/m.test(tap) || /^# skipped [1-9]/m.test(tap) || /# SKIP\b/.test(tap)) { console.error('::error::5090 上 three 实渲测试有被跳过或未产出有效 TAP，不能当绿灯'); process.exit(3); }" || exit $?
-  test "$rc" -eq 0 || exit "$rc" )
-NIGHTLY_DATE="$(node tools/nightly/ci-workflow.mjs read-date --file out/exam/nightly-date.txt)"
-node tools/nightly/rebuild.mjs --date "$NIGHTLY_DATE" --governance --out out/nightly-rebuild            # 夜间第三步：按锁定日期文件执行加锁探针重建与治理遥测（完整 5 阶段另加 --run-pipeline --published --backend linux-vulkan-5090 --stage-results ...）
 ```
 
 ## 金标准首次采集
 
 smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 SwiftShader 模拟时是 `<系统>-swiftshader`）。比对工具与清单格式归 `tools/baseline/`、`docs/style-baselines/POLICY.md`（基线工作包）。`tests/golden/linux-swiftshader/manifest.json` 已审批入库，CI 默认执行比对；其他尚未建基线的平台在 `--golden auto` 下会直接跳过采集（避免每次空耗 3–4 分钟只采不比）。需要为新平台首次采集候选时，可按环境二选一：
 
-- **远程 / CI 采集**：在目标环境显式运行 `node tests/ci/smoke-render.mjs --only golden --golden capture --platform <平台键>`（CI 冒烟若产出 `out/ci/smoke/golden-capture/` 会随 `golden-capture-linux-swiftshader` 上传），再用 `gh run download <运行编号> -n <工件名> -D .` 在仓库根目录解开，文件会落在 `tests/golden/<平台键>/`。
+- **远程 / CI 采集**：在目标环境显式运行 `node tests/ci/smoke-render.mjs --only golden --golden capture --platform <平台键>`（CI 的 golden 一路若产出 `out/ci/golden/golden-capture/` 会随 `golden-capture-linux-swiftshader` 上传），再用 `gh run download <运行编号> -n <工件名> -D .` 在仓库根目录解开，文件会落在 `tests/golden/<平台键>/`。
 - **本机直接采集**：在目标平台运行 `node tools/baseline/golden.mjs capture --set <集合> --platform <平台键>`，工具会在 `tests/golden/<平台键>/manifest.json` 写出待审批候选，并在截帧目录生成包含全部帧的审批总览 `contact.png`。
 
 审批与提交步骤：
@@ -237,6 +205,15 @@ smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 
    - 跑整套 CI，静帧按 1920x1040 出；
    - 建草稿 Release：正文取自 CHANGELOG 的对应段落，有 `docs/rights/RELEASE-FOOTER.md` 时把它附在末尾作署名区块；附件是接触印与静帧压缩包。
 4. 维护者在 Releases 页核对说明与附件后，点「发布」。发布是公开、不可撤回的动作，流水线不会自动完成。
+
+### npm 内容包 `beiming-engine`
+
+内容包只带风格、卡、手册、路线模版，连同它们引用到的文件、总目录、找和取的命令、许可与署名；案例归档和影片工程只在仓库里。发布是公开动作，由维护者自己登录 npm 后执行，agent 不新建、不读取 npm 令牌。
+
+1. 在 main 上生成发布目录：`npm run content -- pack --to out/npm/beiming-engine`（预发布加 `--pkg-version 1.0.0-rc.0`）。目录必须是空的。
+2. 进目录看清单：`npm pack --dry-run`；想先自己装一遍，`npm pack` 出压缩包，在空目录里 `npm install <压缩包>` 后跑 `npx beiming-engine find 水墨`、`npx beiming-engine get <编号> --to <空目录>`。
+3. 发布：预发布 `npm publish --tag next`，正式版 `npm publish`。
+4. 两套外部风格库的快照（`cases/vendor/` 下的两个目录）现在随包分发，许可与署名一并带上；自研的净室版逐式替换完以后，下一版内容包去掉这两份快照，`THIRD-PARTY.md` 的许可清单同步删掉那两行。
 
 `node tests/ci/changelog.mjs notes vX.Y.Z --package package.json` 可以在本机预览说明，并检查版本号是否对得上；`notes --unreleased` 预览还没发布的部分（含片段）。
 

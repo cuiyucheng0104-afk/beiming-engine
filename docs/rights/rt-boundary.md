@@ -12,7 +12,7 @@
 | 许可 | vork Preview License（上游清单里的标识是 `LicenseRef-vork-Preview`）；原文以发行包里的 `LICENSE` 为准 |
 | 实际运行的发行版 | `0.5.1`（`--version` 报的短提交 `626653ebf900`），发布于 2026-11-11 |
 | 渲染器在哪 | 不随本仓库分发；每台机器单独取得官方发行包、核对 sha256，用环境变量 `BNE_RT_BIN` 指向可执行文件 |
-| 锁定记录 | [engine/native/rt.lock.json](../../engine/native/rt.lock.json)（版本、各平台归档 sha256、实测到哪一步） |
+| 锁定记录 | `engine/native/rt.lock.json`（版本、各平台归档 sha256、实测到哪一步；已随 B 路线运行时移出本仓库） |
 
 ## 允许（我们正在做的）
 
@@ -33,4 +33,4 @@
 - 条款里没有单列的情形（例如复制一小段代码）按最保守的理解处理：不做。本页是我们的理解，不是法律意见。
 - 同一台机器、同一驱动、同一版本、同一种子的结果可以复现；不同显卡之间不保证逐像素一致，所以不同平台的结果不互相当成绩引用。
 
-相关：[fsl-boundary.md](fsl-boundary.md)（B 路线另一个外部运行时的边界）、[授权登记](register.md) 的 R14、[THIRD-PARTY.md](../../THIRD-PARTY.md) 第 1 节。
+相关：[fsl-boundary.md](fsl-boundary.md)（B 路线另一个外部运行时的边界）。本页是历史记录：调用它的代码已随 B 路线的实现移出本仓库。

@@ -1,4 +1,4 @@
-// 离屏出片 · pull-lease/0.1 分布式切片离线单测（PBT、心跳续租、超时回收、坏节点 Fail-Closed 隔离、安全边界、双向线协议互操作；无 GPU，仅真实 FFmpeg 合并项在缺 FFmpeg 时跳过）
+// 离屏出片 · pull-lease/0.1 分布式切片离线单测（PBT、心跳续租、超时回收、坏节点 Fail-Closed 隔离、安全边界、线协议往返；无 GPU，仅真实 FFmpeg 合并项在缺 FFmpeg 时跳过）
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -9,8 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertWorkerOutcome, buildLocalWorkerArgv, planShards, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
-import { assertShardId, createPullLeaseFarmServer, resolveSafeWorkPath, runPullLeaseWorker, schedulePullLeaseShards } from '../../tools/offscreen/pull-lease-farm.mjs';
-import { createLocalFsCas, createLocalPullQueue, createPullLeaseClient, createPullLeaseServer, PullLeaseError } from '../../beiming/jobs/index.mjs';
+import { assertShardId, createFarmPullLeaseClient as createPullLeaseClient, createPullLeaseFarmServer, PullLeaseError, resolveSafeWorkPath, runPullLeaseWorker, schedulePullLeaseShards } from '../../tools/offscreen/pull-lease-farm.mjs';
 import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -293,10 +292,9 @@ test('CLI 参数契约与回归：非法参数/daemon/ready-file 重合退出 2�
   assert.match(JSON.parse(envFail.stdout).error.code, /^env\./);
 });
 
-test('双向 HTTP 线协议互操作：beiming/jobs 客户端 ↔ farm 服务端，以及 farm worker ↔ beiming/jobs 服务端', async (t) => {
+test('HTTP 线协议往返：farm 客户端经 enqueue → claim → heartbeat → 上传 → complete → getJob 走通 farm 服务端', async (t) => {
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  // ① beiming/jobs createPullLeaseClient → tools/offscreen createPullLeaseFarmServer
   const farmSrv = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q1'), casDir: path.join(dir, 'c1'), authToken: 'interop-tok', defaultLeaseMs: 5000 });
   t.after(() => farmSrv.close());
   const jobsClient = createPullLeaseClient({ baseUrl: farmSrv.url, authToken: 'interop-tok', workerId: 'jobs-cli-1' });
@@ -314,32 +312,6 @@ test('双向 HTTP 线协议互操作：beiming/jobs 客户端 ↔ farm 服务端
   assert.equal(done1.state, 'succeeded');
   assert.equal((await jobsClient.getJob(enq1.jobId)).state, 'succeeded');
 
-  // ② tools/offscreen runPullLeaseWorker → beiming/jobs createPullLeaseServer（无 /farm/v0.1/status 时继续轮询直到 idleExitMs）
-  const jobsQueue = createLocalPullQueue(path.join(dir, 'q2'), { defaultLeaseMs: 5000, maxAttempts: 2 });
-  const jobsCas = createLocalFsCas(path.join(dir, 'c2'));
-  const jobsSrv = await createPullLeaseServer({ queue: jobsQueue, authToken: 'interop-tok' });
-  t.after(() => jobsSrv.close());
-  const enq2 = await jobsQueue.enqueue({ idempotencyKey: 'io-2', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, payload: { ...stubPayload(), shardIndex: 0, shardId: 'shard-000000-000008', from: 0, to: 8 } });
-  let hb2 = 0, enq3 = null;
-  const sum = await runPullLeaseWorker({
-    baseUrl: jobsSrv.url, authToken: 'interop-tok', workerId: 'farm-w-1', leaseMs: 5000, heartbeatMs: 80, pollMs: 25, idleExitMs: 300,
-    executor: fakeExecutor({ delayMs: 120 }),
-    uploadArtifact: async ({ filePath }) => jobsCas.put(fs.createReadStream(filePath), { mime: 'video/mp4', localityGroup: 'local' }),
-    onEvent: async (ev) => {
-      if (ev.type === 'heartbeat') hb2++;
-      if (ev.type === 'completed' && !enq3) {
-        enq3 = await jobsQueue.enqueue({ idempotencyKey: 'io-3', pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, payload: { ...stubPayload(), shardIndex: 1, shardId: 'shard-000008-000016', from: 8, to: 16 } });
-      }
-    },
-  });
-  assert.equal(sum.completed, 2, '无 /farm/v0.1/status 的纯 pull-lease 服务端应持续拉单直到空转超时');
-  assert.ok(hb2 >= 1);
-  for (const jobId of [enq2.jobId, enq3.jobId]) {
-    const snap = await jobsQueue.getJob(jobId);
-    assert.equal(snap.state, 'succeeded');
-    assert.equal(snap.outcome.frames, 8);
-    assert.equal(await jobsCas.has(snap.outcome.artifactUri), true);
-  }
 });
 
 test('P1-1 回归：全部 worker 连续失败被隔离退出后，调度器因无活跃节点立即 Fail-Closed 抛错退出（非超时）', async (t) => {

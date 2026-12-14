@@ -11,7 +11,7 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { meshBounds } from '../../engine/form/bvh.js';
-import { packGlb, parseGlb } from '../../engine/native/bridge/quantize.mjs';
+import { packGlb, parseGlb } from '../../tools/lib/glb.mjs';
 import { buildAtlasGuide } from '../../engine/paint/atlas-project.js';
 import { launchBrowser, resolveAngle } from '../../engine/render/lib/gpu.mjs';
 import { createServer } from '../../engine/render/lib/server.mjs';

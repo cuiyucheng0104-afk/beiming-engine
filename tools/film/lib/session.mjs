@@ -9,7 +9,7 @@
 // --to 提前停、失败、被中断都不更新。作品描述包（engine/production/state.js）按它找「最近一次运行」，再看那次的 kind 与 status。
 // run.json 字段（附录 C8，兼容 engine/production/project.js 的 validateRenderResult）：
 //   schemaVersion 1、kind、final、status、outcome、projectId、shotId（整片 film）、route、backend、sourceCommit、dirty、argv、rerun、
-//   tools{node,playwright,browser,ffmpeg,python?,raea?}、actualDevice、actualGraphicsBackend、actualEncoder、softwareFallback、
+//   tools{node,playwright,browser,ffmpeg,python?}、actualDevice、actualGraphicsBackend、actualEncoder、softwareFallback、
 //   profile、expected、output{path,sha256,width,height,fps,frames,pixFmt,color,audio}、outputs[{path,sha256,kind}]、
 //   frameHashes（解码后的逐帧 md5）、timing{步骤: 秒}、steps[]、technicalAcceptance{status, evidence[], by}、
 //   creativeAcceptance{status, reviews[]}、gates、warnings[]、notes[]、error、legacyRestored[]、repoTouched[]
@@ -140,7 +140,7 @@ export function planSession({ kind, filmArg, opts }) {
   const film = loadFilm(filmArg, { page: opts.page ? path.resolve(opts.page) : null });
   warnings.push(...film.warnings);
   const useOffscreen = resolveRenderer(film, opts.renderer) === 'offscreen';
-  const usesPage = film.route !== 'b' && !useOffscreen && (film.route !== 'd' || film.pathtrace?.overlay === 'page');
+  const usesPage = !useOffscreen && (film.route !== 'd' || film.pathtrace?.overlay === 'page');
   if (usesPage && !fs.existsSync(path.join(film.pageDir, 'index.html'))) {
     throw new FilmError(EXIT.USAGE, 'page-missing', `页面目录 ${rel(film.pageDir)} 下没有 index.html`, film.pageDir === film.dir ? '页面型作品（A / C）要有 index.html；用 film new 生成的作品自带' : '检查 --page 或 film.json 的 page');
   }
@@ -154,21 +154,13 @@ export function planSession({ kind, filmArg, opts }) {
       throw new FilmError(EXIT.USAGE, 'entry-missing', `${rel(film.dir)} 下找不到光追场景入口 ${film.entry || 'scene.ts'}`, 'D 路线作品默认以 scene.ts 为入口；用 npm run new -- d <名字> 生成');
     }
   }
-  // B：原生运行时按真实路径打包 film.tsx，作品目录若是指向仓库外的链接，../../engine/native 就找不到
-  if (film.route === 'b') {
-    let real = film.dir;
-    try { real = fs.realpathSync(film.dir); } catch { /* 上面已确认存在 */ }
-    const rr = path.relative(fs.realpathSync(ROOT), real);
-    if (rr.startsWith('..') || path.isAbsolute(rr)) throw new FilmError(EXIT.USAGE, 'native-outside', `B 路线作品目录的真实位置不在仓库里（${real}）：原生运行时按真实路径打包 film.tsx，../../engine/native 会找不到`, '把作品目录本身放进仓库的 films/ 下（不要用指向仓库外的链接）');
-  }
   const fonts = fontsCheck(film);
   if (fonts && !fonts.ok) throw new FilmError(fonts.exitCode, fonts.code, fonts.message, fonts.hint);
   if (opts.size && opts.final) throw new FilmError(EXIT.USAGE, 'size-final', '--final 只按交付档位出片，不能再用 --size 改画幅', '要别的画幅就换档位：--profile <档位>');
   const size = opts.size ? parseSize(opts.size) : null;
-  if (size && film.route === 'b') throw new FilmError(EXIT.USAGE, 'size-native', 'B 路线的画幅来自 film.json（native.mjs 与 film.tsx 都读它），不能用 --size 覆盖', '改 film.json 的 size');
   const profile = resolveProfile(film, { override: opts.profile || null, size }, warnings);
   let width = profile.width, height = profile.height;
-  if (kind === 'animatic' && film.route !== 'b' && !size) {
+  if (kind === 'animatic' && !size) {
     const even = v => Math.max(16, Math.round(v / 4) * 2);
     width = even(width); height = even(height);
     notes.push({ code: 'animatic-half', message: film.route === 'd' ? `预演按半分辨率 ${width}×${height} 渲染（preview 档，${film.pathtrace?.animaticSpp || 4} SPP）` : `预演按半分辨率 ${width}×${height} 渲染，后期开关由页面读 previs=1 决定` });
@@ -182,10 +174,6 @@ export function planSession({ kind, filmArg, opts }) {
   }
   const fps = profile.fps;
   const frames = framesAt(film, fps, warnings);
-  if (film.route === 'b' && (profile.width !== film.width || profile.height !== film.height || fps !== film.fps)) {
-    throw new FilmError(EXIT.CONTRACT, 'profile-native-mismatch', `档位 ${profile.id} 要 ${profile.width}×${profile.height}@${fps}，但 B 作品的 film.json 是 ${film.width}×${film.height}@${film.fps}（原生渲染按 film.json 出片）`,
-      `改 film.json 的 size / fps 与档位一致，或换档位（--profile）`);
-  }
   // 镜头表按本次帧率换算（与生效描述 film.effective.json 同一个函数）；有镜头换算后一帧不剩时在这里拒绝
   const k = fps / film.fps;
   const shots = k === 1 ? film.shots : retimeShots(film.shots, k, frames, { oldFrames: film.frameCount });
@@ -199,7 +187,7 @@ export function planSession({ kind, filmArg, opts }) {
   const sizeWork = kind === 'build' && !!size;
   if (sizeWork) warnings.push({ code: 'size-not-deliverable', message: `按 --size ${size[0]}x${size[1]} 改了画幅：这是工作版，不是交付件——不跑机器 QA（档位 ${profile.id} 要 ${profile.baseWidth}×${profile.baseHeight}），只核对帧数、画幅、帧率与音轨；要交付请换档位：--profile <档位>` });
   // 本次规格与 film.json 不同、又要交给机器 QA 的（页面型路线的 build）：开运行目录后写生效描述
-  const effective = kind === 'build' && !sizeWork && film.route !== 'b' && differs(film, { width, height, fps, frames });
+  const effective = kind === 'build' && !sizeWork && differs(film, { width, height, fps, frames });
   return { film, profile, width, height, fps, frames, shots, cuts, markFrames, query, audio, outRoot, size, sizeWork, effective, warnings, notes };
 }
 
@@ -215,7 +203,7 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   const tools = toolVersions({ python: py });
   const git = gitInfo();
   // 子进程环境：TMPDIR 指到运行目录（结束整体删掉）；Python 子进程统一 UTF-8 输出、PYTHONPATH 前置仓库根（tools/env/py.mjs 同口径）；
-  // PYTHON 指向选中的解释器，给 .sh 声音脚本与 engine/native/prepare.mjs 这类按旧约定读 PYTHON 的入口；
+  // PYTHON 指向选中的解释器，给 .sh 声音脚本这类按旧约定读 PYTHON 的入口；
   // 独立计量回执与产物清单环境变量由本编排进程独享并统一写出，不透传给子渲染器（防止多路静帧互相覆盖）
   const usageReceiptFile = process.env[USAGE_RECEIPT_ENV] || null;
   const env = pythonEnv(isolatedEnv(process.env, run.tmp), { root: ROOT });
@@ -227,7 +215,7 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   const ctx = {
     command, kind, final: !!opts.final, opts, film, profile, width, height, fps, frames, shots, cuts, markFrames, query, audio,
     outRoot, run, lock, pyInfo: py, python: py.cmd, pythonArgs: py.args, pythonExe: py.executable, sh: sh.path, tools, git, env, usageReceiptFile, warnings, notes, startedAt: new Date().toISOString(), repoBefore,
-    art: {}, meta: {}, steps: [], timing: {}, qa: null, technical: null, gpu: null, nativeDevice: null, raea: null, ptRuntime: null, outputs: [],
+    art: {}, meta: {}, steps: [], timing: {}, qa: null, technical: null, gpu: null, nativeDevice: null, ptRuntime: null, outputs: [],
     sizeWork: !!p.sizeWork, filmEffective: null,
     legacy: new Legacy(path.join(run.work, 'legacy-backup')), media, rel, hashTree, hashJson, fileHash, supports,
     log: m => process.stderr.write(`${m}\n`),
@@ -268,7 +256,6 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
 
 // --audio 覆盖：none | x.wav（直接用这条混音）| x.py / x.sh / x.mjs（跑这个声音脚本）；路径相对当前目录
 function audioOverride(film, raw) {
-  if (film.route === 'b') throw new FilmError(EXIT.USAGE, 'audio-native', 'B 路线的声音由 film.json 的 native.audio 在准备阶段生成，不能用 --audio 覆盖', '改 film.json 的 native.audio');
   if (raw === 'none') return { mode: 'none', override: true };
   const p = path.resolve(raw);
   if (!fs.existsSync(p)) throw new FilmError(EXIT.USAGE, 'audio-missing', `--audio 指的文件不存在：${raw}`);
@@ -282,25 +269,23 @@ function audioOverride(film, raw) {
 // 缺什么一次说清，退出码 3（不先渲十分钟再在混音一步失败）。查哪些项按路线与这次要做的步骤定：
 //   全部  ffmpeg（≥ 7）、python（联系表与播放页要 Pillow，另查 PIL）
 //   A / C  browser（无头 Chrome）；出片且有声音、又没有 Node 封装（engine/render/lib/mux.mjs）时 sh（engine/render/mux.sh）
-//   出片 / 预演要跑声音脚本、拍点核对或 B 的原生素材准备时  python:audio（Python 3.12 + numpy / scipy / numba / soundfile / soxr / Pillow）
-//   B      browser（素材准备导出 GLB）、raea（RAEA_BIN 指向的原生运行时）
+//   出片 / 预演要跑声音脚本或拍点核对时  python:audio（Python 3.12 + numpy / scipy / numba / soundfile / soxr / Pillow）
 export function preflightNeeds(ctx) {
   const r = ctx.film.route;
-  const page = r !== 'b' && r !== 'd';
+  const page = r !== 'd';
   const isOffscreen = resolveRenderer(ctx.film, ctx.opts?.renderer) === 'offscreen';
   const dOverlay = r === 'd' && ctx.film.pathtrace?.overlay === 'page';
   const a = ctx.audio;
   const script = a.mode === 'script' ? path.extname(a.path).toLowerCase() : null;
   const delivers = ['build', 'animatic'].includes(ctx.kind);
   const needs = new Set(['ffmpeg', 'python']);
-  if ((page && !isOffscreen) || r === 'b' || dOverlay) needs.add('browser');
+  if ((page && !isOffscreen) || dOverlay) needs.add('browser');
   // 封装要 sh 只在渲染器 v2 的 Node 封装（engine/render/lib/mux.mjs）还没有时
   const muxNeedsSh = !fs.existsSync(path.join(ROOT, 'engine/render/lib/mux.mjs'));
-  if ((page || r === 'd') && ctx.kind === 'build' && a.mode !== 'none' && muxNeedsSh) needs.add('sh');
+  if (ctx.kind === 'build' && a.mode !== 'none' && muxNeedsSh) needs.add('sh');
   if (script === '.sh') needs.add('sh');
-  const audioPython = (page || r === 'd') ? delivers && (script === '.py' || script === '.sh' || (ctx.film.cuecheck && a.mode !== 'none')) : true;
+  const audioPython = delivers && (script === '.py' || script === '.sh' || (ctx.film.cuecheck && a.mode !== 'none'));
   if (audioPython) needs.add('python:audio');
-  if (r === 'b') needs.add('raea');
   return [...needs];
 }
 
@@ -356,15 +341,8 @@ async function knownStatuses() {
   return statusVocab;
 }
 
-// 实际编码器：页面型取逐帧视频里 x264 自报的参数，封装时若重编码再接上封装的编码器；原生取运行时日志
+// 实际编码器：页面型取逐帧视频里 x264 自报的参数，封装时若重编码再接上封装的编码器；光追取光追步骤记下的编码器
 function encoderOf(ctx) {
-  if (ctx.film.route === 'b') {
-    if (ctx.kind === 'stills' || ctx.kind === 'render') return ctx.art.frames ? 'PNG（原生运行时 render --at）' : null;
-    if (ctx.nativeDevice?.encoder) return ctx.nativeDevice.encoder;
-    const o = ctx.outputInfo;
-    // canary.2 的日志不报编码器名：按码流如实记录（档次、级别），不猜是哪家编码器
-    return o ? `${String(o.codec || 'h264').toUpperCase()} ${o.profileName || ''}${o.level ? ` @ L${o.level / 10}` : ''}（原生运行时内置编码器；运行时日志没有报编码器名，按码流记录）`.replace(/\s+（/, '（') : null;
-  }
   if (ctx.film.route === 'd') {
     if (ctx.kind === 'stills' || ctx.kind === 'render') return ctx.art.frames ? 'PNG（threert-render 无损路径追踪静帧）' : null;
     const v = ctx.meta.pathtrace?.encoder;
@@ -397,7 +375,7 @@ export function runJsonBody(ctx, extra = {}) {
     title: ctx.film.title, film: ctx.film.relDir, runId: ctx.run.id, runDir: rel(ctx.run.dir), command: `film ${ctx.command}`,
     startedAt: ctx.startedAt, finishedAt: null,
     sourceCommit: ctx.git.commit, dirty: ctx.git.dirty, argv: process.argv.slice(2), rerun: rerunCommand(),
-    tools: { ...ctx.tools, ...(ctx.raea ? { raea: ctx.raea.version } : {}), ...(ctx.ptRuntime ? { pathtrace: ctx.ptRuntime.version } : {}) },
+    tools: { ...ctx.tools, ...(ctx.ptRuntime ? { pathtrace: ctx.ptRuntime.version } : {}) },
     preflight: ctx.preflight || null,
     actualDevice: device || null, actualGraphicsBackend: backend || null,
     actualEncoder: encoderOf(ctx),
@@ -495,15 +473,14 @@ export const METERED_COMMANDS = Object.freeze({
 });
 // 各条出帧路线的显卡秒计量来源（口径统一见 engine/render/lib/usage.mjs）：
 //   每条路线都在起渲染子进程前通过 addUsageRecord 登记计量记录，收尾时经子进程退出核验且全部记录写好定稿（final: true）才相加；
-//   任一子模式或运行时拿不准真实显卡秒（如守护进程、原生运行时缺分段计时、光追缺 timings_ms）时在定稿写 unmetered，
+//   任一子模式或运行时拿不准真实显卡秒（如守护进程、光追缺 timings_ms）时在定稿写 unmetered，
 //   这里一律省略 cost 并输出 costGap（宁可标不完整进待补账也不报假完整）。
 export const ROUTE_USAGE = Object.freeze({
   page: { metered: true, by: 'engine/render/video.mjs（出片、预演）与 engine/render/still.mjs（静帧、帧段）：运行记录的 usage（--daemon 标 unmetered）' },
   offscreen: { metered: true, by: 'engine/offscreen/cli.mjs 的 --usage 计量文件（流水线在途帧不重复计；接入守护进程标 unmetered）' },
-  b: { metered: true, by: 'engine/render/native.mjs 运行记录的 usage（认 times.ms_per_frame 的 wall - sink；无分段计时或渲染中途中断标 unmetered）' },
   d: { metered: true, by: 'tools/film/lib/pathtrace-steps.mjs 写出的计量文件（仅计成片帧 trace_ms + readback_ms，排除 QA 对照帧；在途无分段计时标 unmetered 并保留已核实小计）' },
 });
-export const usageRoute = ctx => (ctx.film?.route === 'b' ? 'b' : ctx.film?.route === 'd' ? 'd' : ctx.opts?.renderer === 'offscreen' ? 'offscreen' : 'page');
+export const usageRoute = ctx => (ctx.film?.route === 'd' ? 'd' : ctx.opts?.renderer === 'offscreen' ? 'offscreen' : 'page');
 export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command);
 
 // 登记一份渲染器的用量记录（运行记录或 --usage 计量文件）：在起渲染子进程之前登记，收尾时只认它写好的定稿

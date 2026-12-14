@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// 北冥仓库 · 无 GPU 冒烟出片（CI 的 smoke-render job；本机也能跑）：用小尺寸把四条路线的模版与《北冥》真实走一遍出片链路，
+// 北冥仓库 · 无 GPU 冒烟出片（CI 的 smoke-render job；本机也能跑）：用小尺寸把 A、C、D 三条路线的模版与《北冥》真实走一遍出片链路，
 // 检查帧数、尺寸、音轨、画面不是黑屏 / 纯色，拼一张接触印，再交给 P08 的金标准工具比对（清单缺失时默认跳过采集，显式传 --golden capture 才采集）。
-//   node tests/ci/smoke-render.mjs                          全部阶段（a c b b-render d-render beiming golden）
+//   node tests/ci/smoke-render.mjs                          全部阶段（a c d-render beiming golden）
 //   node tests/ci/smoke-render.mjs --only beiming,golden    只跑其中几段
 //   node tests/ci/smoke-render.mjs --plan                   只打印每段要跑的命令，不执行
 // 软件渲染：CI 上设 BEIMING_ANGLE=swiftshader（Linux 无显卡）；macOS 本机同样用 BEIMING_ANGLE=swiftshader 模拟。
@@ -9,14 +9,11 @@
 // 阶段：
 //   a        new-film a → 字体子集 → film build --size 384x216（统一出片入口）→ 核对成片与联系表
 //   c        new-film c → film build --size 320x180（统一出片入口：事件 → 混音 → 拍点 → 逐帧 → 封装 → 海报）→ 核对成片与海报
-//   b        new-film b → engine/native/prepare.mjs（资产桥导出 GLB、底板、声音；不需要原生运行时）→ 声明的素材齐全、
-//            prepared.json 的哈希与文件一致；再准备一遍，两次产物逐字节相同（资产桥的确定性）
-//   b-render 只在设了 RAEA_BIN（由 node engine/native/runtime.mjs build 从仓内 packages/raea 构建）时运行：film build 按模版原尺寸出片并核对（B 没有小画幅工作版）；没设就跳过
 //   d-render 只在本机安装了 D 路线光追运行时缓存（或设了 BEIMING_PT_BIN）且 GPU 探测可用时运行：new-film d → film build --size 384x216 → 核对成片与中段静帧；无运行时或无 GPU 时跳过
 //   beiming  《北冥》1.5 / 4.0 / 7.6 秒与 lab 自测页 look 的静帧（默认 384x208）→ 不是黑屏、不是纯色
 //   golden   tools/baseline/golden.mjs（P08）：tests/golden/<平台键>/manifest.json 在就 compare，缺失时默认跳过（显式传 --golden capture 才采集并把结果放进 --out）
 //   最后总会把本次的静帧拼成 <out>/contact.jpg（只用来看一眼，不参与判定）。
-// 成片核对（a、c、b-render、d-render）：尺寸、帧数 = round(dur × fps)、帧率、H.264 yuv420p、BT.709 有限范围且标注完整、AAC 48 kHz 立体声、
+// 成片核对（a、c、d-render）：尺寸、帧数 = round(dur × fps)、帧率、H.264 yuv420p、BT.709 有限范围且标注完整、AAC 48 kHz 立体声、
 //   积分响度 −14 ± 1 LUFS、真峰值 ≤ −1.0 dBTP（D07）、中段一帧不是黑屏或纯色。这些是冒烟级的规格核对，完整的机器 QA 门见 tools/qa（P07）。
 // 平台键：默认 <系统>-swiftshader（BEIMING_ANGLE=swiftshader 时；CI 上是 linux-swiftshader）。不是软件渲染时不做金标准比对，
 //   除非用 --golden compare / capture 并用 --platform 指明平台键。
@@ -37,16 +34,14 @@ import {
   inActions, annotate, stepSummary, mdCell, table, fmtSec,
 } from '../../tools/run-tests.mjs';
 
-export const PHASES = ['a', 'c', 'b', 'b-render', 'd-render', 'beiming', 'golden'];
+export const PHASES = ['a', 'c', 'd-render', 'beiming', 'golden'];
 export const DEFAULT_PARALLEL = 2;
 export const DEFAULT_GOLDEN_JOBS = 2;
 export const MAX_GOLDEN_JOBS = 16;
-const PHASE_WEIGHT = { golden: 6, a: 5, c: 4, beiming: 3, b: 2, 'b-render': 2, 'd-render': 1 };
+const PHASE_WEIGHT = { golden: 6, a: 5, c: 4, beiming: 3, 'd-render': 1 };
 const NEEDS = {   // 每段要的能力（预检；缺了 exit 3）
   a: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
   c: ['browser', 'ffmpeg', 'sh', 'python', 'python:numpy+scipy+soundfile+numba'],
-  b: ['browser', 'python', 'python:numpy+soundfile'],
-  'b-render': ['ffmpeg', 'sh', 'python', 'python:numpy+soundfile'],
   'd-render': ['ffmpeg', 'python', 'python:numpy+scipy+soundfile'],
   beiming: ['browser', 'ffmpeg'],
   golden: [],
@@ -65,7 +60,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
 
   --only <阶段,…> / --skip <阶段,…>   阶段：${PHASES.join('、')}
   --out <目录>            产物与报告目录（默认 out/ci/smoke）
-  --parallel, -j [N]      并发阶段数（默认 ${DEFAULT_PARALLEL}；传 1 退回串行；b 始终先于 b-render，输出按规范阶段序）
+  --parallel, -j [N]      并发阶段数（默认 ${DEFAULT_PARALLEL}；传 1 退回串行，输出按规范阶段序）
   --size-a <WxH>          A 模版出片尺寸（默认 384x216，16:9；A 模版按 16:9 构图）
   --size-c <WxH>          C 模版出片尺寸（默认 320x180）
   --size-d <WxH>          D 模版出片尺寸（默认 384x216，16:9）
@@ -82,7 +77,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
   -h, --help              显示本说明
 
 环境：CI 上设 BEIMING_ANGLE=swiftshader；需要 playwright-core 的 chromium-headless-shell、FFmpeg（ffmpeg + ffprobe）、POSIX sh、
-      装了 requirements 的 Python。b-render 另要 RAEA_BIN（没有就跳过）；d-render 另要光追运行时缓存或 BEIMING_PT_BIN 及可用 GPU（没有就跳过）。
+      装了 requirements 的 Python。d-render 另要光追运行时缓存或 BEIMING_PT_BIN 及可用 GPU（没有就跳过）。
 退出码：0 通过；1 失败；2 用法错误；3 环境缺失；4 金标准不一致；124 超时；130/143 被中断`;
 
 const sha256 = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -162,17 +157,9 @@ export function normalizeParallelArgv(argv) {
   return out;
 }
 
-// 构造调度单元：b 与 b-render 同在时编成同一串行链（严格保 b -> b-render），其余阶段各自独立；
-// 并发 > 1 时按预估重量降序排入队列（LPT），降低尾部阻塞；并发 = 1 保持规范顺序
+// 构造调度单元：每个阶段各自独立；并发 > 1 时按预估重量降序排入队列（LPT），降低尾部阻塞；并发 = 1 保持规范顺序
 export function buildExecutionUnits(ids, { parallel = DEFAULT_PARALLEL } = {}) {
-  const hasB = ids.includes('b');
-  const hasBRender = ids.includes('b-render');
-  const units = [];
-  for (const id of ids) {
-    if (id === 'b' && hasBRender) units.push(['b', 'b-render']);
-    else if (id === 'b-render' && hasB) continue;
-    else units.push([id]);
-  }
+  const units = ids.map(id => [id]);
   if (parallel <= 1) return units;
   const order = new Map(PHASES.map((p, i) => [p, i]));
   const weightOf = unit => unit.reduce((sum, id) => sum + (PHASE_WEIGHT[id] ?? 1), 0);
@@ -356,7 +343,7 @@ export async function main(argv = process.argv.slice(2)) {
   return finish(exitCode, { parallel: ctx.parallel, goldenJobs: ctx.goldenJobs, outputs, phases }, error);
 }
 
-const TITLES = { a: 'A 模版出片', c: 'C 模版出片', b: 'B 模版素材准备（资产桥）', 'b-render': 'B 模版出片（需原生运行时）', 'd-render': 'D 模版出片（需光追运行时与 GPU）', beiming: '《北冥》与 lab 静帧', golden: '金标准（P08）', contact: '接触印' };
+const TITLES = { a: 'A 模版出片', c: 'C 模版出片', 'd-render': 'D 模版出片（需光追运行时与 GPU）', beiming: '《北冥》与 lab 静帧', golden: '金标准（P08）', contact: '接触印' };
 
 // 命令一览（--plan 与报告共用）
 function planOf(id, ctx) {
@@ -365,11 +352,6 @@ function planOf(id, ctx) {
   switch (id) {
     case 'a': return [`node tools/new-film.mjs a ${film('a').slice(6)} --title 冒烟试映`, `node tools/fonts/subset.mjs ${film('a')}`, `node tools/film/cli.mjs build ${film('a')} --size ${ctx.sizeA.join('x')} --gpu software-ok`, `核对 ${film('a')}/out/<run-id>/master.mp4 与 contact.jpg`];
     case 'c': return [`node tools/new-film.mjs c ${film('c').slice(6)} --title 冒烟试映`, `node tools/film/cli.mjs build ${film('c')} --size ${ctx.sizeC.join('x')} --gpu software-ok`, `核对 ${film('c')}/out/<run-id>/master.mp4 与 poster.jpg`];
-    case 'b': return [`node tools/new-film.mjs b ${film('b').slice(6)} --title 冒烟试映`, `PYTHON=<python> node engine/native/prepare.mjs ${film('b')}`,
-      `核对 ${film('b')}/media/ 的素材与 prepared.json，再准备一遍比对哈希`];
-    case 'b-render': return process.env.RAEA_BIN
-      ? [`RAEA_BIN=${process.env.RAEA_BIN} node tools/film/cli.mjs build ${film('b')} --gpu software-ok`, '核对成片规格']
-      : ['跳过：没有设 RAEA_BIN（需先运行 node engine/native/runtime.mjs build 从仓内源码构建）'];
     case 'd-render':
       if ((process.env.BEIMING_ANGLE || '').toLowerCase() === 'swiftshader' && !process.env.BEIMING_PT_BIN) {
         return ['跳过：软件渲染模式（BEIMING_ANGLE=swiftshader）且未设 BEIMING_PT_BIN'];
@@ -445,12 +427,12 @@ async function newFilm(ph, ctx, route) {
   return { name, route, dir, rel: `films/${name}`, film: JSON.parse(fs.readFileSync(path.join(dir, 'film.json'), 'utf8')) };
 }
 
-// 三条路线都走统一出片入口（tools/film/cli.mjs build）：A、C 用 --size 出小尺寸工作版（不跑交付 QA，规格由下面的 checkFilm 核对）；
-// B 的画幅只来自 film.json（调用方已改小），不传 --size。--gpu software-ok 允许 CI 的 SwiftShader；
+// 各路线都走统一出片入口（tools/film/cli.mjs build）：用 --size 出小尺寸工作版（不跑交付 QA，规格由下面的 checkFilm 核对）；
+// --gpu software-ok 允许 CI 的 SwiftShader；
 // 成片在运行目录 <作品>/out/<run-id>/master.mp4（out/latest 指向它）
 async function filmBuild(ph, ctx, f, w, h, env = {}) {
-  const size = f.route === 'b' ? [] : ['--size', `${w}x${h}`];
-  await step(ph, ctx, `${f.route.toUpperCase()} 出片（film build${size.length ? ` --size ${w}x${h}` : ''}）`, process.execPath,
+  const size = ['--size', `${w}x${h}`];
+  await step(ph, ctx, `${f.route.toUpperCase()} 出片（film build --size ${w}x${h}）`, process.execPath,
     [path.join(ctx.root, 'tools/film/cli.mjs'), 'build', f.dir, ...size, '--gpu', 'software-ok'], { PYTHON: ctx.pyExe, ...env });
   let runId = null;
   try { runId = fs.readFileSync(path.join(f.dir, 'out', 'latest'), 'utf8').trim(); } catch { /* 下面判 */ }
@@ -520,72 +502,6 @@ const RUNNERS = {
       const st = lumaStats(keep(ph, ctx, poster, 'c/poster.jpg', 'still'));
       ph.check('海报不是黑屏或纯色', notBlank(st), `YMAX ${st.ymax}，YLOW–YHIGH ${st.ylow}–${st.yhigh}`, 'YMAX ≥ 32 且 YHIGH − YLOW ≥ 6');
     }
-  },
-
-  async b(ph, ctx) {
-    const f = await newFilm(ph, ctx, 'b');
-    const prepare = () => step(ph, ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
-    await prepare();
-    const media = path.join(f.dir, 'media'), manifest = path.join(media, 'prepared.json');
-    if (!ph.check('prepared.json 存在', fs.existsSync(manifest), `${f.rel}/media/prepared.json`, '存在')) return;
-    keep(ph, ctx, manifest, 'b/prepared.json', 'manifest');
-    const snapshot = () => {
-      const out = {};
-      for (const x of fs.readdirSync(media).sort()) {
-        const p = path.join(media, x);
-        if (fs.statSync(p).isFile()) out[x] = { size: fs.statSync(p).size, sha256: sha256(p) };
-      }
-      return out;
-    };
-    const assets = snapshot();
-    ph.details.assets = assets;
-    const native = f.film.native || {};
-    const want = [...(native.images || []).map(i => i.to), ...(native.models || []).map(m => m.to), ...(native.sequences || []).map(q => q.to), ...(native.audio?.out ? [native.audio.out] : [])];
-    ph.check('film.json 声明的素材都已生成', want.length > 0 && want.every(x => assets[x]), want.filter(x => !assets[x]).join('、') || `${want.length} 个齐全`, '齐全');
-    const glbs = Object.keys(assets).filter(x => x.endsWith('.glb'));
-    ph.check('至少导出一个 GLB', glbs.length > 0, glbs.join('、') || '无', '≥ 1 个');
-    for (const g of glbs) {
-      const magic = fs.readFileSync(path.join(media, g)).subarray(0, 4).toString('latin1');
-      ph.check(`${g} 是 glTF 二进制`, magic === 'glTF', magic, 'glTF');
-    }
-    let recorded = {};
-    try { recorded = JSON.parse(fs.readFileSync(manifest, 'utf8')).assets || {}; } catch { /* 下一条核对会失败 */ }
-    const wrong = want.filter(x => recorded[x] !== assets[x]?.sha256);
-    ph.check('prepared.json 记录的哈希与文件一致', !wrong.length, wrong.join('、') || `${want.length} 个一致`, '全部一致');
-    // 资产桥的确定性：同一份 film.json 再准备一遍，产物逐字节相同（B 路线的复现依据就是 prepared.json 里的哈希）
-    await prepare();
-    const again = snapshot();
-    const changed = want.filter(x => again[x]?.sha256 !== assets[x]?.sha256);
-    ph.check('再准备一遍，产物逐字节相同', !changed.length, changed.join('、') || `${want.length} 个相同`, '全部相同');
-    ctx.bFilm = f;
-  },
-
-  // 只在本机已构建原生运行时（RAEA_BIN）时跑：按模版原尺寸出片，按与 A、C 相同的规格核对。仓内 packages/raea 编译产物不入库（D21），CI 上未设 RAEA_BIN 时自动跳过。
-  async 'b-render'(ph, ctx) {
-    const bin = process.env.RAEA_BIN;
-    if (!bin || !fs.existsSync(bin)) {
-      ph.status = 'skip';
-      ph.reason = bin ? `RAEA_BIN 指向的 ${bin} 不存在` : '没有设 RAEA_BIN（需先运行 node engine/native/runtime.mjs build 从仓内源码构建）：B 路线只核对到素材准备';
-      ph.log(`  · ${ph.reason}\n`);
-      return;
-    }
-    let f = ctx.bFilm;
-    if (!f) {
-      f = await newFilm(ph, ctx, 'b');
-      await step(ph, ctx, 'B 素材准备（prepare.mjs）', process.execPath, [path.join(ctx.root, 'engine/native/prepare.mjs'), f.dir], { PYTHON: ctx.pyExe });
-    }
-    // B 的画幅只来自 film.json，而 film.json 必须声明交付档位：没有合法的小画幅工作版，按模版原尺寸出（4.5 秒，GPU 上约 20 秒）
-    const film = JSON.parse(fs.readFileSync(path.join(f.dir, 'film.json'), 'utf8'));
-    const [w, h] = [film.output?.width ?? film.size[0], film.output?.height ?? film.size[1]];
-    const r = await filmBuild(ph, ctx, f, w, h, { RAEA_BIN: bin });
-    if (!r) return;
-    const o = film.output || {};
-    const frames = o.frameCount ?? Math.round(film.dur * film.fps), fps = o.fps ?? film.fps;
-    checkFilm(ph, r.mp4, { w, h, frames, fps });
-    keep(ph, ctx, r.mp4, 'b/film.mp4', 'video');
-    const mid = Math.floor(frames / 2), still = path.join(ctx.out, 'b', `mid_${mid}.jpg`);
-    const x = spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', r.mp4, '-vf', `select=eq(n\\,${mid})`, '-frames:v', '1', '-q:v', '3', still]);
-    if (x.status === 0 && fs.existsSync(still)) ph.outputs.push({ path: path.relative(ctx.root, still).split(path.sep).join('/'), sha256: sha256(still), kind: 'still' });
   },
 
   // 只在本机安装了 D 路线光追运行时缓存（或设了 BEIMING_PT_BIN）且 GPU 适配器探测可用时跑；GitHub Actions 无显卡 CI 自动跳过。

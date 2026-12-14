@@ -1,9 +1,8 @@
 // 出片编排的显卡秒（四条路线 + 单帧/帧段）：
-//   1. METERED_COMMANDS / settleUsage / renderUsage / usageData：覆盖 A/C 页面、离屏、原生 B、光追 D 与 build/animatic/stills/render
+//   1. METERED_COMMANDS / settleUsage / renderUsage / usageData：覆盖 A/C 页面、离屏、光追 D 与 build/animatic/stills/render（B 路线不在本仓库运行）
 //   2. 中断收尾、看门狗截止、IPC stop、强杀未确认退出省略 cost、单步超时加取消
 //   3. 光追 D 路线（pathtrace-steps.mjs）：正常精确累加 trace_ms + readback_ms、缓存命中报 0、中断冻结、强杀未确认省略 cost、缺 timings_ms 标 costGap
-//   4. 原生 B 路线（native-steps.mjs）：缓存复用报 0、有效 times.ms_per_frame 报 cost、无分段计时标 costGap、多批静帧保留记录并汇总
-//   5. 端到端 film stills / film render 帧段 / film build --renderer offscreen：正常、缓存复用报 0、中断冻结、守护进程标 costGap
+//   4. 端到端 film stills / film render 帧段 / film build --renderer offscreen：正常、缓存复用报 0、中断冻结、守护进程标 costGap
 //   node --test tests/film/usage.test.mjs
 export const BEIMING_TEST_SERIAL = '断言中断收尾与慢帧计量上下界（墙钟敏感），串行跑避免抖动';
 import { test } from 'node:test';
@@ -19,7 +18,6 @@ import {
 } from '../../tools/film/lib/session.mjs';
 import { exec, killAll } from '../../tools/film/lib/proc.mjs';
 import { pathtraceFrameMs, renderPathtraceFrames, createPathtraceStep } from '../../tools/film/lib/pathtrace-steps.mjs';
-import { nativeSteps, nativeStills, raeaInfo } from '../../tools/film/lib/native-steps.mjs';
 import { preflight as envPreflight } from '../../tools/env/preflight.mjs';
 import { browserOk } from '../ci/browser.mjs';
 import { ROOT, CLI, runCli, makeWork, cleanupTestRoot, hasTool, removeLink } from './helpers.mjs';
@@ -28,7 +26,7 @@ import { repoVenvDir } from '../../tools/env/lib/python.mjs';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const IS_WIN = process.platform === 'win32';
 
-test('settleUsage / renderUsage：四条路线与四个渲染命令均受计量，只认定稿并精确求和，缺项/未定稿/未确认退出报 costGap', () => {
+test('settleUsage / renderUsage：本仓库出片的三条路线与四个渲染命令均受计量，只认定稿并精确求和，缺项/未定稿/未确认退出报 costGap', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-usage-'));
   try {
     const rec1 = path.join(dir, 'w1.run.json');
@@ -36,11 +34,10 @@ test('settleUsage / renderUsage：四条路线与四个渲染命令均受计量�
     const ctx = (command, route, usageRecords, renderer) => ({ command, film: { route }, opts: { renderer }, usageRecords });
     assert.deepEqual(Object.keys(METERED_COMMANDS).sort(), ['animatic', 'build', 'render', 'stills']);
 
-    // 四条路线没走到渲染或缓存复用（usageRecords 为空）：一律精确报 0
+    // 各路线没走到渲染或缓存复用（usageRecords 为空）：一律精确报 0
     for (const [cmd, route, renderer] of [
       ['build', 'a', undefined], ['animatic', 'c', undefined],
       ['build', 'a', 'offscreen'], ['stills', 'c', 'offscreen'],
-      ['build', 'b', undefined], ['stills', 'b', undefined],
       ['build', 'd', undefined], ['render', 'd', undefined],
       ['stills', 'a', undefined], ['render', 'c', undefined],
     ]) {
@@ -54,7 +51,7 @@ test('settleUsage / renderUsage：四条路线与四个渲染命令均受计量�
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'offscreen-daemon' } }));
     assert.deepEqual(settleUsage(ctx('build', 'a', [rec1], 'offscreen')), { cost: null, gap: 'offscreen-daemon', verified: null, records: [{ source: rec1, status: 'gap', gap: 'offscreen-daemon' }] });
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'native-no-frame-timings' } }));
-    assert.deepEqual(settleUsage(ctx('build', 'b', [rec1])), { cost: null, gap: 'native-no-frame-timings', verified: null, records: [{ source: rec1, status: 'gap', gap: 'native-no-frame-timings' }] });
+    assert.deepEqual(settleUsage(ctx('build', 'd', [rec1])), { cost: null, gap: 'native-no-frame-timings', verified: null, records: [{ source: rec1, status: 'gap', gap: 'native-no-frame-timings' }] });
 
     // 多路定稿求和（按毫秒整数相加，无浮点尾差）
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: 0.105, renderedFrames: 3, final: true } }));
@@ -188,7 +185,7 @@ function makeMiniCtx(dir, { command = 'build', kind = 'build', route = 'a', rend
     env: { ...process.env },
     warnings: [], notes: [], startedAt: new Date().toISOString(), repoBefore: null,
     art: {}, meta: {}, steps: [], timing: {}, qa: null, technical: null, gpu: null,
-    nativeDevice: null, raea: null, ptRuntime: null, outputs: [], sizeWork: false, filmEffective: null,
+    nativeDevice: null, ptRuntime: null, outputs: [], sizeWork: false, filmEffective: null,
     usageRecords: rec ? [rec] : [],
     log() {},
     warn(code, message) { this.warnings.push({ code, message }); },
@@ -541,86 +538,6 @@ test('光追 D 路线：正常完成精确计 trace_ms+readback_ms、缓存复�
     assert.deepEqual(ctxQa2.usage, { gpuSeconds: 0, renderedFrames: 0 }, `只重渲 QA 对照帧时成片显卡秒应为 0：${JSON.stringify(ctxQa2.usage)}`);
   } finally {
     if (stuckPid) { try { process.kill(stuckPid, 'SIGKILL'); } catch {} }
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('原生 B 路线（native-steps.mjs）：登记 native/run.json 与多批静帧记录、启用 ipcStop、缓存复用报 0', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-b-steps-'));
-  const origRaea = process.env.RAEA_BIN;
-  try {
-    // 假 RAEA_BIN（仅用于 raeaInfo() 通过检查）
-    const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'engine/native/runtime.lock.json'), 'utf8'));
-    const rtBin = path.join(dir, 'rt', 'bin');
-    fs.mkdirSync(rtBin, { recursive: true });
-    fs.mkdirSync(path.join(dir, 'rt', 'share', 'beiming_raea'), { recursive: true });
-    const fakeBin = path.join(rtBin, 'beiming-raea');
-    fs.writeFileSync(fakeBin, '');
-    fs.writeFileSync(path.join(dir, 'rt', 'share', 'beiming_raea', 'VERSION'), `${lock.version}\n`);
-    fs.writeFileSync(path.join(dir, 'rt', '.beiming-runtime.json'), JSON.stringify({
-      schemaVersion: 2,
-      sourceDir: lock.sourceDir,
-      sourceTree: lock.sourceTree,
-      version: lock.version,
-      binaryName: lock.binaryName,
-      binarySha256: '0'.repeat(64),
-    }) + '\n');
-    process.env.RAEA_BIN = fakeBin;
-
-    // 0) raeaInfo 在 runtime.lock.json 缺失、损坏或缺字段时必须 fail-closed（ok: false）
-    const missingLock = raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: path.join(dir, 'no-such.lock.json') });
-    assert.equal(missingLock.ok, false, '缺失 runtime.lock.json 时 raeaInfo 不得返回 ok: true');
-    assert.equal(missingLock.reason, 'bad-lock');
-    const badLockFile = path.join(dir, 'bad.lock.json');
-    fs.writeFileSync(badLockFile, '{not-json');
-    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile }).reason, 'bad-lock');
-    fs.writeFileSync(badLockFile, JSON.stringify({ schemaVersion: 2 }));
-    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin }, lockFile: badLockFile }).reason, 'bad-lock');
-    assert.equal(raeaInfo({ env: { RAEA_BIN: fakeBin } }).binarySha256, '0'.repeat(64));
-
-    // 1) nativeStep：登记 native/run.json 并启用 ipcStop，有效定稿经 closeSession 结算
-    const ctx1 = makeMiniCtx(path.join(dir, 'r1'), { command: 'build', kind: 'build', route: 'b' });
-    const calls1 = [];
-    ctx1.exec = async (cmd, args, o = {}) => {
-      calls1.push({ cmd, args, ipcStop: o.ipcStop });
-      const rd = args[args.indexOf('--run-dir') + 1];
-      fs.mkdirSync(rd, { recursive: true });
-      fs.writeFileSync(path.join(rd, 'master.mp4'), 'mp4');
-      fs.writeFileSync(path.join(rd, 'run.json'), JSON.stringify({ usage: { gpuSeconds: 1.25, renderedFrames: 24, final: true } }));
-      return { code: 0, stdout: '', stderr: '', seconds: 0.1, exited: true };
-    };
-    const step = nativeSteps({ kind: 'build' }).find(s => s.id === 'native');
-    await step.run(ctx1);
-    assert.equal(calls1[0].ipcStop, true, 'native.mjs 应启用 ipcStop');
-    await closeSession(ctx1, { complete: true });
-    assert.deepEqual(ctx1.usage, { gpuSeconds: 1.25, renderedFrames: 24 });
-
-    // 2) nativeStep 整步复用缓存（restored）：不登记记录 → 精确报 0
-    const ctx2 = makeMiniCtx(path.join(dir, 'r2'), { command: 'build', kind: 'build', route: 'b' });
-    step.restored(ctx2, { gpu: 'Mock', device: null });
-    await closeSession(ctx2, { complete: true });
-    assert.deepEqual(ctx2.usage, { gpuSeconds: 0, renderedFrames: 0 });
-
-    // 3) nativeStills 多批静帧（>200 帧分 2 批）：每批独立保留 run.json 供 closeSession 汇总，且启用 ipcStop
-    const ctx3 = makeMiniCtx(path.join(dir, 'r3'), { command: 'stills', kind: 'stills', route: 'b' });
-    const calls3 = [];
-    ctx3.exec = async (cmd, args, o = {}) => {
-      calls3.push({ ipcStop: o.ipcStop });
-      const rd = args[args.indexOf('--run-dir') + 1];
-      const frames = args[args.indexOf('--at') + 1].split(',').map(Number);
-      fs.mkdirSync(path.join(rd, 'stills'), { recursive: true });
-      for (const f of frames) fs.writeFileSync(path.join(rd, 'stills', `f${String(f).padStart(6, '0')}.png`), 'png');
-      fs.writeFileSync(path.join(rd, 'run.json'), JSON.stringify({ usage: { gpuSeconds: 0.5, renderedFrames: frames.length, final: true } }));
-      return { code: 0, stdout: '', stderr: '', seconds: 0.1, exited: true };
-    };
-    const many = Array.from({ length: 205 }, (_, i) => i);
-    await nativeStills(ctx3, many, path.join(dir, 'dest'));
-    assert.equal(calls3.length, 2);
-    assert.ok(calls3.every(c => c.ipcStop === true));
-    await closeSession(ctx3, { complete: true });
-    assert.deepEqual(ctx3.usage, { gpuSeconds: 1, renderedFrames: 205 });
-  } finally {
-    if (origRaea === undefined) delete process.env.RAEA_BIN; else process.env.RAEA_BIN = origRaea;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

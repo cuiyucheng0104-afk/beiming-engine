@@ -130,8 +130,8 @@ flowchart LR
 - 写入范围：`docs/raea/`。
 - 交付：固定提交源码对照和历史运行证据。
 - 验收：明确源码阅读、实跑验证和未完成能力。
-- 证据：`docs/raea/architecture.md`；`docs/raea/experiment-qa.json`；`docs/raea/publication-validation.json`；提交 `b529852`（源码对照）。
-- 详细指引：[README.md](../raea/README.md)。
+- 证据：提交 `97d96f4`（当时的文件 docs/raea/architecture.md，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到）；提交 `97d96f4`（当时的文件 docs/raea/experiment-qa.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到）；提交 `97d96f4`（当时的文件 docs/raea/publication-validation.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到）；提交 `b529852`（源码对照）。
+- 详细指引：[raea-native.md](archive/raea-native.md)。
 
 ### T01 · 项目记录与结果契约的最小实现
 
@@ -377,7 +377,7 @@ flowchart LR
 - 写入范围：`engine/native/rt.mjs`、`engine/native/rt.lock.json`、`engine/look/layers.js`、`lab/rt_look.js`、`tests/native/rt.test.mjs`。
 - 交付：npm run b:rt -- status | render；锁定记录；分层风格化 createLayerLook；自测页 ?test=rt_look。
 - 验收：node --test tests/native/rt.test.mjs 全过（假可执行文件：版本、缺失、产物核对）；用真机渲出的鲲分层出一张风格化静帧：有墨线、色阶、纸纹，光追阴影的形状保留。
-- 证据：`engine/native/rt.mjs`；`node --test tests/native/rt.test.mjs`（2026-11-12 macOS：8 项全过（假可执行文件，不启动渲染器））；`node engine/render/still.mjs . 0 --size 1920x1040 --query "test=rt_look&dir=out/rt/kun&split=1" --out out/lab`（2026-11-12：分层由 Windows 11 + RTX 5090（Vulkan，驱动 621.01）上的渲染器 0.5.1 手工调用渲出（1920×1040 一帧热启动 1.07 秒），风格化在 macOS 上做；静帧已读图。密集小物体处线条偏挤，尚未调）。
+- 证据：提交 `97d96f4`（当时的文件 engine/native/rt.mjs，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到）；`node --test tests/native/rt.test.mjs`（2026-11-12 macOS：8 项全过（假可执行文件，不启动渲染器））；`node engine/render/still.mjs . 0 --size 1920x1040 --query "test=rt_look&dir=out/rt/kun&split=1" --out out/lab`（2026-11-12：分层由 Windows 11 + RTX 5090（Vulkan，驱动 621.01）上的渲染器 0.5.1 手工调用渲出（1920×1040 一帧热启动 1.07 秒），风格化在 macOS 上做；静帧已读图。密集小物体处线条偏挤，尚未调）。
 - 详细指引：[README.md](../../routes/b-native/README.md)。
 
 ### T24 · 光追外部后端 rt 在工作站上的端到端验证与锁定补齐
@@ -389,7 +389,7 @@ flowchart LR
 - 写入范围：`engine/native/rt.lock.json`、`tests/native/rt.test.mjs`。
 - 交付：npm run b:rt -- status / render 在工作站上的运行记录；rt.lock.json 里 windows-x64 的可执行文件哈希。
 - 验收：工作站上 npm run b:rt -- status 报出版本 0.5.1 与可执行文件 sha256；工作站上 npm run b:rt -- render 出齐四层与 meta.json，readLayers 核对通过；rt.lock.json 的 windows-x64 binarySha256 补齐，测试同步。
-- 证据：`engine/native/rt.lock.json`；`node engine/native/rt.mjs status`（2026-11-12 Windows 11 + RTX 5090（Vulkan，驱动 621.01）：版本 0.5.1，可执行文件 sha256 与锁一致（verified: true））；`node engine/native/rt.mjs render <场景.json> --out <目录> --at 0 --json`（同一台工作站：exit 0，四层与 meta.json 齐全，20 个物体编号；颜色层 sha256 与此前手工调用的同种子渲染相同。运行的是 git archive 导出的 engine/native 与 tools/lib（不是完整检出）。第一次真机跑出 seed=null 的问题，已修并补回归测试）。
+- 证据：提交 `97d96f4`（当时的文件 engine/native/rt.lock.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到）；`node engine/native/rt.mjs status`（2026-11-12 Windows 11 + RTX 5090（Vulkan，驱动 621.01）：版本 0.5.1，可执行文件 sha256 与锁一致（verified: true））；`node engine/native/rt.mjs render <场景.json> --out <目录> --at 0 --json`（同一台工作站：exit 0，四层与 meta.json 齐全，20 个物体编号；颜色层 sha256 与此前手工调用的同种子渲染相同。运行的是 git archive 导出的 engine/native 与 tools/lib（不是完整检出）。第一次真机跑出 seed=null 的问题，已修并补回归测试）。
 - 详细指引：[README.md](../../routes/b-native/README.md)。
 
 ### T25 · 物理路径追踪运行时锁、确定性场景底座与三维晶圆 HUD
@@ -581,7 +581,7 @@ flowchart LR
 - 认领：P14 属主代理（加固工作流）；会话 `hard/P14`；基线 `c49da14`；2026-11-10 起，2026-12-15 到期（集成负责人 2026-11-10 续期：加固工作流各包仍在并行开发，原定 11-24 到期赶不上集成；续到 12-15，与合规待修豁免的到期日一致）。
 - 依赖：无。
 - 输入：决定书 docs/decisions/2026-11-10-industrial-baseline.md 的 D03、D04；差距 CRAFT-14、TOOLS-11、QUAL-12、ENV-09、CODE-16（加固差距清单）；前置里程碑 F0、P04.R2、P05.M0、P07.M0（按里程碑对接，不等整包完成）。
-- 写入范围：`engine/native`、`engine/render/native.mjs`、`examples/raea`、`routes/b-native`、`docs/routes/raea-native.md`、`docs/raea`、`tests/native`、`tools/repo-check/rules/route-b`。
+- 写入范围：`engine/native`、`engine/render/native.mjs`、`routes/b-native`、`docs/routes/raea-native.md`、`docs/raea`、`tests/native`、`tools/repo-check/rules/route-b`。
 - 交付：native.mjs 退出码与报错对齐附录 C1；草图帧过 GPU 守卫；raea check 结果并入运行记录；runtime.lock 各平台哈希；手册写明 BNE 定义与 FSL 边界；画面配方库。
 - 验收：B1：env -u RAEA_BIN node engine/render/native.mjs films/ci-b --check-only → 一行中文指引，exit 3；B1：--at 0,72 草图帧受 GPU 守卫约束；master 运行产出 run.json + raea check 结果且 P0/P1 = 0；视频默认 copy 封装、终版音频复测响度；B1：git grep -nE '\b240\b|-t 10|native-10s' -- routes/b-native/template engine/render/native.mjs 无输出；engine/native/runtime.lock.json 含各平台 sha256；B2：图片卡支持有机软遮罩与 edgePolicy，例片重渲后 qa plates 0 项；配方库 ≥4 类且各附样张。
 - 详细指引：[2026-11-10-industrial-baseline.md](../decisions/2026-11-10-industrial-baseline.md)。

@@ -26,12 +26,15 @@
 | 6 | [PRODUCTION-SPEC.md](PRODUCTION-SPEC.md) | 建作品目录：一个时钟、一张镜头表、一张事件表，声音、配音、字幕、风格、资产按 id 引用；挂在现有 ProjectSpec 上 |
 | 7 | [EXEMPLARS.md](EXEMPLARS.md) | 做每一步之前看谁的写法可借、谁栽过；被否作品只作反例 |
 | 8 | [SOURCES.md](SOURCES.md) | 引用第三方做法或借 C 路线代码之前看出处、许可与义务 |
+| 9 | [judgment/README.md](judgment/README.md) | 卡在“这样算不算过”的时候查：一个问题一个文件，写明怎么查、过与不过、去哪里改 |
+| 10 | [templates/](templates/WORK-ORDER.md) 的七份手记模板 | 做的过程中和做完以后记录用：[工作单](templates/WORK-ORDER.md)、[表演手记](templates/ACTING-NOTES.md)、[剪辑对照表](templates/CUT-COMPARE.md)、[转场手记](templates/TRANSITION-NOTES.md)、[制作手记](templates/PRODUCTION-NOTES.md)、[声音提示表](templates/SOUND-CUES.md)、[影片说明页](templates/FILM-README.md) |
+| 11 | [studies/README.md](studies/README.md) | 一套第三方导演手册配的短片、对照实验和教学片段的索引：影片分级、十组“只差一样”的对照各改哪一样、片段对照表；片子本身不入库 |
 
 ## 四条硬口径
 
 1. **状态三分离**：已输出、技术检查通过、用户认可分开记录。`cases/catalog.json` 的 historical-render 只表示出过片；rejected 的三件只当反例，不作任何正面依据（`docs/TRACKS.md:57`；`AGENTS.md:58`）。
 2. **看片分两层，不能互相代替**：agent 做"代理审片"（帧条、切点邻帧、逐帧变化曲线、声画对齐图、读字与安全区检查），结论只能写"代理检查通过"；全速带声的完整观看由用户或指定审片人做，记下审片人、日期和原话，agent 不替人勾选（`AGENTS.md:38`"技术检查通过不能替代观看整片"；`docs/routes/validation-and-rtx.md:324` 第 8 节"全片与声音"一行）。做法见 DIRECTING 步骤 10。
-3. **不把规划草案报告成已有能力**：交付前机器 QA 门与感知观测已落地于 [`tools/qa/cli.mjs`](../../tools/qa/cli.mjs)（`npm run qa -- report`）与 [`beiming/observe/index.mjs`](../../beiming/observe/index.mjs)；本规范中的 style-lock、`PRODUCTION-SPEC` 扩展校验、动态预演开关及卡片库中仍标为 `read` 的条目标本仍处于规划草案或待晋升状态（见对应只读占位卡），不得写成已有渲染/校验 API；阐述模板的示例也只许用已有能力，需新写的写明"需新写"。
+3. **不把规划草案报告成已有能力**：交付前机器 QA 门已落地于 [`tools/qa/cli.mjs`](../../tools/qa/cli.mjs)（`npm run qa -- report`），感知观测模块随新内核维护、不在本仓库；本规范中的 style-lock、`PRODUCTION-SPEC` 扩展校验、动态预演开关及卡片库中仍标为 `read` 的条目标本仍处于规划草案或待晋升状态（见对应只读占位卡），不得写成已有渲染/校验 API；阐述模板的示例也只许用已有能力，需新写的写明"需新写"。
 4. **借来的要标出处**：C 路线历史作品的技法和部分代码来自风格库甲的示例；借用前查 [SOURCES.md §3](SOURCES.md)，沿用代码时保留原版权与许可声明（`THIRD-PARTY.md:36`）。
 
 ## 检查工具

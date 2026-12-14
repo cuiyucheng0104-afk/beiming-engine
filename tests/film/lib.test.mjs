@@ -206,7 +206,7 @@ test('闸门（内置实现，与 engine/production/review.js 同格式）：没
     const raw = { schemaVersion: 2, output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 96 }, shots: [{ id: 'S1', in: 0, out: 48 }, { id: 'S2', in: 48, out: 96 }], events: [] };
     const film = { dir, relDir: 'films/t', id: 't', raw, fps: 24, frameCount: 96, gates: { look: 'required', animatic: 'required', final: 'required' } };
     fs.writeFileSync(path.join(dir, 'seen.jpg'), 'jpg');
-    throwsCode(() => assertFinalAllowed(film, null ?? { look: { required: true, state: 'missing', invalid: [], comments: 0 }, animatic: { required: true, state: 'missing', invalid: [], comments: 0 } }), EXIT.CONTRACT, 'gate-blocked');
+    throwsCode(() => assertFinalAllowed(film, { look: { required: true, state: 'missing', invalid: [], comments: 0 }, animatic: { required: true, state: 'missing', invalid: [], comments: 0 } }), EXIT.CONTRACT, 'gate-blocked');
     await assert.rejects(async () => assertFinalAllowed(film, await gateStatus(film)), e => e.short === 'gate-blocked');
     // agent 自己写的 approve：校验不过，不写盘
     const fake = await buildRecord(film, { gate: 'look', decision: 'approve', reviewer: { kind: 'ai', name: 'agent' }, quote: '我觉得可以', source: sourceOf('自评'), reviewed: [path.join(dir, 'seen.jpg')] });
@@ -351,8 +351,6 @@ test('底座接线：错误码按退出码补前缀；AIGC 标识参数；预检
   const st = preflightNeeds(fctx('c', 'stills', { mode: 'script', path: 'x/mix.py' }));
   assert.ok(!st.includes('python:audio') && !st.includes('sh'), '静帧不跑声音、不封装');
   assert.ok(preflightNeeds(fctx('a', 'build', { mode: 'script', path: 'audio/build.sh' })).includes('sh'), '.sh 声音脚本要 sh');
-  const b = preflightNeeds(fctx('b', 'build', { mode: 'native' }));
-  assert.ok(b.includes('raea') && b.includes('python:audio'));
 
   const { qaArgs } = await import('../../tools/film/lib/qa.mjs');
   const q = qaArgs({ master: '/r/master.mp4', film: { dir: '/f' }, profile: { id: 'web-1080p24' }, runDir: '/r', pageDir: '/f' });

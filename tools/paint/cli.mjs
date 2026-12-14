@@ -18,7 +18,7 @@ import { makeMesh, meshBounds } from '../../engine/form/bvh.js';
 import { critiqueProjection, projectionRecord } from '../../engine/look/proj-critic.js';
 import { gateProjection } from '../../engine/look/proj-gate.js';
 import { crossViewAgreement } from '../../engine/look/proj-validate.js';
-import { parseGlb } from '../../engine/native/bridge/quantize.mjs';
+import { parseGlb } from '../lib/glb.mjs';
 import { buildAtlasGuide, projectView, viewCamera } from '../../engine/paint/atlas-project.js';
 import { consolidateAtlasViews, consolidationWriteback } from '../../engine/paint/consolidate.js';
 import { refineAtlas } from '../../engine/paint/uv-refine.js';

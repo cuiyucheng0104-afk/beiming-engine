@@ -15,6 +15,7 @@ const exitWith = (code, line) => `console.log(${JSON.stringify(line)});\nprocess
 const base = (over = {}) => ({
   'tools/repo-check.mjs': exitWith(0, '✓ 0 个错误'),
   'tools/c-styles.mjs': exitWith(0, 'STYLES.md 已是最新'),
+  'tools/content.mjs': exitWith(0, '内容总目录已是最新'),
   'tools/casebook.py': 'print("OK: 0 records")\n',
   'CHANGELOG.md': CHANGELOG,
   'tests/a/a.test.mjs': `import test from 'node:test';\ntest('ok', () => {});\n`,
@@ -62,9 +63,8 @@ test('没有归档计划及其工具时全部通过：exit 0；测试步骤带�
   const r = await runNode(CHECK_ALL, ['--root', root, ...FAST, '--json'], { timeoutMs: 300000 });
   assert.equal(r.code, 0, r.stderr);
   const by = Object.fromEntries(r.json.steps.map(s => [s.id, s]));
-  assert.deepEqual(Object.keys(by), ['repo', 'tests', 'styles', 'cases', 'directing', 'syntax', 'changelog', 'floorgate']);
-  assert.equal(by.floorgate.status, 'skip', '没有 GATES.md 与 beiming/verify/floorguard.mjs 时跳过');
-  for (const id of ['repo', 'tests', 'styles', 'cases', 'syntax', 'changelog']) assert.equal(by[id].status, 'pass', `${id}：${by[id].reason}`);
+  assert.deepEqual(Object.keys(by), ['repo', 'tests', 'styles', 'cases', 'content', 'directing', 'syntax', 'changelog']);
+  for (const id of ['repo', 'tests', 'styles', 'cases', 'content', 'syntax', 'changelog']) assert.equal(by[id].status, 'pass', `${id}：${by[id].reason}`);
   assert.equal(by.directing.status, 'skip', '没有 tools/check_directing_docs.py 时跳过');
   assert.equal(by.tests.details.summary.tests, 1);
   assert.equal(by.changelog.details.unreleasedEntries, 1);

@@ -42,7 +42,7 @@ test('仓库里的轨道策略合法：0 条错误、bot-tools.json 不存在、
   assert.deepEqual(policy.blind_judge_envelope.allowed_kinds, ['command-exit', 'test-count', 'diff-stat', 'log-excerpt']);
   assert.equal(new Set(policy.blind_judge_envelope.allowed_kinds).size, 4);
   const redline = new RegExp(policy.redline_regex);
-  for (const f of ['beiming/kernel/guard.mjs', 'beiming/api/x.mjs', 'beiming/jobs/x.mjs', 'beiming/sources/core/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs']) assert.ok(redline.test(f), `${f} 应命中红线`);
+  for (const f of ['beiming/kernel/x.mjs', '.github/workflows/ci.yml', 'tests/ci/shards.mjs', 'tests/ci/ci-plan.test.mjs', 'tests/ci/ci-filter.mjs']) assert.ok(redline.test(f), `${f} 应命中红线`);
   for (const f of ['docs/README.md', 'tools/pre-push-check.mjs']) assert.equal(redline.test(f), false, `${f} 不应命中红线`);
 });
 
@@ -239,7 +239,7 @@ test('检查分派：双档门禁（changelog / py_compile / env.vars / --with-a
   assert.equal(typeof pyJob.prepare, 'function');
   // 纯文档变更不触发 env.vars，也不要求 eslint / python
   const nothing = planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: false, pythonBin: null });
-  assert.equal(nothing.length, 7, '架构守卫、CI 分流单测、变更日志之外，合规扫描、ESLint、Python 语法与 env.vars 各一行');
+  assert.equal(nothing.length, 6, 'CI 分流单测、变更日志之外，合规扫描、ESLint、Python 语法与 env.vars 各一行');
   assert.equal(nothing.filter(j => j.skipped).length, 4, '无待检文件时合规扫描、ESLint、Python 语法与 env.vars 均跳过');
   assert.ok(nothing.every(j => !j.fail && !j.args?.[0]?.includes('eslint')), '没有待检 .mjs/.py 时不要求 eslint/python');
   assert.match(planChecks({ staged: [], pushed: [], base: null, mjs: [], eslintOk: true, error: '读不到暂存区：x' }).find(j => j.label === '待检文件').fail, /读不到暂存区/);
@@ -326,7 +326,7 @@ test('总耗时超预算：子进程到预算被终止记为失败，整包退�
   assert.equal(r.data.budgetMs, 1);
   assert.equal(r.data.overBudget, true);
   assert.equal(r.data.passed < r.data.total, true);
-  assert.equal(r.data.results.find(x => x.label === '架构守卫').code, null);
+  assert.equal(r.data.results.find(x => x.label === 'CI 分流单测').code, null);
   assert.ok(r.data.results.some(x => x.code === null && /已终止/.test(x.summary)), JSON.stringify(r.data.results));
   assert.equal(r.data.results.find(x => x.label === '轨道策略').ok, true);
   assert.match(lines.join('\n'), /超预算/);
@@ -892,7 +892,7 @@ test('--with-affected 端到端：命中纯 Node 轻量测试域时真跑 run-te
 });
 
 test('主命令端到端：默认快档与 --with-affected 双档信封、预算自动提升与 --help 均合规', { timeout: 240000 }, async () => {
-  // 跑的是真仓库（架构守卫、轨道策略、合规扫描都要读它）；预算放宽到不因 CI 机器慢而误杀，默认预算与快轨线是常量，另行断言
+  // 跑的是真仓库（轨道策略、合规扫描都要读它）；预算放宽到不因 CI 机器慢而误杀，默认预算与快轨线是常量，另行断言
   assert.equal(DEFAULT_BUDGET_MS, 15000);
   assert.equal(DEFAULT_AFFECTED_BUDGET_MS, 60000);
   assert.equal(WARN_MS, 3000);
@@ -913,13 +913,12 @@ test('主命令端到端：默认快档与 --with-affected 双档信封、预算
   assert.equal(d.passed, d.total);
   assert.equal(d.results.length, d.total);
   const labels = d.results.map(x => x.label);
-  for (const name of ['架构守卫', 'CI 分流单测', '变更日志检查', '轨道策略']) assert.ok(labels.includes(name), `缺「${name}」：${labels.join('、')}`);
+  for (const name of ['CI 分流单测', '变更日志检查', '轨道策略']) assert.ok(labels.includes(name), `缺「${name}」：${labels.join('、')}`);
   assert.ok(labels.some(l => l.startsWith('合规扫描')), labels.join('、'));
   assert.ok(labels.some(l => l.startsWith('ESLint')), labels.join('、'));
   assert.ok(labels.some(l => l.startsWith('Python 语法检查')), labels.join('、'));
   assert.ok(labels.some(l => l.startsWith('环境变量登记检查')), labels.join('、'));
   for (const x of d.results) { assert.equal(x.ok, true, `${x.label}：${x.summary}`); assert.equal(x.code, 0); assert.ok(Number.isInteger(x.ms) && x.ms >= 0, `${x.label} 的耗时`); }
-  assert.match(d.results.find(x => x.label === '架构守卫').summary, /发现 0 个问题/);
   assert.match(d.results.find(x => x.label === 'CI 分流单测').summary, /^pass [1-9]\d* \/ fail 0 \/ skipped 0$/);
   // --with-affected 默认自动将预算提升到 DEFAULT_AFFECTED_BUDGET_MS（60000），显式传 --budget-ms 时以用户指定为准
   const aff = await runNode(script, ['--with-affected', '--json'], { timeoutMs: 230000 });

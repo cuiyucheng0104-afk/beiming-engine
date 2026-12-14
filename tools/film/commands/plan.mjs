@@ -3,7 +3,7 @@
 //         推算总时长、成片体积与渲染时要的磁盘；可用空间不够 1.5 倍余量时退出码 3）。画幅、帧率、路数与出片（build）同一口径。
 //   A / C 离屏 WebGPU（backend = webgpu 默认或显式 --renderer offscreen，与 build 共用 resolveRenderer）：转调 engine/offscreen/cli.mjs render 试渲少量样本帧，
 //         推算整片耗时、成片体积、所需磁盘与 GPU 适配器，与实际出片路径保持一致。
-//   B 原生运行时没有估算接口：直接说明（用法错误），建议先出 --quality draft 的预演看耗时。
+//   B 路线不在本仓库运行：读作品描述时就说明去哪里做（退出码 3）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,10 +34,9 @@ export const PLAN_DOC = {
     '按出片同一口径（与 build 共用后端选择、档位的画幅与帧率、--workers 路数、离屏试渲或光追采样数）试渲少量样本帧，推算总耗时、成片体积与渲染时要的磁盘。',
     'A / C 路线中 backend = webgpu 默认经 engine/offscreen/cli.mjs render 试渲估算（不启动浏览器），其余默认走 video.mjs --plan；双实现作品可用 --renderer 显式切换。',
     '可用磁盘不够估算的 1.5 倍时退出码 3。不写作品目录、不建运行目录；试编码的临时文件放系统临时目录，结束即删。',
-    'B 路线（原生运行时）没有估算接口：先出预演 npm run film -- animatic <作品目录> 看耗时。',
   ],
   examples: ['npm run film -- plan films/my-film', 'npm run film -- plan films/my-film --profile uhd-2160p24 --workers 8 --json'],
-  exitCodes: { 0: '估算完成', 2: '用法错误（含 B 路线）', 3: '缺环境或磁盘不够', 4: '页面、离屏入口或光追场景契约不满足', 124: '超时', 130: '收到 SIGINT，已清理', 143: '收到 SIGTERM，已清理' },
+  exitCodes: { 0: '估算完成', 2: '用法错误', 3: '缺环境或磁盘不够，或作品是不在本仓库运行的 B 路线', 4: '页面、离屏入口或光追场景契约不满足', 124: '超时', 130: '收到 SIGINT，已清理', 143: '收到 SIGTERM，已清理' },
 };
 
 const SOFTWARE_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|microsoft basic render|\bwarp\b/i;
@@ -137,7 +136,6 @@ async function planOffscreen({ film, profile, frames, opts, warnings }) {
 export async function planCommand(opts, positionals) {
   const film = loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });
   const renderer = resolveRenderer(film, opts.renderer);
-  if (renderer === 'native') throw new FilmError(EXIT.USAGE, 'plan-native', 'B 路线的原生运行时没有估算接口', `先出预演看耗时：npm run film -- animatic ${film.relDir}`);
   const warnings = [...film.warnings];
   const profile = resolveProfile(film, { override: opts.profile || null }, warnings);
   const frames = framesAt(film, profile.fps, warnings);

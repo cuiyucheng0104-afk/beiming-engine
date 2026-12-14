@@ -1,21 +1,20 @@
 #!/usr/bin/env node
 // 北冥仓库 · 能力与边界自查（只读、零外部依赖、默认离线秒出结果）：
 // 给人类与 agent 一张诚实的「能做什么 / 不能做什么 / 本机当前可用什么 / 入口命令」清单。
-// 不 import beiming/（严格遵守 beiming/kernel/guard.mjs 的 no-reverse-import 边界），
-// 也不在模块顶层同步读取 beiming/ 或 packages/（兼容 tests/cli/contract.test.mjs 的沙盒目录结构）。
+// 不在模块顶层同步读取仓库文件（兼容 tests/cli/contract.test.mjs 的沙盒目录结构）。
+// B 路线（北冥原生 · BNE）不在本仓库运行：按 routes/routes.json 的 runsElsewhere 如实报告，不当成可修复的缺项。
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as C from './env/lib/checks.mjs';
 import { defineCommand, isMain, runCli, usageError } from './lib/cli.mjs';
-import { readRegistry } from './lib/routes.mjs';
+import { readRegistry, runsElsewhereMessage } from './lib/routes.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DOMAINS = Object.freeze(['render', 'geometry3d', 'paint-dcc', 'audio', 'control-qa']);
 
 const DEFAULT_COMFY_URL = 'http://127.0.0.1:8188';
-const DEFAULT_API_URL = 'http://127.0.0.1:8080';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const LOOPBACK_TIMEOUT_MS = 800;
 
@@ -37,8 +36,8 @@ const CANNOT_DO = Object.freeze([
     boundary: 'cases/ 中 rights.clearance=internal 的归档与客户素材严禁复用到新作品或对外物料',
   },
   {
-    id: 'dual-system-isolation',
-    boundary: 'engine/+tools/ 与 beiming/ 并行维护并由 beiming/kernel/guard.mjs 禁止跨边界 JS import；beiming/sources/core 当前面向草稿与基准包',
+    id: 'no-native-route-here',
+    boundary: 'B 路线（北冥原生 · BNE）的原生运行时与出片入口不在本仓库：只保留手册与模版，作品到 routes/routes.json 的 runsElsewhere 登记的仓库制作',
   },
 ]);
 
@@ -196,12 +195,11 @@ async function runLightweightChecks(root, env) {
       ffmpeg: { status: 'fail', found: 'spec-missing' },
       ffprobe: { status: 'fail', found: 'spec-missing' },
       python: { status: 'fail', found: 'spec-missing' },
-      raea: { status: 'info', found: 'spec-missing' },
       pathtrace: { status: 'info', found: 'spec-missing' },
       blender: { status: 'info', found: 'spec-missing' },
     };
   }
-  const [nodeC, npmC, pwC, hsC, offC, ffRes, pyRes, raeaC, ptC, blC] = await Promise.all([
+  const [nodeC, npmC, pwC, hsC, offC, ffRes, pyRes, ptC, blC] = await Promise.all([
     C.checkNode(spec),
     C.checkNpm(root),
     C.checkPlaywright(root, spec),
@@ -209,7 +207,6 @@ async function runLightweightChecks(root, env) {
     C.checkOffscreenDeps(root),
     C.checkFfmpeg(spec, env, { full: false }),
     C.checkPython(root, spec, { env, imports: false }),
-    C.checkRaea(root, spec, { env, required: false }),
     C.checkPathtrace(root, spec, { env, required: false }),
     C.checkBlender(root, spec, { env, required: false }),
   ]);
@@ -225,7 +222,6 @@ async function runLightweightChecks(root, env) {
     ffmpeg: ffChecks.find(c => c.id === 'ffmpeg.version') ?? { status: 'fail', found: null },
     ffprobe: ffChecks.find(c => c.id === 'ffprobe.version') ?? { status: 'fail', found: null },
     python: pyChecks.find(c => c.id === 'python.interpreter') ?? { status: 'fail', found: null },
-    raea: raeaC,
     pathtrace: ptC,
     blender: blC,
   };
@@ -288,17 +284,10 @@ export async function collectCapabilities({
   const offscreenDepsOk = ok(envChecks.offscreenDeps);
   const ffmpegOk = ok(envChecks.ffmpeg) && ok(envChecks.ffprobe);
   const pythonOk = ok(envChecks.python);
-  const raeaOk = ok(envChecks.raea);
   const pathtraceOk = ok(envChecks.pathtrace);
   const blenderOk = ok(envChecks.blender);
 
   // 静态只读文件与元数据探测（全部惰性执行，容忍缺失目录如 contract 沙盒）
-  const formaPkg = tryReadJson(path.join(root, 'packages', 'forma', 'package.json'));
-  const formaWasmPresent = fileExists(path.join(root, 'packages', 'forma', 'wasm', 'beiming-forma.wasm'));
-  const formaLibPresent = fileExists(path.join(root, 'packages', 'forma', 'lib', 'index.mjs'));
-  const formaMcpPresent = fileExists(path.join(root, 'packages', 'forma', 'bin', 'beiming-forma-mcp.mjs'));
-  const formaNativeBinPresent = fileExists(path.join(root, 'packages', 'forma', 'target', 'release', process.platform === 'win32' ? 'beiming-forma.exe' : 'beiming-forma'));
-
   const formModuleCount = countFiles(path.join(root, 'engine', 'form'), name => /\.(?:m?js)$/.test(name));
   const uvPlanPresent = fileExists(path.join(root, 'tools', 'plates', 'uv-plan.mjs'));
   const paintCliPresent = fileExists(path.join(root, 'tools', 'paint', 'cli.mjs'));
@@ -306,13 +295,7 @@ export async function collectCapabilities({
   const qaCliPresent = fileExists(path.join(root, 'tools', 'qa', 'cli.mjs'));
   const filmMcpPresent = fileExists(path.join(root, 'tools', 'mcp', 'server.mjs'));
   const hubMcpPresent = fileExists(path.join(root, 'tools', 'mcp', 'hub.mjs'));
-  const raeaSourcePresent = dirExists(path.join(root, 'packages', 'raea')) || fileExists(path.join(root, 'engine', 'native', 'runtime.lock.json'));
   const pathtraceLock = tryReadJson(path.join(root, 'engine', 'pathtrace', 'runtime.lock.json'));
-
-  const beimingApiCliPresent = fileExists(path.join(root, 'beiming', 'api', 'cli.mjs'));
-  const beimingInferPresent = fileExists(path.join(root, 'beiming', 'infer', 'README.md'));
-  const beimingCardsCount = countFiles(path.join(root, 'beiming', 'cards'), name => name === 'card.json');
-  const takeoverSummary = tryReadJson(path.join(root, 'beiming', 'bench', 'takeover', 'hard-surface', 'summary.json'));
 
   // 环境变量配置状态（仅使用 tools/env/spec.json 已登记变量，且只导出布尔状态，绝不回显令牌或本机路径）
   const paintBackend = isNonEmptyString(env.BEIMING_PAINT_BACKEND) ? env.BEIMING_PAINT_BACKEND.trim() : 'comfyui';
@@ -321,20 +304,13 @@ export async function collectCapabilities({
     : (isNonEmptyString(env.COMFY_URL) ? env.COMFY_URL : DEFAULT_COMFY_URL);
   const paintWorkflowConfigured = isNonEmptyString(env.BEIMING_PAINT_WORKFLOW);
   const dccBlenderConfigured = isNonEmptyString(env.BEIMING_DCC_BLENDER_BIN);
-  const apiUrlRaw = isNonEmptyString(env.BEIMING_API_URL) ? env.BEIMING_API_URL : DEFAULT_API_URL;
-  const apiTokenConfigured = isNonEmptyString(env.BEIMING_API_TOKEN);
   const byoSfxConfigured = isNonEmptyString(env.BEIMING_SFX_CONFIG) || isNonEmptyString(env.BEIMING_SFX_ROOT);
   const sfxPolicy = isNonEmptyString(env.BEIMING_SFX_POLICY) ? env.BEIMING_SFX_POLICY.trim() : 'real_first';
   const sfxOffline = env.BEIMING_SFX_OFFLINE === '1' || env.BEIMING_SFX_OFFLINE === 'true';
 
-  let comfyProbe = null;
-  let apiProbe = null;
-  if (probeLoopback) {
-    [comfyProbe, apiProbe] = await Promise.all([
-      probeLoopbackEndpoint(paintLocalUrlRaw, { defaultUrl: DEFAULT_COMFY_URL, pathname: '/system_stats', probeHttp }),
-      probeLoopbackEndpoint(apiUrlRaw, { defaultUrl: DEFAULT_API_URL, pathname: '/', probeHttp }),
-    ]);
-  }
+  const comfyProbe = probeLoopback
+    ? await probeLoopbackEndpoint(paintLocalUrlRaw, { defaultUrl: DEFAULT_COMFY_URL, pathname: '/system_stats', probeHttp })
+    : null;
 
   const pageMissing = [];
   const pageFixes = [];
@@ -353,17 +329,7 @@ export async function collectCapabilities({
   const routeAMissing = [...pageMissing];
   const routeAStatus = classifyStatus(routeAMissing.length === 0, nodeOk && npmOk);
 
-  const routeBMissing = [];
-  const routeBFixes = [];
-  if (!raeaOk) {
-    routeBMissing.push('raea.runtime');
-    routeBFixes.push('npm run b:build-runtime 并设置 RAEA_BIN');
-  }
-  if (!ffmpegOk) {
-    routeBMissing.push('ffmpeg');
-    routeBFixes.push('安装 FFmpeg 7+ 与 ffprobe');
-  }
-  const routeBStatus = classifyStatus(raeaOk && ffmpegOk, raeaSourcePresent && nodeOk);
+  const routeBElsewhere = runsElsewhereMessage(routeB);
 
   const routeCMissing = [...pageMissing];
   const routeCStatus = classifyStatus(routeCMissing.length === 0, nodeOk && npmOk);
@@ -392,10 +358,6 @@ export async function collectCapabilities({
   }
   const offStatus = classifyStatus(offscreenDepsOk && ffmpegOk, offscreenDepsOk || (nodeOk && ffmpegOk));
 
-  const formaReady = formaWasmPresent && formaLibPresent;
-  const formaMissing = formaReady ? [] : ['packages/forma/wasm/beiming-forma.wasm'];
-  const formaFixes = formaReady ? [] : ['npm run forma:build:wasm'];
-
   const meshReady = formModuleCount > 0;
   const meshMissing = meshReady ? [] : ['engine/form'];
 
@@ -416,13 +378,8 @@ export async function collectCapabilities({
   if (!ffmpegOk) { audioMissing.push('ffmpeg'); audioFixes.push('安装 FFmpeg 7+ 与 ffprobe'); }
   const audioStatus = classifyStatus(pythonOk && ffmpegOk, pythonOk || ffmpegOk);
 
-  const controlReady = beimingApiCliPresent && qaCliPresent;
-  const controlMissing = [];
-  if (!beimingApiCliPresent) controlMissing.push('beiming/api/cli.mjs');
-  if (!qaCliPresent) controlMissing.push('tools/qa/cli.mjs');
-  const controlStatus = classifyStatus(controlReady, qaCliPresent || beimingApiCliPresent);
+  const controlStatus = qaCliPresent ? 'ready' : 'unavailable';
 
-  const parsedApiUrl = parseLoopbackUrl(apiUrlRaw, DEFAULT_API_URL);
   const parsedComfyUrl = parseLoopbackUrl(paintLocalUrlRaw, DEFAULT_COMFY_URL);
 
   const allCanDo = [
@@ -440,17 +397,20 @@ export async function collectCapabilities({
     {
       id: 'route.b-native',
       domain: 'render',
-      title: `${routeB?.brand ?? '北冥原生 · BNE'}（仓内 packages/raea 源码构建）`,
-      status: routeBStatus,
-      available: routeBStatus === 'ready',
-      missing: routeBMissing,
+      // 不在本仓库运行：如实写明去哪里做，不给「缺项 / 修复」（本机装什么都补不上）
+      title: routeBElsewhere
+        ? `${routeB?.brand ?? '北冥原生 · BNE'}（不在本仓库运行：到 ${routeB.runsElsewhere.repository} 制作）`
+        : `${routeB?.brand ?? '北冥原生 · BNE'}（路线登记表没有记它在哪里运行）`,
+      status: 'unavailable',
+      available: false,
+      missing: [],
       details: {
-        sourceTreePresent: raeaSourcePresent,
-        runtimeReady: raeaOk,
+        runsElsewhere: routeB?.runsElsewhere?.repository ?? null,
+        note: routeBElsewhere,
       },
-      entrypoints: ['npm run b:build-runtime', 'npm run b:preflight', 'npm run film -- build films/my-film'],
+      entrypoints: [],
       doc: routeB?.manual ?? null,
-      fix: uniq(routeBFixes),
+      fix: [],
     },
     {
       id: 'route.c-style',
@@ -492,23 +452,6 @@ export async function collectCapabilities({
       entrypoints: ['npm run offscreen -- --help', 'npm run tsl:index:check'],
       doc: 'docs/offscreen/README.md',
       fix: uniq(offFixes),
-    },
-    {
-      id: 'geometry.forma-3d',
-      domain: 'geometry3d',
-      title: '纯 Rust/WASM 无头 3D 多面体建模（packages/forma）',
-      status: formaReady ? 'ready' : 'unavailable',
-      available: formaReady,
-      missing: formaMissing,
-      details: {
-        version: formaPkg?.version ?? null,
-        wasmPresent: formaWasmPresent,
-        nativeBinPresent: formaNativeBinPresent,
-        mcpServerPresent: formaMcpPresent,
-      },
-      entrypoints: ['node packages/forma/bin/beiming-forma.mjs spec', 'npm run forma:smoke'],
-      doc: 'packages/forma/README.md',
-      fix: formaFixes,
     },
     {
       id: 'geometry.mesh-conditioning',
@@ -579,25 +522,15 @@ export async function collectCapabilities({
       fix: uniq(audioFixes),
     },
     {
-      id: 'control.beiming-api',
+      id: 'control.qa',
       domain: 'control-qa',
-      title: '契约制片系统与机器 QA（beiming/api 23 动词、技术卡、beiming/infer、tools/qa）',
+      title: '机器 QA 门与仓库规范检查（tools/qa、check:repo）',
       status: controlStatus,
       available: controlStatus === 'ready',
-      missing: controlMissing,
-      details: {
-        apiCliPresent: beimingApiCliPresent,
-        inferPresent: beimingInferPresent,
-        qaCliPresent,
-        cardsCount: beimingCardsCount,
-        hardSurfaceTakeoverApproved: takeoverSummary ? Boolean(takeoverSummary.approved) : null,
-        hardSurfaceDefaultSource: takeoverSummary?.routing?.defaultSource ?? null,
-        apiUrlLoopback: parsedApiUrl.ok,
-        apiTokenConfigured,
-        loopbackProbe: apiProbe,
-      },
-      entrypoints: ['node beiming/api/cli.mjs --list-verbs', 'npm run qa -- --help', 'npm run check:repo'],
-      doc: 'beiming/README.md',
+      missing: qaCliPresent ? [] : ['tools/qa/cli.mjs'],
+      details: { qaCliPresent },
+      entrypoints: ['npm run qa -- --help', 'npm run check:repo'],
+      doc: 'docs/quality/QA-GATE.md',
       fix: [],
     },
   ];
@@ -616,7 +549,7 @@ export async function collectCapabilities({
       {
         name: 'beiming',
         command: 'node tools/mcp/hub.mjs',
-        role: '统一命令中枢（默认 10 工具：beiming_capabilities + 5 film_* + 4 forma_*；配置 API 令牌后自动桥接 23 个 beiming_api_*，共 33 工具）',
+        role: '统一命令中枢（6 个工具：beiming_capabilities + 5 个 film_*）',
         available: hubMcpPresent && filmMcpPresent,
       },
       {
@@ -624,20 +557,6 @@ export async function collectCapabilities({
         command: 'node tools/mcp/server.mjs',
         role: '5 个制片/绘制/后台任务工具（严格排除 paint-approve）',
         available: filmMcpPresent,
-      },
-      {
-        name: 'forma-mcp',
-        command: 'node packages/forma/bin/beiming-forma-mcp.mjs',
-        role: '4 个纯 Rust/WASM 3D 建模工具（eval / inspect / tx / export）',
-        available: formaMcpPresent && formaWasmPresent,
-      },
-      {
-        name: 'beiming-api',
-        command: 'node beiming/api/cli.mjs mcp',
-        role: '23 个契约制片动词（需本地启动 serve 并配置 BEIMING_API_TOKEN，可选 BEIMING_API_URL）',
-        available: beimingApiCliPresent && apiTokenConfigured && (!probeLoopback || Boolean(apiProbe?.reachable)),
-        configured: apiTokenConfigured,
-        ...(probeLoopback ? { loopbackProbe: apiProbe } : {}),
       },
     ],
   };
@@ -707,7 +626,7 @@ const command = defineCommand({
     },
     'probe-loopback': {
       type: 'boolean',
-      describe: '显式探测本机回环 ComfyUI 与 beiming/api 端口（仅限 127.0.0.1/localhost/[::1]，800ms 超时）',
+      describe: '显式探测本机回环 ComfyUI 端口（仅限 127.0.0.1/localhost/[::1]，800ms 超时）',
     },
   },
   examples: [

@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { qa, check, haveBrowser, haveFfmpeg, ROOT, FIXTURES, TEST_PROFILES } from './helpers.mjs';
 import { analyzeAlpha, analyzePlate } from '../../tools/qa/lib/plate-edges.mjs';
@@ -47,8 +48,14 @@ test('仓库底板：clouds_back 左右、clouds_front_a 左、clouds_front_b �
   assert.deepEqual((await analyzePlate(path.join(ROOT, 'assets/plates/sky_dawn.png'))).edges, []);
 });
 
-test('B 路线例片（只有 film.json 的 native.images，没有页面）：静态报出三张云片的直线淡出，密度记不适用', { skip: haveFfmpeg ? false : '没有 FFmpeg' }, () => {
-  const r = qa(['plates', '--film', path.join(ROOT, 'examples/raea')]);
+test('B 路线作品（只有 film.json 的 native.images，没有页面）：静态报出三张云片的直线淡出，密度记不适用', { skip: haveFfmpeg ? false : '没有 FFmpeg' }, (t) => {
+  // B 路线的例片已随原生运行时移出本仓库：用 B 模版的 film.json 拼一部，native.images 换成三张云片
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-plates-b-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fj = JSON.parse(fs.readFileSync(path.join(ROOT, 'routes/b-native/template/film.json'), 'utf8').replaceAll('{{NAME}}', 'plates-b').replaceAll('{{TITLE}}', '底板'));
+  fj.native.images = ['clouds_back', 'clouds_front_a', 'clouds_front_b'].map(n => ({ to: `${n}.png`, from: path.join(ROOT, 'assets/plates', `${n}.png`) }));
+  fs.writeFileSync(path.join(dir, 'film.json'), JSON.stringify(fj, null, 2));
+  const r = qa(['plates', '--film', dir]);
   assert.equal(r.code, 0, r.stderr);
   const targets = new Set(check(r.env, 'plates.straight-fade').findings.map(f => f.target));
   for (const n of ['clouds_back', 'clouds_front_a', 'clouds_front_b']) assert.ok(targets.has(n), `${n} 没报`);

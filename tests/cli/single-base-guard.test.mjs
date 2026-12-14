@@ -244,7 +244,6 @@ test('静态守卫：tools/ 下 CLI 底座计数严格为 1（tools/lib/cli.mjs�
     'tools/rtx/capture-bench.mjs',
     'tools/run-tests.mjs',
     'tools/site-qa.mjs',
-    'tools/nightly/rebuild.mjs',
     'tools/repo-check/rules/qa/index.mjs',
   ];
   for (const rel of mustDependOnCliBase) {

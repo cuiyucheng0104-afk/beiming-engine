@@ -1,7 +1,7 @@
 // 出片端到端测试：三条路线的模版各建一部临时作品，按 G1 自检的命令跑通 build，再验复用、帧段缓存、中断清理。
 // 会真的启动浏览器、渲染、编码（A / C 各约 10–20 秒，B 另需原生运行时），所以默认跳过：
 //   FILM_E2E=1 node --test tests/film/e2e.test.mjs
-// 需要：ffmpeg / ffprobe、装了 requirements.txt 的 Python（PYTHON=…）、Playwright 的 headless shell；B 另需 RAEA_BIN；
+// 需要：ffmpeg / ffprobe、装了 requirements.txt 的 Python（PYTHON=…）、Playwright 的 headless shell（B 路线不在本仓库运行，不测）；
 // A 模版要先生成本片字体子集（helpers.mjs 的 makeWork 代跑 tools/fonts/subset.mjs），另需 Python fontTools 与字体缓存（node tools/fonts/fetch.mjs，或 BEIMING_FONT_CACHE）。
 // 机器 QA 门：默认用测试替身 tests/film/fixtures/qa-stub.mjs（只验编排器的接线：模版画面能不能过真 QA 是各路线模版的事），
 // 由预加载钩子 fixtures/qa-stub-hook.mjs 接上（编排器里没有换 QA 实现的开关）；
@@ -58,13 +58,10 @@ function buildAndCheck(route) {
   const run = readRun(r.json.runJson);
   assert.equal(!!JSON.parse(fs.readFileSync(path.join(runDir, 'qa/report.json'), 'utf8')).stubArgs, STUB_QA, STUB_QA ? '替身钩子没接上：跑的是真 QA' : '要用真 QA');
   assert.equal(run.kind, 'preview', '工作版出片记为 preview（作品描述包的运行类别）');
-  // 显卡秒：页面型路线（A、C）的信封 data.cost 带这一轮逐帧渲染实际花的显卡秒；原生路线还没量，不带
+  // 显卡秒：页面型路线（A、C）的信封 data.cost 带这一轮逐帧渲染实际花的显卡秒
   const frameCount = JSON.parse(fs.readFileSync(path.join(w.dir, 'film.json'), 'utf8')).output.frameCount;
-  if (route === 'b') assert.equal(r.json.data.cost, undefined);
-  else {
-    assert.equal(r.json.data.cost.renderedFrames, frameCount);
-    assert.ok(r.json.data.cost.gpuSeconds > 0, JSON.stringify(r.json.data.cost));
-  }
+  assert.equal(r.json.data.cost.renderedFrames, frameCount);
+  assert.ok(r.json.data.cost.gpuSeconds > 0, JSON.stringify(r.json.data.cost));
   assert.equal(run.job, 'build');
   assert.equal(run.technicalAcceptance.status, 'passed');
   assert.deepEqual(run.technicalAcceptance.evidence, ['qa/report.json'], '技术验收证据相对运行目录');
@@ -204,13 +201,6 @@ test('竖屏档位交给真 QA 的口径（FILM_E2E_REAL_QA=1）：C 模版按�
   if (st['texts.contract']) assert.deepEqual(st['texts.contract'].evidence?.viewport, [1080, 1920], '文字组要在竖屏视口上量');
   if (r.code === 4) assert.ok(!rep.summary.hardFailures.some(id => SPEC.includes(id)), `交付规格不该再失败：${rep.summary.hardFailures.join('、')}`);
   assert.deepEqual(fs.readdirSync(tmp), []);
-});
-
-test('B 路线：模版作品经原生运行时出片', { skip: skip || (!process.env.RAEA_BIN && '没设 RAEA_BIN（原生运行时不随仓库分发）'), timeout: 900000 }, () => {
-  const { run } = buildAndCheck('b');
-  assert.equal(run.route, 'b');
-  assert.match(run.tools.raea || '', /^0\.1\.0/);
-  assert.ok(run.actualEncoder);
 });
 
 test('中断：渲染中收到 SIGINT 退出码 130，run.json 记 interrupted，不留进程、段目录与作品锁', { skip: skip || (process.platform === 'win32' && 'Windows 没有 SIGINT 的等价发送方式'), timeout: 300000 }, async () => {

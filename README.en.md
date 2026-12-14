@@ -6,7 +6,7 @@
 
 **Code is the film.**
 
-Four deterministic render routes, in-repo headless 3D modeling and multi-view texture painting tools, a deterministic audio stack, 131 watchable films, plus a contract-driven agent film API and a unified MCP hub spanning 3 local MCP servers.
+Three deterministic render routes that run in this repository (a fourth route keeps its manual and template only), a multi-view texture painting and DCC sync toolchain, a deterministic audio stack, 131 watchable films, and a unified MCP command hub.
 
 Geometry, lighting, ink lines, cameras, typography and mixing are written as code, and every frame is determined solely by its frame number: re-renderable, traceable and restylable.<br>
 Hand-painted plates, pitch artwork, AI-generated imagery or public-domain footage are used only as source assets, with provenance recorded per case in the archive.
@@ -40,22 +40,22 @@ Watch films → [**Showcase site**](https://cuiyucheng0104-afk.github.io/beiming
 
 | Pillar | What Ships Today | Key Paths & Entrypoints |
 |---|---|---|
-| **1. Deterministic Code-Animation & Four Render Routes** | Four independently verified routes (A/B/C/D) + nine picture-engine layers + Node and Dawn offscreen WebGPU/TSL host (D12); route B native runtime lives in-repo under `packages/raea/` and builds out-of-repo with a tree-hash lock (D21); the in-repo path-tracing core frame source passed hard-surface takeover gates on 2026-12-08 (28-day parallel comparison window until 2027-01-05) | [routes/](routes/README.md), [engine/](engine/render/README.md), [docs/offscreen/](docs/offscreen/README.md), [packages/raea/](packages/raea/README.md), [hard-surface takeover summary](beiming/bench/takeover/hard-surface/README.md) |
-| **2. Procedural 3D Modeling & Mesh Conditioning** | In-repo pure-Rust/WASM headless polyhedral modeling kernel `beiming-forma-3d` (~2.8 MB native / ~1.1 MB WASM, declarative `Forma-Pipe` language, manifold CSG booleans, QEM decimation, zero-GPU 4-view studio PNG preview, GLB/STEP/3MF/STL/SVG export) + `engine/form/` mesh repair, retopo, BVH, SDF/AO, UV, physics audit and transactional edits | [packages/forma/](packages/forma/README.md), [`engine/form/`](engine/form), `npm run forma:smoke` |
+| **1. Deterministic Code-Animation & Four Routes** | Routes A, C and D render in this repository. The manual and template for route B (Beiming Native Edition, BNE) stay as content, while its native runtime and render entry have moved out of this repository and are maintained with the new kernel. Also nine picture-engine layers and a Node and Dawn offscreen WebGPU/TSL host (D12) | [routes/](routes/README.md), [engine/](engine/render/README.md), [docs/offscreen/](docs/offscreen/README.md) |
+| **2. Mesh Conditioning** | `engine/form/` mesh repair, retopo, BVH, SDF/AO, UV, physics audit and transactional edits. The procedural 3D modeling kernel `beiming-forma-3d` (`packages/forma`) has moved out of this repository and is maintained with the new kernel | [`engine/form/`](engine/form) |
 | **3. Multi-View Texture Painting, PBR/KTX2 & DCC Sync** | Resumable local multi-view projection painting (procedural fallback or loopback-only ComfyUI at `127.0.0.1:8188`), outputting `atlas.png`, `provenance.json` and `projection.json` QA records; experimental dry-run-first DCC sync packages exporting Blender and Unreal import scripts | [`tools/paint/cli.mjs`](tools/paint/cli.mjs), [tools/dcc/](tools/dcc/README.md), `npm run paint`, `npm run dcc:sync` |
 | **4. Deterministic Audio, Foley, Voice & SFX Routing** | Unified `resolve_sfx.py` sound router with `audio.lock.json` hash locking (local BYO, parametric `.bne`, CC0 and procedural fallback), 96-band ERB synthesis, local GPU sound foundry, voice/subtitles/lipsync (`dialogue.json`), loudness QA and frame-accurate cuecheck | [`engine/audio/resolve_sfx.py`](engine/audio/resolve_sfx.py), [voice & subtitles](engine/audio/voice/README.md), `npm run audio:qa` |
-| **5. Automated QA Gates, Baselines & Agent Control Plane** | Unified film orchestration and delivery QA (`tools/film/`, `tools/qa/`), golden pixel baselines, 131 showcase films and 96 restorable archives; separately maintained contract-driven system `beiming/` (240 technique cards including `asset.forma`, 23-verb HTTP/CLI/MCP API, content-locked async inference `beiming/infer/` and cost ledger) | [beiming/](beiming/README.md), [beiming/api/](beiming/api/README.md), [beiming/infer/](beiming/infer/README.md), [QA gates](docs/quality/QA-GATE.md) |
+| **5. Automated QA Gates, Baselines & Agent Control Plane** | Unified film orchestration and delivery QA (`tools/film/`, `tools/qa/`), golden pixel baselines, 131 showcase films and 96 restorable archives; the 168 content cards in `beiming/cards/` (the contract-driven production system and the technique cards have moved out of this repository and are maintained with the new kernel) | [`beiming/cards/`](beiming/cards/README.md), [QA gates](docs/quality/QA-GATE.md) |
 
-**How they connect end to end**: build a watertight `.glb` prop with `packages/forma` → run `npm run film -- paint-plan` / `paint-approve` / `paint-act` (or `npm run paint`) to project multi-view textures and check `npm run qa -- projection` → optionally export to Blender/Unreal via `npm run dcc:sync`, or place the asset in `films/<name>/` to render and mix with `npm run film -- build` and `engine/audio/`, or drive production through the `beiming/api` contract verbs.
+**How they connect end to end**: prepare a watertight `.glb` prop → run `npm run film -- paint-plan` / `paint-approve` / `paint-act` (or `npm run paint`) to project multi-view textures and check `npm run qa -- projection` → optionally export to Blender/Unreal via `npm run dcc:sync`, or place the asset in `films/<name>/` to render and mix with `npm run film -- build` and `engine/audio/`.
 
 ## Capability Boundaries & Prerequisites
 
 | Area | Available Today | Explicit Boundaries & Prerequisites |
 |---|---|---|
 | **Runtime & Hosting** | Everything runs deterministically on your own workstation or self-hosted CI; local loopback preview via `npm run serve` | No hosted cloud service, and not an interactive 60fps desktop NLE or drag-and-drop 3D sculpting GUI |
-| **Dual Systems Side by Side** | Both the four production routes (`routes/` + `engine/` + `tools/film/`) and the contract-driven system (`beiming/`) run independently | Maintained side by side and strictly isolated by [`beiming/kernel/guard.mjs`](beiming/kernel/guard.mjs); `beiming/sources/core/` currently serves draft and benchmark scene packs, with hard-surface takeover in its 28-day parallel window starting 2026-12-08 |
-| **Render Backends & Hardware** | Routes A and C need only Node 22+, FFmpeg 7+ and the pinned headless browser (optional Node + Dawn offscreen WebGPU); `packages/forma` ships WASM requiring zero GPU | Route B compiles `packages/raea/` locally into an out-of-repo cache pointed to by `RAEA_BIN` (Rust, Bun and GPU driver, D21); Route D requires an external MIT runtime via `BEIMING_PT_BIN` (ThreeRT); the Blender frame source and `dcc:sync --live blender` require pinned Blender 5.2.3 (D15) |
-| **AI Painting, Audio & Review** | `tools/paint` supports procedural mode or loopback-only local ComfyUI at `127.0.0.1:8188` (prompts never leave loopback); `beiming/infer/` caches by content lock | Paid cloud painting requires human verbatim approval via `film paint-approve` (deliberately excluded from agent MCP tools); `audio:foundry` needs at least 18 GiB free VRAM; L5 visual review honestly reports `not-run` when no vision model is configured |
+| **Routes & Contract Production** | Routes A, C and D (`routes/` + `engine/` + `tools/film/`) render in this repository | The route B runtime and render entry are not in this repository: `npm run new -- b` and `npm run film` on a route B film stop with an explanation and exit code 3. The contract-driven production system and procedural 3D modeling are likewise maintained with the new kernel |
+| **Render Backends & Hardware** | Routes A and C need only Node 22+, FFmpeg 7+ and the pinned headless browser (optional Node + Dawn offscreen WebGPU) | The route B native runtime is not in this repository; route D requires an external MIT runtime via `BEIMING_PT_BIN` (ThreeRT); the Blender frame source and `dcc:sync --live blender` require pinned Blender 5.2.3 (D15) |
+| **AI Painting, Audio & Review** | `tools/paint` supports procedural mode or loopback-only local ComfyUI at `127.0.0.1:8188` (prompts never leave loopback) | Paid cloud painting requires human verbatim approval via `film paint-approve` (deliberately excluded from agent MCP tools); `audio:foundry` needs at least 18 GiB free VRAM; L5 visual review honestly reports `not-run` when no vision model is configured |
 | **Creative Gates & Rights** | Enforces three separate statuses (rendered / QA passed / user accepted) and automated machine QA | D08 creative review gates (look, animatic, final) require human approval; archived internal-clearance assets must not be reused in new works or external materials; AI-generated assets require [docs/rights/aigc.md](docs/rights/aigc.md) disclosure |
 
 ## The Four Render Routes
@@ -63,7 +63,7 @@ Watch films → [**Showcase site**](https://cuiyucheng0104-afk.github.io/beiming
 | Route | Role | Manual |
 |---|---|---|
 | **A · Beiming Style · WebGL Cel-Shading** | Deterministic Beiming cel-shading: procedural geometry, three-band toon lighting, screen-space ink outlines, Kuwahara brushwork and plate parallax (optional `--renderer offscreen` WebGPU) | [routes/a-webgl](routes/a-webgl/README.md) |
-| **B · Beiming Native Edition (BNE)** | General native rendering ("render anything") that can reuse Beiming assets without requiring the Beiming look; written as a TSX composition and rendered frame by frame by the native GPU runtime built out-of-repo from `packages/raea/` (D21) | [routes/b-native](routes/b-native/README.md) |
+| **B · Beiming Native Edition (BNE)** | General native rendering ("render anything") that can reuse Beiming assets without requiring the Beiming look; written as a TSX composition and rendered frame by frame by a native GPU runtime. The runtime and render entry are not in this repository; the manual and template stay here | [routes/b-native](routes/b-native/README.md) |
 | **C · Beiming Code-Animation Styles · 86 Styles** | Method library for page-based code animation plus the C template (including 33 executable craft-style cards); shares the page or offscreen renderer with A rather than adding another GPU backend | [routes/c-style](routes/c-style/README.md) |
 | **D · Beiming Ray Tracing · Physical Path Tracing** | Deterministic physically based 3D rendering: global illumination, area-light soft shadows, brushed metal and volumetric effects via an external MIT path-tracing runtime (`BEIMING_PT_BIN`) | [routes/d-pathtrace](routes/d-pathtrace/README.md) |
 
@@ -93,7 +93,7 @@ The shared visual engine for routes A and C is structured into nine layers:
 | **Audio** | Deterministic sound routing, ERB and `.bne` synthesis, mixing, loudness/cuecheck QA, voice and subtitles | [`engine/audio`](engine/audio) |
 | **Render** | Headless browser frame capture, multi-worker parallelism and FFmpeg muxing | [`engine/render`](engine/render) |
 
-Beyond the nine layers, `engine/` also holds [`production`](engine/production/README.md) (film specs and review gates), [`offscreen`](docs/offscreen/README.md) (WebGPU/TSL offscreen host), [`native`](routes/b-native/README.md) (route B authoring layer and build lock) and [`pathtrace`](routes/d-pathtrace/README.md) (route D render entry).
+Beyond the nine layers, `engine/` also holds [`production`](engine/production/README.md) (film specs and review gates), [`offscreen`](docs/offscreen/README.md) (WebGPU/TSL offscreen host) and [`pathtrace`](routes/d-pathtrace/README.md) (route D render entry).
 
 ## Quick Start
 
@@ -106,13 +106,13 @@ npm ci
 npm run setup                                    # install dependencies, pinned headless browser and local Python 3.12 .venv
 npm run capabilities                             # instant offline report of local capabilities, boundaries and MCP entrypoints (add -- --json for machine output)
 npm run env:doctor -- --route a                  # read-only environment check; exits 3 with exact fix commands if missing deps
-npm run new -- a my-film --title 晨渡            # scaffold films/my-film/ from a route template (same for b, c, d)
+npm run new -- a my-film --title 晨渡            # scaffold films/my-film/ from a route template (same for c, d; route B is covered below)
 npm run fonts:fetch                              # route A first time only: fetch pinned OFL fonts (not committed to git)
 npm run fonts:subset -- films/my-film            # route A only: subset fonts for the exact text in film.json
 npm run film -- build films/my-film              # working render into films/my-film/out/<run-id>/
 ```
 
-Pass `--final` for a full-quality render with automated QA; see [tools/film/README.md](tools/film/README.md) for every subcommand. Before your first route B render, run `npm run b:build-runtime` to build the native runtime from in-repo `packages/raea/`. Any page satisfying these 4 minimal hooks can be rendered frame by frame (full spec in [engine/render/README.md](engine/render/README.md)):
+Pass `--final` for a full-quality render with automated QA; see [tools/film/README.md](tools/film/README.md) for every subcommand. The route B runtime is not in this repository, so `npm run new -- b` and `npm run film` on a route B film stop with an explanation and exit code 3. Any page satisfying these 4 minimal hooks can be rendered frame by frame (full spec in [engine/render/README.md](engine/render/README.md)):
 
 ```js
 window.DUR = 10;                 // duration in seconds
@@ -121,39 +121,29 @@ window.READY = true;             // textures, fonts and shaders are ready
 window.TEXTS = t => [ … ];       // optional: on-screen text at time t for QA
 ```
 
-### 2. 3D Modeling, Multi-View Painting & DCC Sync
+### 2. Multi-View Painting & DCC Sync
 
 ```sh
-npm run forma:smoke                              # verify the in-repo pure-Rust/WASM 3D modeling kernel packages/forma
-node packages/forma/bin/beiming-forma.mjs spec   # print the compact Forma-Pipe language specification
 npm run paint -- --help                          # inspect local multi-view projection painting options
 npm run film -- paint-plan --help                # inspect film paint planning, approval and background run commands
 npm run dcc:sync -- --help                       # inspect Blender / Unreal sync-package export options
 ```
 
-### 3. Agent Integration: Unified MCP Hub & 3 Focused Servers
+### 3. Agent Integration: Unified MCP Hub
 
-MCP clients should connect to the unified command hub `node tools/mcp/hub.mjs` (10 local tools by default, expanding to 33 tools when the API is configured); the 3 focused stdio MCP servers remain available for backward compatibility (all local-only, zero cloud hosting):
+MCP clients should connect to the unified command hub `node tools/mcp/hub.mjs` (local-only, zero cloud hosting):
 
 | MCP Server | Launch Command | Scope & Safety Boundary |
 |---|---|---|
-| **`beiming`** (recommended unified hub) | `node tools/mcp/hub.mjs` | Exposes 10 tools by default: `beiming_capabilities` + 5 `film_*` + 4 `forma_*` (strictly excluding `paint-approve`); setting `BEIMING_API_TOKEN` (or passing `--include-api`) automatically bridges all 23 `beiming_api_*` tools (33 total) |
-| **`beiming-api`** | `node beiming/api/cli.mjs mcp` | 23 film-production verbs generated from `beiming/api/contract.mjs` ([OpenAPI](beiming/api/openapi.json)) (create, patch, render, query, contact sheet, verify, deliver, delegate), backed by local HTTP server and workspace tokens |
+| **`beiming`** (unified hub) | `node tools/mcp/hub.mjs` | Exposes 6 tools: `beiming_capabilities` plus 5 `film_*` (strictly excluding `paint-approve`) |
 | **`beiming-film`** | `node tools/mcp/server.mjs` | 5 film/paint background job tools (`film_job_status`, `film_job_cancel`, `film_paint_plan`, `film_paint_act`, `film_paint_status`); deliberately excludes `paint-approve` so only humans approve spend |
-| **`forma-mcp`** | `node packages/forma/bin/beiming-forma-mcp.mjs` | 4 local Rust/WASM 3D CAD tools (`eval`, `inspect`, `tx`, `export`, ~1,006 `o200k` tokens) outputting `.glb` assets and inline 4-view preview PNGs |
 
-Example startup for the unified MCP hub, the `beiming/api` server and focused entrypoints (details in [beiming/api/README.md](beiming/api/README.md)):
+The contract-driven film API (23 verbs) and the procedural 3D modeling tools (`forma-mcp`) have moved out of this repository and are maintained with the new kernel. Example startup:
 
 ```sh
-node tools/mcp/hub.mjs --help                                                   # inspect unified MCP hub options (spawns no child processes)
-node tools/mcp/hub.mjs                                                          # start the unified stdio MCP hub (10 default tools, 33 with API token)
-node beiming/api/cli.mjs issue-token --data-dir out/.beiming-api                # issue an account token (printed once)
-node beiming/api/cli.mjs serve --data-dir out/.beiming-api --port 8787          # start loopback server (run commands below in another terminal)
-export BEIMING_API_URL=http://127.0.0.1:8787 BEIMING_API_TOKEN=bma_xxxx         # replace with your token; PowerShell uses $env:NAME = 'value'
-node beiming/api/cli.mjs --list-verbs                                           # list all 23 film-production verbs
-node beiming/api/cli.mjs mcp                                                    # start the beiming-api stdio MCP server
-node tools/mcp/server.mjs --help                                                # inspect the beiming-film 5-tool stdio MCP server
-node packages/forma/bin/beiming-forma-mcp.mjs                                   # start the forma-mcp 4-tool stdio MCP server (connect via MCP client stdin/stdout)
+node tools/mcp/hub.mjs --help                    # inspect unified MCP hub options (spawns no child processes)
+node tools/mcp/hub.mjs                           # start the unified stdio MCP hub (6 tools)
+node tools/mcp/server.mjs --help                 # inspect the beiming-film 5-tool stdio MCP server
 ```
 
 ### 4. Rebuild *Beiming*, Preview Locally & Restore Archived Cases
@@ -185,9 +175,8 @@ The *Beiming* sample registers only 13 image plates (12 loaded in the film, AI-g
 ```text
 routes/     the four routes: overview, routes.json registry, four manuals and templates, directing craft
 films/      film workspaces generated by npm run new (films/<name>/out/ is not committed)
-engine/     nine picture-engine layers + production / offscreen / native / pathtrace / audio
-packages/   in-repo native packages: pure-Rust/WASM 3D kernel packages/forma/ and route B runtime packages/raea/
-beiming/    contract-driven system: kernel / sources (incl. core) / host / comp / observe / verify / cards / bench / calib / harvest / infer / api / jobs / crew
+engine/     nine picture-engine layers + production / offscreen / pathtrace / audio
+beiming/    content cards: cards/ (168 cards) and the few files they need; the contract-driven production system has moved out of this repository
 tools/      capability report capabilities.mjs, unified MCP hub mcp/hub.mjs, orchestration film/, multi-view painting paint/, DCC sync dcc/, QA qa/, repo-check/, compliance/, eval/, env and casebook tools
 site/       showcase site source, built into out/site/
 cases/      96 archive records: entries/ previews/ source/ vendor/ catalog.json
@@ -198,17 +187,16 @@ docs/       documentation hub in docs/README.md and full command list in docs/CL
 lab/        module self-test pages (?test=<name>)
 src/        compatibility forwarding for legacy Beiming sample module URLs
 assets/ audio/ fonts/ media/   painted plates and paper grain, Beiming audio, font subsets and licences, promo media
-examples/   10-second Beiming example film for route B (directory keeps its compatibility name)
 ```
 
 ## Maintainer Checks, CI & Releases
 
-All 115 npm scripts are cataloged in [docs/CLI.md](docs/CLI.md), and local CI reproduction plus release steps live in [tests/ci/README.md](tests/ci/README.md). Standard pre-PR checks:
+All npm scripts are cataloged in [docs/CLI.md](docs/CLI.md), and local CI reproduction plus release steps live in [tests/ci/README.md](tests/ci/README.md). Standard pre-PR checks:
 
 ```sh
 npm test                                         # run all Node and Python tests (missing prerequisites skip with reason)
 npm run check                                    # run full checks (conventions, compliance, casebook, changelog fragments)
-npm run check:repo                               # run all 104 repository convention rules only
+npm run check:repo                               # run the repository convention rules only
 npm run comp:scan                                # scan for secrets, local paths and licence boundaries
 npm run changelog:check                          # validate changelog.d/ fragments (do not edit CHANGELOG.md directly)
 ```
@@ -218,9 +206,8 @@ Every PR runs `.github/workflows/ci.yml` (unit/render tests, repo conventions, G
 ## Rights & Licences
 
 - The repository's own code is released under [MIT](LICENSE). Third-party code, fonts and audio sample licences are listed item by item in [THIRD-PARTY.md](THIRD-PARTY.md).
-- Beiming Native Edition (BNE) builds its native runtime from in-repo `packages/raea/` (`beiming-raea`) into an out-of-repo cache directory via `node engine/native/runtime.mjs build`, pointed to by `RAEA_BIN`; compiled artifacts are never committed to git (see [REUSE.toml](REUSE.toml), [D21](docs/decisions/2026-12-07-b-route-own-runtime.md) and [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md)).
-- Licence boundaries and build notes for the in-repo 3D modeling package `packages/forma/` are documented in [packages/forma/README.md](packages/forma/README.md) and [REUSE.toml](REUSE.toml).
-- Beiming Ray Tracing · Physical Path Tracing calls the third-party open-source path-tracing runtime ThreeRT (meshy-dev/ThreeRT, MIT), whose runtime package is not distributed with this repository. The path-tracing kernel of the new system's core frame source derives from ThreeRT (MIT, copyright Meshy LLC) and Blender Cycles (BSD-3-Clause and Apache-2.0, copyright holders in each file header).
+- The Beiming Native Edition (BNE) native runtime source and the procedural 3D modeling kernel have moved out of this repository and are maintained with the new kernel; their licence boundaries are recorded historically in [D21](docs/decisions/2026-12-07-b-route-own-runtime.md) and [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md).
+- Beiming Ray Tracing · Physical Path Tracing calls the third-party open-source path-tracing runtime ThreeRT (meshy-dev/ThreeRT, MIT), whose runtime package is not distributed with this repository.
 - Each archived case tracks technical status, user acceptance and rights independently. Internal client and IP assets are not restored by default and must not be reused in new works or external materials ([rights register](docs/rights/register.md)).
 
 ## Star History

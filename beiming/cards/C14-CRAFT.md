@@ -14,11 +14,11 @@
 
 五章开头的标注说明（toon、animation、video、threejs 第 6 行，two-five-d 第 7 行）只定义术语。toon 第 435 行、two-five-d 第 513 行及后三章的清单标题用于组织下列条目。two-five-d 第 396 行记录样片缺少海面广角镜头，归入作品个案。第六章声音和配套词表另有独立入口。
 
-## 已有能力的对照
+## 相关能力
 
-现行实现各有自己的执行范围和验收记录。查子帧模糊见 [blur.subframe](mechanism/blur-subframe/card.json)，查事件、切点和停格帧见 [time.events](time/events/card.json)、[time.cut-grid](time/cut-grid/card.json)、[time.timeline](time/timeline/card.json)。音轨移位见 [audio.align](audio/align/card.json)，两段刚体骨骼反解见 [rig.rigid-ik](motion/rig-rigid-ik/card.json)，飞入扣合余振见 [motion.snap](motion/snap/card.json)。画风锁的四个镜头预设见 [C14 画风卡](C14-STYLE-PRESETS.md)。
+子帧模糊（`blur.subframe`）、事件、切点和停格帧（`time.events`、`time.cut-grid`、`time.timeline`）、音轨移位（`audio.align`）、两段刚体骨骼反解（`rig.rigid-ik`）、飞入扣合余振（`motion.snap`）和画风锁的四个镜头预设（`post.beiming-look-*`）原由技术卡实现，技术卡已随契约制片系统移出本仓库，本目录只留下面的工艺卡。
 
-核对交付时，文字时长与安全区见[文字检查](../../tools/qa/checks/texts.mjs)，黑场、静帧和切点见[画面检查](../../tools/qa/checks/visual.mjs)，底板露边与纹素密度见[底板检查](../../tools/qa/checks/plates.mjs)，声画对位见[同步检查](../../tools/qa/checks/sync.mjs)，封装后响度见[交付检查](../../tools/qa/checks/delivery.mjs)，图像对照见[帧比较](../observe/compare.mjs)。
+核对交付时，文字时长与安全区见[文字检查](../../tools/qa/checks/texts.mjs)，黑场、静帧和切点见[画面检查](../../tools/qa/checks/visual.mjs)，底板露边与纹素密度见[底板检查](../../tools/qa/checks/plates.mjs)，声画对位见[同步检查](../../tools/qa/checks/sync.mjs)，封装后响度见[交付检查](../../tools/qa/checks/delivery.mjs)。
 
 ## toon
 

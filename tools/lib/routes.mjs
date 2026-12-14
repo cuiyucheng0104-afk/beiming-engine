@@ -13,6 +13,7 @@
 //   validateSteps(steps, where)         → [{ path, message, hint }]    步骤格式诊断（注册表与模版 film.json 的 next 共用）
 //   formatStep(step, { platform })      → { command, notes }           给人看的一行命令（POSIX sh 或 PowerShell 写法）
 //   filmVars({ dir, name, dur, fps, width, height }) → 命令模版可用的全部变量
+//   runsElsewhereMessage(route)         → 不在本仓库运行的路线（runsElsewhere）给出统一的拒绝说明；能在本仓库运行的返回 null
 // 字段含义见 docs/CLI.md「路线注册表」。
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -149,9 +150,15 @@ export function validateRegistry(raw, { root } = {}) {
   if (!isStr(raw.defaultProfile)) out.push({ path: 'defaultProfile', message: '要写默认交付档位（D07：web-1080p24）' });
   const renderers = isObj(raw.renderers) ? raw.renderers : {};
   if (!isObj(raw.renderers) || !Object.keys(renderers).length) out.push({ path: 'renderers', message: '要写渲染器表 { id: { title, entry } }' });
+  // 只被「不在本仓库运行」的路线（runsElsewhere）用到的渲染器，入口在别的仓库，不要求本地存在
+  const routeList = Array.isArray(raw.routes) ? raw.routes.filter(isObj) : [];
+  const elsewhereOnly = k => {
+    const users = routeList.filter(r => Array.isArray(r.renderers) && r.renderers.includes(k));
+    return users.length > 0 && users.every(r => r.runsElsewhere !== undefined);
+  };
   for (const [k, r] of Object.entries(renderers)) {
     if (!isObj(r) || !isStr(r.title) || !isRepoPath(r.entry)) { out.push({ path: `renderers.${k}`, message: '要有 title 与仓库相对路径 entry' }); continue; }
-    if (!has(r.entry)) out.push({ path: `renderers.${k}.entry`, message: `${r.entry} 不存在` });
+    if (!elsewhereOnly(k) && !has(r.entry)) out.push({ path: `renderers.${k}.entry`, message: `${r.entry} 不存在` });
   }
   if (!Array.isArray(raw.routes) || !raw.routes.length) { out.push({ path: 'routes', message: '要写成非空数组' }); return out; }
   const ids = new Map(), slugs = new Set(), tokens = new Map();
@@ -209,6 +216,9 @@ export function validateRegistry(raw, { root } = {}) {
       } else if (isStr(r.defaultRenderer) && r.renderer !== r.defaultRenderer) {
         out.push({ path: `${p}.renderer`, message: `renderer ${JSON.stringify(r.renderer)} 与 defaultRenderer ${JSON.stringify(r.defaultRenderer)} 不一致` });
       }
+    }
+    if (r.runsElsewhere !== undefined && !(isObj(r.runsElsewhere) && isStr(r.runsElsewhere.repository) && isStr(r.runsElsewhere.note))) {
+      out.push({ path: `${p}.runsElsewhere`, message: '要写 { repository, note }：这条路线的运行时与出片入口在哪个仓库、为什么不在本仓库' });
     }
     if (!Array.isArray(r.upstream)) out.push({ path: `${p}.upstream`, message: '要写成数组（没有上游写 []）' });
     else r.upstream.forEach((u, j) => {
@@ -269,6 +279,14 @@ export function loadRegistry(root) {
     throw new CliError('contract.registry', `路线注册表 ${REGISTRY_PATH} 不合格（${diags.length} 处）：${head}${diags.length > 5 ? '……' : ''}`, { hint: '跑 npm run check:repo 看全部诊断，修好注册表再重试' });
   }
   return new Registry(raw);
+}
+
+/** 路线登记了 runsElsewhere（运行时与出片入口在别的仓库）时，new 与 film 拒绝它用的同一句话；本仓库能运行的路线返回 null。 */
+export function runsElsewhereMessage(route) {
+  const repo = route?.runsElsewhere?.repository;
+  if (!isStr(repo)) return null;
+  const id = String(route.id).toUpperCase();
+  return `${id} 路线（${route.brand}）的原生运行时与出片入口不在本仓库；本仓库只保留 ${id} 路线的手册与模版，${id} 路线的作品请到 ${repo} 制作。`;
 }
 
 const round = (x, n) => String(Number(x.toFixed(n)));

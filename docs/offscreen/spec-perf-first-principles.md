@@ -39,7 +39,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 ## 2. 架构红线与全局约束
 
 1. **守住 D12 同源架构**：绝不为追逐 < 10% 的宿主 JS 开销而另起独立的 C++/Rust 渲染引擎。作品模块 `build(ctx) → { render(f) }` 仍须在 Chrome WebGPU 与 Node + Dawn 上零分叉运行。仅允许在**无作品侵入的底层输出通道**（见 WP4）评估极薄原生桥接。
-2. **严守许可与边界（D03 / D12）**：不引入 `engine/native/`、RAEA、vork；新增依赖仅限宽松许可（MIT / BSD / Apache-2.0），放 `optionalDependencies` 并登记 `THIRD-PARTY.md`。文档、代码与 CLI 中**不把离屏出片称为「原生」**，对外命名不带 RTX。
+2. **严守许可与边界（D03 / D12）**：不引入 RAEA、vork；新增依赖仅限宽松许可（MIT / BSD / Apache-2.0），放 `optionalDependencies` 并登记 `THIRD-PARTY.md`。文档、代码与 CLI 中**不把离屏出片称为「原生」**，对外命名不带 RTX。
 3. **确定性不可破坏**：同一提交、同一机器、同一参数下，单跑、流水线（不同 `inflight`）、乱序单帧、常驻复用与多机切片合并的结果必须严格确定（像素级或码流级，按各工作包验收条款界定）。
 4. **遵循仓库契约**：新命令使用 `tools/lib/cli.mjs` 的 `defineCommand` / `runCli`（支持 `--help`、`--json` 信封与统一退出码）；`engine/` 下新模块带中文头注释；所有新增能力先写失败测试（红）再实现（绿），含变异检查。
 
@@ -433,7 +433,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 
 #### 3) `pull-lease` 分布式切片接入与多机验收（2026-12-04，基线 `cfd34d78`）
 
-- **协议落地**：`tools/offscreen/farm.mjs` 新增 opt-in `--transport pull-lease` 与 `worker` 子命令（适配模块 `tools/offscreen/pull-lease-farm.mjs`，纯 Node 内置模块实现 `pull-lease/0.1` 线协议以严守 `no-reverse-import` 架构边界，默认 `--transport local` 零行为变化；与 `beiming/jobs/pull-lease.mjs` 的双向 HTTP 互操作由单测锁死）：协调器按既有 `planShards` 入队切片、提供 Bearer 鉴权的流式 CAS 产物上传与状态端点，支持心跳续租、超时自动回收重派、迟到提交 `busy.lease-expired`（409）拒收、以及坏节点连续失败/篡改摘要后的 Fail-Closed 隔离（`auth.policy-denied` / 403）；工作节点按可插拔执行器抽象接入（`--transport pull-lease` 显式拒绝 `--daemon`/`--socket`，防止租约失效时无法取消守护进程内渲染），不硬编码特定机器名。
+- **协议落地**：`tools/offscreen/farm.mjs` 新增 opt-in `--transport pull-lease` 与 `worker` 子命令（适配模块 `tools/offscreen/pull-lease-farm.mjs`，纯 Node 内置模块实现 `pull-lease/0.1` 线协议以严守 `no-reverse-import` 架构边界，默认 `--transport local` 零行为变化；对端实现不在本仓库）：协调器按既有 `planShards` 入队切片、提供 Bearer 鉴权的流式 CAS 产物上传与状态端点，支持心跳续租、超时自动回收重派、迟到提交 `busy.lease-expired`（409）拒收、以及坏节点连续失败/篡改摘要后的 Fail-Closed 隔离（`auth.policy-denied` / 403）；工作节点按可插拔执行器抽象接入（`--transport pull-lease` 显式拒绝 `--daemon`/`--socket`，防止租约失效时无法取消守护进程内渲染），不硬编码特定机器名。
 - **本机硬件 GPU `pull-lease` 端到端**（Linux x64，AMD Radeon 8060S / RADV Mesa 25.2.8，Node v24.22.1，FFmpeg 8.1.3）：`lab/offscreen/ink.mjs` 320×180 16 帧（`--transport pull-lease --slots 2 --shards 4 --seams 4 --stitchable --pix-fmt yuv420p`）端到端 **0.89 s**，合并核验帧数 16、PTS 单调、BT.709 完整、`framemd5` 连续，且 **16/16 帧无损读回哈希与单机整段逐字节一致**。
 - **真实双卡跨机 4K 端到端实测（单轮探针，两台不同显卡；没有补测 3 轮，同配置两机的读数见下面「两台同配置机器」）**：
   - **环境**：Node A = Linux x64，NVIDIA GeForce RTX 4070 Laptop GPU（驱动 620.73.04，含常驻 ASR 占卡），Node v26.13.0，FFmpeg n9.1；Node B = Linux x64，AMD Radeon 8060S Graphics（RADV Mesa 25.2.8），Node v24.22.1，FFmpeg n8.1.3；两台物理工作站经加密局域网隧道直连协调器。

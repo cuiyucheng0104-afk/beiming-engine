@@ -1,15 +1,17 @@
-# 技术卡
+# 内容卡
 
-卡在 `cards/<类>/<名>/`。[组件契约](../kernel/contracts/)
+卡在 `cards/<类>/<名>/`，卡文件写法见[卡文件契约](../kernel/contracts/card-file/CONTRACT.md)。现有 168 张，都是导演手册的工艺卡：五章工艺 122 张、手册其他章节补充 13 张、同化风格可执行卡 33 张（清单见 [C14-CRAFT.md](C14-CRAFT.md) 与 `c14-craft-manifest.json`）。技术卡和调用它们的契约制片系统已移出本仓库。
+
+`loadCardLibrary()` 从磁盘读整个卡库，`createCardRegistry(cards)` 按卡名和主版本取卡、按条件检索，`validateCard(card)` 过卡文件契约与泄露检查，都从 `index.mjs` 导出。
 
 ## 扫参
 
 ```js
 import { sweepCard } from './index.mjs';
-await sweepCard(card, { params: { fovDeg: [30, 60] }, metrics: ['camera.fovDeg'] });
+await sweepCard(card, { params: { minExponent: [-6, -3] }, metrics: ['styleState.log10Meters'] });
 ```
 
-`axes` 可用 `{ param, values }` 或字符串 `'fovDeg=30,60'`。轴覆盖 `baseParams`，最多 64 格，每格最多 6 个 `frames` 或 `times`（秒），默认第 0 帧、24 fps。`inputs` 固定场景与种子，`events`、`shotIn` 解析时刻。
+`axes` 可用 `{ param, values }` 或字符串 `'minExponent=-6,-3'`。轴覆盖 `baseParams`，最多 64 格，每格最多 6 个 `frames` 或 `times`（秒），默认第 0 帧、24 fps。`inputs` 固定场景与种子，`events`、`shotIn` 解析时刻。
 
 数据参数先按卡内 schema 校验。数据卡直跑。第三参 `{ evaluateCell }` 接收 `params`、`resolvedParams`、`frame`、`time`、`cellIndex`，返回 `readings`、数值字段或 `{ rgb, width, height, channels, referenceRgb }`。字节像素归一化，浮点按原值。Rec.709 亮度指标有 `lumaMean`、`lumaMin`、`lumaMax`、`lumaP05`、`lumaP50`、`lumaP95`、`lumaP99` 和 `contrast`（P95−P05）。另有 `highlightClipRatio`、`shadowCrushRatio`，以及需参考帧的 `psnr`、`ssim`、`maxDiff`。
 
@@ -34,5 +36,3 @@ createPriorsStore(table).query({ unit: 'LUFS', onlyVerified: true });
 - 第一批（C10）：`priors-audio-subs.mjs` 载入 `audio-subs`（540 条），经 `index.mjs` 导出 `loadAudioSubsPriorsStore` 等；自检 `node --test beiming/cards/c10-priors.test.mjs`。
 - 第二批（C11）：`priors-batch2.mjs` 载入 `C11_COLLECTIONS`（`arch-scene` 526、`motion-rig` 609、`light-cam` 687 条）；导出 `loadBatch2PriorsStore(collection)`（及三别名）、`getBatch2CardPriors(cardId, collection?)`（`useAsDefault: false`）、`getBatch2Practices(collection?)`、`getBatch2MigrationManifest(collection)`（`rows`、`detailRefs`、`routeOverrides`、`summaryLinkOverrides`、`blindAudit`、`knownFixes`；未知集合抛 `TypeError`）。自检 `node --test beiming/cards/c11-priors.test.mjs`。
 - 第三批（C12）：`priors-batch3.mjs` 载入 `C12_COLLECTIONS`（`fx-ui` 528、`mat-hardsurf` 759、`render-pipe` 287 条，共 1,574 条，数据在 `priors-data/<集合>.{json,card-priors.json,practices.json,manifest.json}`）；导出 `loadBatch3PriorsStore(collection)`（及三别名，直传 `createPriorsStore`）、`getBatch3CardPriors(cardId, collection?)`（`useAsDefault: false`）、`getBatch3Practices(collection?)`、`getBatch3MigrationManifest(collection)`（深冻结只读，未知集合抛 `RangeError`）。自检 `node --test beiming/cards/c12-priors.test.mjs`。
-  - C12 依 05 §8.1 判定：主体为独立物理/时序/工程尺寸/交付/通用界面规范/单一 PBR 标量入 `portable`（无合法值可提则降级挂卡）；特定角色/技能/着色器公式/多槽色板/模板参数包入 `card-coupled`（`useAsDefault: false`）；跨项目通用算法/工序/排错入 `practice`；纯指针/空壳/版本冲突对账入 `skipped-or-conflict`。
-- M4 晋升（V15）：峡谷吐息 `film.lock` 全部 25 张卡已完成逐张负对照（`../sources/three/fire-breath/v15-controls.json`），其中 22 张由独立复核升级为 `measured`（全库 ≥39 张）；自检 `node --test beiming/cards/m4-v15-promotion.test.mjs`。

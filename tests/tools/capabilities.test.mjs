@@ -64,7 +64,7 @@ test('离线默认 --json 输出完整能力与边界结构，且不含本机主
   assert.equal(data.schemaVersion, 1);
   assert.equal(data.root, '.');
   assert.equal(data.probedLoopback, false);
-  assert.equal(data.canDo.length, 11);
+  assert.equal(data.canDo.length, 10);
   assert.equal(data.cannotDo.length, 5);
   assert.equal(
     data.summary.ready + data.summary.partial + data.summary.unavailable,
@@ -78,7 +78,7 @@ test('离线默认 --json 输出完整能力与边界结构，且不含本机主
   assert.equal(data.mcp.recommended, 'node tools/mcp/hub.mjs');
   assert.deepEqual(
     data.mcp.servers.map(s => s.name),
-    ['beiming', 'beiming-film', 'forma-mcp', 'beiming-api'],
+    ['beiming', 'beiming-film'],
   );
 
   // 不含破折号、不含本机绝对路径
@@ -93,7 +93,7 @@ test('人类可读表格输出与 --only 过滤无破折号且不含本机绝对
   const filtered = runCapabilitiesCli(['--only', 'render,geometry3d', '--json']);
   assert.equal(filtered.status, 0, filtered.stderr);
   const envObj = JSON.parse(filtered.stdout);
-  assert.equal(envObj.data.canDo.length, 7);
+  assert.equal(envObj.data.canDo.length, 6);
   assert.ok(envObj.data.canDo.every(item => item.domain === 'render' || item.domain === 'geometry3d'));
 
   const human = runCapabilitiesCli([]);
@@ -107,7 +107,7 @@ test('人类可读表格输出与 --only 过滤无破折号且不含本机绝对
   }
 });
 
-test('最小沙盒目录（缺 beiming/ 与 packages/）下 collectCapabilities 安全退化不抛错', async t => {
+test('最小沙盒目录（没有路线登记表与工具目录）下 collectCapabilities 安全退化不抛错', async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-cap-sandbox-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -119,11 +119,12 @@ test('最小沙盒目录（缺 beiming/ 与 packages/）下 collectCapabilities 
 
   assert.equal(data.schemaVersion, 1);
   assert.equal(data.root, '.');
-  assert.equal(data.canDo.length, 11);
-  const forma = data.canDo.find(c => c.id === 'geometry.forma-3d');
-  const api = data.canDo.find(c => c.id === 'control.beiming-api');
-  assert.equal(forma.status, 'unavailable');
-  assert.equal(api.status, 'unavailable');
+  assert.equal(data.canDo.length, 10);
+  const b = data.canDo.find(c => c.id === 'route.b-native');
+  const qa = data.canDo.find(c => c.id === 'control.qa');
+  assert.equal(b.status, 'unavailable');
+  assert.deepEqual(b.fix, [], '登记表缺失时 B 也不给「可修复」的建议');
+  assert.equal(qa.status, 'unavailable');
   const human = formatCapabilitiesHuman(data);
   assert.doesNotMatch(human, /——|—/);
 });
@@ -139,7 +140,6 @@ test('注入桩验证 ready / partial / unavailable 状态分类', async () => {
     ffmpeg: { status: 'pass', found: '8.0.1' },
     ffprobe: { status: 'pass', found: '8.0.1' },
     python: { status: 'fail', found: 'missing' },
-    raea: { status: 'info', found: 'missing' },
     pathtrace: { status: 'info', found: 'missing' },
     blender: { status: 'pass', found: 'Blender 5.2.3' },
   };
@@ -151,7 +151,16 @@ test('注入桩验证 ready / partial / unavailable 状态分类', async () => {
   });
   const byId = new Map(data.canDo.map(item => [item.id, item]));
   assert.equal(byId.get('route.a-webgl').status, 'ready');
-  assert.equal(byId.get('route.b-native').status, 'partial');
+  // B 不在本仓库运行：不论本机装了什么都不是可用或可修复，如实写出登记表里的运行仓库
+  const repo = JSON.parse(fs.readFileSync(path.join(ROOT, 'routes/routes.json'), 'utf8')).routes.find(r => r.id === 'b').runsElsewhere.repository;
+  const b = byId.get('route.b-native');
+  assert.equal(b.status, 'unavailable');
+  assert.equal(b.available, false);
+  assert.deepEqual([b.missing, b.fix, b.entrypoints], [[], [], []]);
+  assert.equal(b.details.runsElsewhere, repo);
+  assert.ok(b.title.includes(repo), b.title);
+  assert.ok(!byId.has('geometry.forma-3d'), '程序化建模内核已不在本仓库，不再报告');
+  assert.ok(!byId.has('control.beiming-api'), 'beiming/api 已不在本仓库，不再报告');
   assert.equal(byId.get('route.d-pathtrace').status, 'unavailable');
   assert.equal(byId.get('render.offscreen-webgpu').status, 'partial');
   assert.equal(byId.get('audio.deterministic-stack').status, 'partial');
@@ -237,16 +246,13 @@ test('密钥零泄漏 + 真实本机回环服务 --probe-loopback 探测不发�
   assert.ok(!r.stderr.includes(secretToken), 'stderr 不得泄露 BEIMING_API_TOKEN');
   assert.ok(!r.stdout.includes(secretPass), 'stdout 不得泄露 URL 中的口令');
   assert.ok(!r.stderr.includes(secretPass), 'stderr 不得泄露 URL 中的口令');
-  assert.ok(receivedAuthHeaders.length >= 2);
+  assert.ok(receivedAuthHeaders.length >= 1);
   assert.ok(receivedAuthHeaders.every(h => h === null), '回环探测不得附带 Authorization 头');
 
   const { data } = JSON.parse(r.stdout);
   assert.equal(data.probedLoopback, true);
-  const apiCap = data.canDo.find(c => c.id === 'control.beiming-api');
   const paintCap = data.canDo.find(c => c.id === 'paint.multiview');
-  assert.equal(apiCap.details.apiTokenConfigured, true);
-  assert.equal(apiCap.details.loopbackProbe.reachable, true);
-  assert.equal(apiCap.details.loopbackProbe.statusCode, 200);
+  assert.equal(paintCap.details.loopbackProbe.statusCode, 200);
   assert.equal(paintCap.details.loopbackProbe.reachable, true);
   assert.equal(paintCap.details.loopbackProbe.endpoint, `http://127.0.0.1:${port}`);
 });
