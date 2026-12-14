@@ -93,7 +93,7 @@ films/<名字>/
 | 定调扫参（参数网格、无损 PNG、每格参数 JSON） | [LOOKDEV.md](LOOKDEV.md) | `tools/lookdev/sweep.mjs` | `lab/look.js` 的查询参数 |
 | 程序化声音、声画对位、响度收口 | [DIRECTING 步骤 8](../directing/DIRECTING.md) | `engine/audio/`（dsp、synth、ambience、mixing、meter） | 模版 `sound.py`；`audio/` |
 
-**未实现**（不要报告成已有）：通用二维骨架与人物表演库（`engine/performance/` 尚未建）；三维人物与人脸着色；点光源卡通着色；运动模糊与景深；新片名的笔画骨架工具（`tools/title`）；把本路线的画面放到原生运行时上执行。完整清单见各章「未实现」节与 [craft/README §7](../directing/craft/README.md)。
+**未实现**（不要报告成已有）：通用二维骨架与人物表演库（`engine/performance/` 尚未建）；三维人物与人脸着色；点光源卡通着色；运动模糊；物理景深（已有按视距混合两档预模糊图的屏幕空间景深：镜头返回的 `look` 里写 `stage.dof`，见 `engine/look/stage.js:26-32`）；新片名的笔画骨架工具（`tools/title`）；把本路线的画面放到原生运行时上执行。完整清单见各章「未实现」节与 [craft/README §7](../directing/craft/README.md)。
 
 ## 契约
 

@@ -5,7 +5,7 @@
 > 怎么用：先读 §0 七条硬规则；做时钟读 §1–§2；写表演读 §3–§4；对拍读 §5；排查用 §6；开工与验收用 §7。着色里的时间分轨见 [toon.md](toon.md) 判据 12，渲染端的时间契约与确定性见 [video.md §2](video.md)，2.5D 里相机与底板永不量化见 [two-five-d.md §3.5](two-five-d.md)。
 > 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【待实现】（正文中对应能力已链接至只读占位卡，均尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
 > 案例状态：本章引用的 C 路线案例在 `cases/catalog.json` 里都是 `historical-render`——只证明"做出来过、出过片"，不等于用户认可；其中 `style-*` 的技法多来自风格库甲，已核对到的来源在出现处注明（全部见 [../SOURCES.md §3](../SOURCES.md)）。`local-beiming-film-9min` 是 `rejected`，只在失败模式里作反例，不作范例。
-> 术语"一拍 n／拍号／节拍、拍点／轨道／结果帧"的定义见 [README 术语表](README.md)。
+> 术语"一拍 n／拍号／节拍、拍点／轨道／结果帧"的定义见 [README 术语表](README.md)。 **B 路线的现状（2026-12-14，[D22](../../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ---
 

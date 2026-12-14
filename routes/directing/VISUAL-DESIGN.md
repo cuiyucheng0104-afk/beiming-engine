@@ -2,7 +2,7 @@
 
 > **解决什么**：把"画风"写成能执行、能验收的规则，防四类失败——画风漂移（每镜各调各的、色板被冲淡）、主体读不出（剪影、明度、尺度、文化符号出错）、镜头之间不连贯（轴线、视线、光向跳）、IP 与事实出错；并给出"好不好看"的可执行复核办法，不把技术通过当成审美通过。
 > **按什么顺序用**：§1 画风锁定 → §2 色彩脚本 → §3 风格帧与明度、剪影 → §4 构图、镜头语法与连续性 → §5 分层时钟 → §6 显示层与字幕 → §7 IP、品牌与地图 → §8 画面与审美 QA 清单。§1 的字段按 [templates/STYLE-LOCK.md](templates/STYLE-LOCK.md) 填进 `style-lock.json`；导演流程里它对应 [DIRECTING.md](DIRECTING.md) 第 5、6、9 步；实现细节在 [craft/](craft/README.md)。
-> **标注**：【仓库实证】【通用工艺】【推断】【待实现】，含义同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。`$甲`、`$乙` 的展开见文末「出处与许可」。案例状态口径同 DIRECTING §0：historical-render 不等于认可，rejected 只作反例、不作任何正面依据。C 路线范例的技法多来自 `$甲` 的风格说明，来源见 [SOURCES.md §3](SOURCES.md)。路径简写同 DIRECTING §0：`style-NN-…/`、`ppt-…/`、`keynote-…/` 开头的路径在 `cases/source/` 下，`<案例 id>:行` 指其 `TREATMENT.md`。
+> **标注**：【仓库实证】【通用工艺】【推断】【待实现】，含义同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。`$甲`、`$乙` 的展开见文末「出处与许可」。案例状态口径同 DIRECTING §0：historical-render 不等于认可，rejected 只作反例、不作任何正面依据。C 路线范例的技法多来自 `$甲` 的风格说明，来源见 [SOURCES.md §3](SOURCES.md)。路径简写同 DIRECTING §0：`style-NN-…/`、`ppt-…/`、`keynote-…/` 开头的路径在 `cases/source/` 下，`<案例 id>:行` 指其 `TREATMENT.md`。 **B 路线的现状（2026-12-14，[D22](../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 1. 画风锁定：锁规则，不锁每镜的数值
 

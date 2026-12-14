@@ -2,7 +2,7 @@
 
 > **解决什么**：把一个需求导成一部能交付、能复核的风格化动画短片。本文规定导演工作的十步：每一步交什么、怎样算过、常见错在哪、仓库里哪件作品可以照着看，以及 A／B／C 三条路线在哪几步做法不同。
 > **按什么顺序用**：先对照 §2 的能力边界，再照 §1 的十步（加一道动态预演）走，上一步的产出物齐了再进下一步；标 ⛔ 的四个关口要拿到用户确认才往下做。小样怎么减负见 [README](README.md)"按规模选路径"。阐述按 [templates/TREATMENT.md](templates/TREATMENT.md) 写；画风规则按 [VISUAL-DESIGN.md](VISUAL-DESIGN.md)；"在本仓库里怎么做到"查 [craft/](craft/README.md)；时间、事件、声音的数据格式见 [PRODUCTION-SPEC.md](PRODUCTION-SPEC.md)；每一步的好例子和反例集中在 [EXEMPLARS.md](EXEMPLARS.md)。
-> **适用**：A 北冥风格路线 · WebGL 三渲二、B 北冥原生路线 · BNE、C 北冥代码动画风格 · 86 式。路径里的 `raea` 是上游项目名（内部目录沿用），`cases/vendor` 是第三方快照目录，都只用来定位文件，不是对外名称（`AGENTS.md:3`）。
+> **适用**：A 北冥风格路线 · WebGL 三渲二、B 北冥原生路线 · BNE、C 北冥代码动画风格 · 86 式。路径里的 `raea` 是上游项目名（内部目录沿用），`cases/vendor` 是第三方快照目录，都只用来定位文件，不是对外名称（`AGENTS.md:3`）。 **B 路线的现状（2026-12-14，[D22](../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 0. 读前须知
 
@@ -48,7 +48,7 @@
 
 | 路线 | 已有 | 尚未接入（待实现） |
 |---|---|---|
-| A 北冥风格路线 · WebGL 三渲二 | 三维非人生物与器物的三渲二（三档分档、换色相的阴影、两种边缘光、ID 墨线、Kuwahara 笔触、纸纹颗粒，见 [craft/toon.md](craft/toon.md)）；2.5D 底板、穹顶与抠像面片（[craft/two-five-d.md](craft/two-five-d.md)）；Canvas 2D 画的人物，靠矩阵层级和点形变做有限表演（`src/girl.js`；[craft/animation.md §4.4](craft/animation.md)）；不经后期的显示层文字 | 三维人物与人脸着色（[craft/toon.md](craft/toon.md) 判据 4 末尾）；通用骨骼表演、口型、换手型（`docs/routes/beiming-style.md:42,201`）；完整人物表演（`docs/TRACKS.md:15`，T03–T08）；群体角色；点光源卡通着色（卡通材质只取第一盏平行光的方向，`engine/shade/toon.js:107-112`）；运动模糊、景深；节拍网格与事件表模块 |
+| A 北冥风格路线 · WebGL 三渲二 | 三维非人生物与器物的三渲二（三档分档、换色相的阴影、两种边缘光、ID 墨线、Kuwahara 笔触、纸纹颗粒，见 [craft/toon.md](craft/toon.md)）；2.5D 底板、穹顶与抠像面片（[craft/two-five-d.md](craft/two-five-d.md)）；Canvas 2D 画的人物，靠矩阵层级和点形变做有限表演（`src/girl.js`；[craft/animation.md §4.4](craft/animation.md)）；不经后期的显示层文字 | 三维人物与人脸着色（[craft/toon.md](craft/toon.md) 判据 4 末尾）；通用骨骼表演、口型、换手型（`docs/routes/beiming-style.md:42,201`）；完整人物表演（`docs/TRACKS.md:15`，T03–T08）；群体角色；点光源卡通着色（卡通材质只取第一盏平行光的方向，`engine/shade/toon.js:107-112`）；运动模糊；物理景深（只有屏幕空间景深 `stage.dof`，见 `engine/look/stage.js:26-32`）；节拍网格与事件表模块 |
 | B 北冥原生路线 · BNE | 独立 10 秒实验、资产转换与回读验证（`docs/TRACKS.md:27`） | 人物表演；原版 ID 墨线与 Kuwahara 的等价实现（`docs/TRACKS.md:29`）；GLB 不带屏幕墨线和后期（`AGENTS.md:39`） |
 | C 北冥代码动画风格 · 86 式 | 96 个历史案例的方法、阐述与源码（只读快照，`python3 tools/casebook.py restore <id>` 还原，`AGENTS.md:57`） | 不是第三套后端；新片的执行落回 A 或 B（`docs/TRACKS.md:43`） |
 
@@ -58,7 +58,7 @@
 
 | 步骤 | A 北冥风格路线 · WebGL 三渲二 | B 北冥原生路线 · BNE | C 北冥代码动画风格 · 86 式 |
 |---|---|---|---|
-| 1 接需求 | 延续《北冥》画风或要精确控制色阶、阴影、轮廓时选它；先读 `docs/作品.md` 与 `src/`（`AGENTS.md:21`） | 用户明确要原生、或作品不依赖北冥美术规则时选它；先读 `examples/raea/README.md`、`docs/raea/architecture.md`（`AGENTS.md:22`） | 方法资料层，不是第三套后端；取方法，新片落回 A 或 B 执行（`docs/TRACKS.md:43`）。先在 `cases/INDEX.md`、`cases/catalog.json` 找相近案例（`AGENTS.md:55`），再读该风格的 `$甲/styles/<风格>/STYLE.md` |
+| 1 接需求 | 延续《北冥》画风或要精确控制色阶、阴影、轮廓时选它；先读 `docs/作品.md` 与 `src/`（`AGENTS.md:21`） | 用户明确要原生、或作品不依赖北冥美术规则时选它；先读 `routes/b-native/README.md`；这条路线的运行时和出片入口不在本仓库，在引擎所在的仓库（D22） | 方法资料层，不是第三套后端；取方法，新片落回 A 或 B 执行（`docs/TRACKS.md:43`）。先在 `cases/INDEX.md`、`cases/catalog.json` 找相近案例（`AGENTS.md:55`），再读该风格的 `$甲/styles/<风格>/STYLE.md` |
 | 2 找对标 | 对标不能与 `docs/作品.md` 的定调冲突 | 同通则 | 对标是"这部片的"，不是"这种风格的"；风格默认参考在 `STYLE.md` 首行，不能整张照搬 |
 | 4 写阐述 | 同模板 | 同模板；镜头表另存一份 `film.board` | 写完三候选才打开该风格的 `DEMO.md` 和示例代码；阐述要有"与示例片对照"一节（`$甲/AGENTS.md:34`） |
 | 5 证明画风 | 与 `media/shot_*.jpg` 基准同帧对照；按灰模→反照率→分档→边缘光→底板→笔触的顺序（`docs/routes/beiming-style.md:140-147`）；画风变体要成为有记录的风格版本（`:175`） | `style.baseline` 可以为空；把北冥画风搬到原生后端时必须声明迁移状态 design-only／partial／verified（`engine/production/project.js:27,235-248`）；GLB 不带屏幕墨线和后期（`AGENTS.md:39`），样片里靠墨线承担的明度分离要重新核对；材质按视觉目标改写成原生材质，不机械照搬同名参数（`docs/routes/beiming-style.md:184`） | 风格不变量来自该风格的 `STYLE.md`；本片改了哪些写进 style-lock。改风格按"可放心改／改了会变性格／不能改"三组判断（`$甲/MY-STYLES.md:55-59`）。落到 A 路线时先关掉北冥默认后期，再逐道加回（[craft/README.md §6](craft/README.md) 对照表） |
