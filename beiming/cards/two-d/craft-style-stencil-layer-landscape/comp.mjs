@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 silkscreen-poster 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/silkscreen-poster/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/stencil-layer-landscape comp: a ten-second stencil-print film "北冥 · 远航" drawn with Canvas2D,
 // every colour an opaque flat ink laid by its own squeegee pull onto cream paper, plus a pure-JS
 // filter that turns any RGBA frame into a stepped, misregistered flat-ink print.

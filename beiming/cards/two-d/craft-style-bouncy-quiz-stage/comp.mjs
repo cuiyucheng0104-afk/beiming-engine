@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 game-show 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/game-show/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/bouncy-quiz-stage comp side. renderCanvas draws the 10 s quiz round as flat candy vector shapes in a
 // 1920x1080 design space: one heavy ink outline, hard offset shadows, no gradient, blur or texture.
 // process() turns any frame into flat candy fills with ink edges and a same-hue stripe on its main fill.

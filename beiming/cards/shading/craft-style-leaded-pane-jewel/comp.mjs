@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 stained-glass 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/stained-glass/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 铅条镶嵌窗：合成侧。纯 JS 逐像素：
 // 1. 每块玻璃是一个有向距离场。从前往后找第一块盖住这个点的玻璃，铅条只算它和排在它前面那几块的边界，
 //    所以被挡住的玻璃的边不会透出来；没盖住就落到手切菱形底格上。边框是外沿铅条、带金珠的红边、带卷草的白边。

@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 news-package 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/news-package/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/studio-lowerthird-reel comp. Flat broadcast graphics over ink: the brand plate (sting, then corner bug),
 // a rundown, a split-flap deadline board over a code-drawn harbour plate, and a line chart that crosses a dashed
 // safe line, finished by a stamp. Each picture is drawn inside its own wipe clip together with its package

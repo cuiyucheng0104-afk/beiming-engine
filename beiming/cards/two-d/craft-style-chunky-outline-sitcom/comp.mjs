@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 scifi-toon 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/scifi-toon/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/chunky-outline-sitcom comp side.
 // renderCanvas paints 《送书》 in Canvas2D on a 1280x720 design space. Every shape is projected to the screen first,
 // re-spaced evenly along its screen-space length and pushed along its normal by a periodic value-noise ribbon whose

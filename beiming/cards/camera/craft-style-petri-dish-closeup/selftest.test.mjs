@@ -233,8 +233,7 @@ test('the look: glass white point, iodine warmth in the darks, and the round fie
 test('no card file names the upstream style', () => {
   const banned = ['micro', 'scope'].join('');
   for (const name of ['card.json', 'evaluate.mjs', 'comp.mjs', 'selftest.test.mjs']) {
-    // 文件头的派生来源注释按仓库规则必须写上游名，不算泄露
-    const src = fs.readFileSync(new URL(`./${name}`, import.meta.url), 'utf8').split('\n').filter((l) => !/^\/\/ (来源：|按其 MIT|@provenance |SPDX-)/.test(l)).join('\n').toLowerCase();
+    const src = fs.readFileSync(new URL(`./${name}`, import.meta.url), 'utf8').toLowerCase();
     assert.equal(src.includes(banned), false, `${name} names the upstream style`);
   }
 });

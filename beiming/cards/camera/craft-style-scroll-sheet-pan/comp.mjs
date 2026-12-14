@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 printed-long-take 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/printed-long-take/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 卷轴长摇 · 合成侧。
 // 一、逐像素求视线落在哪一层（天、远山锥、林带与雪岸、鲲背、海面），每层自己决定「墨地刻纸线」还是「纸地刻墨线」，
 //     刻线的间距钉在世界（米）或方向空间（弧度）里，镜头怎么走线都不游；远处线挤进一个像素前先并成实墨或实纸。

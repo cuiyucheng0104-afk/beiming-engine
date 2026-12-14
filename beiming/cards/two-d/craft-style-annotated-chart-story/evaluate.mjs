@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 dataviz 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/dataviz/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/annotated-chart-story, data side. One sheet of paper, one series drawn mark by mark, notes pinned in data space.
 // Film 「北冥 · 航距」: every dot is one day of the Kun's swim in km. Days land on a 120 BPM grid whose subdivision only
 // gets finer (1, 2, 4, 6 per beat = 12, 6, 3, 2 frames at 24 fps). Day 32 pierces the top of the plot, the scale

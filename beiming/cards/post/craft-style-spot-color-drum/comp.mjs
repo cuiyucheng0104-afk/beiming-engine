@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 risograph 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/risograph/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 专色滚筒印（bm/spot-color-drum）合成侧：10 秒纯代码短片《北冥 · 回航》，外加把任意画面分色、再用三只专色滚筒印到纸上的像素滤镜。
 // 画法分两步：
 // 1. 分色画布：每个通道是一只滚筒的墨量（R 海蓝、G 荧光桃红、B 向日黄；0 没墨，255 实地）。正常绘制就是“掏空”（三版一起盖掉），

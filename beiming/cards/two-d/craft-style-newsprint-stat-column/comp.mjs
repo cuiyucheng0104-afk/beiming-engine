@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 17-editorial 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/17-editorial/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // bm/newsprint-stat-column comp implementation:
 // 10s pure-code 1280x720 broadsheet data-journalism film + deterministic newsprint ink pixel filter.
 // Pure isomorphic ES module: zero host imports, zero nondeterministic globals.

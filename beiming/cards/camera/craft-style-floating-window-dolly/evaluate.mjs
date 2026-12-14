@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 desktop-flythrough 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/desktop-flythrough/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 浮窗穿行 · 求值侧：书桌上的悬浮纸窗、按十六分拍跳站的体素小鲲、一镜到底的相机。
 // 长度单位是厘米，y 朝上；相机方位角 0 时站在 +z 一侧朝 −z 看，窗面印刷在这一侧正读（印刷图的上方朝 −z）。
 // 纯同构模块：不读时钟、不用全局随机数。

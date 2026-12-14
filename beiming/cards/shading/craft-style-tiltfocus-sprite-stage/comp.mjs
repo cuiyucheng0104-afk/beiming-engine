@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 hd-2d 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/hd-2d/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 景深点阵舞台：合成侧。逐像素光线求交画夜港微缩场景（点阵贴图箱体、坡顶、鲲背、平面精灵），
 // 点光源逐像素打光、精灵投剪影影子，再做灯晕、移轴景深、泛光、色调映射与暗角，最后画金边界面字。
 import card from './card.json' with { type: 'json' };

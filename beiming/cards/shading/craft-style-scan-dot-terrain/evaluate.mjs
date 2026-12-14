@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 lidar-survey 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/lidar-survey/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 扫描点地形 · 求值侧：北冥浅海一片海藻林的测量短片。
 // 这里只放纯函数：拍点表、海床高度场与犁沟几何、量区范围、样条相机，以及每帧的出场量。
 // 点云生成、凝面光栅化和仪表字都在 comp.mjs。

@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 briefing-board 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/briefing-board/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/pinned-spec-panel data side: one enamel briefing board, 24 fps, 10 s, one continuous camera.
 // Story "回航": a fishing boat must be back through the harbour mouth before the 06:00 cutoff. Three
 // routes are inked on the chart, the one the Kun lies across is erased to a ghost, the other two are

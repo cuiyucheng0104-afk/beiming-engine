@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 glass-product 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/glass-product/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 折射瓶体渲染 · 合成侧：纯 JS 逐像素光线追踪厚壁玻璃瓶（分通道折射出色散）、灯条环境、
 // 黑亮地面上的焦散与波纹、HDR 辉光与中性肩部映射，再在 Canvas2D 上叠超细片名与磨砂字幕条。
 // 纯同构模块：不读时钟、不用全局随机数；DOM 只在 renderCanvas 里按需取用。

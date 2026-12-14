@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 one-line 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/one-line/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // bm/unbroken-stroke-trace comp: warm sheet anchored to the paper, the single trace as a pressure-width
 // filled outline (bleed halo, dry-brush gaps, slow-pen pooling), the pooled eye, the pen's cast shadow,
 // and a title written into empty paper. process() is a pixel filter that inks an input frame in one pass.

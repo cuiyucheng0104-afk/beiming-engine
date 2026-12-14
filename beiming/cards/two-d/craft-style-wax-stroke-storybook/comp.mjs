@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 crayon-book 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/crayon-book/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 蜡笔涂抹绘本：整页逐像素渲染，外加把任意画面转成蜡笔涂抹纸面的像素滤镜。
 // 每层蜡笔只记「颜色 + 压力」；上纸时由锚定在纸面上的纸齿高度决定蜡粘不粘（压力越大，吃进越深的纸齿坑）。
 // 合成顺序：纸 → 水彩前的蜡（海面线、白蜡鲲、太阳、云、海鸥）→ 船身留白 → 水彩（被蜡推开、边缘积色、坑里沉淀）

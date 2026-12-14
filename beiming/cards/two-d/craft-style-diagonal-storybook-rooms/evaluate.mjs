@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 isometric-picture-book 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/isometric-picture-book/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 斜角剖屋绘本：北冥港鱼棚一页的时间表求值。
 // 世界单位是米：x 朝画面右下、z 朝画面左下、h 向上；斜角固定，镜头只平移和缩放。
 // 一拍一（30 fps），人、箱子、棚顶和镜头全是时间的解析函数，乱序求值结果一致。

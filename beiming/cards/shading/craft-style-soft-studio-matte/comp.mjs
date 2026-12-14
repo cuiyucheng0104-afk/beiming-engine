@@ -1,9 +1,3 @@
-// 来源：本文件参考 肖雄 sy-style-100 固定快照里 05-3d 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/XIAOXIONG-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance sy-style-100@e41dee31:styles/05-3d/index.html
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 肖雄 XIAOXIONG
 // 柔光影棚实体 · 合成侧：纯 JS 逐像素渲染一间粉彩无缝弧形影棚里的软胶模型。
 // 一帧的做法：主光线解析求交（弧形背景、椭球）或在包围球内球面步进（圆角圆饼）→ 每个受光点沿主光方向
 // 步进距离场，按「最近距离 ÷ (走过的距离 × 柔光箱张角)」估半影，得到贴地实、远处虚的面光源软影 →

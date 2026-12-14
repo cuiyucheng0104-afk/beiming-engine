@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 ink-wash 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/ink-wash/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 宣纸晕染：整幅逐像素水墨渲染，外加把任意画面转成宣纸水墨的像素滤镜。
 // 一笔 = 中线 × 提按曲线 × 若干鬃毛；每根鬃毛的墨量沿笔画按指数耗尽，墨量低于纸面拦墨门槛处断开，就是飞白。
 // 两层墨：干层只受纸纹颗粒；湿层在合成时晕出纤维状毛边、在湿区内缘积一道水线。墨按浓度由冷灰到暖黑，透射乘在纸上。

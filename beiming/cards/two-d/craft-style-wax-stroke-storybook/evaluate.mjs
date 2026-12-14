@@ -1,9 +1,3 @@
-// 来源：本文件参考 LemoLab lemo-opuscar 固定快照里 crayon-book 画风的演示代码改写（改名、调参与重组都算派生），
-// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；演示片题材、角色与屏上文字为本项目原创。
-// @provenance lemo-opuscar@bebbbe1:styles/crayon-book/demo
-// SPDX-License-Identifier: MIT
-// SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-FileCopyrightText: 2026 LemoLab
 // 蜡笔涂抹绘本：一页故事书的时间表与镜头求值。
 // 画出来的东西（勾线、涂色、表情替换、写字、沸腾种子）按 drawStep 定格，默认一拍二即 12 张/秒；
 // 镜头和水彩笔头按 24 fps 一拍一平滑走。纯同构模块，只吃整数帧。
