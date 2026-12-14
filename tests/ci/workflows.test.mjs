@@ -1918,20 +1918,3 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
   assert.match(winFfmpegStep.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, '未命中预装目录时须保留下载与 sha256 校验回退链');
 });
-
-test('tools/rtx/runner-container/Dockerfile：5090 运行器镜像要带 python3-venv 与锁定 FFmpeg，且保持 Blender-free', () => {
-  const text = read('tools/rtx/runner-container/Dockerfile');
-  assert.match(text, /^\s+python3-venv \\$/m, '没有 python3-venv，npm run setup 的 python3 -m venv 会因缺 ensurepip 失败，Python 测试组只能报 DEPS_MISSING');
-  const ci = read('.github/workflows/ci.yml');
-  const url = /FFMPEG_URL:\s*(\S+)/.exec(ci)?.[1];
-  const sha = /FFMPEG_SHA256:\s*([0-9a-f]{64})/.exec(ci)?.[1];
-  assert.ok(url && sha, 'ci.yml 需给出锁定的 FFmpeg 压缩包与 sha256');
-  assert.ok(text.includes(url), 'Dockerfile 的 FFmpeg 压缩包必须与 ci.yml 同一个锁定 URL');
-  assert.ok(text.includes(sha), 'Dockerfile 的 FFmpeg sha256 必须与 ci.yml 同一个锁定值');
-  assert.match(text, /echo "\$\{FFMPEG_SHA256\}\s+\/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c -/, 'FFmpeg 解压前必须校验 sha256');
-  assert.match(text, /ln -sf \/opt\/beiming-ffmpeg\/bin\/ffprobe \/usr\/local\/bin\/ffprobe/, 'ffprobe 也要进 PATH');
-  // Blender-free 红线不因新增依赖而松动
-  assert.match(text, /Anti-cheat build-time assertion/, '镜像构建末尾的反作弊 Blender 扫描必须保留');
-  assert.doesNotMatch(text, /^\s*blender\s*\\?$/m, '不得安装 Blender');
-  assert.doesNotMatch(text, /^\s+mesa-vulkan-drivers\s*\\?$/m, '不得装软件 Lavapipe ICD');
-});

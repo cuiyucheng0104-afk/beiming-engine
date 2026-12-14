@@ -25,7 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, sha256, suggest } from './lib/cli.mjs';
-import { expandSteps, filmVars, formatStep, loadRegistry, readRegistry, validateRegistry } from './lib/routes.mjs';
+import { expandSteps, filmVars, formatStep, loadRegistry, readRegistry, runsElsewhereMessage, validateRegistry } from './lib/routes.mjs';
 import { DEFAULT_PROFILE, loadProfiles } from './lib/profiles.mjs';
 import { filmJsonProblems, findPlaceholders, formatFilmJson, nameProblem, titleProblem } from './lib/filmspec.mjs';
 import { parseFilmDocument } from './lib/film-json.mjs';
@@ -248,7 +248,7 @@ function buildFilm({ tpl, timing, route, name, title, profile, profileFromOpt, b
 function parseValidator(r, fromRel, toRel) {
   const fix = s => (typeof s === 'string' ? s.split(fromRel).join(toRel) : s);
   let env = null;
-  try { env = JSON.parse(r.stdout); } catch { env = null; }
+  try { env = JSON.parse(r.stdout); } catch { /* 不是 JSON：按没有结果处理 */ }
   const body = env?.result ?? env?.data ?? null;
   const diagnostics = (Array.isArray(body?.diagnostics) ? body.diagnostics : [])
     .filter(x => x && !STAGING_NOISE.has(x.code))
@@ -321,6 +321,8 @@ async function run(ctx) {
       `${s ? `是不是想写 ${s}？` : ''}路线怎么选见 routes/README.md`);
   }
   const route = hit.route;
+  const elsewhere = runsElsewhereMessage(route);
+  if (elsewhere) throw new CliError('env.route-elsewhere', elsewhere, `手册与模版照常在 ${route.manual}、${route.template}/ 可读；这次什么都没写`);
   if (hit.via === 'alias') ctx.warn('route.alias', `「${args.route}」是旧路线名或目录名，已按路线 ${route.id} 处理`, `以后直接写 ${route.id}`);
   const requestedBackend = opts.backend ?? undefined;
   if (requestedBackend !== undefined) {
@@ -519,7 +521,7 @@ export const command = defineCommand({
     'node tools/new-film.mjs c ink-note --title 墨记 --dry-run --json',
     'npm run new -- b buoy --profile web-1080p24',
   ],
-  exitCodes: { 0: '成功', 1: '写盘失败或作品描述校验器自身出错', 2: '用法错误（路线、名字、片名、档位不合法，或目标目录已存在）', 4: '模版、注册表或生成的 film.json 不合格（含校验器 check 不通过）', 124: '校验器超时（--check-timeout，默认 60 秒）', 130: '被 Ctrl+C 中断，已清理', 143: '被终止，已清理' },
+  exitCodes: { 0: '成功', 1: '写盘失败或作品描述校验器自身出错', 2: '用法错误（路线、名字、片名、档位不合法，或目标目录已存在）', 3: '这条路线不在本仓库运行（B 路线，见 routes/routes.json 的 runsElsewhere）', 4: '模版、注册表或生成的 film.json 不合格（含校验器 check 不通过）', 124: '校验器超时（--check-timeout，默认 60 秒）', 130: '被 Ctrl+C 中断，已清理', 143: '被终止，已清理' },
   run,
 });
 

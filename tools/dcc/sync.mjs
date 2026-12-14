@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeJsonAtomic } from '../../engine/production/io.js';
-import { bind, spawnStream } from '../../engine/native/cli.mjs';
+import { exec, killAll } from '../film/lib/proc.mjs';
 import { createRunDir } from '../film/lib/rundir.mjs';
 import { CliError, defineCommand, isMain, repoRel, runCli, sha256 } from '../lib/cli.mjs';
 import { tryReadFilmDocument } from '../lib/film-json.mjs';
@@ -153,11 +153,12 @@ async function runBlender(ctx, { bin, dcc, logs, timeoutMs }) {
   const env = {};
   for (const key of ENV_KEEP) if (ctx.env[key] !== undefined) env[key] = ctx.env[key];
   const script = path.join(dcc, SCRIPT.blender), blend = path.join(dcc, 'scene.blend');
-  bind(ctx);   // 收到中断时整组结束 Blender
-  // 超时由 spawnStream 管整个进程（含它起的子进程）；--factory-startup 不读用户设置与插件，--disable-autoexec 不跑 .blend 自带脚本。
-  const r = await spawnStream(bin, ['-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', script, '--', blend], {
-    cwd: dcc, env, timeoutMs, quiet: true, logFile: path.join(logs, 'blender.log'), label: 'Blender',
-  });
+  ctx.onCleanup(() => killAll());   // 收到中断时整棵进程树结束 Blender
+  // 超时由 exec 管整棵进程树（退出 124）；--factory-startup 不读用户设置与插件，--disable-autoexec 不跑 .blend 自带脚本。
+  // 退出码非 0 不在这里报：取回它的输出，下面带出 BEIMING_DCC_ERROR 那行
+  const r = await exec(bin, ['-b', '--factory-startup', '--disable-autoexec', '--python-exit-code', '1', '--python', script, '--', blend], {
+    cwd: dcc, env, timeoutSec: timeoutMs / 1000, quiet: true, logFile: path.join(logs, 'blender.log'), label: 'Blender',
+  }).catch(e => { if (e.short === 'step-failed' && e.details) return e.details; throw e; });
   const stdout = r.stdout.split(/\r?\n/);
   if (r.code !== 0) {
     const line = stdout.find(l => l.startsWith(ERROR));

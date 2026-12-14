@@ -190,15 +190,41 @@ test('build --waive：用法或契约有错时（档位拼错、坏画幅、--si
   }
 });
 
-test('film plan：B 路线没有估算接口，用法错误（退出码 2）并指向 animatic；不起浏览器、不写作品目录', () => {
-  const w = makeWork('b');
+// B 路线不在本仓库建片（new b 退出 3），这里直接用 B 模版拼一部作品，核对出片工具对它一律退出 3
+function makeBWork() {
+  const name = `p06t-b-${process.pid}-${Date.now()}`;
+  const rel = `films/${name}`, dir = path.join(ROOT, rel);
+  fs.cpSync(path.join(ROOT, 'routes/b-native/template'), dir, { recursive: true });
+  const fj = path.join(dir, 'film.json');
+  fs.writeFileSync(fj, fs.readFileSync(fj, 'utf8').replaceAll('{{NAME}}', name).replaceAll('{{TITLE}}', '自检短片'));
+  return { name, rel, dir, cleanup() { fs.rmSync(dir, { recursive: true, force: true }); } };
+}
+
+test('B 路线作品：film 的各个子命令一律退出 3（env.route-elsewhere），信息带登记表里的仓库名；不起浏览器、不写作品目录', () => {
+  const w = makeBWork();
   works.push(w);
+  const repo = JSON.parse(fs.readFileSync(path.join(ROOT, 'routes/routes.json'), 'utf8')).routes.find(x => x.id === 'b').runsElsewhere.repository;
+  assert.ok(repo, '登记表的 B 路线要写 runsElsewhere.repository');
   const before = fs.readdirSync(w.dir).sort();
-  const r = runCli(['plan', w.rel, '--json']);
-  assert.equal(r.code, 2, r.stderr);
-  assert.equal(r.json.error.code, 'usage.plan-native');
-  assert.match(r.json.error.hint, /animatic/);
-  assert.deepEqual(fs.readdirSync(w.dir).sort(), before);
+  for (const args of [['check'], ['plan'], ['stills'], ['animatic'], ['build'], ['build', '--final'], ['mix'], ['assemble'],
+    ['render', '--frames', '0-1'], ['qa'], ['status'], ['paint-status'], ['review', 'note', 'look']]) {
+    const [cmd, ...rest] = args;
+    const r = runCli(cmd === 'review' ? [...args, w.rel, '--json'] : [cmd, w.rel, ...rest, '--json']);
+    assert.equal(r.code, 3, `${args.join(' ')}：${r.stderr.slice(-300)}`);
+    assert.equal(r.json.error.code, 'env.route-elsewhere', args.join(' '));
+    assert.ok(r.json.error.message.includes(repo), `${args.join(' ')}：${r.json.error.message}`);
+  }
+  const human = runCli(['build', w.rel]);
+  assert.equal(human.code, 3);
+  assert.ok(human.stderr.includes(repo), human.stderr);
+  // film new b 同样拒绝，不留目录
+  const made = runCli(['new', 'b', `${w.name}-x`, '--json']);
+  assert.equal(made.code, 3, made.stderr);
+  assert.ok(!fs.existsSync(path.join(ROOT, 'films', `${w.name}-x`)));
+  assert.deepEqual(fs.readdirSync(w.dir).sort(), before, '不写作品目录');
+  // 作品描述的静态校验不受影响：B 模版拼出的作品照样通过
+  const check = spawnSync(process.execPath, ['engine/production/film.js', 'check', w.rel], { cwd: ROOT, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(check.status, 0, `${check.stdout}${check.stderr}`);
 });
 
 test('D12 backend=webgpu：check 通过；build 默认走 offscreen（无需显式 --renderer 即可接 --encoder nvenc / --mode fast，--renderer page 仍拒绝 nvenc）', () => {

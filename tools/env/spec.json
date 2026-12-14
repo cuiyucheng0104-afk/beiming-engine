@@ -139,16 +139,6 @@
     "softwarePattern": "swiftshader|llvmpipe|softpipe|software|basic render|\\bwarp\\b",
     "integratedPattern": "intel\\(r\\) (uhd|iris|hd)|intel.*graphics|radeon\\(tm\\) graphics|amd radeon\\(tm\\) graphics"
   },
-  "raea": {
-    "lockFile": "engine/native/runtime.lock.json",
-    "sourceDir": "packages/raea",
-    "versionSource": "engine/render/native.mjs",
-    "versionPattern": "export const VALIDATED = '([^']+)'",
-    "fallbackVersion": "0.1.0-checkout",
-    "versionFile": "../share/beiming_raea/VERSION",
-    "manifestFile": "../.beiming-runtime.json",
-    "buildCommand": "node engine/native/runtime.mjs build"
-  },
   "pathtrace": {
     "lockFile": "engine/pathtrace/runtime.lock.json",
     "fallbackVersion": "0.1.1-beiming.1",
@@ -241,7 +231,7 @@
         "sh engine/render/mux.sh",
         "tests/production/render-pipeline.test.mjs"
       ],
-      "replacement": "node engine/render/lib/mux.mjs（已默认生效：engine/render/build.mjs 与 audio/check.py 均默认调用它，engine/render/native.mjs 直接调 ffmpeg；ffmpeg 经 FFMPEG / FFPROBE 解析，按档位用 ebur128 在 Node 里算响度增益）；mux.sh 现为调用它的兼容壳"
+      "replacement": "node engine/render/lib/mux.mjs（已默认生效：engine/render/build.mjs 与 audio/check.py 均默认调用它；ffmpeg 经 FFMPEG / FFPROBE 解析，按档位用 ebur128 在 Node 里算响度增益）；mux.sh 现为调用它的兼容壳"
     }
   ],
   "systemVars": [
@@ -300,9 +290,6 @@
       "readBy": [
         "engine/render/lib/gpu.mjs",
         "tools/rtx/gpucheck.mjs",
-        "engine/native/prepare.mjs",
-        "engine/native/bridge/export.mjs",
-        "examples/raea/tools/prepare.mjs",
         "tools/site-qa.mjs",
         "tools/env/lib/checks.mjs",
         "tools/env/setup.mjs"
@@ -357,11 +344,10 @@
     {
       "name": "BEIMING_GPU_BUSY_UTIL",
       "group": "渲染（engine/render）",
-      "purpose": "共享 GPU 守卫：任一 NVIDIA 卡占用率（%）高于它就排队等（B 路线 native.mjs 退出 5）",
+      "purpose": "共享 GPU 守卫：任一 NVIDIA 卡占用率（%）高于它就排队等",
       "default": "10",
       "readBy": [
-        "engine/render/lib/slots.mjs",
-        "engine/render/native.mjs"
+        "engine/render/lib/slots.mjs"
       ]
     },
     {
@@ -512,9 +498,6 @@
       "purpose": "ffmpeg 可执行文件（完整路径）。engine/render（video / shots / mux）与 tools/env 都经 tools/env/lib/ffmpeg.mjs 的 ffmpegBins 解析；build.sh、audio/check.py 仍从 PATH 调用",
       "default": "PATH 里的 ffmpeg",
       "readBy": [
-        "engine/render/native.mjs",
-        "engine/native/sequence.mjs",
-        "engine/native/prepare.mjs",
         "tools/env/lib/ffmpeg.mjs",
         "tools/env/lib/checks.mjs"
       ]
@@ -525,7 +508,6 @@
       "purpose": "ffprobe 可执行文件；识别范围同 FFMPEG",
       "default": "PATH 里的 ffprobe",
       "readBy": [
-        "engine/render/native.mjs",
         "tools/env/lib/ffmpeg.mjs",
         "tools/env/lib/checks.mjs"
       ]
@@ -560,7 +542,6 @@
       "readBy": [
         "build.sh",
         "audio/build.sh",
-        "engine/native/prepare.mjs",
         "tools/env/lib/python.mjs",
         "tools/env/setup.mjs"
       ]
@@ -571,7 +552,6 @@
       "purpose": "py.mjs 与 B 路线 prepare 会把仓库根加到最前面，脚本里可以直接 import engine.audio",
       "default": "由工具设置",
       "readBy": [
-        "engine/native/prepare.mjs",
         "tools/env/lib/python.mjs"
       ]
     },
@@ -901,100 +881,12 @@
       ]
     },
     {
-      "name": "RAEA_BIN",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "仓内源码构建的原生运行时可执行文件（beiming-raea）完整路径；构建产物需保留 bin/、share/beiming_raea/ 与 .beiming-runtime.json",
-      "default": "不设（B 路线必需；运行 node engine/native/runtime.mjs build 或 npm run b:build-runtime 构建）",
-      "readBy": [
-        "engine/native/runtime.mjs",
-        "engine/render/native.mjs",
-        "tools/env/lib/checks.mjs",
-        "tools/film/lib/native-steps.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_RAEA_AUDIO_MUTE",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "B 路线原生运行时静音开关：设 1 时不打开音频设备（native.mjs 默认注入 1，避免批量渲染或测试出声）",
-      "default": "1（由 native.mjs 默认注入；显式设为 0 可恢复播放）",
-      "readBy": [
-        "engine/render/native.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_RAEA_GOAL_RENDER",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "原生运行时 render 结束后的自动 goal 检查开关；native.mjs 默认注入 0（改在母版与网页版封装完成后统一用 floor 检查最终成片）",
-      "default": "0（由 native.mjs 默认注入）",
-      "readBy": [
-        "engine/render/native.mjs"
-      ]
-    },
-    {
-      "name": "CARGO_TARGET_DIR",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "Cargo 编译缓存目录；engine/native/runtime.mjs build 未传 --target-dir 时读取，未设则落到仓库外缓存 <缓存>/beiming/raea/target",
-      "default": "<缓存>/beiming/raea/target",
-      "readBy": [
-        "engine/native/runtime.mjs"
-      ],
-      "external": "Cargo"
-    },
-    {
-      "name": "BNE_ALLOW_VERSION",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "光追外部后端 rt 与外置网格整备工具 cond 临时放行未验证版本（B 路线仓内原生运行时已由源码树哈希锁校验，不再读取本变量）",
-      "default": "不设",
-      "readBy": [
-        "engine/native/rt.mjs",
-        "engine/native/cond-cli.mjs"
-      ]
-    },
-    {
-      "name": "BNE_RT_BIN",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "光追外部后端 rt（实验）的渲染器可执行文件的完整路径；渲染器不随仓库分发，版本与哈希按 engine/native/rt.lock.json 核对",
-      "default": "不设（只有用 npm run b:rt 时需要）",
-      "readBy": [
-        "engine/native/rt.mjs"
-      ]
-    },
-    {
-      "name": "BNE_COND_BIN",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "外置网格整备工具 cond（实验）的可执行文件的完整路径；工具不随仓库分发，版本按 engine/native/cond-cli.lock.json 核对",
-      "default": "不设（只有用 npm run b:cond、在 film.json 的外部模型上写 condition，或 npm run eval:stress -- --cond-pipe 时需要）",
-      "readBy": [
-        "engine/native/cond-cli.mjs"
-      ]
-    },
-    {
-      "name": "VORK_CACHE_DIR",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "光追外部渲染器自己的着色器缓存目录（变量名是上游渲染器定的）；npm run b:rt -- render 没设时替它设成本机缓存下的 ASCII 路径",
-      "default": "不设（由 b:rt 设为 <缓存>/beiming/rt-shader-cache）",
-      "readBy": [
-        "engine/native/rt.mjs"
-      ]
-    },
-    {
-      "name": "WGPU_BACKEND",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "原生运行时的图形后端；与 BEIMING_ANGLE 是两套设置",
-      "default": "Windows 上 native.mjs 设为 vulkan",
-      "readBy": [
-        "engine/render/native.mjs"
-      ],
-      "external": "wgpu"
-    },
-    {
       "name": "COMFY_URL",
       "group": "B 路线（北冥原生 · BNE）",
       "purpose": "共享 GPU 检查时查询的 ComfyUI 队列地址；绘制贴图命令没设 BEIMING_PAINT_LOCAL_URL 时也用它当本机出图服务地址；出片编排的 film paint-plan、paint-act 不读它，只认命令行选项",
       "default": "http://127.0.0.1:8188",
       "readBy": [
         "engine/render/lib/slots.mjs",
-        "engine/render/native.mjs",
         "tools/paint/cli.mjs"
       ]
     },
@@ -1068,9 +960,7 @@
       "purpose": "prepare 传给作品 sound.py 的输出 wav 路径（工具设置，不要手动设）",
       "default": "由 prepare 设置",
       "readBy": [
-        "engine/native/prepare.mjs",
-        "routes/b-native/template/sound.py",
-        "examples/raea/tools/sound.py"
+        "routes/b-native/template/sound.py"
       ]
     },
     {
@@ -1079,35 +969,17 @@
       "purpose": "prepare 传给 sound.py 的片长（秒）",
       "default": "由 prepare 设置",
       "readBy": [
-        "engine/native/prepare.mjs",
-        "routes/b-native/template/sound.py",
-        "examples/raea/tools/sound.py"
+        "routes/b-native/template/sound.py"
       ]
     },
     {
       "name": "BNE_FILM",
       "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "prepare 传给 sound.py 的作品目录",
-      "default": "由 prepare 设置",
+      "purpose": "B 路线模版 sound.py 读的作品目录（由 zz8011/beiming-engine 的素材准备设置；本仓库不调用）",
+      "default": "由素材准备设置",
       "readBy": [
-        "engine/native/prepare.mjs"
+        "routes/b-native/template/sound.py"
       ]
-    },
-    {
-      "name": "RAEA_EXPORT_CACHE",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "原生运行时的导出缓存开关；验收时设 0",
-      "default": "运行时默认",
-      "readBy": [],
-      "external": "原生运行时"
-    },
-    {
-      "name": "RAEA_BAKE_WORKERS",
-      "group": "B 路线（北冥原生 · BNE）",
-      "purpose": "原生运行时烘焙并发；逐帧比对时设 1",
-      "default": "运行时默认",
-      "readBy": [],
-      "external": "原生运行时"
     },
     {
       "name": "BEIMING_PT_BIN",
@@ -1126,436 +998,8 @@
       "default": "macOS 优先 /Applications/Blender.app/Contents/MacOS/Blender，再找 PATH 里的 blender；Linux / Windows 找 PATH 里的 blender",
       "readBy": [
         "tools/env/lib/checks.mjs",
-        "beiming/sources/blender/host.mjs"
+        "tools/blender-farm/cli.mjs"
       ]
-    },
-    {
-      "name": "BLENDER_BIN",
-      "group": "Blender（帧源 / 标准答案机 / 资产工具）",
-      "purpose": "装配烘焙工具（beiming/sources/blender/bake.mjs）兼容读取的 Blender 可执行路径别名，优先透传为 BEIMING_BLENDER",
-      "default": "不设（未设时回退到 BEIMING_BLENDER 与系统查找）",
-      "readBy": [
-        "beiming/sources/blender/bake.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_API_URL",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 命令行与 MCP 薄壳默认连接的服务地址；--url 优先",
-      "default": "http://127.0.0.1:8080",
-      "readBy": [
-        "beiming/api/client.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_API_TOKEN",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 命令行与 MCP 会话的鉴权令牌；--token 优先",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/cli-shell.mjs",
-        "beiming/api/cli.mjs",
-        "beiming/api/mcp.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_AGENT_ENDPOINT",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 委托模式与代理循环调用的模型接口地址",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/agents.mjs",
-        "beiming/api/server.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_AGENT_API_KEY",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 委托模式与代理循环调用的模型接口密钥",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/agents.mjs",
-        "beiming/api/server.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_AGENT_MODEL",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 委托模式与代理循环使用的默认模型名",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/agents.mjs",
-        "beiming/api/server.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_DIRECTOR_MODEL",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 委托模式中导演角色专用模型名；未设时回退到 BEIMING_AGENT_MODEL",
-      "default": "同 BEIMING_AGENT_MODEL",
-      "readBy": [
-        "beiming/api/server.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_WORKER_MODEL",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 委托模式中镜头工角色专用模型名；未设时回退到 BEIMING_AGENT_MODEL",
-      "default": "同 BEIMING_AGENT_MODEL",
-      "readBy": [
-        "beiming/api/server.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_REVIEW_ENDPOINT",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 异族视觉审片客户端的模型接口地址；与 BEIMING_REVIEW_API_KEY、BEIMING_REVIEW_MODEL 齐备时启用",
-      "default": "不设（未齐备时审片记 not-run）",
-      "readBy": [
-        "beiming/api/agents.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_REVIEW_API_KEY",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 异族视觉审片客户端的模型接口密钥",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/agents.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_REVIEW_MODEL",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 异族视觉审片客户端使用的模型名",
-      "default": "不设",
-      "readBy": [
-        "beiming/api/agents.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_REVIEW_CONCURRENCY",
-      "group": "北冥 API 与代理（beiming/api）",
-      "purpose": "北冥 API 异族视觉审片投票并发数上限（1..16 的安全整数；非法值抛参数错误）",
-      "default": "1",
-      "readBy": [
-        "beiming/api/agents.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_DENY_READ_DIRS",
-      "group": "北冥沙箱与基准（beiming/bench、beiming/jobs）",
-      "purpose": "基准评测隔离执行时额外禁止读取的目录列表（按系统路径分隔符分隔）",
-      "default": "不设",
-      "readBy": [
-        "beiming/bench/runner.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_APP",
-      "group": "北冥沙箱与基准（beiming/bench、beiming/jobs）",
-      "purpose": "沙箱执行层（beiming/jobs/sandbox.mjs）注入给受隔离进程的只读引擎目录路径，供隔离核验读取（不要手动设）",
-      "default": "由沙箱层设置（容器内为 /app）",
-      "readBy": [
-        "beiming/jobs/sandbox-redteam.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_CORE_RENDER",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "核心路径追踪渲染程序 core-render 可执行文件的完整路径；未设时查找 chassis/build.mjs 按当前源码编好的版本",
-      "default": "不设（按源码哈希查找已编译程序）",
-      "readBy": [
-        "beiming/sources/core/source.mjs",
-        "beiming/sources/core/chassis/limits.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_OIDN_LIB",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "构建和校验带 OIDN 降噪的 core-render 时指定的 OIDN 动态库目录；未设时从 Blender 安装目录查找",
-      "default": "不设（从 BEIMING_BLENDER 或系统 Blender 查找）",
-      "readBy": [
-        "beiming/sources/core/chassis/build.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_CORE_LADDER_ROOT",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "核心对拍阶梯（第 3–6 级与光路通道对拍）参考包根目录；--root 优先",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/chassis/level3.mjs",
-        "beiming/sources/core/chassis/level4.mjs",
-        "beiming/sources/core/chassis/level5.mjs",
-        "beiming/sources/core/chassis/level6.mjs",
-        "beiming/sources/core/chassis/lightpaths.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_CORE_TEST_PACKS",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "核心同帧重渲一致性核对（rerender.mjs）使用的外部场景包目录列表（按系统路径分隔符分隔）",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/chassis/rerender.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_CHASSIS_E2E",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设 1 时核心底盘解析量具自动现编 core-render 且渲不出时直接失败；否则仅复用已编好的程序并按环境跳过",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/chassis/glow.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_CORE_BATCH",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "固定核心路径追踪单次提交的采样批大小（1..64 的整数）；非法值直接报错",
-      "default": "不设（由内核按步长自动调度）",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ]
-    },
-    {
-      "name": "BEIMING_CORE_FILM_DUMP",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "调试开关：设为文件路径时把读回的原始输出缓冲（小端 f32）写盘，并旁写同名前缀的 .params",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ]
-    },
-    {
-      "name": "BEIMING_WORLD_ENV_SIZE",
-      "group": "Blender（帧源 / 标准答案机 / 资产工具）",
-      "purpose": "Blender 场景包导出器烘焙连线程序化/HDRI 世界环境贴图的默认等距分辨率（如 1024x512）；job.worldEnvSize 优先",
-      "default": "1024x512",
-      "readBy": [
-        "beiming/sources/blender/export_pack.py"
-      ]
-    },
-    {
-      "name": "CARGO_NET_OFFLINE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 true 或 1 时，chassis/build.mjs 调 cargo 构建显式附带 --offline，禁止访问 crates.io",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/chassis/build.mjs"
-      ],
-      "external": "Cargo"
-    },
-    {
-      "name": "CXX",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "编译 Cycles 对拍参考程序（beiming/sources/core/fncheck/cycles/build.mjs）使用的 C++20 编译器",
-      "default": "macOS 为 clang++，其余平台为 g++",
-      "readBy": [
-        "beiming/sources/core/fncheck/cycles/build.mjs"
-      ],
-      "external": "C++ 编译器"
-    },
-    {
-      "name": "THREERT_LOOP_GUARD",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "着色器遍历循环保护步数上限（0 关闭，正整数覆写上限）",
-      "default": "软件遍历与浏览器默认 65536，桌面硬件光追默认不设",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_UNIFORM_TABLES",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "是否把有界表（纹理页、物体、实例、介质）改放 uniform 缓冲：1 开启、0 关闭",
-      "default": "Android 开启，其余平台关闭",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_TABLE_VIEWS",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "内核是否按独立缓冲视图绑定七张场景表：1 开启、0 走整块偏移",
-      "default": "非合并布局下桌面开启、Android 关闭",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_PIPELINE_CACHE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "跨次运行复用已编译管线的磁盘缓存目录",
-      "default": "不设（不落盘缓存）",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_LAST_DIRECT",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "路径末顶点的直接光采样模式：1 全部直接光、0 关闭、sun 仅方向光",
-      "default": "Android 为 1，其余平台为 0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_KERNEL_STRICT",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "是否开启严格射线有效性守卫（拦截非有限射线或负长度射线）：1 开启、0 关闭",
-      "default": "Android 为 1，其余平台为 0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_CUTOUT_LITE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "硬件光追下透明镂空遍历简化档位：0 完整、1 阴影/次级射线视作不透明、2 主射线限最多 4 层镂空",
-      "default": "Android 为 1，其余平台为 0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_LIGHT_PICK",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "次级顶点是否改按数量加权随机挑一类光源采样（减少每顶点阴影射线数）：1 开启、0 关闭",
-      "default": "0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_CHECKED",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "驱动诊断开关：启用 naga 着色器运行时检查（0 关闭、1 全开，或位掩码 2 越界 / 4 循环 / 8 光追初始化）",
-      "default": "0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_LIGHT_TILES",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "多局域光场景是否启用灯光分块表（F_LISTS）：1 开启、0 关闭",
-      "default": "桌面开启，Android 关闭",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_FEATURES",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "性能分析用位掩码：按位限制编译进内核的可选特性集",
-      "default": "不设（按场景实际需要启用）",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_FEATURES_ON",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "性能分析用位掩码：强制把指定特性位编译进内核（即便场景未用到）",
-      "default": "不设",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_MERGED",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 1 时在原生端强制使用与浏览器相同的合并存储缓冲布局（仅软件遍历，限 8 个存储缓冲）",
-      "default": "wasm32 默认开启，原生端关闭",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_HWRT",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 0 时禁用硬件光追查询，改走软件 Compute BVH 求交",
-      "default": "设备支持且未启用合并布局时开启",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_SEED",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "路径追踪内核随机数种子（32 位无符号整数），用于多独立种子噪声地板测量",
-      "default": "24301（0x5eed）",
-      "readBy": [
-        "beiming/sources/core/path/src/lib.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_LIGHT_GROUPS",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 0 时关闭局域光分组包围球剔除，改对全部局域光逐一测试（A/B 对照用）",
-      "default": "开启",
-      "readBy": [
-        "beiming/sources/core/path/src/lib.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_ENV_NEE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "烘焙环境贴图（HDRI / 大气天空）是否启用直接光源采样（NEE）：1 开启、0 关闭",
-      "default": "桌面开启，Android 关闭",
-      "readBy": [
-        "beiming/sources/core/path/src/lib.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_LTREE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 0 时关闭发光体灯光树重要性采样，退回全局功率 CDF（A/B 对照用）",
-      "default": "开启",
-      "readBy": [
-        "beiming/sources/core/path/src/lib.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_INSTANCING",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "静态重复模型实例化开关：0 全部展平为独立网格，log 打印实例化统计",
-      "default": "开启",
-      "readBy": [
-        "beiming/sources/core/path/src/scene.rs"
-      ],
-      "external": "ThreeRT"
-    },
-    {
-      "name": "THREERT_POSE_SHARE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "设为 0 时关闭同姿态蒙皮模型网格共享，改对每个实例单独蒙皮（A/B 对照用）",
-      "default": "开启（需开启实例化）",
-      "readBy": [
-        "beiming/sources/core/path/src/scene.rs"
-      ],
-      "external": "ThreeRT"
     },
     {
       "name": "LEMO_ANGLE",
@@ -1756,16 +1200,6 @@
       ]
     },
     {
-      "name": "BEIMING_FLOORGATE_BASE",
-      "group": "测试与 CI（tools/run-tests、tools/check-all）",
-      "purpose": "npm run check 的「阈值与回归集」一步拿来取 merge-base 的基准；CI 推到 main 时设成推之前的提交，全零的提交号当没设",
-      "default": "origin/main",
-      "readBy": [
-        "tools/check-all.mjs",
-        "beiming/verify/floorguard.mjs"
-      ]
-    },
-    {
       "name": "BEIMING_EVAL_ROOT",
       "group": "评测（tools/eval）",
       "purpose": "评测根：每次运行的被测检出、会话记录与报告都在这里；必须在仓库外，且各级上级目录里没有 CLAUDE.md、AGENTS.md（见 evals/agent/README.md「会话隔离」）；--root 优先",
@@ -1894,8 +1328,6 @@
   ],
   "envPrefixes": [
     "BEIMING_",
-    "BNE_",
-    "RAEA_",
-    "THREERT_"
+    "BNE_"
   ]
 }

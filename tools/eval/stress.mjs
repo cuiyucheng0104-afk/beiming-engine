@@ -2,24 +2,21 @@
 // 北冥 · 网格整备压力评测：用固定种子程序化生成一批带各种毛病的网格，逐个走北冥现有的整备步骤，
 // 统计每一步的通过、未达标、报错、跳过次数，失败原因分布和耗时分布。
 //
-//   node tools/eval/stress.mjs [--count <个数>] [--seed <种子>] [--cond-pipe <管线代码>] [--strict] [--json]
+//   node tools/eval/stress.mjs [--count <个数>] [--seed <种子>] [--strict] [--json]
+// 只测本仓库 engine/form 的纯 JS 整备链；B 路线的资产桥（GLB 校验、量化、减面）与外置整备工具已移出本仓库，不再评测。
 //
 // 导出：
 //   FAMILIES、SHAPES、ALLOWED_FAILURES  缺陷族、基本形、哪些族在哪些步骤失败是预期的（都冻结）。
 //   makeStressCase(seed, index) → { index, family, shape, mesh }，同一 (seed, index) 逐位相同。
 //   conditionMesh(mesh) → 纯 JS 整备链（焊接、修非流形、留最大块、定向、补洞、再定向）之后的网格。
-//   meshToGlb(mesh, hulls = []) → 含主网格和碰撞凸包节点的最小合规 GLB 字节。
 //   STEPS  冻结的步骤表，每项 { name, from, run, only }；run(c) 返回 true（通过）或字符串（未达标原因）。
 //   runStressCase(cs) → { steps: { 步骤名: { outcome, detail } }, ms: { 步骤名: 毫秒 } }。
-//   runStress({ count, seed, condPipe, cond, spawn }) → 报告（schema beiming.eval-stress/1）。
+//   runStress({ count, seed }) → 报告（schema beiming.eval-stress/2）。
 //   stressVerdict(report) → 有不该失败的失败时返回 CliError，否则 null。
 //   command  供 runCli 使用的命令声明。
-// 退出码：0 跑完（--strict 时还要求没有不该失败的失败）· 2 用法错误 · 3 外置整备工具不在或核对不过 · 4 --strict 下有不该失败的失败。
+// 退出码：0 跑完（--strict 时还要求没有不该失败的失败）· 2 用法错误 · 4 --strict 下有不该失败的失败。
 // 计时只进报告的 timing，不进任何判定；同样的参数跑两次，除 timing 外输出逐位相同。
 
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { mulberry } from '../../engine/core/math.js';
 import { buildBvh, countSelfIntersections, makeMesh, meshStats } from '../../engine/form/bvh.js';
 import { fairPositions } from '../../engine/form/fair.js';
@@ -30,17 +27,13 @@ import { localRemesh, quadRetopo } from '../../engine/form/retopo.js';
 import { subdivideLoop } from '../../engine/form/subdiv.js';
 import { atlasMetrics, buildAtlas } from '../../engine/form/uv.js';
 import { voxelRemesh } from '../../engine/form/voxel.js';
-import { processOne } from '../../engine/native/bridge/batch.mjs';
-import { QUANT_EXT, packGlb, quantizeGlb } from '../../engine/native/bridge/quantize.mjs';
-import { validateGLBBuffer } from '../../engine/native/bridge/validate.mjs';
-import { resolveCond, runCond } from '../../engine/native/cond-cli.mjs';
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
 import { redactLocalPaths } from './lib/paths.mjs';
 
 export const FAMILIES = Object.freeze(['clean', 'holes', 'flipped', 'nonmanifold', 'degenerate', 'debris', 'soup', 'selfx', 'scan']);
 export const SHAPES = Object.freeze(['box', 'sphere', 'torus', 'cylinder']);
-// 整备链不修自交，结构检查要求自交为 0，量化跟着结构检查走：自交族在这五步不通过是预期的。
-export const ALLOWED_FAILURES = Object.freeze({ selfx: Object.freeze(['topology', 'subdiv', 'remesh', 'glb', 'quantize']) });
+// 整备链不修自交：自交族在这三步不通过是预期的。
+export const ALLOWED_FAILURES = Object.freeze({ selfx: Object.freeze(['topology', 'subdiv', 'remesh']) });
 
 const SKIPPED_KEY = '前一步没有结果';
 const r2 = x => Math.round(x * 100) / 100;
@@ -234,40 +227,6 @@ export function conditionMesh(mesh) {
   return mesh;
 }
 
-export function meshToGlb(mesh, hulls = []) {
-  const all = [mesh, ...hulls], parts = [], accessors = [], bufferViews = [], meshes = [];
-  let offset = 0;
-  const view = (bytes, target) => {
-    bufferViews.push({ buffer: 0, byteOffset: offset, byteLength: bytes.length, target });
-    parts.push(bytes);
-    offset += bytes.length;
-    return bufferViews.length - 1;
-  };
-  for (const m of all) {
-    const pos = Float32Array.from(m.verts), idx = Uint32Array.from(m.tris);
-    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < pos.length; i += 3) for (let k = 0; k < 3; k++) {
-      min[k] = Math.min(min[k], pos[i + k]);
-      max[k] = Math.max(max[k], pos[i + k]);
-    }
-    accessors.push({ bufferView: view(Buffer.from(pos.buffer), 34962), componentType: 5126, count: pos.length / 3, type: 'VEC3', min, max });
-    accessors.push({ bufferView: view(Buffer.from(idx.buffer), 34963), componentType: 5125, count: idx.length, type: 'SCALAR' });
-    meshes.push({ primitives: [{ attributes: { POSITION: accessors.length - 2 }, indices: accessors.length - 1, material: 0 }] });
-  }
-  const nodes = [{ name: 'mesh', mesh: 0 }, ...hulls.map((_, k) => ({
-    name: 'UCX_mesh_' + String(k + 1).padStart(2, '0'), mesh: k + 1,
-    extras: { collider: true, outline: false }, extensions: { KHR_node_visibility: { visible: false } },
-  }))];
-  const json = {
-    asset: { version: '2.0' },
-    ...(hulls.length && { extensionsUsed: ['KHR_node_visibility'] }),
-    scene: 0, scenes: [{ nodes: nodes.map((_, i) => i) }], nodes, meshes,
-    materials: [{ name: 'default', pbrMetallicRoughness: {} }],
-    accessors, bufferViews, buffers: [{ byteLength: offset }],
-  };
-  return packGlb(json, Buffer.concat(parts));
-}
-
 const tris = m => m.tris.length / 3;
 const finite = a => { for (const x of a) if (!Number.isFinite(x)) return false; return true; };
 
@@ -328,18 +287,6 @@ export const STEPS = Object.freeze([
     if (a.flipped > 0) return '贴图翻面';
     return a.outOfRange === 0 || '贴图出界';
   } },
-  // 只带凸包步骤通过时的凸包。
-  { name: 'glb', from: 'orient', run: c => {
-    c.glb = meshToGlb(c.m, c.hulls ?? []);
-    validateGLBBuffer(c.glb, { maxSelfIntersections: 0, ...(c.hulls && { checkHulls: { maxVerts: 32 } }) });
-    return true;
-  } },
-  { name: 'quantize', from: 'glb', run: c => { validateGLBBuffer(quantizeGlb(c.glb).glb, { allowExtensions: [QUANT_EXT] }); return true; } },
-  // 不带凸包：带凸包时简化会连凸包一起简化。
-  { name: 'lod', from: 'orient', run: c => {
-    const { lod } = processOne(meshToGlb(c.m), { ratio: 0.5 });
-    return lod.trianglesAfter < lod.trianglesBefore || '面数没有减少';
-  } },
 ].map(s => Object.freeze({ only: null, ...s })));
 
 export function runStressCase(cs) {
@@ -369,49 +316,12 @@ function timingOf(list) {
 
 const byCountThen = key => (a, b) => b.count - a.count || (a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0);
 
-async function runCondGroup(cases, { condPipe, cond, spawn }) {
-  cond ??= await resolveCond();
-  const dir = await mkdtemp(join(tmpdir(), 'beiming-stress-'));
-  const fam = new Map(FAMILIES.map(f => [f, { runs: 0, ok: 0, failures: new Map() }])), times = [];
-  try {
-    for (const cs of cases) {
-      const input = join(dir, cs.index + '.glb');
-      await writeFile(input, meshToGlb(cs.mesh));
-      const f = fam.get(cs.family), t0 = process.hrtime.bigint();
-      f.runs++;
-      try {
-        await runCond({ input, out: join(dir, cs.index + '.out.glb'), pipe: condPipe, strict: true,
-          validate: { maxSelfIntersections: 0 }, timeoutMs: 60000, cond, ...(spawn && { spawn }) });
-        f.ok++;
-      } catch (e) {
-        // 只记错误码：报错原文里有临时目录的绝对路径，路径脱敏认不出系统临时目录。
-        const code = String(e.code ?? e.name);
-        f.failures.set(code, (f.failures.get(code) ?? 0) + 1);
-      }
-      times.push(Number(process.hrtime.bigint() - t0) / 1e6);
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-  return {
-    group: {
-      pipe: condPipe, version: cond.version, verified: cond.verified,
-      families: FAMILIES.map(family => {
-        const f = fam.get(family);
-        return { family, runs: f.runs, ok: f.ok, failures: [...f.failures].map(([code, count]) => ({ code, count })).sort(byCountThen('code')) };
-      }),
-    },
-    timing: timingOf(times),
-  };
-}
-
-export async function runStress({ count = 100, seed = 1, condPipe = null, cond = null, spawn } = {}) {
+export async function runStress({ count = 100, seed = 1 } = {}) {
   const stats = new Map(STEPS.map(s => [s.name, { runs: 0, ok: 0, unmet: 0, error: 0, skipped: 0, failures: new Map() }]));
   const fams = new Map(FAMILIES.map(f => [f, { cases: 0, clean: 0, expected: 0, unexpected: 0 }]));
-  const times = new Map(STEPS.map(s => [s.name, []])), unexpected = [], cases = [];
+  const times = new Map(STEPS.map(s => [s.name, []])), unexpected = [];
   for (let index = 0; index < count; index++) {
     const cs = makeStressCase(seed, index), { steps, ms } = runStressCase(cs), fam = fams.get(cs.family);
-    if (condPipe !== null) cases.push(cs);
     fam.cases++;
     let clean = true;
     for (const step of STEPS) {
@@ -437,14 +347,8 @@ export async function runStress({ count = 100, seed = 1, condPipe = null, cond =
     if (clean) fam.clean++;
   }
   const timing = Object.fromEntries(STEPS.map(s => [s.name, timingOf(times.get(s.name))]));
-  let condGroup = null;
-  if (condPipe !== null) {
-    const done = await runCondGroup(cases, { condPipe, cond, spawn });
-    condGroup = done.group;
-    timing.cond = done.timing;
-  }
   return {
-    schema: 'beiming.eval-stress/1', seed, count, path: condPipe === null ? 'js' : 'js+cond',
+    schema: 'beiming.eval-stress/2', seed, count,
     families: FAMILIES.map(family => ({ family, ...fams.get(family) })),
     steps: STEPS.map(s => {
       const st = stats.get(s.name);
@@ -452,7 +356,7 @@ export async function runStress({ count = 100, seed = 1, condPipe = null, cond =
         failures: [...st.failures].map(([detail, f]) => ({ detail, count: f.count, families: FAMILIES.filter(x => f.families.has(x)) }))
           .sort(byCountThen('detail')) };
     }),
-    unexpected, cond: condGroup, timing,
+    unexpected, timing,
   };
 }
 
@@ -467,24 +371,21 @@ export function stressVerdict(report) {
 export const command = defineCommand({
   name: 'eval:stress',
   summary: '程序化生成一批网格，逐个走北冥的网格整备步骤，统计每一步的通过率、失败类型和耗时',
-  usage: ['eval:stress [--count <个数>] [--seed <种子>] [--cond-pipe <管线代码>] [--strict] [--json]'],
+  usage: ['eval:stress [--count <个数>] [--seed <种子>] [--strict] [--json]'],
   options: {
     count: { type: 'integer', arg: '<个数>', default: 100, describe: '生成多少个网格（1 到 10000）' },
     seed: { type: 'integer', arg: '<种子>', default: 1, describe: '随机种子（0 到 2147483647），同一种子结果逐位相同' },
-    'cond-pipe': { type: 'string', arg: '<管线代码>', describe: '同时用外置整备工具（BNE_COND_BIN）按这段管线代码处理每个网格，作对照' },
     strict: { type: 'boolean', describe: '出现不该失败的失败时退出 4' },
   },
-  exitCodes: { 0: '跑完（--strict 时还要求没有不该失败的失败）', 2: '用法错误', 3: '给了 --cond-pipe 但外置工具不在或核对不过', 4: '--strict 下有不该失败的失败' },
+  exitCodes: { 0: '跑完（--strict 时还要求没有不该失败的失败）', 2: '用法错误', 4: '--strict 下有不该失败的失败' },
   run: async ctx => {
-    const { count, seed, strict } = ctx.opts, condPipe = ctx.opts['cond-pipe'];
+    const { count, seed, strict } = ctx.opts;
     if (count < 1 || count > 10000) throw new CliError('usage.bad-value', `--count 要在 1 到 10000 之间：${count}`, '例如 --count 100');
     if (seed < 0 || seed > 2147483647) throw new CliError('usage.bad-value', `--seed 要在 0 到 2147483647 之间：${seed}`, '例如 --seed 1');
-    // 先核对外置工具：没装就立刻退出 3，不先跑纯 JS 部分。
-    const cond = condPipe === null ? null : await resolveCond({ env: ctx.env });
-    const report = redactLocalPaths(await runStress({ count, seed, condPipe, cond })).value;
+    const report = redactLocalPaths(await runStress({ count, seed })).value;
     const lines = report.steps.map(s => `${s.step} 通过 ${s.ok}/${s.runs}`
       + (s.unmet ? `，未达标 ${s.unmet}` : '') + (s.error ? `，报错 ${s.error}` : '') + (s.skipped ? `，跳过 ${s.skipped}` : ''));
-    lines.push(`不该失败的失败 ${report.unexpected.length} 处（${count} 个网格，种子 ${seed}，路径 ${report.path}）`);
+    lines.push(`不该失败的失败 ${report.unexpected.length} 处（${count} 个网格，种子 ${seed}）`);
     ctx.out(lines.join('\n'));
     const error = strict ? stressVerdict(report) : null;
     return error ? { error, data: report } : { data: report };

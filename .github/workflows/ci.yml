@@ -1044,7 +1044,7 @@ jobs:
 
   blender:
     name: blender
-    # 独立检查，不并进四个汇总门；固定托管 ubuntu-24.04，不走自托管运行器（tools/rtx/runner-container 的运行器镜像要求不带 Blender）。
+    # 独立检查，不并进四个汇总门；固定托管 ubuntu-24.04，不走自托管运行器。
     # 只在直接触发的 CI 里跑：被 release.yml 经 workflow_call 复用时 inputs.from_call 非空（与 filter 判 FROM_CALL 同一口径，false 也算），
     # 跳过，免得给早于本任务的旧标签发布时检出的旧代码里没有 fetch-blender.mjs，挡住后面的建草稿 Release
     if: toJSON(inputs.from_call) == 'null'

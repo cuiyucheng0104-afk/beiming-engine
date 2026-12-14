@@ -1,7 +1,8 @@
 // tools/new-film.mjs 的测试：在临时沙盒（复制 tools/new-film.mjs、tools/lib、routes、fonts、package.json）里跑，
 // 不碰真实仓库的 films/。覆盖：演练不写盘、v2 film.json（镜头表、海报帧、兼容镜像、稳定排版）、点文件、JSX 花括号、
 // 下一步命令、占位符残留、档位与帧率换算、重复生成、字体许可、暂存目录里的校验（不过不落盘）、写盘失败不留残留；
-// 仓库里已有作品描述校验器 engine/production/film.js 时，三条路线各生成一部并用它复核（联调）。
+// 仓库里已有作品描述校验器 engine/production/film.js 时，本仓库出片的三条路线各生成一部并用它复核（联调）；
+// B 路线不在本仓库运行：new b 退出 3、什么都不写，信息里带路线登记表 runsElsewhere 的仓库名。
 //   node --test tests/cli/new-film.test.mjs
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -102,7 +103,9 @@ test('--help 退出 0、打印路线清单、什么都不写', () => {
 test('--dry-run --json：退出 0、不写盘、给出文件清单、v2 film.json 与下一步', () => {
   const dir = sandbox();
   fakeValidator(dir, { exit: 0 });
-  const r = newFilm(dir, ['b', 't8', '--title', '试映', '--json', '--dry-run']);
+  // 只有 B 模版自带 .gitignore；B 不在本仓库建片，这里给沙盒里的 C 模版补一份，核对点文件照样复制
+  fs.writeFileSync(path.join(dir, 'routes/c-style/template/.gitignore'), 'out/\n');
+  const r = newFilm(dir, ['c', 't8', '--title', '试映', '--json', '--dry-run']);
   assert.equal(r.code, 0, r.err);
   assert.equal(listFilms(dir), null, '演练不能建 films/');
   assert.equal(r.json.ok, true);
@@ -114,18 +117,37 @@ test('--dry-run --json：退出 0、不写盘、给出文件清单、v2 film.jso
   assert.equal(fj.schemaVersion, 2);
   assert.equal(fj.id, 't8');
   assert.equal(fj.title, '试映');
-  assert.equal(fj.route, 'b');
-  assert.equal(fj.backend, 'native', 'B 的 backend 与作品描述包同口径');
-  assert.deepEqual(fj.output, { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 108 }, 'B 模版 4.5 秒');
-  assert.deepEqual(fj.shots, [{ id: 'S1', in: 0, out: 108 }], 'B 模版的 S1 覆盖整片');
-  assert.deepEqual(fj.events.map(e => [e.id, e.frame, e.shot]), [['title', 30, 'S1']], '片名落定的事件原样带过来');
-  assert.deepEqual(fj.audio, { mode: 'native' }, 'B 的声音由 native.audio 准备');
-  assert.deepEqual(fj.gates, { look: 'required', animatic: 'required', final: 'required' });
-  assert.equal(fj.aigc.contains, true);
-  assert.equal(fj.native.output, undefined, '产物统一写进 <作品>/out/<run-id>/，不再写 native.output');
+  assert.equal(fj.route, 'c');
   assert.equal(fj.next, undefined, '生成的 film.json 不保留 next');
-  assert.deepEqual(r.json.data.next[0].argv, ['node', 'engine/native/prepare.mjs', 'films/t8'], 'B 的第一步是 prepare');
+  assert.ok(r.json.data.next.length > 0, '给出下一步');
   assert.equal(r.json.data.validation.status, 'skipped', '演练不调用校验器');
+});
+
+test('B 路线不在本仓库建片：new b 退出 3，信息带登记表里的仓库名，演练与正式都什么都不写', () => {
+  const dir = sandbox();
+  fakeValidator(dir, { exit: 0 });
+  const repo = readJson(path.join(dir, 'routes/routes.json')).routes.find(x => x.id === 'b').runsElsewhere.repository;
+  assert.ok(repo, '登记表的 B 路线要写 runsElsewhere.repository');
+  for (const extra of [[], ['--dry-run'], ['--title', '浮标']]) {
+    const r = newFilm(dir, ['b', 'buoy', ...extra, '--json']);
+    assert.equal(r.code, 3, `${extra.join(' ')}：${r.err}`);
+    assert.equal(r.json.error.code, 'env.route-elsewhere');
+    assert.ok(r.json.error.message.includes(repo), r.json.error.message);
+  }
+  // 旧路线名同样拒绝；人读输出也带仓库名
+  assert.equal(newFilm(dir, ['raea', 'buoy', '--json']).code, 3);
+  const human = newFilm(dir, ['b', 'buoy']);
+  assert.equal(human.code, 3);
+  assert.ok(human.err.includes(repo), human.err);
+  assert.equal(listFilms(dir), null, '不留下半成品目录');
+  // 换一个仓库名：拒绝信息跟着登记表走，不写死在工具里
+  const regFile = path.join(dir, 'routes/routes.json');
+  const reg = readJson(regFile);
+  reg.routes.find(x => x.id === 'b').runsElsewhere.repository = 'example/other-engine';
+  fs.writeFileSync(regFile, JSON.stringify(reg, null, 2));
+  const moved = newFilm(dir, ['b', 'buoy', '--json']);
+  assert.equal(moved.code, 3, moved.err);
+  assert.match(moved.json.error.message, /example\/other-engine/);
 });
 
 test('正式生成 A：v2 + 两镜头 + 事件 + 画风 + 文字与字体、稳定排版、占位符替换、没有暂存目录残留', () => {
@@ -172,22 +194,12 @@ test('重复生成退出 2 且不动已有目录', () => {
   assert.equal(fs.readFileSync(path.join(dir, 'films/ink/film.json'), 'utf8'), before);
 });
 
-test('B 模版的 JSX 花括号原样保留，{{TITLE}} 被替换', () => {
-  const dir = sandbox();
-  assert.equal(newFilm(dir, ['b', 'buoy', '--title', '浮标']).code, 0);
-  const tsx = fs.readFileSync(path.join(dir, 'films/buoy/film.tsx'), 'utf8');
-  assert.match(tsx, /style=\{\{ background: P\.sky \}\}/);
-  assert.match(tsx, /const TITLE = '浮标'/);
-  assert.doesNotMatch(tsx, /\{\{[A-Z_]+\}\}/, '不留占位符');
-  assert.ok(fs.existsSync(path.join(dir, 'films/buoy/.gitignore')));
-});
-
 test('路线、名字、片名、档位不合法都是用法错误（2），什么都不写', () => {
   const dir = sandbox();
   const cases = [
     [['z', 'x'], 'usage.unknown-route'],
-    [['b', '我的片子'], 'usage.bad-name'],
-    [['b', 'raea-test'], 'usage.bad-name'],
+    [['c', '我的片子'], 'usage.bad-name'],
+    [['a', 'raea-test'], 'usage.bad-name'],
     [['d', 'threert-test'], 'usage.bad-name'],
     [['a', 'con'], 'usage.bad-name'],
     [['a', 'x', '--title', 'a"b'], 'usage.bad-title'],
@@ -380,14 +392,16 @@ test('校验中途收到 SIGTERM：先杀掉校验器、删掉暂存目录，再
 
 test('模版 .gitignore 列出的生成物与符号链接不复制', { skip: process.platform === 'win32' ? '建符号链接要管理员权限' : false }, () => {
   const dir = sandbox();
-  const tpl = path.join(dir, 'routes/b-native/template');
+  // 只有 B 模版自带 .gitignore；B 不在本仓库建片，这里给沙盒里的 C 模版补一份
+  const tpl = path.join(dir, 'routes/c-style/template');
+  fs.writeFileSync(path.join(tpl, '.gitignore'), 'media/\nout/\n');
   fs.mkdirSync(path.join(tpl, 'media'));
   fs.writeFileSync(path.join(tpl, 'media/prop.glb'), 'x');
-  fs.symlinkSync('film.tsx', path.join(tpl, 'link.tsx'));
-  const r = newFilm(dir, ['b', 's1', '--json']);
+  fs.symlinkSync('main.js', path.join(tpl, 'link.js'));
+  const r = newFilm(dir, ['c', 's1', '--json']);
   assert.equal(r.code, 0, r.err);
   assert.ok(!fs.existsSync(path.join(dir, 'films/s1/media')));
-  assert.ok(!fs.existsSync(path.join(dir, 'films/s1/link.tsx')));
+  assert.ok(!fs.existsSync(path.join(dir, 'films/s1/link.js')));
   assert.ok(r.json.warnings.some(w => w.code === 'template.symlink'));
 });
 
@@ -409,22 +423,22 @@ test('写盘失败：退出 1，不留半个目录', { skip: process.platform ==
 const HAS_VALIDATOR = fs.existsSync(path.join(ROOT, 'engine/production/film.js'));
 const HAS_IO = fs.existsSync(path.join(ROOT, 'engine/production/io.js'));
 
-test('联调：四条路线各生成一部，engine/production/film.js check 全部 exit 0', { skip: HAS_VALIDATOR ? false : '仓库里还没有 engine/production/film.js（作品描述包合入后自动启用）' }, () => {
+test('联调：本仓库出片的三条路线各生成一部，engine/production/film.js check 全部 exit 0', { skip: HAS_VALIDATOR ? false : '仓库里还没有 engine/production/film.js（作品描述包合入后自动启用）' }, () => {
   const dir = sandbox({ withEngine: true });
-  for (const r of ['a', 'b', 'c', 'd']) {
+  for (const r of ['a', 'c', 'd']) {
     const res = newFilm(dir, [r, `ci-${r}`, '--title', '试映', '--json']);
     assert.equal(res.code, 0, `${r}：${res.out}${res.err}`);
     assert.equal(res.json.data.validation.status, 'passed', r);
     const check = spawnSync(process.execPath, ['engine/production/film.js', 'check', `films/ci-${r}`], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     assert.equal(check.status, 0, `${r}：${check.stdout}${check.stderr}`);
   }
-  assert.deepEqual(listFilms(dir).sort(), ['ci-a', 'ci-b', 'ci-c', 'ci-d'], '不留暂存目录');
+  assert.deepEqual(listFilms(dir).sort(), ['ci-a', 'ci-c', 'ci-d'], '不留暂存目录');
 });
 
 test('稳定排版与作品描述包的 formatJson 逐字节一致', { skip: HAS_IO ? false : '仓库里还没有 engine/production/io.js（作品描述包合入后自动启用）' }, async () => {
   const { formatJson } = await import(pathToFileURL(path.join(ROOT, 'engine/production/io.js')).href);
   const dir = sandbox();
-  for (const r of ['a', 'b', 'c', 'd']) {
+  for (const r of ['a', 'c', 'd']) {
     const res = newFilm(dir, [r, `fmt-${r}`, '--json', '--dry-run']);
     assert.equal(res.code, 0, res.err);
     assert.equal(formatFilmJson(res.json.data.filmJson), formatJson(res.json.data.filmJson), r);

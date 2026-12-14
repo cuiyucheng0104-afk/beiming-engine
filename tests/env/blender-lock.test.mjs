@@ -79,7 +79,7 @@ test('spec.json：登记 blender 主锁（5.2.3、三角色、未实采保持 pe
   const envEntry = spec.envVars.find(v => v.name === 'BEIMING_BLENDER');
   assert.ok(envEntry, 'spec.json envVars 缺少 BEIMING_BLENDER');
   assert.ok(envEntry.readBy.includes('tools/env/lib/checks.mjs'));
-  assert.ok(envEntry.readBy.includes('beiming/sources/blender/host.mjs'));
+  assert.ok(envEntry.readBy.includes('tools/blender-farm/cli.mjs'));
 });
 
 test('parseBlenderVersion：解析标准输出与多行输出，拒绝残缺或无关文本', () => {

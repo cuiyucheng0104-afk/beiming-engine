@@ -36,9 +36,7 @@ test('两条路线的项目模板都能通过契约校验，且 RAEA 不被强�
 
 test('checkFiles 模式能核对真实入口文件存在', () => {
   assert.equal(validateProjectSpec(beimingTemplate(), { root: repoRoot, checkFiles: true }).ok, true);
-  // 原生模板资产清单由 npm run b:prepare -- examples/raea 生成。清单存在就通过，否则只报告缺少清单。
-  const raeaManifest = existsSync(join(repoRoot, raeaTemplate().assets.manifest));
-  assert.deepEqual(codes(validateProjectSpec(raeaTemplate(), { root: repoRoot, checkFiles: true })), raeaManifest ? [] : ['assets-manifest-missing']);
+  // 原生模板（project-raea.json）指向的 examples/raea 已随 B 路线实现移出本仓库，不再按文件核对；它的结构校验在上一条
   const missing = clone(beimingTemplate());
   missing.entry = 'examples/does-not-exist.html';
   assert.deepEqual(codes(validateProjectSpec(missing, { root: repoRoot, checkFiles: true })), ['entry-missing']);
@@ -96,12 +94,6 @@ test('loadProjectSpec 默认按仓库根解析，模板可直接 checkFiles', ()
   const beiming = loadProjectSpec(join(repoRoot, 'docs/routes/templates/project-beiming.json'), { checkFiles: true });
   assert.equal(beiming.root, REPO_ROOT);
   assert.equal(resolve(beiming.root), resolve(repoRoot));
-  const raea = join(repoRoot, 'docs/routes/templates/project-raea.json');
-  if (existsSync(join(repoRoot, raeaTemplate().assets.manifest))) {
-    assert.equal(loadProjectSpec(raea, { checkFiles: true }).root, REPO_ROOT);
-  } else {
-    assert.throws(() => loadProjectSpec(raea, { checkFiles: true }), e => e instanceof ContractError && codes(e).join() === 'assets-manifest-missing');
-  }
 });
 
 test('loadProjectSpec 接受带 UTF-8 BOM 的文件；仓库外的文件不传 root 要报 root-unknown', () => {

@@ -1,5 +1,5 @@
-// 渲染槽位中止清理与共享 GPU 守卫一致性测试（engine/render/lib/slots.mjs 与 engine/render/native.mjs）
-//   node --test tests/render/slots-native.test.mjs
+// 渲染槽位中止清理与共享 GPU 守卫测试（engine/render/lib/slots.mjs）
+//   node --test tests/render/slots.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
@@ -7,25 +7,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { acquireSlot, checkSharedGpu, guardGpu, tryTake } from '../../engine/render/lib/slots.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
-import { specHash } from '../../engine/native/prepare.mjs';
-import { INSTALL_MARK, bundleLibName, hashSdkTree, platformKey } from '../../engine/native/runtime.mjs';
 // 有已中止信号立刻返回的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
 export const BEIMING_TEST_SERIAL = '已中止信号立刻返回的墙钟上界';
 
-const NATIVE_ENTRY = fileURLToPath(new URL('../../engine/render/native.mjs', import.meta.url));
-const LOCK = JSON.parse(fs.readFileSync(new URL('../../engine/native/runtime.lock.json', import.meta.url), 'utf8'));
-const ff = process.env.FFMPEG || 'ffmpeg';
-const hasFFmpeg = spawnSync(ff, ['-hide_banner', '-version'], { timeout: 10000 }).status === 0
-  && /libx264/.test(spawnSync(ff, ['-hide_banner', '-encoders'], { encoding: 'utf8', timeout: 10000 }).stdout);
 const skipPosixFakeTool = process.platform === 'win32' && '假工具为 POSIX shell 脚本，Windows 不支持直接 spawn .cmd';
-const skipNative = (!hasFFmpeg && '本机没有带 libx264 的 FFmpeg') || skipPosixFakeTool;
-const sha = buf => createHash('sha256').update(buf).digest('hex');
-
 function withEnv(patch, fn) {
   const saved = new Map();
   for (const [k, v] of Object.entries(patch)) {
@@ -79,81 +66,6 @@ function makeFakeNvidiaDir({ name = 'NVIDIA RTX 5090', util = 5, used = 23000, t
   ].join('\n'));
   fs.chmodSync(bin, 0o755);
   return dir;
-}
-
-// 假原生运行时：--at / --frame 写空占位 PNG（无声、不启 GPU），其余打 usage
-const FAKE_RAEA = `#!/bin/sh
-cmd="$1"; shift
-out=""
-while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; *) shift;; esac; done
-case "$cmd" in
-  render)
-    case "$out" in
-      */) mkdir -p "$out"; : > "\${out}frame-000000.png" ;;
-      *) mkdir -p "$(dirname "$out")"; : > "$out" ;;
-    esac
-    echo "APPLIED 1 frames (1.0 ms a frame)"
-    exit 0;;
-  *) echo usage;;
-esac
-`;
-
-function setupNativeFilm() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-native-gpu-'));
-  const rt = path.join(root, 'rt', 'raea');
-  fs.mkdirSync(path.join(rt, 'bin'), { recursive: true });
-  fs.mkdirSync(path.join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src'), { recursive: true });
-  fs.writeFileSync(path.join(rt, 'share', 'beiming_raea', 'sdk', 'raea', 'src', 'index.ts'), 'export const ok = true;\n');
-  const exe = path.join(rt, 'bin', 'beiming-raea');
-  fs.writeFileSync(exe, FAKE_RAEA);
-  fs.chmodSync(exe, 0o755);
-  const libFile = path.join(rt, 'bin', bundleLibName());
-  fs.writeFileSync(libFile, 'fake-bundle');
-  fs.chmodSync(libFile, 0o755);
-  fs.writeFileSync(joinPath(rt, 'share', 'beiming_raea', 'VERSION'), `${LOCK.version}\n`);
-  fs.writeFileSync(joinPath(rt, INSTALL_MARK), JSON.stringify({
-    schemaVersion: 2,
-    sourceDir: LOCK.sourceDir,
-    sourceTree: LOCK.sourceTree,
-    version: LOCK.version,
-    platform: platformKey(),
-    binaryName: LOCK.binaryName,
-    bundleLibName: bundleLibName(),
-    binarySha256: sha(fs.readFileSync(exe)),
-    bundleSha256: sha(fs.readFileSync(libFile)),
-    sdkSha256: hashSdkTree(path.join(rt, 'share', 'beiming_raea', 'sdk')),
-    builtAt: '2026-12-07T00:00:00.000Z',
-  }, null, 2) + '\n');
-  const film = path.join(root, 'films', 'gpu-check');
-  fs.mkdirSync(path.join(film, 'media'), { recursive: true });
-  const native = { entry: 'film.tsx', images: [{ to: 'sky.png', from: 'sky-src.png' }] };
-  fs.writeFileSync(path.join(film, 'film.json'), JSON.stringify({ route: 'b', title: '守卫测试', dur: 1, fps: 24, size: [1920, 1080], native }));
-  fs.writeFileSync(path.join(film, 'film.tsx'), "import { staticFile } from 'beiming-raea';\nexport const sky = staticFile('sky.png');\n");
-  fs.writeFileSync(path.join(film, 'media', 'sky.png'), 'placeholder');
-  const specs = Object.fromEntries(['images', 'models', 'sequences', 'audio'].map(k => [k, specHash(native, k)]));
-  fs.writeFileSync(path.join(film, 'media', 'prepared.json'), JSON.stringify({
-    schemaVersion: 1,
-    assets: { 'sky.png': sha(Buffer.from('placeholder')) },
-    specs,
-  }));
-  spawnSync('git', ['init', '-q'], { cwd: root, timeout: 30000 });
-  const env = { ...process.env, RAEA_BIN: exe, FFMPEG: ff };
-  return { root, film, env };
-}
-
-function joinPath(...parts) {
-  return path.join(...parts);
-}
-
-function runNative(args, env) {
-  return new Promise(resolve => {
-    const child = spawn(process.execPath, [NATIVE_ENTRY, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    child.stdout.on('data', d => { out += d; });
-    child.stderr.on('data', d => { err += d; });
-    const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
-    child.on('close', code => { clearTimeout(timer); resolve({ code, out, err }); });
-  });
 }
 
 test('acquireSlot：槽位已满且传入已中止的 AbortSignal 时立即按 signal.reason 中止，不空等到超时退出 124', async () => {
@@ -301,57 +213,6 @@ test('checkSharedGpu：空字符串环境变量回退默认值，NaN/非法阈�
   } finally {
     await comfy.close();
     fs.rmSync(fakeNv, { recursive: true, force: true });
-  }
-});
-
-test('native.mjs：复用统一 GPU 守卫，空闲显存低于 BEIMING_GPU_MIN_FREE_MB 时 exit 5（busy.gpu），调低阈值后放行', { skip: skipNative }, async () => {
-  const s = setupNativeFilm();
-  // 利用率 2%（远低于默认 10%），但空闲显存仅 1000 MB（低于默认 2048 MB）
-  const fakeNv = makeFakeNvidiaDir({ name: 'NVIDIA RTX 5090', util: 2, used: 23000, total: 24000 });
-  const comfy = await startComfyServer((req, res) => {
-    if (req.url === '/team/comfy/queue') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ queue_running: [], queue_pending: [] }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  const pathWithFake = `${fakeNv}${path.delimiter}${process.env.PATH || ''}`;
-  try {
-    const baseEnv = {
-      ...s.env,
-      PATH: pathWithFake,
-      COMFY_URL: `${comfy.baseUrl}/team/comfy`,
-      BEIMING_GPU_BUSY_UTIL: '',
-      BEIMING_GPU_MIN_FREE_MB: '',
-    };
-
-    // 默认空闲显存下限 2048 MB：即使利用率仅 2%，也必须因显存不足被守卫拦下（exit 5）且不建运行目录
-    const blocked = await runNative([s.film, '--frame', '0', '--json'], baseEnv);
-    assert.equal(blocked.code, 5, `显存不足应退出 5：stdout=${blocked.out} stderr=${blocked.err}`);
-    const blockedEnv = JSON.parse(blocked.out);
-    assert.equal(blockedEnv.error.code, 'busy.gpu');
-    assert.match(blockedEnv.error.message, /空闲显存/);
-    assert.equal(fs.existsSync(path.join(s.film, 'out')), false, '守卫拦下时不应建运行目录');
-
-    // 非法 BEIMING_GPU_MIN_FREE_MB 应报 usage.bad-value（exit 2）
-    const bad = await runNative([s.film, '--frame', '0', '--json'], { ...baseEnv, BEIMING_GPU_MIN_FREE_MB: 'abc' });
-    assert.equal(bad.code, 2, `非法显存阈值应退出 2：stdout=${bad.out} stderr=${bad.err}`);
-    assert.equal(JSON.parse(bad.out).error.code, 'usage.bad-value');
-
-    // 将显存下限放宽到 512 MB 后应通过守卫并完成单帧草图输出
-    const ok = await runNative([s.film, '--frame', '0', '--run-id', 'mem-ok', '--json'], { ...baseEnv, BEIMING_GPU_MIN_FREE_MB: '512' });
-    assert.equal(ok.code, 0, `放宽显存下限后应通过：stdout=${ok.out} stderr=${ok.err}`);
-    const runJson = JSON.parse(fs.readFileSync(path.join(s.film, 'out', 'mem-ok', 'run.json'), 'utf8'));
-    assert.equal(runJson.gpuGuard.comfy.checked, true);
-    assert.equal(runJson.gpuGuard.nvidia.available, true);
-    assert.equal(runJson.gpuGuard.nvidia.busy, false);
-    assert.equal(runJson.gpuGuard.nvidia.minFreeMB, 512);
-  } finally {
-    await comfy.close();
-    fs.rmSync(fakeNv, { recursive: true, force: true });
-    fs.rmSync(s.root, { recursive: true, force: true });
   }
 });
 

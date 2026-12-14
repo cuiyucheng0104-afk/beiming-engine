@@ -137,7 +137,6 @@ async function planOffscreen({ film, profile, frames, opts, warnings }) {
 export async function planCommand(opts, positionals) {
   const film = loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });
   const renderer = resolveRenderer(film, opts.renderer);
-  if (renderer === 'native') throw new FilmError(EXIT.USAGE, 'plan-native', 'B 路线的原生运行时没有估算接口', `先出预演看耗时：npm run film -- animatic ${film.relDir}`);
   const warnings = [...film.warnings];
   const profile = resolveProfile(film, { override: opts.profile || null }, warnings);
   const frames = framesAt(film, profile.fps, warnings);

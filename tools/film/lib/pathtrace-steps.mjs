@@ -1,5 +1,5 @@
 // 北冥仓库 · 出片编排 · D 路线（北冥光追 · 物理路径追踪，决定 D13）步骤定义。
-// 与页面型（engine/render/build.mjs）和 B 原生（tools/film/lib/native-steps.mjs）平级，共用运行目录、缓存、联系表、播放页、机器 QA 与 run.json：
+// 与页面型（engine/render/build.mjs）平级，共用运行目录、缓存、联系表、播放页、机器 QA 与 run.json：
 //   preflight  经 engine/pathtrace/runtime.mjs 的 resolvePathtrace 解析并核对 threert-render 可执行文件与预设目录；
 //              跑 threert-render info 记录 GPU / 后端并拦截软件渲染（--gpu required 时退出码 3）
 //   bundle     经 engine/pathtrace/bundle.mjs 的 bundlePathtraceFilm 打包 scene.ts → work/scene.bundle.js，

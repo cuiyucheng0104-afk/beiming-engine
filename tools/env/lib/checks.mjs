@@ -14,6 +14,7 @@ import { parseLock, pinsFor } from './lockfile.mjs';
 import { probeFfmpeg, missingComponents, ffmpegBins } from './ffmpeg.mjs';
 import { headlessShell, resolveAngle, probeGpu, classifyRenderer, nvidiaSmi } from './browser.mjs';
 import { findSh, shFix } from './sh.mjs';
+import { readRegistry, runsElsewhereMessage } from '../../lib/routes.mjs';
 
 export const loadSpec = root => JSON.parse(fs.readFileSync(path.join(root, 'tools/env/spec.json'), 'utf8'));
 export const pf = (map, platform = process.platform) => (map ? map[platform] || map.linux || null : null);
@@ -466,65 +467,16 @@ export function checkSamples(env = process.env) {
   return mk('audio.samples', '配乐采样库（可选）', { status: ok ? 'pass' : 'warn', required: false, found: s, fix: ok ? null : '改正 BEIMING_SAMPLES 指向采样库目录，或取消它' });
 }
 
-// ── B 路线 ──
-export function raeaValidatedVersion(root, spec) {
-  try {
-    const src = fs.readFileSync(path.join(root, spec.raea.versionSource), 'utf8');
-    const m = new RegExp(spec.raea.versionPattern).exec(src);
-    if (m) return m[1];
-  } catch { /* 用备用值 */ }
-  return spec.raea.fallbackVersion;
-}
-
-export async function checkRaea(root, spec, { env = process.env, required = true, sourceTree, lock } = {}) {
-  const want = raeaValidatedVersion(root, spec);
-  const buildCmd = spec.raea?.buildCommand || 'node engine/native/runtime.mjs build';
-  const bin = env.RAEA_BIN;
-  const base = { required, expected: `仓内构建的原生运行时 ${want}（按 engine/native/runtime.lock.json 核对源码树与 sha256）` };
-  if (!bin) {
-    return mk('raea.runtime', 'B 路线原生运行时', {
-      ...base,
-      status: required ? 'fail' : 'info',
-      found: '没有设 RAEA_BIN',
-      fix: `${buildCmd}（构建完成后按提示设置 RAEA_BIN）`,
-    });
-  }
-  try {
-    const rtModFile = path.join(root, 'engine/native/runtime.mjs');
-    const { resolveRuntime } = await import(pathToFileURL(rtModFile).href);
-    const rt = await resolveRuntime({ env, cwd: root, root, lock, sourceTree });
-    if (rt.version !== want) {
-      return mk('raea.runtime', 'B 路线原生运行时', {
-        ...base,
-        status: 'fail',
-        found: `${rt.version}（engine/render/native.mjs 登记为 ${want}）`,
-        fix: `${buildCmd} --update-lock，并同步核对 engine/render/native.mjs 的 VALIDATED`,
-        data: { version: rt.version, path: rt.real, sha256: rt.binarySha256, sourceTree: rt.sourceTree, platformKey: rt.platform },
-      });
-    }
-    return mk('raea.runtime', 'B 路线原生运行时', {
-      ...base,
-      status: 'pass',
-      found: `${rt.version}（${rt.real}，源码树 ${rt.sourceTree.slice(0, 12)}…，sha256 ${rt.binarySha256.slice(0, 16)}…）`,
-      data: {
-        version: rt.version,
-        path: rt.real,
-        sha256: rt.binarySha256,
-        bundleSha256: rt.bundleSha256,
-        sourceTree: rt.sourceTree,
-        platformKey: rt.platform,
-        verified: rt.verified,
-      },
-    });
-  } catch (e) {
-    return mk('raea.runtime', 'B 路线原生运行时', {
-      ...base,
-      status: 'fail',
-      found: e?.message || 'B 路线原生运行时核对失败',
-      fix: e?.hint || buildCmd,
-      data: { code: e?.code || null },
-    });
-  }
+// ── 不在本仓库运行的路线（routes/routes.json 的 runsElsewhere，目前是 B）──
+export function checkRouteElsewhere(root, id) {
+  const route = (readRegistry(root).raw?.routes ?? []).find(r => r?.id === id);
+  const msg = runsElsewhereMessage(route);
+  if (!msg) return null;
+  const ID = id.toUpperCase();
+  return mk(`route.${id}.elsewhere`, `${ID} 路线运行环境`, {
+    status: 'fail', required: true, found: msg,
+    fix: `到 ${route.runsElsewhere.repository} 做 ${ID} 路线的作品（本仓库的 ${route.manual} 与 ${route.template}/ 只供阅读）`,
+  });
 }
 
 // ── C 路线 ──

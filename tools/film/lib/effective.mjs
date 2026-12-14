@@ -11,7 +11,7 @@
 //   frames；按秒写的（事件 t、区间 t0 / t1、v1 的 poster）不变。换算口径与新建作品 tools/new-film.mjs 的 rescaleFrames（P02）相同。
 //   id 显式写上（QA 在作品描述缺 id 时取所在目录名，而运行目录名不是作品 id）。
 // 作品目录里的 film.json 一个字不改；run.json 的 filmEffective 记下这份文件、它从哪份 film.json 来、改了什么。
-// 只给页面型路线（A / C）用：B 路线的原生运行时按 film.json 出片，档位与 film.json 不一致时编排器直接拒绝（profile-native-mismatch）。
+// 只给页面型路线（A / C）与光追路线用；B 路线不在本仓库运行。
 //
 //   specOf(film)                        → { width, height, fps, frames }（film.json 声明的规格）
 //   differs(film, spec)                 → 本次规格与 film.json 是否不同（不同才需要生效描述）

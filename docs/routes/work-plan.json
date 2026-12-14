@@ -45,12 +45,12 @@
       "outputs": ["固定提交源码对照和历史运行证据"],
       "acceptance": ["明确源码阅读、实跑验证和未完成能力"],
       "evidence": [
-        { "kind": "file", "ref": "docs/raea/architecture.md" },
-        { "kind": "file", "ref": "docs/raea/experiment-qa.json" },
-        { "kind": "file", "ref": "docs/raea/publication-validation.json" },
+        { "kind": "commit", "ref": "97d96f4b", "note": "当时的文件 docs/raea/architecture.md，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到" },
+        { "kind": "commit", "ref": "97d96f4b", "note": "当时的文件 docs/raea/experiment-qa.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到" },
+        { "kind": "commit", "ref": "97d96f4b", "note": "当时的文件 docs/raea/publication-validation.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到" },
         { "kind": "commit", "ref": "b529852e3188cb82e2982fb88d2fa6ffc3b5b49b", "note": "源码对照" }
       ],
-      "playbook": "docs/raea/README.md"
+      "playbook": "docs/routes/archive/raea-native.md"
     },
     {
       "id": "T01",
@@ -416,7 +416,7 @@
       "outputs": ["npm run b:rt -- status | render；锁定记录；分层风格化 createLayerLook；自测页 ?test=rt_look"],
       "acceptance": ["node --test tests/native/rt.test.mjs 全过（假可执行文件：版本、缺失、产物核对）", "用真机渲出的鲲分层出一张风格化静帧：有墨线、色阶、纸纹，光追阴影的形状保留"],
       "evidence": [
-        {"kind": "file", "ref": "engine/native/rt.mjs"},
+        { "kind": "commit", "ref": "97d96f4b", "note": "当时的文件 engine/native/rt.mjs，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到" },
         {"kind": "command", "ref": "node --test tests/native/rt.test.mjs", "note": "2026-11-12 macOS：8 项全过（假可执行文件，不启动渲染器）"},
         {"kind": "command", "ref": "node engine/render/still.mjs . 0 --size 1920x1040 --query \"test=rt_look&dir=out/rt/kun&split=1\" --out out/lab", "note": "2026-11-12：分层由 Windows 11 + RTX 5090（Vulkan，驱动 621.01）上的渲染器 0.5.1 手工调用渲出（1920×1040 一帧热启动 1.07 秒），风格化在 macOS 上做；静帧已读图。密集小物体处线条偏挤，尚未调"}
       ],
@@ -441,7 +441,7 @@
       "outputs": ["npm run b:rt -- status / render 在工作站上的运行记录；rt.lock.json 里 windows-x64 的可执行文件哈希"],
       "acceptance": ["工作站上 npm run b:rt -- status 报出版本 0.5.1 与可执行文件 sha256", "工作站上 npm run b:rt -- render 出齐四层与 meta.json，readLayers 核对通过", "rt.lock.json 的 windows-x64 binarySha256 补齐，测试同步"],
       "evidence": [
-        {"kind": "file", "ref": "engine/native/rt.lock.json"},
+        { "kind": "commit", "ref": "97d96f4b", "note": "当时的文件 engine/native/rt.lock.json，已随 B 路线的实现移出本仓库（D22），在这个提交里可以查到" },
         {"kind": "command", "ref": "node engine/native/rt.mjs status", "note": "2026-11-12 Windows 11 + RTX 5090（Vulkan，驱动 621.01）：版本 0.5.1，可执行文件 sha256 与锁一致（verified: true）"},
         {"kind": "command", "ref": "node engine/native/rt.mjs render <场景.json> --out <目录> --at 0 --json", "note": "同一台工作站：exit 0，四层与 meta.json 齐全，20 个物体编号；颜色层 sha256 与此前手工调用的同种子渲染相同。运行的是 git archive 导出的 engine/native 与 tools/lib（不是完整检出）。第一次真机跑出 seed=null 的问题，已修并补回归测试"}
       ],
@@ -1100,7 +1100,6 @@
       "writeScope": [
         "engine/native",
         "engine/render/native.mjs",
-        "examples/raea",
         "routes/b-native",
         "docs/routes/raea-native.md",
         "docs/raea",

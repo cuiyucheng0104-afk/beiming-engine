@@ -1,7 +1,7 @@
 // 北冥仓库 · film build / film animatic：按 film.json 的路线分派出片链，产物与运行记录只写进 <作品>/out/<run-id>/。
 //   A / C 页面型：probe → mix → cuecheck → video → mux → web → poster → contact → player → qa   （步骤见 engine/render/build.mjs）
-//   B 原生：      prepare → preflight → native → web → poster → contact → player → qa          （见 tools/film/lib/native-steps.mjs）
-//   预演（animatic）：A / C probe → mix → video（半分辨率、previs=1）→ preview → contact → player；B prepare → preflight → native（draft）→ contact → player
+//   预演（animatic）：A / C probe → mix → video（半分辨率、previs=1）→ preview → contact → player
+//   B 原生不在本仓库运行（routes/routes.json 的 runsElsewhere）：loadFilm 以退出码 3 拒绝
 // 顺序：用法与契约检查（planSession：作品描述、页面、本片字体子集、档位、--size / --final、步骤名）→ 写审片记录（--waive）→ 闸门（--final）→ 开运行目录；
 // 前面任何一项不过都直接退出，不写记录、不建目录。
 // --final 先查闸门（D08）：required 的 look 与 animatic 必须是用户通过或带用户原话的豁免，否则退出码 4，一帧不渲。
@@ -14,7 +14,6 @@ import { loadFilm, resolveRenderer } from '../lib/spec.mjs';
 import { planSession, openSession, closeSession, addOutput, parseGpu, usageData } from '../lib/session.mjs';
 import { runSteps, checkStepName } from '../lib/pipeline.mjs';
 import { deliverSteps } from '../lib/deliver.mjs';
-import { nativeSteps } from '../lib/native-steps.mjs';
 import { pathtraceSteps } from '../lib/pathtrace-steps.mjs';
 import { pageSteps } from '../../../engine/render/build.mjs';
 import { gateStatus, assertFinalAllowed, recordWaivers, GATES } from '../lib/gates.mjs';
@@ -65,7 +64,7 @@ export const BUILD_DOC = {
   description: [
     '出片链（--from / --to 用这些步骤名）：',
     '  A / C 页面型  probe → mix → cuecheck → video → mux → web → label → poster → contact → player → qa',
-    '  B 原生        prepare → preflight → native → web → label → poster → contact → player → qa',
+    '  B 原生        不在本仓库运行：对 B 作品退出码 3，见 routes/routes.json 的 runsElsewhere',
     '  D 光追        preflight → bundle → mix → cuecheck → pathtrace → mux → web → label → poster → contact → player → qa',
     '产物：master.mp4 web.mp4 player.html contact.jpg poster.jpg run.json qa/report.json。',
     'out/latest：整条链跑完且没有失败时指向这次（--no-qa、--size 的工作版也更新，它们的 run.json 分别记 blocked、rendered）；',
@@ -92,7 +91,7 @@ export const ANIMATIC_DOC = {
   usage: ['npm run film -- animatic <作品目录> [选项]'],
   description: [
     '时长、切点全部取自正片时间轴；半分辨率；页面加 previs=1（作品自己决定关掉哪些后期）；',
-    '临时声用作品混音，没有声音就按 film.json 的事件与切点生成提示音。B 路线用原生 --quality draft。',
+    '临时声用作品混音，没有声音就按 film.json 的事件与切点生成提示音。',
     '产物：<作品>/out/<run-id>/animatic.mp4 contact.jpg player.html run.json；更新 out/latest-animatic。',
     '给用户看完，按用户原话记录：npm run film -- review approve animatic <作品目录> --quote "…" --source "…" --reviewer "…"',
   ],
@@ -103,12 +102,12 @@ export const mixSpec = { positionals: [{ name: '作品目录', describe: '作品
 export const assembleSpec = { positionals: [{ name: '作品目录', describe: '作品目录，例如 films/my-film（相对当前目录）', required: true }], options: { '--no-qa': buildSpec.options['--no-qa'], ...COMMON } };
 
 export const MIX_DOC = {
-  summary: '只做声音：A / C 跑到声画拍点核对，B 跑原生素材准备（含声音）',
+  summary: '只做声音：A / C / D 跑到声画拍点核对',
   usage: ['npm run film -- mix <作品目录> [选项]'],
   description: [
-    'A / C：probe → mix → cuecheck（页面事件表 → 声音脚本 → 声画拍点核对）；B：原生素材准备（含声音）。',
-    '改了声音脚本或事件时用它，比整片重出快；输入没变就复用缓存。等价 build --to cuecheck（B：--to prepare）。',
-    '产物：A / C 在 <作品>/out/<run-id>/audio/（mix.wav、stems/、cuecheck.txt）；B 在作品的 media/。',
+    'A / C：probe → mix → cuecheck（页面事件表 → 声音脚本 → 声画拍点核对）。',
+    '改了声音脚本或事件时用它，比整片重出快；输入没变就复用缓存。等价 build --to cuecheck。',
+    '产物：A / C 在 <作品>/out/<run-id>/audio/（mix.wav、stems/、cuecheck.txt）。',
   ],
   examples: ['npm run film -- mix films/my-film'],
 };
@@ -117,27 +116,25 @@ export const ASSEMBLE_DOC = {
   summary: '画面与声音复用缓存，只重做封装及之后',
   usage: ['npm run film -- assemble <作品目录> [选项]'],
   description: [
-    'A / C 从 mux 起（封装 → 网页版 → 标识 → 海报 → 联系表 → 播放页 → QA），B 从 web 起（原生的画面与封装在同一步）。',
-    '等价 build --from mux（B：--from web）；前面的步骤缺缓存时退出码 2 并说明是哪一步。',
+    '从 mux 起（封装 → 网页版 → 标识 → 海报 → 联系表 → 播放页 → QA）。',
+    '等价 build --from mux；前面的步骤缺缓存时退出码 2 并说明是哪一步。',
   ],
   examples: ['npm run film -- assemble films/my-film'],
 };
 
 // mix / assemble：按路线换成 build 的 --to / --from
 export async function mixCommand(opts, positionals) {
-  const film = loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });
-  return buildCommand({ ...opts, to: film.route === 'b' ? 'prepare' : 'cuecheck' }, positionals, 'build', 'mix');
+  loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });   // 先按作品描述报用法与路线错误
+  return buildCommand({ ...opts, to: 'cuecheck' }, positionals, 'build', 'mix');
 }
 export async function assembleCommand(opts, positionals) {
-  const film = loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });
-  return buildCommand({ ...opts, from: film.route === 'b' ? 'web' : 'mux' }, positionals, 'build', 'assemble');
+  loadFilm(positionals[0], { page: opts.page ? path.resolve(opts.page) : null });
+  return buildCommand({ ...opts, from: 'mux' }, positionals, 'build', 'assemble');
 }
 
 
 function stepsFor(ctx) {
-  const route = ctx.film.route === 'b'
-    ? nativeSteps({ kind: ctx.kind })
-    : ctx.film.route === 'd'
+  const route = ctx.film.route === 'd'
       ? pathtraceSteps({ kind: ctx.kind })
       : pageSteps({ kind: ctx.kind });
   return [...route, ...deliverSteps({ kind: ctx.kind })];
@@ -202,7 +199,6 @@ export async function runBuild(kind, opts, positionals, command = kind) {
     const main = kind === 'animatic' ? ctx.art.animatic : ctx.art.master;
     const kinds = { master: 'master', animatic: 'animatic', web: 'web', player: 'player', contact: 'contact', poster: 'poster', qaReport: 'qa-report', qaMarkdown: 'qa-markdown', qaContact: 'qa-contact-sheet', mix: 'audio', events: 'events', timeline: 'timeline', technical: 'technical', manifest: 'native-manifest', cuecheckLog: 'cuecheck' };
     for (const [k, kd] of Object.entries(kinds)) addOutput(ctx, ctx.art[k], kd);
-    if (ctx.film.route === 'b' && !ctx.nativeDevice && ctx.meta.native?.device) ctx.nativeDevice = ctx.meta.native.device;
     if (ctx.film.route === 'd' && !ctx.nativeDevice && ctx.meta.pathtrace?.device) ctx.nativeDevice = ctx.meta.pathtrace.device;
     if (!ctx.nativeDevice && !ctx.gpu && ctx.meta.video?.gpu) ctx.gpu = ctx.meta.video.gpu;
     if (main && complete) {
