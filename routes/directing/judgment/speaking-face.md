@@ -41,7 +41,7 @@
 |---|---|
 | 共用的配音工具 | 作品写了 `dialogue.json`，出片时会顺带生成 `lips.json`：每帧开口度和六种音节口型，口型比声音早一帧（`engine/audio/voice/README.md:48`）；中文只做到开合和音节边界的粗同步，要精确口型得在台词里手写 `visemes` 覆盖（`:100`）。它只给数据，画面要自己接 |
 | A 北冥风格路线 | 三维人脸着色未接入（`routes/a-webgl/README.md:96`）；二维画布人物的形状只写一次，张嘴要另画姿态（[craft/animation.md §4.4](../craft/animation.md)） |
-| B 北冥原生路线 | 能放骨骼和形变模型，但人物表演写明未实现（`routes/b-native/README.md:66`） |
+| B 北冥原生路线 | 能放骨骼和形变模型，但手册写明北冥暂无人物表演（`routes/b-native/README.md:66`） |
 | C 86 式 | 方法库，新片落回 A 或 B 执行（[DIRECTING.md §2.1](../DIRECTING.md)） |
 | D 物理路径追踪 | 自己写明骨骼角色表演请选 B（`routes/d-pathtrace/README.md:77`） |
 
