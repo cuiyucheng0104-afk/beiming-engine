@@ -164,10 +164,10 @@ export function filesOf(root, item) {
     // 页面写了 <base href="/"> 时地址按仓库根算；否则不带 ./ 的地址哪边（页面目录、仓库根）有文件就算哪边，两边都没有就不追
     const rootBase = f.endsWith('.html') && /<base\s+href\s*=\s*['"]\/['"]/i.test(code);
     const html = !f.endsWith('.html') ? [] : [...code.matchAll(HTML_REF)].map(m => m[1]).filter(u => !/^([a-z]+:|\/\/|\/)/i.test(u)).flatMap(u => {
-      if (rootBase) { stack.push([posix.normalize(u), f]); return []; }
+      if (rootBase) { if (!posix.normalize(u).startsWith('..')) stack.push([posix.normalize(u), f]); return []; }
       if (u.startsWith('.')) return [u];
       if (fs.existsSync(path.join(root, posix.dirname(f), u))) return [`./${u}`];
-      if (fs.existsSync(path.join(root, u))) { stack.push([u, f]); return []; }
+      if (!posix.normalize(u).startsWith('..') && fs.existsSync(path.join(root, u))) { stack.push([posix.normalize(u), f]); return []; }
       return [];
     });
     for (const spec of [...[...code.matchAll(IMPORT)].map(m => m[1]), ...html]) {
