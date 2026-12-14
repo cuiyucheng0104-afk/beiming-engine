@@ -1,5 +1,5 @@
-// M7 / FX18：每个一级组件都要有短入口。计量与 API 入口一致，按 UTF-8 字节数估算 token。
-const OWNERSHIP = 'beiming/kernel/contracts/ownership/ownership.json';
+// M7 / FX18：beiming/ 下每个一级目录都要有短入口，按 UTF-8 字节数估算 token。
+// 组件就是实际存在的一级目录（旧平台的目录归属契约已随平台移出本仓库，决定 D22）。
 const LIMIT = 1500;
 
 export default {
@@ -7,12 +7,9 @@ export default {
   title: '北冥一级组件的 README 入口预算',
   run(ctx) {
     if (!ctx.isDir('beiming')) return [];
-    if (!ctx.exists(OWNERSHIP)) {
-      return [{ level: 'error', file: OWNERSHIP, message: '无法从目录归属契约读取组件列表' }];
-    }
-    const components = ctx.readJson(OWNERSHIP).entries
-      .map(entry => entry.path)
-      .filter(dir => dir !== '.' && !dir.includes('/'));
+    const components = ctx.walk('beiming', { dirs: true, files: false })
+      .filter(dir => dir.split('/').length === 2)
+      .map(dir => dir.split('/')[1]);
     const findings = [];
     for (const dir of components) {
       const file = `beiming/${dir}/README.md`;

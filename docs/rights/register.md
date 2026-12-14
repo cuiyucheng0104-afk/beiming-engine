@@ -1,6 +1,6 @@
 # 授权与权利登记册
 
-> 本页由 `node tools/compliance/rights-inventory.mjs --write` 从 [register.json](register.json) 与 `cases/catalog.json` 生成，**不要手改**：改登记内容请改 register.json，再重新生成；`--check` 核对本页是否过期（规范检查 `comp.rights-register` 也会查）。登记日期：2026-12-07。
+> 本页由 `node tools/compliance/rights-inventory.mjs --write` 从 [register.json](register.json) 与 `cases/catalog.json` 生成，**不要手改**：改登记内容请改 register.json，再重新生成；`--check` 核对本页是否过期（规范检查 `comp.rights-register` 也会查）。登记日期：2026-12-14。
 
 ## 登记口径
 
@@ -27,14 +27,8 @@
 | R10 | 上游开源快照与随库字体：LemoLab、肖雄 XIAOXIONG、Poly Haven、three.js、OFL 字体 | LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml） | 同权利方（公开许可） | lemo-opuscar：代码与文档 MIT，例片与静帧 CC BY 4.0；sy-style-100：MIT；Poly Haven：CC0；three.js：MIT；字体：SIL OFL 1.1 | 公开许可，无期限 | 标准 SPDX 许可全文在 LICENSES/，第三方带署名原文在 docs/rights/third-party-notices/；逐路径对照在 REUSE.toml | 公开许可，按许可义务使用 | — |
 | R11 | 公有领域与开放数据的图像、影像与数据（NASA、美国国会图书馆、USGS、NOAA、Wikimedia 公有领域图、Natural Earth 等） | 各素材来源（见各案例 CREDITS） | 公有领域或 CC0 / PDDL 等开放许可 | 按各自许可；公有领域无署名义务，案例 CREDITS 里的署名是致谢。另：大量风格案例用到 CC0 采样（VSCO 2 CE、VCSL、FreePats 的 CC0 部分），CC0 无署名义务，不逐案登记 | 公开许可，无期限 | 各案例 CREDITS 记录的来源链接 | 公开许可，按许可义务使用 | 17 |
 | R12 | 《北冥》样片与本项目自有影像（底板、样片、展示图、作品站画面） | 待补（根 LICENSE 与 REUSE.toml 暂写「北冥引擎 Beiming Engine」，这是项目名，不是法律主体） | 不适用（自有作品）；如属委托作品，委托方与权利约定待补 | 保留所有权利（LICENSES/LicenseRef-AllRightsReserved.txt） | 待补 | 待补（若《北冥》属于乐奇项目的委托作品，合同中的权利约定存放位置） | 本项目作品，权利主体待补 | — |
-| R13 | B 路线仓内源码运行时 beiming-raea（packages/raea/，编译产物不入仓） | 2024-2026 beiming（仓内运行时子树 packages/raea/；vendored crate 原权利人见各子目录 LICENSE*） | 按 REUSE.toml 与 LICENSES/LicenseRef-beiming-source-available.txt 标注；vendored crate 保留各自原有许可文件 | 按 2026-12-07 决定 D21（取代 D03 关于 B 路线不搬入源码的限制与 D18 关于 B 路线迁出为独立外部插件壳的条款），B 路线运行时源码位于仓内 packages/raea/，构建产物（bin/beiming-raea、动态库与 staged SDK）落仓库外缓存目录且不提交进 git | 以仓库 REUSE.toml、packages/raea/ 各子目录原有许可文件与 D21 决定为准 | REUSE.toml、LICENSES/LicenseRef-beiming-source-available.txt 与 docs/decisions/2026-12-07-b-route-own-runtime.md | 公开许可，按许可义务使用 | — |
-| R14 | 上游光追渲染器 vork（B 路线光追外部后端 rt 调用，不随仓库分发，实验阶段） | Nullframe, Inc.（上游仓库 voyager-so/vork 的版权人） | 同权利方（按其公开的预览许可） | vork Preview License（自定义许可，不是开源许可）：允许任何用途的使用、自用修改、原样分发未改动的副本；未经书面许可不得出售、出租、再许可、分发改动过的版本，不得做成他人提交场景或任务来渲染的托管服务；对用它做出的场景、代码与媒体不主张权利 | 许可只覆盖 0.5.1 这一版；以后的版本可以改用别的条款（含收费），已取得版本的权利不因此收回 | 公开许可，以发行包里的 LICENSE 为准；条款没有单列的情形（例如复制代码片段进 MIT 仓库）是否允许：待补（需向上游书面确认或取得法律意见） | 公开许可，按许可义务使用 | — |
 | R15 | 上游路径追踪运行时 ThreeRT（D 路线 · 北冥光追 · 物理路径追踪调用，运行时二进制不入 git 仓库） | Meshy LLC（上游仓库 meshy-dev/ThreeRT 的版权人，2026） | 同权利方（按 MIT 公开开源许可） | MIT 许可：允许商业与非商业使用、复制、修改、合并、发布与分发，须在软件副本或重要部分保留版权与许可声明；若外部运行包启用 --features oidn，动态链接的 Intel Open Image Denoise 按 Apache-2.0 履行许可与 NOTICE 义务 | 公开开源许可，无期限 | 公开许可，以上游固定提交（记录于 engine/pathtrace/runtime.lock.json）的 MIT LICENSE 与仓库 LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
 | R16 | 通用 BYO 商用/本地音效库接入框架（音频本体与私有索引均不入仓） | 各 BYO 音效库对应版权方（例如 BOOM Library GbR、SoundMorph Sound Libraries Inc.、Pro Sound Effects, Inc. 或使用者自有/CC0 库） | 由使用者按各自商用/CC0 许可在本地配置声明（白名单：cc0 / byo-commercial / owner-confirmed / procedural-generated / mit / apache-2.0） | 仅允许在制作机本地或内网共享盘只读挂载并建立本机 FTS5 索引用于成片混音（同步权/机械权以对应库 EULA 为准）；禁止将第三方音频本体、私有静态索引或派生回放素材库提交进公仓或对外再分发 | 依各 BYO 音效库书面 EULA 为准 | 各 BYO 商用库的购买凭证与官方 EULA 由使用者自行留存归档（不提交进仓库） | 用户声明已获授权，书面证据待补 | — |
-| R17 | 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发） | Intel Corporation（Open Image Denoise 与 oneTBB 的版权人）；Will Usher（oidn crate 的版权人） | 同权利方（OIDN 与 oneTBB 按 Apache-2.0，oidn crate 按 MIT 公开开源许可） | Apache-2.0（OIDN、oneTBB）：允许商业与非商业使用、复制、修改与分发，分发时须随附许可全文与 NOTICE、标明改动；MIT（oidn crate）：允许商业与非商业使用、复制、修改与分发，须保留版权与许可声明 | 公开开源许可，无期限 | 公开许可，以 Blender 安装里的第三方许可说明、oidn crate 包内 LICENSE.md 与仓库 LICENSES/Apache-2.0.txt、LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
-| R18 | 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选 | CCORE（数据集发布者） | 同权利方（公开许可） | MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实 | 公开许可，无期限 | beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382 | 公开许可，按许可义务使用 | — |
-| R19 | Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发） | 待补 | 待补 | 待补 | 待补 | 待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文） | 授权状态待用户确认 | — |
-| R20 | 外置网格整备工具（B 路线 cond 调用，不随仓库分发，实验阶段） | 工具源码所附 LICENSE 载明的版权人（Copyright (c) 2024-2026 beiming） | 同权利方（按 beiming-hull 源码可见许可） | beiming-hull Source Available License（自定义许可，不是 MIT / Apache）：允许任何用途的使用；完整源码必须按本许可提供，不得改用与之冲突的许可标识；再分发源码要保留版权声明，分发二进制要在随附材料里复现版权声明；改动过的版本要显著标明并保持本许可 | 永久、全球、非独占、免版税（许可第 1 条） | 工具源码所附的 LICENSE（随工具源码，没有公开发行，也不在本仓库） | 用户声明已获授权，书面证据待补 | — |
 
 ## R01 上海美术电影制片厂（上美影）相关 IP：IP 图、剧照与据此制作的发布会动画
 
@@ -413,42 +407,7 @@
 - **义务与做法**：对外发布时带 AIGC 标识（aigc.md）；法律主体补来后同步改 LICENSE、REUSE.toml 与本条
 - **agent 规则**：新作品可以学《北冥》的方法与代码（MIT），不得直接拿它的底板、画面或成片当素材
 - **对外分发点**：Release v1.0（beiming.mp4、beiming_4k.mp4）；仓库 media/ 与作品站首页
-- **仓库主体里的相关文件**：`media/**`、`assets/**`、`site/assets/**`、`docs/raea/media/**`、`audio/score_cache.npz`
-
-## R13 B 路线仓内源码运行时 beiming-raea（packages/raea/，编译产物不入仓）
-
-- **权利方**：2024-2026 beiming（仓内运行时子树 packages/raea/；vendored crate 原权利人见各子目录 LICENSE*）（依据：REUSE.toml 的 packages/raea/** 条目与 docs/decisions/2026-12-07-b-route-own-runtime.md（D21））
-- **授权方**：按 REUSE.toml 与 LICENSES/LicenseRef-beiming-source-available.txt 标注；vendored crate 保留各自原有许可文件
-- **授权范围**：按 2026-12-07 决定 D21（取代 D03 关于 B 路线不搬入源码的限制与 D18 关于 B 路线迁出为独立外部插件壳的条款），B 路线运行时源码位于仓内 packages/raea/，构建产物（bin/beiming-raea、动态库与 staged SDK）落仓库外缓存目录且不提交进 git
-- **期限**：以仓库 REUSE.toml、packages/raea/ 各子目录原有许可文件与 D21 决定为准
-- **书面证据存放位置**：REUSE.toml、LICENSES/LicenseRef-beiming-source-available.txt 与 docs/decisions/2026-12-07-b-route-own-runtime.md
-- **状态**：公开许可，按许可义务使用；仓内源码位于 packages/raea/，通过 node engine/native/runtime.mjs build 构建到仓库外缓存目录并由 RAEA_BIN 指向；engine/native/runtime.lock.json（schemaVersion: 2）锁定 packages/raea 的 40 位 git tree 哈希
-- **证据位置**：
-  - docs/decisions/2026-12-07-b-route-own-runtime.md（D21：B 路线切换为仓内 packages/raea/ 源码构建）
-  - REUSE.toml（packages/raea/** 条目）
-  - engine/native/runtime.lock.json（schemaVersion: 2，绑定 packages/raea git tree 哈希）
-  - routes/b-native/README.md（构建命令与预检约束）
-- **义务与做法**：编译产物（beiming-raea 二进制、动态库、target/ 与 node_modules/）不提交进 git；B 路线业务目录（engine/native、routes/b-native、examples/raea）不散落 .rs / .wesl / .wgsl 文件；改动 packages/raea/ 后须同步更新 engine/native/runtime.lock.json 并重建
-- **agent 规则**：使用 node engine/native/runtime.mjs build 从仓内 packages/raea/ 构建到仓外缓存；TSX 编排文件从 beiming-raea 导入；不要把编译产物提交进 git（route-b.no-runtime-distribution 与 route-b.runtime-lock 把关）
-- **对外分发点**：源码位于仓内 packages/raea/；编译后的可执行文件与动态库不随 git 仓库分发（由 node engine/native/runtime.mjs build 构建到本机缓存目录，RAEA_BIN 指向）
-- **仓库主体里的相关文件**：`packages/raea/**`、`engine/native/**`、`examples/raea/**`、`docs/raea/**`
-
-## R14 上游光追渲染器 vork（B 路线光追外部后端 rt 调用，不随仓库分发，实验阶段）
-
-- **权利方**：Nullframe, Inc.（上游仓库 voyager-so/vork 的版权人）（依据：上游 0.5.1 发行包里的 LICENSE（标题 vork Preview License）；THIRD-PARTY.md 第 1 节）
-- **授权方**：同权利方（按其公开的预览许可）
-- **授权范围**：vork Preview License（自定义许可，不是开源许可）：允许任何用途的使用、自用修改、原样分发未改动的副本；未经书面许可不得出售、出租、再许可、分发改动过的版本，不得做成他人提交场景或任务来渲染的托管服务；对用它做出的场景、代码与媒体不主张权利
-- **期限**：许可只覆盖 0.5.1 这一版；以后的版本可以改用别的条款（含收费），已取得版本的权利不因此收回
-- **书面证据存放位置**：公开许可，以发行包里的 LICENSE 为准；条款没有单列的情形（例如复制代码片段进 MIT 仓库）是否允许：待补（需向上游书面确认或取得法律意见）
-- **状态**：公开许可，按许可义务使用；只作内部制作层与学术研究：仓库只有自有的调用代码与锁定记录，不含它的源码、着色器、文档原文与二进制；实验阶段，尚未用于任何交付作品
-- **证据位置**：
-  - docs/rights/rt-boundary.md（允许与禁止、固定版本、要留意的事）
-  - engine/native/rt.lock.json（版本、各平台归档 sha256、实测到哪一步）
-  - THIRD-PARTY.md 第 1 节
-- **义务与做法**：不分发、不复制或改写其源码与着色器、不把二进制放进仓库；升级版本前重读新版本的 LICENSE，并在同一提交里更新锁文件与 rt-boundary.md
-- **agent 规则**：只写调用它命令行的自有代码；我方命名一律用 rt，不用上游名；有人要把渲染做成对外服务、要分发它或要复制它的代码，先问用户
-- **对外分发点**：不分发（每台机器单独取得官方发行包，用 BNE_RT_BIN 指向）
-- **仓库主体里的相关文件**：`engine/native/rt.mjs`、`engine/native/rt.lock.json`、`engine/look/layers.js`
+- **仓库主体里的相关文件**：`media/**`、`assets/**`、`site/assets/**`、`audio/score_cache.npz`
 
 ## R15 上游路径追踪运行时 ThreeRT（D 路线 · 北冥光追 · 物理路径追踪调用，运行时二进制不入 git 仓库）
 
@@ -457,18 +416,16 @@
 - **授权范围**：MIT 许可：允许商业与非商业使用、复制、修改、合并、发布与分发，须在软件副本或重要部分保留版权与许可声明；若外部运行包启用 --features oidn，动态链接的 Intel Open Image Denoise 按 Apache-2.0 履行许可与 NOTICE 义务
 - **期限**：公开开源许可，无期限
 - **书面证据存放位置**：公开许可，以上游固定提交（记录于 engine/pathtrace/runtime.lock.json）的 MIT LICENSE 与仓库 LICENSES/MIT.txt 为准
-- **状态**：公开许可，按许可义务使用；按 D10 与 D13 分层：D 路线的可执行文件不入 git 仓库，存放于本地缓存或由 BEIMING_PT_BIN 指向；D 路线的两个目录（engine/pathtrace/、routes/d-pathtrace/）内不放上游 Rust / WESL / WGSL 源码，仅含自有的 MIT 调用与场景封装层，成片与管线可商业使用。核心帧源的路径追踪内核从同一固定提交分叉，源码在 beiming/sources/core/path/，源码边界见 docs/decisions/2026-11-23-core-source-boundary.md（D14）
+- **状态**：公开许可，按许可义务使用；按 D10 与 D13 分层：D 路线的可执行文件不入 git 仓库，存放于本地缓存或由 BEIMING_PT_BIN 指向；D 路线的两个目录（engine/pathtrace/、routes/d-pathtrace/）内不放上游 Rust / WESL / WGSL 源码，仅含自有的 MIT 调用与场景封装层，成片与管线可商业使用。
 - **证据位置**：
   - docs/decisions/2026-11-10-industrial-baseline.md D04、D10、D13
-  - docs/decisions/2026-11-23-core-source-boundary.md D14
-  - beiming/sources/core/path/PROVENANCE.md 与 LICENSE-upstream.txt（核心帧源分叉源码的来源说明与上游许可全文）
   - engine/pathtrace/runtime.lock.json（固定 40 位提交哈希、运行包版本与各平台二进制 sha256）
   - docs/routes/pathtrace.md（直通出片架构、运行时锁与源码边界）
   - THIRD-PARTY.md 第 1 节与第 9 节
-- **义务与做法**：保留上游 MIT 版权与许可声明；主仓不提交运行时二进制与 OIDN 动态库，D 路线的两个目录内不放上游 Rust / WESL / WGSL 源码；核心帧源的源码边界见 docs/decisions/2026-11-23-core-source-boundary.md（分叉的源码随附上游许可全文与来源说明，每个源文件注明来源与改过）；若对外分发含 OIDN 的预编译运行包，随附 MIT 与 Apache-2.0 许可及 NOTICE；对外命名遵守 D04（不用上游项目名当我方产品名、路线名或目录名）
-- **agent 规则**：D 路线只写调用公开接口的自有 .js / .ts 模块（自定义材质以 WGSL 字符串内联在自有模块中），不把 threert-render 二进制提交进 git，不在 engine/pathtrace/ 与 routes/d-pathtrace/ 两个目录里放 .rs / .wesl / .wgsl / Cargo.toml（route-d.runtime-and-template 把关）；核心帧源的内核源码只在 beiming/sources/core/path/ 里，改动时保留每个文件第一行的来源注释
-- **对外分发点**：D 路线的运行包不随 git 仓库分发（本机缓存 ~/.cache/beiming/pathtrace/<版本>/ 或由 BEIMING_PT_BIN 指向）；核心帧源的分叉源码随本仓库以 MIT 公开，随附上游许可全文
-- **仓库主体里的相关文件**：`routes/d-pathtrace/**`、`docs/routes/pathtrace.md`、`tools/repo-check/rules/route-d/**`、`beiming/sources/core/path/**`
+- **义务与做法**：保留上游 MIT 版权与许可声明；主仓不提交运行时二进制与 OIDN 动态库，D 路线的两个目录内不放上游 Rust / WESL / WGSL 源码；若对外分发含 OIDN 的预编译运行包，随附 MIT 与 Apache-2.0 许可及 NOTICE；对外命名遵守 D04（不用上游项目名当我方产品名、路线名或目录名）
+- **agent 规则**：D 路线只写调用公开接口的自有 .js / .ts 模块（自定义材质以 WGSL 字符串内联在自有模块中），不把 threert-render 二进制提交进 git，不在 engine/pathtrace/ 与 routes/d-pathtrace/ 两个目录里放 .rs / .wesl / .wgsl / Cargo.toml（route-d.runtime-and-template 把关）
+- **对外分发点**：D 路线的运行包不随 git 仓库分发（本机缓存 ~/.cache/beiming/pathtrace/<版本>/ 或由 BEIMING_PT_BIN 指向）
+- **仓库主体里的相关文件**：`routes/d-pathtrace/**`、`docs/routes/pathtrace.md`、`tools/repo-check/rules/route-d/**`
 
 ## R16 通用 BYO 商用/本地音效库接入框架（音频本体与私有索引均不入仓）
 
@@ -487,88 +444,12 @@
 - **对外分发点**：音频本体与本地 FTS5 索引均不随 git 仓库分发（仅本机/内网只读挂载）
 - **仓库主体里的相关文件**：`engine/audio/sfx_library.py`、`engine/audio/sfx_library_manifest.json`、`tools/sfx_library.py`、`tools/verify_provenance.py`、`tests/audio/test_sfx_library.py`、`tests/audio/test_verify_provenance.py`
 
-## R17 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发）
-
-- **权利方**：Intel Corporation（Open Image Denoise 与 oneTBB 的版权人）；Will Usher（oidn crate 的版权人）（依据：Blender 安装里的第三方许可说明 text/license/license.md（OpenImageDenoise 2.5.0：Copyright 2018-2026 Intel Corporation，Apache-2.0；oneTBB v2022.3.0：Copyright (c) 2005-2020 Intel Corporation，Apache-2.0）；Blender 4.5.16 安装里的 license/license.md（OpenImageDenoise 2.3.3：Copyright 2009-2025 Intel Corporation，Apache-2.0；oneTBB v2021.13.0：Copyright (c) 2005-2020 Intel Corporation，Apache-2.0）；oidn crate 2.5.1 与 2.3.3 的 LICENSE.md（都是 MIT，Copyright (c) 2019 Will Usher）；THIRD-PARTY.md 第 14 节）
-- **授权方**：同权利方（OIDN 与 oneTBB 按 Apache-2.0，oidn crate 按 MIT 公开开源许可）
-- **授权范围**：Apache-2.0（OIDN、oneTBB）：允许商业与非商业使用、复制、修改与分发，分发时须随附许可全文与 NOTICE、标明改动；MIT（oidn crate）：允许商业与非商业使用、复制、修改与分发，须保留版权与许可声明
-- **期限**：公开开源许可，无期限
-- **书面证据存放位置**：公开许可，以 Blender 安装里的第三方许可说明、oidn crate 包内 LICENSE.md 与仓库 LICENSES/Apache-2.0.txt、LICENSES/MIT.txt 为准
-- **状态**：公开许可，按许可义务使用；只在核心帧源的 OIDN 构建档（Cargo 特性 oidn 对 Blender 5.2 自带的 OIDN 2.5.0，oidn23 对 Blender 4.5.16 自带的 OIDN 2.3.3、只在 5090 上；默认档不带）里用：运行时动态链接本机 Blender 安装自带的 OIDN，由它装载 oneTBB；库文件逐个按 sha256 钉在 beiming/sources/core/chassis/oidn-lock.json，构建前与运行前核对。库与编出的程序不入 git、不随仓库分发；现在只在本机与 5090 上做降噪对拍
-- **证据位置**：
-  - THIRD-PARTY.md 第 14 节
-  - beiming/sources/core/chassis/oidn-lock.json（两种平台的 Blender 版本、OIDN 版本与逐文件 sha256；oidn23 一项是 Blender 4.5.16 / OIDN 2.3.3）
-  - beiming/sources/core/path/README.md「降噪的口径」与「链接 Blender 自带的 OIDN」
-  - beiming/sources/core/path/Cargo.lock（oidn crate 2.5.1）
-  - beiming/sources/core/path/Cargo-oidn23.lock（oidn crate 2.3.3）
-- **义务与做法**：不把 OIDN、oneTBB 的库文件复制进仓库或随仓库分发；以后要对外分发带 OIDN 的程序或库，随附两份 Apache-2.0 许可（OIDN、oneTBB 各一份）与各自的 NOTICE，并保留 oidn crate 的 MIT 版权与许可声明；把 OIDN 档接进出片链时，起渲染程序之前先核库的 sha256（build.mjs 的 verifyOidnLibs）
-- **agent 规则**：只链接 oidn-lock.json 钉住的那一份库，sha256 对不上就停，不换库、不改锁；不把库文件拷进仓库，也不把编出的 OIDN 档程序提交进 git；要对外分发先问用户
-- **对外分发点**：不随 git 仓库分发：库取本机 Blender 安装自带的那一份，编出的程序放在被忽略的 out/chassis/ 下
-- **仓库主体里的相关文件**：`beiming/sources/core/chassis/oidn-lock.json`、`beiming/sources/core/chassis/oidn-parity.mjs`、`beiming/sources/core/path/src/denoise.rs`
-
-## R18 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选
-
-- **权利方**：CCORE（数据集发布者）（依据：数据集卡与 LICENSE：MIT，Copyright (c) 2026 CCORE；beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt）
-- **授权方**：同权利方（公开许可）
-- **授权范围**：MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实
-- **期限**：公开许可，无期限
-- **书面证据存放位置**：beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382
-- **状态**：公开许可，按许可义务使用
-- **证据位置**：
-  - THIRD-PARTY.md 第 15 节
-  - REUSE.toml
-  - beiming/bench/seeds/ccore-concepts/README.md
-- **义务与做法**：保留 LICENSE-upstream.txt；只放提示词文本，不取该数据集的图片、助手回复代码与系统提示（未审查）
-- **agent 规则**：只当出题的概念参考，不当题目、评分依据或渲染素材；扩大取用范围前先回到本条核对
-- **仓库主体里的相关文件**：`beiming/bench/seeds/ccore-concepts/**`
-
-## R19 Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发）
-
-- **权利方**：待补（依据：Blender 5.2.0 安装里 datafiles/colormanagement/config.ocio 的文件头：注明 AgX 的原作与后续开发者和版本出处，许可写「See ocio-license.txt for details」，但 Blender 5.2.0 的安装里没有 ocio-license.txt；两张 .cube 的文件头只写用途，不写许可；Blender 的第三方许可说明 text/license/license.md 只列 OpenColorIO 库本身，没有这份配置）
-- **授权方**：待补
-- **授权范围**：待补
-- **期限**：待补
-- **书面证据存放位置**：待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文）
-- **状态**：授权状态待用户确认；交付链场景参考分支的显示变换（显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast）：beiming/comp/lut/view-chain.mjs 从本机 Blender 的这份配置派生算子链（luminance_compensation_bt2020.cube、AgX_Base_sRGB.cube 原样复制，三段算子参数从 OCIO 处理器取出写成 JSON），逐个按 sha256 钉在 beiming/comp/lut/view-chain-lock.json；旧的 65³ 表（bake-agx.mjs）也由同一份配置烘出。配置、表与派生物都不入 git、不随仓库分发，只放在被忽略的 out/ 或服务的数据目录里；成片里只有用它算出的像素
-- **证据位置**：
-  - THIRD-PARTY.md 第 16 节
-  - beiming/comp/lut/view-chain-lock.json（算子文件的次序、来源与 sha256，核过的 Blender 版本与 config.ocio 的 sha256）
-  - beiming/comp/lut/README.md
-- **义务与做法**：许可补齐之前：不把 config.ocio、两张 .cube 或派生的算子文件复制进仓库、随仓库分发或对外提供下载；许可补齐后照它的条款补署名与随附文件
-- **agent 规则**：只用 view-chain-lock.json 钉住的那一份，sha256 对不上就停，不换配置、不改清单；不把算子文件拷进仓库；要对外分发算子文件或配置先问用户
-- **对外分发点**：不随 git 仓库分发：取本机 Blender 安装自带的那一份，派生物放在被忽略的 out/ 或服务的数据目录下
-- **仓库主体里的相关文件**：`beiming/comp/lut/view-chain-lock.json`、`beiming/comp/lut/view-chain.mjs`、`beiming/comp/lut/bake_agx.py`、`beiming/comp/lut/bake-agx.mjs`
-
-## R20 外置网格整备工具（B 路线 cond 调用，不随仓库分发，实验阶段）
-
-- **权利方**：工具源码所附 LICENSE 载明的版权人（Copyright (c) 2024-2026 beiming）（依据：工具源码根目录的 LICENSE（标题 beiming-hull Source Available License）；THIRD-PARTY.md 第 1 节）
-- **授权方**：同权利方（按 beiming-hull 源码可见许可）
-- **授权范围**：beiming-hull Source Available License（自定义许可，不是 MIT / Apache）：允许任何用途的使用；完整源码必须按本许可提供，不得改用与之冲突的许可标识；再分发源码要保留版权声明，分发二进制要在随附材料里复现版权声明；改动过的版本要显著标明并保持本许可
-- **期限**：永久、全球、非独占、免版税（许可第 1 条）
-- **书面证据存放位置**：工具源码所附的 LICENSE（随工具源码，没有公开发行，也不在本仓库）
-- **状态**：用户声明已获授权，书面证据待补；许可原文不公开、也不在本仓库，这里的权利方、范围与期限按使用方的说明登记（issue #517 第 5 节）。仓库只有自有的调用代码与锁定记录，不含它的源码、二进制与 .wasm；实验阶段，尚未用于任何交付作品
-- **证据位置**：
-  - docs/rights/cond-cli-boundary.md（允许与禁止、固定版本、要留意的事）
-  - engine/native/cond-cli.lock.json（版本、来源提交、实测到哪一步）
-  - THIRD-PARTY.md 第 1 节
-- **义务与做法**：不复制或改写其源码进本仓库（本仓库的文件默认按 MIT 标注，与它「源码保持原许可」的要求冲突）、不把二进制或 .wasm 放进仓库、不随仓库分发；升级版本前重读新版本的 LICENSE，并在同一提交里更新锁文件与 cond-cli-boundary.md
-- **agent 规则**：只写调用它命令行的自有代码；我方命名一律用 cond，不用上游名；engine/form 下净室重写的同类算法只按公开算法写，不看它的源码；有人要分发它或要复制它的代码，先问用户
-- **对外分发点**：不分发（每台机器从取得许可的源码自行构建，用 BNE_COND_BIN 指向）
-- **仓库主体里的相关文件**：`engine/native/cond-cli.mjs`、`engine/native/cond-cli.lock.json`
-
 ## AI 生成内容的标识（D11）
 
 - 作品含 AI 生成的画面、配音或配乐：片尾与作品说明写显式标识（「含 AI 生成画面」「配音为 AI 合成」「配乐含 AI 生成」），成片 mp4 的 comment 写 `AIGC{…}` 隐式标识（`node tools/compliance/aigc.mjs label` 生成、`check` 核对）。
 - 生成的原图保留 C2PA；处理过的派生图写入引用原图的新清单，或在底板清单里逐张记录来源链。《北冥》13 张底板目前只有清单级的生成记录，逐张来源待补（R08）。
 - 对外不把 AI 生成的底板写成「手绘」或「代码逐帧绘制」；生成服务的条款与套餐登记在 R08、R09。
 - 全文：[aigc.md](aigc.md)。
-
-## B 路线仓内源码运行时边界（D21）
-
-- 依据 2026-12-07 决定 D21（取代 D03 关于 B 路线不搬入源码的限制与 D18 关于 B 路线迁出为独立外部插件壳的条款），B 路线（北冥原生 · BNE）运行时源码保留在仓内 `packages/raea/`（`beiming-raea`，R13）。
-- 编译产物（`beiming-raea` 二进制、动态库与 staged SDK）由 `node engine/native/runtime.mjs build` 构建到仓库外缓存目录并用 `RAEA_BIN` 指向，不提交进 git；`engine/native/runtime.lock.json`（`schemaVersion: 2`）锁定 `packages/raea` 的 40 位 git tree 哈希。
-- `packages/raea/**` 在 `REUSE.toml` 中按 `packages/forma` 先例单独标注；B 路线业务目录（`engine/native`、`routes/b-native`、`examples/raea`）不散落 `.rs` / `.wesl` / `.wgsl` 文件；命名仍遵守 D04（对外用「北冥原生 · BNE」）。
-- 全文：[2026-12-07 决定书](../decisions/2026-12-07-b-route-own-runtime.md) 与 [fsl-boundary.md](fsl-boundary.md)。
 
 ## 怎么更新
 
