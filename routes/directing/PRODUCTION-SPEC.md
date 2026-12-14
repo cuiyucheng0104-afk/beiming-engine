@@ -4,7 +4,7 @@
 > **按什么顺序用**：§1 原则 → §2 文件布局与 `production` 块 → §3–§9 各文件的 JSON 草案与字段说明 → §10 字段先例 → §11 校验 → §12 迁移 → §13 与 ProjectSpec 对齐 → §14 不做什么。
 > **状态**：规划草案（尚未接入渲染）。仓库里没有读取这些文件的代码，不得报告成已有 API（同类纪律见 `AGENTS.md:30`）。每个字段都在 §10 写了先例；没有先例的不进 `beiming.production/1`，需要的列在 §10.1 待议。
 > **来源**：`events.json` 的 `{dur, ev}` 外形、`window.EV`、`window.TEXTS` 和 `timeline.js` 的"段，拍"写法是第三方风格库甲的页面约定（`$甲/core/render/events.mjs:9-10`；`$甲/TECHNIQUE.md:38-42,84-93`），C 路线历史作品照此写成；本稿在它上面加 id、帧号和校验规则。
-> 标注同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。导演流程里它对应 [DIRECTING.md](DIRECTING.md) 第 6–9 步。
+> 标注同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。导演流程里它对应 [DIRECTING.md](DIRECTING.md) 第 6–9 步。 **B 路线的现状（2026-12-14，[D22](../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 0. 现状（为什么要统一）
 

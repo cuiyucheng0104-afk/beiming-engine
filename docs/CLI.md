@@ -59,7 +59,7 @@
 
 错误对象 `{code, message, hint}`：
 
-- `code`：点分的机器码，**前缀决定退出码**（以 `beiming/kernel/contracts/errors/errors.json` 为准）：`usage.*` → 2、`env.*` → 3、`contract.*` / `auth.*` → 4、`busy.*` → 5、`timeout.*` → 124、`signal.sigint` / `signal.sigterm` → 130 / 143，其他（含裸的 `timeout`、`failure.io`、`failure.internal`）→ 1；旧的裸码 `timeout` 迁移为带点分后缀的 `timeout.<具体原因>`（如 `timeout.budget`、`timeout.ffmpeg`）。
+- `code`：点分的机器码，**前缀决定退出码**（以 `tools/lib/cli.mjs` 的 `exitCodeFor` 为准）：`usage.*` → 2、`env.*` → 3、`contract.*` / `auth.*` → 4、`busy.*` → 5、`timeout.*` → 124、`signal.sigint` / `signal.sigterm` → 130 / 143，其他（含裸的 `timeout`、`failure.io`、`failure.internal`）→ 1；旧的裸码 `timeout` 迁移为带点分后缀的 `timeout.<具体原因>`（如 `timeout.budget`、`timeout.ffmpeg`）。
 - `message`：中文，一句话说清出了什么问题、在哪个文件或参数上。
 - `hint`：下一步怎么做（一条命令、一个文件或一节文档）；确实没有时为 `null`。
 - 未预期的异常记为 `failure.internal`（退出 1），默认不打印堆栈；设 `BEIMING_DEBUG=1` 重跑才打印。
@@ -104,22 +104,21 @@
 
 状态：**已接入**＝遵守本页全部约定，契约测试 `tests/cli/contract.test.mjs` 自动识别并逐个验证 `--help`、未知参数与 `--json`。识别规则：目标文件调用 `tools/lib/cli.mjs` 的 `runCli`（或 `cli.py` 的 `run`），或调用契约测试 `CLI_KITS` 里登记的各包自带外壳（`tools/env/lib/cli.mjs`、`tools/eval/lib/cli.mjs`、`tools/compliance/lib/cli.mjs`、`tools/qa/lib/cli-kit.mjs`、`tools/run-tests.mjs`；错误码与信封已与 `tools/lib/cli.mjs` 对齐，改用它之后从 `CLI_KITS` 删掉）。**待改造**＝命令已有，但 `--help` 或未知参数的行为还不合规，在契约测试的已知例外表里登记属主与原因，**不执行**。**例外（不适用）**＝设计上就不是本页意义上的命令（参数原样交给别的程序），同样登记在已知例外表里。**在建**＝附录 C3 已分配、尚未合入。`package.json` 里既没接入、也没登记为例外的脚本会让契约测试失败。
 
-`package.json` 的 117 个脚本按以下 10 组连续排列（既有脚本全部保留、零改名）：
+`package.json` 的 101 个脚本按以下 9 组连续排列（留下的脚本零改名）：
 
 | 分组 | 数量 | 常用入口 |
 |---|---|---|
 | 1. 能力自查、装机与环境 | 11 | `capabilities`、`setup`、`env:doctor`、`env:preflight`、`env:gpu`、`remote`、`serve` |
 | 2. 出片编排与金标准渲染 | 8 | `new`、`film`、`beiming:build`、`stills`、`video`、`golden`、`determinism` |
-| 3. 3D 几何、Forma、贴图与 DCC | 8 | `forma:smoke`、`forma:test`、`forma:build:wasm`、`policy:distill`、`paint`、`dcc:sync` |
+| 3. 3D 几何、贴图与 DCC | 3 | `policy:distill`、`paint`、`dcc:sync` |
 | 4. WebGPU 离屏与 TSL 管线 | 6 | `offscreen`、`offscreen:compare`、`offscreen:bench`、`offscreen:farm`、`tsl:index:check` |
 | 5. A 路线（字体 / 底板 / UV / Lookdev） | 6 | `fonts:fetch`、`fonts:subset`、`plates:check`、`plates:bleed`、`plates:uv-plan`、`lookdev:sweep` |
-| 6. B 路线（原生运行时与桥接） | 10 | `b:build-runtime`、`b:preflight`、`b:render`、`b:prepare`、`native:bridge`、`native:batch` |
-| 7. C 路线（86 式代码动画与风格） | 7 | `c:styles`、`c:styles:check`、`c:setup`、`c:runtime`、`c:fonts:check` |
-| 8. 声音、音效检索、配音与配乐 | 10 | `audio:sfx`、`audio:build`、`audio:qa`、`audio:cuecheck`、`audio:voice`、`audio:music` |
-| 9. 质量检查、合规、CI 与测试 | 27 | `check`、`check:repo`、`check:pre-push`、`qa`、`comp:scan`、`test`、`lint` |
-| 10. 评测、案例库、内容总目录与作品站 | 24 | `eval:bank`、`eval:selftest`、`cases:list`、`cases:restore`、`content`、`site:build`、`site:serve` |
+| 6. C 路线（86 式代码动画与风格） | 7 | `c:styles`、`c:styles:check`、`c:setup`、`c:runtime`、`c:fonts:check` |
+| 7. 声音、音效检索、配音与配乐 | 10 | `audio:sfx`、`audio:build`、`audio:qa`、`audio:cuecheck`、`audio:voice`、`audio:music` |
+| 8. 质量检查、合规、CI 与测试 | 26 | `check`、`check:repo`、`check:pre-push`、`qa`、`comp:scan`、`test`、`lint` |
+| 9. 评测、案例库、内容总目录与作品站 | 24 | `eval:bank`、`eval:selftest`、`cases:list`、`cases:restore`、`content`、`site:build`、`site:serve` |
 
-stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC）：首选统一中枢 `node tools/mcp/hub.mjs`（默认 10 工具：`beiming_capabilities` + 5 个 `film_*` + 4 个 `forma_*`，配置 `BEIMING_API_TOKEN` 或 `--include-api` 后扩展至 33 工具；严格排除 `paint-approve`），并保留 3 个独立入口 `node tools/mcp/server.mjs`、`node packages/forma/bin/beiming-forma-mcp.mjs` 与 `node beiming/api/cli.mjs mcp` 向后兼容。
+stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC）：首选统一中枢 `node tools/mcp/hub.mjs`（6 个工具：`beiming_capabilities` + 5 个 `film_*`；严格排除 `paint-approve`），并保留独立入口 `node tools/mcp/server.mjs` 向后兼容。
 
 | npm 脚本 | 指向 | 属主 | 状态 |
 |---|---|---|---|
@@ -127,7 +126,7 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | `new` | `tools/new-film.mjs` | 治理骨架 | 已接入（支持 `--backend webgpu` 生成 A/C 同源离屏作品，D12） |
 | `check:repo` | `tools/repo-check.mjs` | 治理骨架 | 已接入 |
 | `check:fence` | `tools/check-fence.mjs` | 治理骨架 | 已接入（改动围栏硬门禁：自 `--base` 以来已提交、未提交、未跟踪的改动都要在 `--fence` 内、`--forbidden` 外；围栏越界、碰 forbidden、围栏没填或契约写法不对、零改动、有 assume-unchanged / skip-worktree 隐藏改动退出 4，git 执行失败退出 1；不接进 `check`，PR 作者自检用） |
-| `check:pre-push` | `tools/pre-push-check.mjs` | 治理骨架 | 已接入（推送前硬包：架构守卫、CI 分流单测、合规扫描（暂存区与待推送提交各扫一遍）、待检 `.mjs` 的 eslint、轨道策略并行跑，任一条不过、子进程超预算被终止或总耗时超预算退出 4；硬超时默认 `--budget-ms 15000`，总耗时超过 3000ms 快轨软告警线只记 `slowWarning`、不影响退出码；有待检 `.mjs` 却找不到 eslint 时判失败；CI 分流单测的 `skipped` 必须是 0；规范见 [dev-pre-push-and-gpu-smoke.md](dev-pre-push-and-gpu-smoke.md)） |
+| `check:pre-push` | `tools/pre-push-check.mjs` | 治理骨架 | 已接入（推送前硬包：CI 分流单测、合规扫描（暂存区与待推送提交各扫一遍）、待检 `.mjs` 的 eslint、轨道策略并行跑，任一条不过、子进程超预算被终止或总耗时超预算退出 4；硬超时默认 `--budget-ms 15000`，总耗时超过 3000ms 快轨软告警线只记 `slowWarning`、不影响退出码；有待检 `.mjs` 却找不到 eslint 时判失败；CI 分流单测的 `skipped` 必须是 0；规范见 [dev-pre-push-and-gpu-smoke.md](dev-pre-push-and-gpu-smoke.md)） |
 | `plan:check`、`plan:next` | `tools/work-plan.mjs --check`、`--ready` | 治理骨架 | 已接入 |
 | `setup` | `tools/env/setup.mjs` | 环境 | 已接入 |
 | `standalone:build` | `tools/standalone/build.mjs` | 离线单文件演示 | 已接入 |
@@ -139,7 +138,7 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | `stills`、`video`、`video:4k` | `engine/render/still.mjs`、`video.mjs`（《北冥》样片） | 渲染器 | 已接入 |
 | `offscreen`、`offscreen:compare`、`offscreen:bench`、`offscreen:farm` | `engine/offscreen/cli.mjs`、`tools/offscreen/compare.mjs`、`bench.mjs`、`farm.mjs` | 离屏出片 | 已接入：`render` 视频（默认 `--mode pro`：x264 High + rgba 读回，终渲交付；`--mode fast` 为 NVENC 预览档，无 NVENC 时退回 pro；`--encoder x264\|nvenc` 可显式覆盖，`--pix-fmt yuv420p` 走 GPU 打包；`--frame-hashes auto|on|off` 控制逐帧 sha256：`--json` 下 auto 仍计算，`off` 时 `frameHashes` 为 `null`）、`stills` 无损静帧、`probe` 契约与事件探测、`profile` GPU 分段计时、`batch` 单卡异构并发调度、对拍与并发基准；`npm run film -- animatic\|build <作品> [--renderer offscreen] [--mode pro\|fast] [--encoder x264\|nvenc]`、`npm run film -- stills\|render <作品> [--renderer offscreen]`（`backend=webgpu` 默认走离屏；`check` 不接受这三个选项，作品为 `backend=webgpu` 或含 `offscreen.mjs` 时自动探测离屏入口）；`offscreen:farm` 为切片分发编排器（WP3：按镜头切点分片、`--transport local` 多槽位并发、`ffmpeg concat -c copy` 无损合并并核验帧数/PTS/色彩标记/逐段 sha256，`offscreen render` 新增 `--gop` / `--timescale` 统一各片编码与时间基），详见 [离屏出片](offscreen/README.md) |
 | `tsl:index`、`tsl:index:check` | `tools/tsl-skill-index.mjs`（`--check`） | 离屏出片 | 已接入：生成 / 核对 beiming-tsl skill 的 TSL 模块符号索引（`skills/beiming-tsl/references/library-index.md`，从 `engine/offscreen/tsl/*.js` 静态生成），漂移退出 4 |
-| `film` | `tools/film/cli.mjs` | 出片编排 | 已接入：四条路线统一的 `npm run film -- build films/<名字>`（子命令 new / check / stills / animatic / build / mix / assemble / render / review / status / qa / plan / job-status / job-cancel / paint-plan / paint-approve / paint-act / paint-status；`job-status`、`job-cancel` 查看和取消作品的后台任务，状态在 `<作品>/out/jobs/`；绘制贴图先 `paint-plan` 出带估算的计划，花钱的计划要 `paint-approve` 记下人的原话才能 `paint-act` 在后台执行，审批单和花费台账在 `<作品>/approvals/`；`node tools/mcp/server.mjs` 把 `job-status`、`job-cancel`、`paint-plan`、`paint-act`、`paint-status` 经标准输入输出的 MCP 提供给 agent（不含 `paint-approve`：批准花钱只能来自人的原话），不设 npm 脚本，因为 npm 会往标准输出写横幅、破坏逐行 JSON；终渲默认自动模式，`--delivery-mode review` 启用人工创作闸；A/C 支持 `audio.telemetry: true` 导出 `kinematics.json` / `BEIMING_KINEMATICS`、`dialogue.json` 自动合成 `BEIMING_DIALOGUE_DIR`、`BEIMING_AUDIO_STEMS` 分轨收集，以及 `mix` 阶段 `engine.audio.qa` 前置快败硬门 `audio/qa.json`） |
+| `film` | `tools/film/cli.mjs` | 出片编排 | 已接入：A、C、D 三条路线统一的 `npm run film -- build films/<名字>`（B 路线作品以退出码 3 说明去哪里做）（子命令 new / check / stills / animatic / build / mix / assemble / render / review / status / qa / plan / job-status / job-cancel / paint-plan / paint-approve / paint-act / paint-status；`job-status`、`job-cancel` 查看和取消作品的后台任务，状态在 `<作品>/out/jobs/`；绘制贴图先 `paint-plan` 出带估算的计划，花钱的计划要 `paint-approve` 记下人的原话才能 `paint-act` 在后台执行，审批单和花费台账在 `<作品>/approvals/`；`node tools/mcp/server.mjs` 把 `job-status`、`job-cancel`、`paint-plan`、`paint-act`、`paint-status` 经标准输入输出的 MCP 提供给 agent（不含 `paint-approve`：批准花钱只能来自人的原话），不设 npm 脚本，因为 npm 会往标准输出写横幅、破坏逐行 JSON；终渲默认自动模式，`--delivery-mode review` 启用人工创作闸；A/C 支持 `audio.telemetry: true` 导出 `kinematics.json` / `BEIMING_KINEMATICS`、`dialogue.json` 自动合成 `BEIMING_DIALOGUE_DIR`、`BEIMING_AUDIO_STEMS` 分轨收集，以及 `mix` 阶段 `engine.audio.qa` 前置快败硬门 `audio/qa.json`） |
 | `beiming:build` | `tools/film/beiming.mjs` | 出片编排 | 已接入；《北冥》样片一键重建，`sh build.sh` 是兼容壳 |
 | `c:events`、`c:build` | `engine/render/events.mjs`、`build.mjs` | 出片编排 | 已接入（旧入口；新作品用 `npm run film -- build`） |
 | `qa` | `tools/qa/cli.mjs` | 机器 QA | 已接入 |
@@ -150,12 +149,10 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | `fonts:fetch`、`fonts:subset` | `tools/fonts/fetch.mjs`、`subset.mjs` | A 路线 | 已接入；A 作品出片前先 `fonts:subset films/<名字>` |
 | `plates:check`、`plates:bleed`、`lookdev:sweep` | `tools/plates/check.mjs`、`bleed.mjs`、`tools/lookdev/sweep.mjs` | A 路线 | 已接入 |
 | `plates:uv-plan` | `tools/plates/uv-plan.mjs <网格.json> --out <目录> [--pages 1\|4\|16] [--unwrap auto\|always\|never] [--dry-run] [--force] [--json]` | 贴图规划 | 已接入（实验）：给网格的贴图坐标做体检，健康的片保留、有问题的重展，把相邻的长条面拼成条带，按权重分配贴图密度，过大的片切块，排进 1、4 或 16 页；通过重叠、翻面、越界三项验收，并逐面核对切块前后面积守恒后写出 `uv-plan.json`（不过就退出 4、不写文件）。输出的 `uv-plan.json` 就是输入文件时报 `usage.out-is-input`（退出 2），加了 `--force` 也不覆盖。`--json` 的 `data` 有 `health`、`unwrap`、`strips`、`weighted`、`split`、`pages`、`grid`、`islands`、`gain`、`fill`、`fingerprint`、`metrics` |
-| `b:preflight`、`b:render`、`b:prepare`、`b:runtime`、`b:build-runtime`、`b:rt`、`b:cond` | `engine/render/native.mjs --check-only`、`native.mjs`、`engine/native/prepare.mjs`、`runtime.mjs`、`runtime.mjs build`、`rt.mjs`、`cond-cli.mjs` | B 路线 | 已接入（`b:build-runtime` 从仓内 `packages/raea/` 构建运行时到仓外缓存；`b:rt` 是光追外部后端，`b:cond` 是外置网格整备工具，都是实验）；例片可传 `examples/raea` 作为作品目录 |
-| `native:bridge`、`native:batch`、`native:sequence` | `engine/native/bridge/export.mjs`、`engine/native/bridge/batch.mjs`、`engine/native/sequence.mjs` | B 路线 | 已接入（`native:batch` 对已有的 GLB 批量做多级简化、顶点量化和结构检查） |
 | `c:styles`、`c:styles:check` | `tools/c-styles.mjs` | C 路线 | 已接入 |
 | `c:setup`、`c:runtime`、`c:fonts:check` | `tools/c-runtime.mjs setup`、`c-runtime.mjs`、`routes/c-style/fonts/fetch.mjs --check` | C 路线 | 已接入 |
 | `test`、`check`、`lint` | `tools/run-tests.mjs`、`tools/check-all.mjs` | 测试与 CI | 已接入；旧名 `test:routes`、`test:engine`、`test:audio`、`test:cases` 是 `tools/run-tests.mjs --only <域>` 的别名 |
-| `test:film`、`test:style`、`test:native` | `tools/run-tests.mjs --only film`、`style`、`native` | 各域属主 | 已接入 |
+| `test:film`、`test:style` | `tools/run-tests.mjs --only film`、`style` | 各域属主 | 已接入 |
 | `changelog:check`、`ci:smoke`、`ci:paths` | `tests/ci/changelog.mjs check`（发版前 `node tests/ci/changelog.mjs collect` 并入片段）、`smoke-render.mjs`、`windows-paths.mjs` | 测试与 CI | 已接入 |
 | `comp:scan`、`comp:rights`、`comp:signed-urls`、`comp:aigc` | `tools/compliance/scan.mjs`、`rights-inventory.mjs --check`、`signed-urls.mjs list`、`aigc.mjs` | 合规 | 已接入 |
 | `eval:bank`、`eval:prepare`、`eval:drive`、`eval:reply`、`eval:finish`、`eval:status`、`eval:clean` | `tools/eval/run.mjs <子命令>` | 评测 | 已接入 |
@@ -165,10 +162,9 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | `eval:stress`、`eval:ablation` | `tools/eval/stress.mjs`、`tools/eval/ablation.mjs` | 评测 | 已接入（`eval:stress` 按固定种子程序化生成一批带毛病的网格压测整备链，`--strict` 时有不该失败的失败退出 4，可加 `--cond-pipe` 拿外置整备工具作对照；`eval:ablation --regrade <记录.json>` 只对已有的对照试验记录复评，不调用模型） |
 | `test:env`、`test:qa`、`test:comp`、`test:eval` | `node --test "tests/<域>/*.test.mjs"` | 各域属主 | 例外（不适用）：参数由 Node 的测试运行器解释；总入口 `npm test` 已接入 |
 | `audio:sfx` | `tools/sfx_library.py` 经 `tools/env/py.mjs` | 声音 | 通用 BYO 音效库配置、扫盘建本地 FTS5 索引、检索与解析（`init-config\|scan\|status\|search\|info\|fetch\|manifest\|index`）；已用 `engine/audio/_cli` 的 `run` 与信封，经 `py.mjs` 启动的写法契约测试还认不出，帮助页缺「用法」「退出码」两段，登记为已知例外 |
-| `content`、`content:check` | `tools/content.mjs`（另有 `find <关键词…>`、`get <编号> --to <空目录>`） | 内容总目录 | 已接入：把风格、卡、手册、路线模版、案例、影片汇成 `content/catalog.json`，供 agent 找和取；总目录是生成物，登记表变了重跑 |
+| `content`、`content:check` | `tools/content.mjs`（另有 `find <关键词…>`、`get <编号> --to <空目录>`、`pack --to <空目录>`） | 内容总目录 | 已接入：把风格、卡、手册、路线模版、案例、影片汇成 `content/catalog.json`，供 agent 找和取；总目录是生成物，登记表变了重跑；`pack` 生成 npm 内容包 `beiming-engine` 的发布目录，装好的包里 `find`、`get` 直接读总目录 |
 | `cases:list`、`cases:check`、`cases:restore`、`cases:index`、`cases:rights` | `tools/casebook.py` 经 `tools/env/py.mjs` | 案例库 | `casebook.py` 已接入 `cli.py`；经 `py.mjs` 启动的写法契约测试还认不出，登记为已知例外 |
 | `site:build`、`site:qa` | `tools/build-showcase.py`、`tools/site-qa.mjs` | 作品站会话 | 待改造（作品站维护）：`site:build` 会重建 `out/site`，`site:qa` 的 `--json` 信封未接入 |
-| `forma:build`、`forma:build:wasm`、`build:wasm`、`forma:test`、`forma:smoke` | `cargo build`（原生命令行程序）、`packages/forma` 的 `build:wasm` 与 `test`、`tests/forma/smoke.mjs` | forma 几何内核 | 例外（不适用）：前四个把参数交给 cargo 或 `packages/forma` 自己的 npm 脚本（`build:wasm` 与 `forma:build:wasm` 相同，供照抄 `packages/forma/CONTRIBUTING.md` 的命令），`forma:smoke` 是 node:test 测试文件；构建需要 Rust 工具链，WASM 产物已入库，日常调用不需要构建 |
 
 属主与原因以 `tests/cli/contract.test.mjs` 的 `KNOWN_EXCEPTIONS` 为准；表里没有、`package.json` 里新加的脚本会让契约测试失败。
 
@@ -179,11 +175,12 @@ stdio MCP 入口不设 `npm run` 脚本（避免 npm 横幅污染逐行 JSON-RPC
 | 字段 | 说明 |
 |---|---|
 | `defaultProfile` | 新作品的默认交付档位（D07：`web-1080p24`） |
-| `renderers` | 渲染器表：`page`（`engine/render`，无头 Chrome）、`native`（`engine/render/native.mjs` + 原生运行时）、`offscreen`（`engine/offscreen/cli.mjs`，Node + Dawn WebGPU 离屏，D12）、`pathtrace`（`engine/pathtrace/runtime.mjs` + 路径追踪运行时，D13） |
+| `renderers` | 渲染器表：`page`（`engine/render`，无头 Chrome）、`native`（B 路线的原生渲染入口，不在本仓库；`entry`、`tools` 记的是引擎所在仓库里的路径）、`offscreen`（`engine/offscreen/cli.mjs`，Node + Dawn WebGPU 离屏，D12）、`pathtrace`（`engine/pathtrace/runtime.mjs` + 路径追踪运行时，D13） |
 | `routes[].id` | 路线 id：`a`、`b`、`c`、`d`。film.json、工程计划与所有命令只认这四个值（工程计划另有 `shared`） |
 | `routes[].slug` | 目录名：`routes/<slug>/` |
 | `routes[].brand`、`label` | 对外品牌名（D04、D13），不带 RTX、不用上游项目名 |
 | `routes[].summary`、`chooseWhen` | 一句话定位与适用场景（与 `routes/README.md` 一致） |
+| `routes[].runsElsewhere` | 这条路线不在本仓库出片时才有：`repository` 是它的实现所在的仓库，`note` 写明本仓库留了什么。现在只有 B 路线有，`npm run new -- b` 和对 B 作品的 `npm run film` 以退出码 3 结束并指向这个仓库；A、C、D 没有这个字段，照常在本仓库出片 |
 | `routes[].aliases`、`legacyId` | 旧名与目录名（`beiming`、`raea`、`a-webgl`、`d-pathtrace`……）：命令接受并提示改写；`legacyId` 是工程计划 v1 与 ProjectSpec 用过的旧路线名（C、D 没有，写 `null`） |
 | `routes[].backend`、`backends` | film.json 的 `backend` 默认值与允许值，与 `engine/production/film.js` 同口径：A `three`（也可 `webgpu`）；B `native`；C `canvas`（也可 `svg`、`dom`、`three`、`webgl`、`webgpu`）；D `pathtrace` |
 | `routes[].renderer` | 用到的渲染器 id（或渲染器数组） |

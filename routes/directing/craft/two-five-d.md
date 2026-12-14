@@ -6,7 +6,7 @@
 > 怎么用：§1 原理 → §2 给出图的人的底板规格（含任务单 §2.8）→ §3 镜头语法（含运动模糊）→ §4 防纸板感（含投影贴图、景深）→ §5 失败模式表。
 > 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【待实现】（正文中对应能力已链接至只读占位卡，均尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
 > 核算环境：本机 macOS，无头 Chrome（`engine/render/page.mjs:48` 默认 ANGLE Metal）。渲了 1920×1040 和 3840×2080 两种尺寸的静帧；**没有**在 5090 或 Windows 上重跑，**没有**运行原生后端。B 路线的结论只来自源码、文档和仓库里的历史联系图 `docs/raea/media/experiment-contact.jpg`。
-> 本章另用两个子标注：【仓库实证·复算】＝用仓库镜头的真实参数调用仓库原函数算出的数；【仓库实证·渲染】＝用 `engine/render/still.mjs` 渲出静帧后人工查看（命令见附录 B）。
+> 本章另用两个子标注：【仓库实证·复算】＝用仓库镜头的真实参数调用仓库原函数算出的数；【仓库实证·渲染】＝用 `engine/render/still.mjs` 渲出静帧后人工查看（命令见附录 B）。 **B 路线的现状（2026-12-14，[D22](../../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ---
 
@@ -504,7 +504,7 @@ o = f·|T⊥|/D + f·tan|Δ转角| − a·(1 − 1/m)
 
 【通用工艺】景深是 2.5D 卖纵深的主要手段之一：焦内锐、焦外虚，引导视线；焦点转移（拉焦）能在不动机位的情况下换主体。在三渲二里，景深和 Kuwahara 的远近半径都按深度变化，作用相近但不同：Kuwahara 改的是笔触尺度，景深改的是清晰度；两者同时用，焦外会既虚又粗，要先决定由谁负责"远"。
 
-【仓库实证】A 路线没有景深实现（engine、src、lab 中都搜不到）（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/camera/craft-depth-of-field/card.json)）。现有替代：镜头 B 的天空底板预先虚化（src/shotB.js:2："轻微虚焦当景深"）；按深度加大笔触半径（§1.6）。焦点转移（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/camera/craft-focus-pull/card.json)）；C 路线 `style-41-paper-popup` 的相机关键帧带光圈和焦点两项（cases/source/style-41-paper-popup/TREATMENT.md:29），写法可以参照。
+【仓库实证】A 路线现在有屏幕空间景深：镜头返回的 `look` 里写 `stage.dof`（焦平面、前后过渡、最大弥散圆），按视距把两档预先模糊的图混起来（`engine/look/stage.js:26-32`，`engine/look/index.js:202` 接入；`films/wonderx-m0/world.js:93` 在用）；它不是物理景深，焦外光斑和遮挡边缘不按真实镜头算（对应的卡仍是[只读占位](../../../beiming/cards/camera/craft-depth-of-field/card.json)）。本节写作时还没有它，当时的替代做法：镜头 B 的天空底板预先虚化（src/shotB.js:2："轻微虚焦当景深"）；按深度加大笔触半径（§1.6）。焦点转移（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/camera/craft-focus-pull/card.json)）；C 路线 `style-41-paper-popup` 的相机关键帧带光圈和焦点两项（cases/source/style-41-paper-popup/TREATMENT.md:29），写法可以参照。
 
 ---
 

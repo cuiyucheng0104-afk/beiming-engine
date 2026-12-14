@@ -5,7 +5,7 @@
 > **状态口径**：`cases/source/` 下的条目，除特别注明外，在 `cases/catalog.json` 里都是 **historical-render——出过片，不等于用户认可**；这里的"好"只评阐述与工程写法。注明 support、experiment 的，按其状态理解。**rejected 的三件只出现在反例栏和 §4，不作任何正面依据。** `src/`、`engine/` 是《北冥》10 秒样片与引擎，样片只有间接认可痕迹（`cases/source/local-beiming-film-9min/docs/画风锁定.md:3`）。
 > **来源口径**：66 个 `style-*` 案例是按第三方风格库甲（`$甲`）的方法、在它的运行时上做的；表里"为什么好"说的是本案例的写法，技法本身的出处在标注里给出。
 > 本页每条都给出可直接打开的 `文件:行号`，均属【仓库实证】；"可能原因"一律是【推断】。
-> 路径缩写：`S/` = `cases/source/`。`$甲` 的展开见文末「出处与许可」。
+> 路径缩写：`S/` = `cases/source/`。`$甲` 的展开见文末「出处与许可」。 **B 路线的现状（2026-12-14，[D22](../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 0. 先读这十二份
 

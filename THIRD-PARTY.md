@@ -21,6 +21,7 @@
 | 鼓组采样 MuldjordKit（Lars Muldjord） | CC BY 4.0，须署名 | 11 个案例 | 第 10 节 |
 | 配乐采样 VS Chamber Orchestra 社区版、Versilian 社区采样库 | CC0 | 不随仓库分发，用时下载 | 第 11 节 |
 | 音效分类词表 UCS v8.2.1 | 公有领域（CC0） | `engine/audio/ucs_vocab.json` | 第 11 节 |
+| 语音合成模型 VoxCPM2（openbmb，含 AudioVAE V2 与推理包 voxcpm 2.0.3） | Apache-2.0 | 《wonderx》默认关闭的可选 AI 中文导览配音用它合成；模型不进仓库，配音文件走发布附件 | 第 11 节 |
 | David Hoskins「Hash without Sine」 | MIT | `engine/shade/noise.glsl.js` 里两个公式 | 第 8 节 |
 | NASA、美国国会图书馆、USGS、NOAA、Wikimedia 公有领域图、Natural Earth | 公有领域或 CC0、PDDL | 各案例素材 | [授权登记](docs/rights/register.md) R11 |
 
@@ -125,6 +126,7 @@ Release 说明末尾用这一句（作品站页脚已有同义文字）。仓库
 | 马善政毛笔楷书（Ma Shan Zheng）全部 7015 个字符，按码位切成 13 片 | SIL OFL 1.1，Copyright 2018 The Ma Shan Zheng Project Authors | `routes/c-style/fonts/mashanzheng-*.woff2`，许可全文 [routes/c-style/fonts/OFL.txt](routes/c-style/fonts/OFL.txt) | 来源 google/fonts@406197b，生成方法与各片 sha256 见 `routes/c-style/fonts/fonts.json`；C 模版的片名与印文用它 |
 | 配乐采样库 VS Chamber Orchestra: Community Edition 与 Versilian Community Sample Library | CC0-1.0，Versilian Studios | 不随仓库分发 | 固定提交、逐文件地址与 sha256 见 `engine/audio/samples.json`，下载用 `npm run audio:samples`；《北冥》声音署名见 [audio/CREDITS](audio/CREDITS) |
 | 音效分类与中英检索同义词表 Universal Category System (UCS) v8.2.1 | 公有领域（CC0-1.0），Tim Nielsen、Justin Drury、Kai Paquin 等（<https://universalcategorysystem.com>） | `engine/audio/ucs_vocab.json` | 抽自官方 `UCS v8.2.1 Full Translations.xlsx`（82 大类、753 子类、9973 个英文检索词、3020 个中文同义词），修正上游中文译表 8 处子类错位，供 `engine/audio/sfx_vocab.py` 与 `tools/fetch_sfx.py --vocab` 检索 |
+| 语音合成模型 VoxCPM2 + AudioVAE V2 + 推理包 `voxcpm==2.0.3`（openbmb，模型提交 `7936080b41163874f38610f46f438e2c0757f9fd`） | Apache-2.0 | 模型不进仓库；许可全文 `films/wonderx/audio/licenses/Apache-2.0-VoxCPM2-LICENSE.txt`；合成出的配音（标注为 AI 生成）走发布附件 | 只用于《wonderx》默认关闭的可选中文导览（10 句）；合成方式与 AIGC 标识见 `films/wonderx/provenance.json`、`films/wonderx/audio/manifest.json` |
 
 ## 12. 离屏出片的可选依赖（实验）
 
@@ -151,3 +153,4 @@ Skia Canvas 仅在仓库外做过 C 模版对照实验（MIT），没有加入�
 | [lemomo-ai/lemo-opuscar@439b98af08b04400f8fd8a8dd19cd773c0c96532](https://github.com/lemomo-ai/lemo-opuscar/tree/439b98af08b04400f8fd8a8dd19cd773c0c96532) | 混合许可（文档与提示词 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)，代码 MIT，示例影片与静帧 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)；版权人 SecondFirst Pty Ltd, trading as LemoLab；其中 `crayon-world` 贡献作者 `2nd1st`） | [同化风格工艺库（33 式）](routes/directing/craft/styles/README.md) 及同目录六篇分册与 `catalog.json` | 离线考察 33 种新增风格的媒介物理规律、色彩职责与制作方法论并独立撰写为北冥原生工艺与引擎映射。未修改 `cases/vendor/` 只读快照，未引入上游任何源码、文档原文、提示词、字体、音效、成片或静帧 |
 | beiming-hullyeah 0.4.0（一个命令行网格整备工具，没有公开发行页） | beiming-hull Source Available License（工具自带的源码可见许可，不是 MIT / Apache） | `engine/form/bvh.js`，以及之后建在它上面的网格整备模块 | 功能清单与算法选型（三角网格的类型化数组约定、四叉包围盒层次、分箱表面积启发、原点平移、自交按部件内外分开计数）；实现只按公开算法和教科书写，写的人没有看过它的源码，没有搬任何代码 |
 | Potemkin 3D（npm 包 `beiming-potemkin3d` 0.2.0，提交 `2f64438`；它的 NOTICE 写明包含并修改了 Patch 的 [Trompe](https://github.com/Patch-gg/trompe)） | Apache-2.0（Potemkin 3D 与 Trompe 相同） | `tools/lib/schema.mjs`、`tools/film/lib/jobs.mjs`、`tools/film/lib/worker.mjs`、`tools/mcp/server.mjs` | 两个做法：一条命令的输入只声明一次，由同一份声明导出校验规则和给 agent 的工具描述；耗时的活立即返回任务号，之后可以查进度、取消、从断点续跑。未引入上游源码、文档文字、图片与模型等媒体或运行时 |
+| [petergpt/cpp-3d-styles@839fc738a85513fc7bd14fb36076029e3d6ac89f](https://github.com/petergpt/cpp-3d-styles/tree/839fc738a85513fc7bd14fb36076029e3d6ac89f) | MIT，Copyright (c) 2026 petergpt and contributors | [判断条目](routes/directing/judgment/README.md)、`routes/directing/templates/` 的七份手记模板、[对照索引](routes/directing/studies/README.md) | 它的导演手册的做法和判据：判断条目照它改写，手记模板借了栏目和填写说明的写法，对照实验与教学片段只留索引；没有引入它的源码、影片、片段、音频或图片。取了什么、怎么写的见[出处页第 2.4 节](routes/directing/SOURCES.md) |

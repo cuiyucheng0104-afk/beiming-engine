@@ -4,7 +4,7 @@
 > 解决什么：确定性、分辨率无关、色彩管线、编码封装、声音响度、质量门、性能与故障。页面内的色彩空间以 [threejs.md §2](threejs.md) 为准，动画时钟以 [animation.md](animation.md) 为准，底板的纹素密度以 [two-five-d.md §2.2](two-five-d.md) 为准。
 > 怎么用：先读 §0 一页结论；出片按 §9 的顺序；质检命令在 §6；排查用 §8。
 > 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【待实现】（正文中对应能力已链接至只读占位卡，均尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
-> 基线：本章所有实跑都在 **macOS / Apple M5 Pro / Chrome Headless Shell 153.0.8010.12（ANGLE Metal）/ FFmpeg 8.0.1 / Node 24.13.1** 上完成，**没有重跑 Windows 或 RTX 5090**；5090 的数字一律引用仓库文档。实跑期间本机同时跑着别的渲染任务（负载均值 9–37），所以计时只表示量级，不是基准。实跑产物与日志在 `<研究工作区>/video-run/`（见附录 A）。
+> 基线：本章所有实跑都在 **macOS / Apple M5 Pro / Chrome Headless Shell 153.0.8010.12（ANGLE Metal）/ FFmpeg 8.0.1 / Node 24.13.1** 上完成，**没有重跑 Windows 或 RTX 5090**；5090 的数字一律引用仓库文档。实跑期间本机同时跑着别的渲染任务（负载均值 9–37），所以计时只表示量级，不是基准。实跑产物与日志在 `<研究工作区>/video-run/`（见附录 A）。 **B 路线的现状（2026-12-14，[D22](../../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ---
 
@@ -465,7 +465,7 @@ C 路线快照里已有对应实现，可以作为补强 A 路线的参照（MIT
 
 - **风格库甲** = `cases/vendor/lemo-opuscar`：MIT（LemoLab），固定提交 `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00`（`THIRD-PARTY.md:10`）。本章引用了它的 `core/render/video.mjs`、`core/render/mux.sh`、`core/render/readcheck.mjs`、`core/render/slot.mjs`、`TECHNIQUE.md` §6/§8、`DIRECTOR.md` §11，均为转述，没有复制代码。快照不得就地修改（`AGENTS.md:56`）；移植时保留派生说明与许可（`THIRD-PARTY.md:36`）。
 - **风格库乙** = `cases/vendor/sy-style-100`：许可见 `THIRD-PARTY.md:9` 与其目录内 LICENSE。本章没有引用它的代码。
-- **原生运行时** = 仓内 `packages/raea/`（`beiming-raea`），经 `node engine/native/runtime.mjs build` 构建到仓外缓存并由 `RAEA_BIN` 指向，`engine/native/runtime.lock.json` 锁定源码树哈希与版本 `0.1.0-checkout`（[D21](../../../docs/decisions/2026-12-07-b-route-own-runtime.md)、`THIRD-PARTY.md` 第 1、7 节；本文早期对比数据保留原测试记录）。
+- **原生运行时** = 引擎所在仓库里的 `packages/raea/`（`beiming-raea`，D22 之后不在本仓库），在那边经 `node engine/native/runtime.mjs build` 构建到仓外缓存并由 `RAEA_BIN` 指向，`engine/native/runtime.lock.json` 锁定源码树哈希与版本 `0.1.0-checkout`（[D21](../../../docs/decisions/2026-12-07-b-route-own-runtime.md)、`THIRD-PARTY.md` 第 1、7 节；本文早期对比数据保留原测试记录）。
 - **本次实跑的工具链**：Chrome Headless Shell 153.0.8010.12（Playwright 1.63.0，浏览器修订号 1243），three 0.170.0，FFmpeg 8.0.1（Homebrew，libx264），Node 24.13.1，Python 3.12（numpy 2.5.3、scipy 1.18.1、soundfile 0.14.0、numba 0.67.0、Pillow 12.3.0；借用本机另一个项目的虚拟环境，只读使用）。
 
 ---

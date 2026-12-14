@@ -40,6 +40,8 @@ THIRD = [
     re.compile(r'xiaoxiong', re.I),
     re.compile(r'肖雄'),
     re.compile(r'shinyobjectz', re.I),
+    re.compile(r'cpp[\s_-]?3d[\s_-]?styles', re.I),   # 风格库丙：只在 SOURCES.md 和「出处」小节里出现
+    re.compile(r'petergpt', re.I),
 ]
 ABS_PATH = [
     re.compile(r'/private/tmp/'),

@@ -207,7 +207,8 @@ test('B 路线作品：film 的各个子命令一律退出 3（env.route-elsewhe
   assert.ok(repo, '登记表的 B 路线要写 runsElsewhere.repository');
   const before = fs.readdirSync(w.dir).sort();
   for (const args of [['check'], ['plan'], ['stills'], ['animatic'], ['build'], ['build', '--final'], ['mix'], ['assemble'],
-    ['render', '--frames', '0-1'], ['qa'], ['status'], ['paint-status'], ['review', 'note', 'look']]) {
+    ['render', '--frames', '0-1'], ['qa'], ['status'], ['paint-status'], ['review', 'note', 'look'],
+    ['job-status'], ['job-cancel', '00000000-0000-4000-8000-000000000000']]) {
     const [cmd, ...rest] = args;
     const r = runCli(cmd === 'review' ? [...args, w.rel, '--json'] : [cmd, w.rel, ...rest, '--json']);
     assert.equal(r.code, 3, `${args.join(' ')}：${r.stderr.slice(-300)}`);

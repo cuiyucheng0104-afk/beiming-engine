@@ -17,7 +17,7 @@
 
 **待检文件**是暂存区（`git diff --cached --name-only -z --diff-filter=ACMR`）与待推送提交（`git diff --name-only -z --diff-filter=ACMR <基点>...HEAD`）的去重并集，按 `\0` 分隔，中文与空格文件名不受影响。基点自动取上游 `@{u}`，没有上游时取 `origin/main`，都没有时只看暂存区。所以提交之后、推送之前（暂存区已空）合规扫描与 eslint 查的是将要推送的那批文件，不会空检 0 个文件。对待推送提交，硬包在系统临时目录里造一个一次性的 git 目录（`HEAD` 指向基点、索引读入当前 `HEAD` 的树、对象库借用本仓库），让 `--staged` 正好扫到 `<基点>...HEAD` 的内容；不碰工作区与真正的暂存区，跑完即删。
 
-**预算与快轨线**：硬超时默认 `15000`ms（`--budget-ms <毫秒>` 可调），4 核宿主机也跑得完 1,635 个文件的架构守卫、CI 分流单测、合规扫描与 eslint。子进程到预算还没结束，就连同整棵进程树（含孙进程）一起终止并判失败；总耗时超预算同样退出 4。`3000`ms 只是快轨软告警线：总耗时超过它时记 `slowWarning`（stderr 一条警告，`--json` 信封的 `warnings` 与 `data.slowWarning`），各步耗时照常打印，不影响退出码。要恢复 3 秒硬线，写 `npm run check:pre-push -- --budget-ms 3000`。
+**预算与快轨线**：硬超时默认 `15000`ms（`--budget-ms <毫秒>` 可调），4 核宿主机也跑得完 CI 分流单测、合规扫描与 eslint。子进程到预算还没结束，就连同整棵进程树（含孙进程）一起终止并判失败；总耗时超预算同样退出 4。`3000`ms 只是快轨软告警线：总耗时超过它时记 `slowWarning`（stderr 一条警告，`--json` 信封的 `warnings` 与 `data.slowWarning`），各步耗时照常打印，不影响退出码。要恢复 3 秒硬线，写 `npm run check:pre-push -- --budget-ms 3000`。
 
 `tools/pre-push-check.mjs` 是纯 Node、零第三方依赖，不 `import` `beiming/` 里的任何模块。退出码：0 全部通过；2 用法错误；4 有检查未通过、子进程超预算被终止，或总耗时超预算。
 

@@ -26,6 +26,9 @@
 | 6 | [PRODUCTION-SPEC.md](PRODUCTION-SPEC.md) | 建作品目录：一个时钟、一张镜头表、一张事件表，声音、配音、字幕、风格、资产按 id 引用；挂在现有 ProjectSpec 上 |
 | 7 | [EXEMPLARS.md](EXEMPLARS.md) | 做每一步之前看谁的写法可借、谁栽过；被否作品只作反例 |
 | 8 | [SOURCES.md](SOURCES.md) | 引用第三方做法或借 C 路线代码之前看出处、许可与义务 |
+| 9 | [judgment/README.md](judgment/README.md) | 卡在“这样算不算过”的时候查：一个问题一个文件，写明怎么查、过与不过、去哪里改 |
+| 10 | [templates/](templates/WORK-ORDER.md) 的七份手记模板 | 做的过程中和做完以后记录用：[工作单](templates/WORK-ORDER.md)、[表演手记](templates/ACTING-NOTES.md)、[剪辑对照表](templates/CUT-COMPARE.md)、[转场手记](templates/TRANSITION-NOTES.md)、[制作手记](templates/PRODUCTION-NOTES.md)、[声音提示表](templates/SOUND-CUES.md)、[影片说明页](templates/FILM-README.md) |
+| 11 | [studies/README.md](studies/README.md) | 一套第三方导演手册配的短片、对照实验和教学片段的索引：影片分级、十组“只差一样”的对照各改哪一样、片段对照表；片子本身不入库 |
 
 ## 四条硬口径
 

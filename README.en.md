@@ -6,7 +6,7 @@
 
 **Code is the film.**
 
-Four deterministic render routes, in-repo headless 3D modeling and multi-view texture painting tools, a deterministic audio stack, 131 watchable films, plus a contract-driven agent film API and a unified MCP hub spanning 3 local MCP servers.
+Three deterministic render routes that run in this repository (a fourth route keeps its manual and template only), a multi-view texture painting and DCC sync toolchain, a deterministic audio stack, 131 watchable films, and a unified MCP command hub.
 
 Geometry, lighting, ink lines, cameras, typography and mixing are written as code, and every frame is determined solely by its frame number: re-renderable, traceable and restylable.<br>
 Hand-painted plates, pitch artwork, AI-generated imagery or public-domain footage are used only as source assets, with provenance recorded per case in the archive.

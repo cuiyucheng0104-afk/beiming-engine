@@ -51,7 +51,7 @@ const TOP_DESCRIPTION = [
   '  stills <作品目录>                        风格关键帧 + 联系表                  → review approve look',
   '  animatic <作品目录>                      低清动态预演 + 联系表 + 播放页        → review approve animatic',
   '  build <作品目录> [--final]               整条出片链 → out/<run-id>/           → review approve final（之后才能称「已交付」）',
-  '  mix <作品目录>                           只做声音（A / C 到声画拍点核对；B 原生素材准备）',
+  '  mix <作品目录>                           只做声音（到声画拍点核对）',
   '  assemble <作品目录>                      画面与声音复用缓存，只重做封装及之后',
   '  render <作品目录> --frames a:b|--shot S  只渲指定帧段或镜头（帧级复用）；--final 默认自动；人工审阅加 --delivery-mode review',
   '  qa <作品目录> [--run <run-id>]           对已出的片子补跑机器 QA 门（tools/qa），回写 run.json',

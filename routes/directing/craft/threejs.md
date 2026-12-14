@@ -4,7 +4,7 @@
 > 解决什么：在锁定的 three 0.170.0 上安全地扩展材质、保住色板、让形变在彩色/投影/墨线三处一致，并知道升级时会坏在哪里。着色美学见 [toon.md](toon.md)，2.5D 摆位见 [two-five-d.md](two-five-d.md)，出片与色彩交付见 [video.md](video.md)。
 > 怎么用：先读"要点速查"十二条；改材质读 §3；改后期读 §6；升级 three 按 §1.5；排查查 §9。
 > 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【待实现】（正文中对应能力已链接至只读占位卡，均尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
-> 本章没有启动 GPU 渲染。唯一执行的命令是一次 Node 下的锚点干跑（§1.4），不写入仓库。本章里 `node_modules/three/...` 指 lockfile 锁定的 three 0.170.0 安装（`package-lock.json:28-32`；§1.4 输出 `REVISION 170`），不进 git。
+> 本章没有启动 GPU 渲染。唯一执行的命令是一次 Node 下的锚点干跑（§1.4），不写入仓库。本章里 `node_modules/three/...` 指 lockfile 锁定的 three 0.170.0 安装（`package-lock.json:28-32`；§1.4 输出 `REVISION 170`），不进 git。 **B 路线的现状（2026-12-14，[D22](../../../docs/decisions/2026-12-14-content-first-main-repo.md)）**：文中引用的 `examples/raea/`、`docs/raea/`、`packages/raea/`、`engine/native/` 已随 B 路线的实现移出本仓库，现在在引擎所在的仓库里。这些引用是写作时的出处，行号也是当时的；当时的文件在本仓库的提交 `97d96f4` 里查得到。
 
 ## 0. 路径缩写与适用范围
 

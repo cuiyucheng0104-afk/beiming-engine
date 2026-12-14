@@ -20,12 +20,13 @@
 | `$甲` 风格库甲 | `cases/vendor/lemo-opuscar` | lemomo-ai/lemo-opuscar `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00` | 代码与文档 MIT，Copyright (c) 2026 LemoLab；示例影片与剧照 CC BY 4.0；示例里的第三方素材各自保留许可；三条配音轨不在 CC BY 4.0 范围内（`$甲/README.md:382-392`） | `cases/vendor/lemo-opuscar/LICENSE`；`docs/rights/third-party-notices/LemoLab-MIT.txt` | 保留许可与署名；改编文档、移植代码都保留派生说明；引用示例画面署名 LemoLab、附仓库链接与许可链接并注明改动；用户用它做的片子不带库方署名与水印（`$甲/AGENTS.md:16`） |
 | `$甲-v2` 风格库甲（2.0+ 考察参考，不入快照） | 不入仓（仅离线考察） | lemomo-ai/lemo-opuscar `439b98af08b04400f8fd8a8dd19cd773c0c96532` | 混合许可（版权人 SecondFirst Pty Ltd, trading as LemoLab；其中 `crayon-world` 贡献作者 `2nd1st`）：文档与提示词 CC BY-NC 4.0、代码 MIT、示例影片与静帧 CC BY 4.0 | 见上游该提交 `LICENSE` 与 `REUSE.toml` | 因上游文档转为 CC BY-NC 4.0，不复制、不翻译、不引入其文档原文、提示词、源码、字体或任何素材；仅独立撰写北冥原生工艺方法论（`craft/styles/`）并如实登记考察参考 |
 | `$乙` 风格库乙 | `cases/vendor/sy-style-100` | xiaoxiong20xx-code/sy-style-100 `e41dee31a5c05dffa12b2f241378e648d2a22df6` | MIT，Copyright (c) 2026 肖雄 XIAOXIONG | `cases/vendor/sy-style-100/LICENSE`（`vol2/LICENSE` 相同）；`docs/rights/third-party-notices/XIAOXIONG-MIT.txt` | 保留版权与许可声明；作者另外请求转载或二次分发时保留作者署名（`$乙/README.md:23`）；示例画面里带作者署名，`make.js brand` 命令可替换，但不覆盖 `industry/` 下的 6 个文件 |
+| `$丙` 风格库丙（考察参考，不入快照） | 不入仓（仅离线考察） | petergpt/cpp-3d-styles `839fc738a85513fc7bd14fb36076029e3d6ac89f`；另离线看过它发布页 v1.0.0 附带的完整版包里的教学片段与对照实验（这个包不在仓库的提交里） | MIT，Copyright (c) 2026 petergpt and contributors；上游说明这份许可覆盖代码、文档和它原创的影片、画面与声音，并写明第三方素材（例如别家发布会的画面和声音）不在内 | 见上游该提交根目录与 `films/` 下各目录的 `LICENSE` | 取做法和判据：不引入其源码、影片、片段、音频或图片；`judgment/` 照它的导演手册改写（怎么写的见 2.4），`studies/` 只留索引，七份模板借了栏目和填写说明的写法 |
 | three.js | `node_modules/three`（不进 git） | 0.170.0（`package.json:26`；`package-lock.json:28-32`） | MIT | `docs/rights/third-party-notices/three-MIT.txt`；`THIRD-PARTY.md:21` | 保留声明 |
 | playwright-core | `node_modules` | 1.63.0（`package-lock.json:16-20`） | Apache-2.0 | 随包 | 渲染脚本驱动无头浏览器用 |
-| 原生运行时 | `packages/raea/`（编译产物落仓外缓存） | 源码树哈希锁在 `engine/native/runtime.lock.json`（`version: 0.1.0-checkout`），构建命令 `node engine/native/runtime.mjs build`；历史对照见 `docs/raea/architecture.md` | 逐路径标识见 `REUSE.toml`（`THIRD-PARTY.md` 第 1、7 节） | `REUSE.toml` | 编译产物不提交进 git，经 `RAEA_BIN` 指向仓外缓存目录；工程与目录边界见 `docs/decisions/2026-12-07-b-route-own-runtime.md`（D21）与 `docs/rights/fsl-boundary.md` |
+| 原生运行时（不在本仓库） | 引擎所在的仓库：D22 之后本仓库不带它的源码、锁文件和构建入口 | 以那个仓库的锁文件为准 | 以那个仓库的许可登记为准 | — | 本仓库只留 B 路线的手册与模版（`routes/b-native/`）；决定见 `docs/decisions/2026-12-14-content-first-main-repo.md`（D22），此前的目录边界见 `docs/decisions/2026-12-07-b-route-own-runtime.md`（D21，作历史记录） |
 | 字体（A 路线） | `fonts/` | Barlow、Noto Sans SC、Ma Shan Zheng 的子集（`src/hud.js:32-42`） | SIL OFL 1.1 | `fonts/LICENSE.md`（含 OFL 1.1 全文与各字体版权行） | 按用字子集化、本地托管；不单独出售字体 |
 | 字体（C 路线案例） | 各案例 `fonts/` | 各案例自带 | 多为 SIL OFL 1.1 | 各案例 `fonts/OFL-*.txt` 或 `fonts/LICENSE.md`（例 `cases/source/style-18-art-deco/fonts/OFL-zcoolxiaowei.txt`） | 借用前核对该案例的许可文件 |
-| 底板生成工具 | — | Midjourney V8、GPT Image 2.5（`assets/plates/plates.json:3`；`docs/作品.md:94`） | 各工具服务条款 | — | 《北冥》影片、底板、展示图保留所有权利，代码许可不授权直接使用（`THIRD-PARTY.md:18`；`docs/raea/architecture.md:189`） |
+| 底板生成工具 | — | Midjourney V8、GPT Image 2.5（`assets/plates/plates.json:3`；`docs/作品.md:94`） | 各工具服务条款 | — | 《北冥》影片、底板、展示图保留所有权利，代码许可不授权直接使用（`THIRD-PARTY.md:18`） |
 
 ## 2. 本规范改编或转述的第三方方法
 
@@ -79,6 +80,26 @@
 | VISUAL §6.3 | EBU R95、SMPTE ST 2046-1（安全区）；W3C《中文排版需求》clreq（避头尾）；WCAG 2.x（对比度量级）；流媒体平台字幕规范（字幕时长、间隔、切点吸附，以平台原文为准） | 版式与字幕的建议数字 |
 | craft/toon §5.2；VISUAL §2–§3 | OKLab／OKLCH（Björn Ottosson，2020） | 感知均匀的明度、彩度、色相，用来查阴影是否发灰、主体与背景的明度差 |
 | craft/toon §9、craft/threejs §10 | Papari 2007（广义 Kuwahara）；Mikkelsen 2010（无切线凹凸）；Jarzynski & Olano 2020（PCG 整数哈希） | 引擎源码注明的算法出处（`engine/look/kuwahara.js:1`；`engine/shade/util.glsl.js:10`；`engine/look/glsl.js:2`） |
+
+### 2.4 风格库丙（`$丙`，不入仓，MIT；取做法和判据）
+
+`$丙` 是一个用 C++ 写渲染器出片的风格库，带一套导演手册（十篇）、各片的手记，以及完整版包里的教学片段和对照实验。没有引入上游的源码、影片、片段、音频或图片。`judgment/` 下的判断条目分两步写成：离线看过上游的人列一份要点清单（做法和判据，不带上游片子里的例子和数字），没看过上游原文的写手照清单写成条目，栏目和例子是北冥自己的。写完以后对着上游核对过：条目里讲做法和判据的句子，多数和上游手册的句子对得上。所以这批条目是照上游的做法改写的，不是北冥从头得出的；问题怎么分、每条的栏目、“北冥这边”的例子和算例是北冥自己的。`studies/` 只留索引：上游有哪些短片、实验和片段，各和哪条判断有关，不转述上游对它们的说明。七份手记模板借了栏目和填写说明的写法，示例和命令是北冥自己的；写模板的人看过上游原文。上游手册里指定用哪个模型、哪个工具审片的话没有采用。上游说明里不在它许可之内的第三方素材，我们没有引用，也没有据此写任何条目。下表列的是要点清单取自上游哪几篇。
+
+| 用在本规范哪里 | 参考了上游哪里 | 取了什么做法 |
+|---|---|---|
+| `judgment/` 故事与结尾、看片与审片各条 | `references/direction.md`、`filmmaking.md`、`screening.md` | 结尾和决定怎么验、怎么请没看过的人看片、独立审片分项、重拍留不留、修改怎么量 |
+| `judgment/` 镜头与摄影各条 | `references/photography.md` | 每个机位和每次运镜要交代新信息、定机位前的三个试验、反射承担剧情时怎么做、转场时什么钉着不动 |
+| `judgment/` 身体、手与脸各条 | `references/performance.md`、`motion.md` | 立体的人物、握持、交接、转脸、想法的先后、重心与支撑、嘴型、移动的边界 |
+| `judgment/` 声音各条 | `references/sound.md` | 先听后看、被听错就改声源、声音由动作驱动、旁白要不要留 |
+| `judgment/` 画法与材料各条 | `references/rendering.md`、`atlas.md`、`motion.md` | 什么算一种风格、只差一样的对照怎么做、效果帮忙还是挡事、把画法搬到新题材、纹理钉在哪、先定灰模和光 |
+| `judgment/one-clock.md` | `references/printing.md` | 取动作中间一段时演员不归零、采样位置按累计帧换算、单帧对顺序帧 |
+| `judgment/each-shot-new-info.md` 里镜头起名的部分、`templates/FILM-README.md` | 两部长片的镜头表与各片说明页 | 每个镜头一个动作名加一句观众看得到的话 |
+| `templates/WORK-ORDER.md`、`ACTING-NOTES.md`、`CUT-COMPARE.md`、`TRANSITION-NOTES.md`、`PRODUCTION-NOTES.md`、`SOUND-CUES.md` | 上游几部片的工作单、表演手记、剪辑说明、转场手记、制作手记、声音说明 | 这几种手记各该有哪些栏目；示例是北冥自己编的，命令是北冥自己的 |
+| `studies/films/README.md` | 对照库的影片清单与 `references/rendering.md` | 三档分级，以及“一处技术好不等于整片可作参照” |
+| `studies/experiments/README.md`、`studies/clips.md` | 完整版包的对照实验与教学片段 | 只留索引：每组实验只改哪一样、每个片段讲哪件事、我们核对到什么程度；从实验归出的做法写在 `judgment/material-specifics.md` 等条目里 |
+
+没有读的：它的 630 条风格样片和各风格的配方，渲染器源码只在看手记时顺带翻到文件名。没有采用的：它对搁置的片“其中某一点仍可以借”的做法，北冥仍按“被否作品只作反例”。
+
 
 ## 3. C 路线范例的第三方来源
 
