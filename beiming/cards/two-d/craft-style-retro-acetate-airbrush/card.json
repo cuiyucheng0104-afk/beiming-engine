@@ -1,0 +1,147 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-retro-acetate-airbrush",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "复古赛璐璐喷绘：喷枪渐变底板上的硬边双色赛璐璐，经录像带与显像管播放",
+  "intent": "纯代码生成旧式手绘赛璐璐动画短片：底板一次喷绘渐变、发光层与颜色层成对只做平移，人物与器物用平涂加硬边暗部月牙、硬边高光月牙与同色系深色线，按一拍二换张、表情按一拍三换张，透光灯火走发光层辉光，最后过一遍录像带与显像管播放（色度渗边、扫描线、荧光栅、暗角、开机与跳轨）",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-retro-acetate-airbrush/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-retro-acetate-airbrush/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-retro-acetate-airbrush/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-retro-acetate-airbrush/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "celFps": {
+      "type": "integer",
+      "unit": "Hz",
+      "range": [
+        6,
+        24
+      ],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "scanlineDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.6
+      ],
+      "default": 0.22,
+      "coupling": "resolution"
+    },
+    "chromaBleedPx": {
+      "type": "integer",
+      "unit": "px",
+      "range": [
+        0,
+        16
+      ],
+      "default": 5,
+      "coupling": "resolution"
+    },
+    "bloomGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F4B71E",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧给出镜头、色指定、一拍二赛璐璐换张、一拍三表情换张、光带位置、冲击帧与录像带开机跳轨时刻",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 绘制喷绘底板与硬边赛璐璐并叠发光层辉光，object.process(rgba, [W, H]) 施加录像带与显像管播放效果"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要旧式电视动画或录像带动画质感的怀旧片头、音乐短片、游戏预告与夜景透光题材"
+    ],
+    "notWhen": [
+      "需要现代数码动画的柔和渐变上色、胶片划痕颗粒或纯矢量扁平图标"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、乱序求值一致、一拍二换张与一拍一镜头分离、冲击帧恰两帧、同构图换色指定、屏上文字只用仓库字体子集里的字，以及录像带色度渗边与扫描线随亮度收窄",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "白色或浅色赛璐璐被辉光染成粉色、灯光从人物身上透出来",
+      "fix": "辉光只从发光层取，人物与器物的剪影先在发光层上挖空，颜色层不参与辉光"
+    },
+    {
+      "symptom": "夜景色指定把脸乘成粉紫色，像戴了面具",
+      "fix": "皮肤每套色指定单独手调，不用乘法换算；扫过脸的光带减弱"
+    },
+    {
+      "symptom": "边缘光太粗吞掉细发丝和细道具",
+      "fix": "边缘光与高光月牙的偏移控制在 2 到 4 像素"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#retro-acetate-airbrush"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-retro-acetate-airbrush"
+  ]
+}

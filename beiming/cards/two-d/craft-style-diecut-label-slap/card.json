@@ -1,0 +1,142 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-diecut-label-slap",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "描边贴纸弹出：切割垫俯拍上，白描边模切贴纸一张张从空中拍下、阴影收紧、高光扫过，记号笔箭头把步骤串起来",
+  "intent": "把一段流程或科普讲成桌面上的贴纸板：俯拍一张带网格、刻度和量角线的自愈切割垫，每个要点是一张矢量印刷贴纸，四周留一圈顺着图形走的白色模切边；贴纸从空中带着放大和一点扭转拍下，落地时两档柔和阴影由远而近收紧、按压回弹，新贴的贴纸上扫过一道光泽；步骤之间用白色油漆记号笔手画弧形箭头，镜头像老师的手一样在垫子上一段段移动，最后拉远看全图",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-diecut-label-slap/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diecut-label-slap/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-diecut-label-slap/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diecut-label-slap/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "borderPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [6, 36],
+      "default": 16,
+      "coupling": "resolution"
+    },
+    "liftPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 80],
+      "default": 44,
+      "coupling": "resolution"
+    },
+    "slapScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [1, 1.8],
+      "default": 1.3,
+      "coupling": "none"
+    },
+    "glossStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "matColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1D4F5F",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps、以 4 帧为一格的提示网格，只凭帧号算出每张贴纸的离垫高度、放大量、扭转、落地按压回弹与光泽位置，记号笔箭头的画线进度，镜头在切割垫上的位置与对数缩放，以及鲲落地时的手持震动",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画整段 10 秒贴纸板短片（贴纸、阴影与切割垫在首帧烘焙一次），object.process(rgba, [W, H]) 把任意画面做成一张贴在切割垫上的白边模切贴纸"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "流程讲解、步骤拆解、科普冷知识、路线与里程、清单盘点这类能拆成一张张小卡片的内容",
+      "想要手作、亲切、像老师在桌上边贴边讲的轻快短视频"
+    ],
+    "notWhen": [
+      "需要写实三维光影、连续镜头调度或角色细腻表演的叙事",
+      "字很多、必须整段阅读的说明；贴纸上每张只放一个词或一个数",
+      "严肃、悲伤、灾难与医疗决策类题材"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证屏上文字全部来自仓库字体子集且不写回退字体、所有贴纸按 4 帧网格依次落下且绘制顺序就是贴上顺序、离垫高度按重力加速下落并恰在第 6 帧着地、落地按压回弹 0.35 秒内归零、阴影偏移随离垫高度单调收紧、新贴纸各有一次光泽扫过且收尾光泽从左到右依次经过、每段箭头画完箭头尖后下一站才贴上、镜头取景始终不出切割垫且终帧看得见全部贴纸、renderCanvas 只依赖传入状态、像素滤镜出切割垫底色加白色模切边加右下阴影且白边随 borderPx 变宽、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "白边只是一个圆角矩形，贴纸看起来像普通卡片而不是模切贴纸",
+      "fix": "白边由图形本身外扩得到：每个填色形状再描一道 2 倍边宽的白线、文字再描一道白边，让白边顺着灯塔光束、鲸尾、鸟翼这些轮廓走"
+    },
+    {
+      "symptom": "贴纸落地只是缩放，没有「拍上去」的分量",
+      "fix": "离垫高度同时驱动放大、扭转、阴影偏移与模糊：空中阴影远而散，着地那一帧阴影收紧变实，再接一个 0.35 秒内衰减完的按压回弹"
+    },
+    {
+      "symptom": "每帧给几十张贴纸做模糊阴影和描边，出片很慢",
+      "fix": "贴纸正面、轮廓、近影与远影在首帧按屏幕分辨率烘焙一次，每帧只做贴图与两档阴影的交叉淡化；光泽只在扫过的那几帧临时合成"
+    },
+    {
+      "symptom": "子集里没有的字被浏览器悄悄换成系统字体",
+      "fix": "字体名只写一个、不写回退；每张贴纸只放子集里有的字，自测逐字核对"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#diecut-label-slap"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-diecut-label-slap"
+  ]
+}

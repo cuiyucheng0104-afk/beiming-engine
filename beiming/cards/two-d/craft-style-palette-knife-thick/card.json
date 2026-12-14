@@ -1,0 +1,160 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-palette-knife-thick",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "刮刀厚涂：一刀一刀堆出带脊的厚颜料，低角度的光扫过颜料起伏，灰色的北冥被重新刮成彩色",
+  "intent": "把整个画面当成一张用刮刀堆出来的厚油画：先按明度规划出一张平面参考稿（天、云、日、远岛、海各成一组），再由粗到细摆刀——天和近海用大刀面，地平线、远岛和物体边缘才用小刀，刀从不越过所属的形状组，轮廓始终干脆。每一刀记下颜色、拖进来的第二种颜色、厚度起伏（压刀一侧的颜料脊、起刀处的唇、颜料用完时的断续拖痕）和它变成彩色的时刻；每帧由厚度求法线，用一束从太阳那边来的斜光打出颜料的体积。演示片：拂晓前灰色的北冥海上，太阳先被刮成金色，金色的倒影一刀一刀从地平线铺到近处，鲲顺着金光浮出海面、激起水花，以鲲为中心一圈彩色把整片海和天重新刮成彩色，光在高潮压到掠射角让每道颜料脊都亮起来，渔人举手，最后用刮刀在天上刮出北冥两个字。附带把任意画面转成刮刀厚涂的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-palette-knife-thick/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-palette-knife-thick/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-palette-knife-thick/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-palette-knife-thick/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "canvasColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#6d5f4c",
+      "coupling": "view-transform"
+    },
+    "strokeScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.6
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "relief": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "lightAzimuthDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        -180,
+        180
+      ],
+      "default": -32,
+      "coupling": "none"
+    },
+    "greyResidue": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.3
+      ],
+      "default": 0.06,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧一拍一输出镜头、光的方向与掠射程度、太阳上色与金色倒影铺设进度、鲲出水姿态、水花、船与渔人的姿态、彩色扩散半径、标题刮写进度，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整幅逐像素渲染（静态画面只摆一次刀、永不重画；动的东西每帧按固定种子重建；由颜料厚度求法线打斜光；每刀按自己的时刻从灰刮成彩），与 object.process(rgba, [W, H]) 刮刀厚涂像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "情绪短片、音乐片、文化与艺术类宣传：一个地方、一个时刻、一个被照亮的主角，颜色本身就是事件（灰变彩、唯一的彩色、光扫过来）"
+    ],
+    "notWhen": [
+      "需要读大量小字、表格或数据刻度的讲解（刀面承载不了小字）",
+      "需要快速剪辑、频繁叠化或满屏粒子运动的画面（两层刀脊叠在一起会糊成泥）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；静态颜料在镜头与光不变时逐像素不变（不沸腾）；刀长大于刀宽且在固定比例内、几乎每一刀都留在自己的形状组里；天和近海的刀明显大于地平线与物体边缘的刀；颜料厚度把光打出起伏、厚度参数归零就变平、高潮掠射时起伏最强；开场的海是灰的而太阳已是彩色、彩色扩散后海和天都是彩色；倒影是一叠横向短刀、从地平线往近处铺；镜头始终在画面范围内；屏上的字全是刮刀笔画、不加载字体；像素滤镜把任意画面转成带光影的刀面",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "像给矢量图套了一层笔刷纹理，看不出颜料的厚度",
+      "fix": "每一刀都写进厚度图：压刀一侧堆出脊、起刀处留唇、颜料用完时拖成断续的条纹；由厚度求法线再打斜光，颜色的起伏靠刀与刀之间的明度台阶，不靠像素渐变"
+    },
+    {
+      "symptom": "轮廓发虚，鲲和船的边被大刀蹭到背景色里",
+      "fix": "参考稿按形状分组，摆刀时先测刀的落脚范围，越组就缩刀，缩到最小还越组就丢掉；主角只用小刀，背景用大刀"
+    },
+    {
+      "symptom": "刀和刀之间露出画布线，像描了边",
+      "fix": "先铺一层略微模糊的参考稿当薄底色，再在上面摆刀；画布纹理只在颜料薄的地方透出来"
+    },
+    {
+      "symptom": "整幅画每帧都在抖，像动态滤镜",
+      "fix": "静态画面的刀只摆一次、缓存成颜色和厚度图；会动的鲲、船、人、水花每帧按固定种子重建，种子不随帧变"
+    },
+    {
+      "symptom": "水面倒影画成一块平涂的亮条",
+      "fix": "倒影是一叠横向的短刀，越近越宽越大、断断续续，按时间从地平线一刀一刀铺到近处"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "标题北冥两个字是卡里写好的笔画骨架，沿骨架一刀一刀刮上去，不加载任何字体；小字不上刀面"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#palette-knife-thick"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-palette-knife-thick"
+  ]
+}

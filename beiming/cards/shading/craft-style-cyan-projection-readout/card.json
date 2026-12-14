@@ -1,0 +1,150 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-cyan-projection-readout",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "青色投影读数：投影台上的发光线框、锁定框与滚动读数",
+  "intent": "把一件有部件的器物扫描成悬在圆形投影台上的青色发光线框：扫描面自下而上长出模型，锁定框逐个锁住部件，部件沿自身轴线滑开露出发热的内件，引线拉出读数卡，数字从乱码逐位锁定并只在锁定那一帧变成唯一的暖色；最后整体点亮成半透明实体并转台一周，收在可当海报用的规格页。另附把任意画面转成同一种投影光的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-cyan-projection-readout/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-cyan-projection-readout/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-cyan-projection-readout/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-cyan-projection-readout/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "holoColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#34E2F5",
+      "coupling": "view-transform"
+    },
+    "lockColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFB347",
+      "coupling": "view-transform"
+    },
+    "glow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.2,
+        1.6
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "farFade": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.1,
+        0.8
+      ],
+      "default": 0.28,
+      "coupling": "none"
+    },
+    "interlace": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.9
+      ],
+      "default": 0.6,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 BPM 节拍网格输出扫描高度、部件锁定与开合、引线与读数滚动、停靠栏、实体点亮、转台机位与收尾片名 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 渲染整幅投影画面，以及 object.process(rgba, [W, H]) 把任意画面转成隔行扫描的青色投影光"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "器物、船只、仪器的部件讲解与参数展示：一次只讲一个部件，每个数字都要在屏上被“算”出来",
+      "需要冷色单色发光线框、投影台、锁定框与读数卡的科幻界面段落"
+    ],
+    "notWhen": [
+      "需要写实材质、照片贴图或多色霓虹的画面",
+      "以大字排版为主、没有可拆解主体的发布页（改用纯排版类风格）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、屏上文字全部落在仓库字体子集或卡内笔画字里、关键事件落在 120 BPM 节拍上、锁定框从 1.9 倍斜 45 度在 5 帧内收紧并闪 3 帧、读数从右往左锁定且暖色只给已锁定的数值、外壳沿自身轴线滑开而内件原地不动、每个部件都和别的部件相连、文字底板从不压在线框上、关键时刻主体不低于画面三分之一高、景深衰减单调、像素滤镜只出单一冷色且隔行逐帧滚动",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "锁定框把长管线、螺旋桨一起框进去，框比部件大一圈",
+      "fix": "框按静止姿态算，跳过内件和标了不进框的零件"
+    },
+    {
+      "symptom": "外壳和内件一起移动，看不出是拆开",
+      "fix": "只让外壳沿自身轴线滑开，内件留在原地并变成热白色"
+    },
+    {
+      "symptom": "读数卡、停靠栏压在线框上，字和线混在一起",
+      "fix": "每块字都有自己的暗底板，机位把主体让开文字区；自测逐帧检查底板里没有可见顶点"
+    },
+    {
+      "symptom": "用浏览器排出子集外的字，换机器出片不同",
+      "fix": "汉字、数字和片名只用仓库字体子集，其余界面字用卡内的笔画字绘制"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#cyan-projection-readout"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-cyan-projection-readout"
+  ]
+}

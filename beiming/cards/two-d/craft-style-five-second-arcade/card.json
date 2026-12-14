@@ -1,0 +1,157 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-five-second-arcade",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "五秒小游戏：一个口令、几秒一关、每关换一种画种，扁平综艺主舞台把各关串起来并一路加速",
+  "intent": "把一件事拆成几道五秒小关：每关一个口令字、一个动作、一个结果（过关或好笑地失手），每关用完全不同的画种重画（蜡笔、水墨、像素），主角只靠斗笠和红浮标两个记号在各画种间认出来；关与关之间回到同一个扁平综艺主舞台（粗墨线、单向硬投影、旋转放射底、主持人、命数牌、关卡牌），镜头推进屏幕开关、缩回屏幕盖章；每过一轮，节拍、关长、舞台停留、口令停留与角色帧率一起提速",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-five-second-arcade/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-five-second-arcade/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-five-second-arcade/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-five-second-arcade/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "outlinePx": {
+      "type": "number",
+      "unit": "px",
+      "range": [3, 14],
+      "default": 7,
+      "coupling": "resolution"
+    },
+    "shadowPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 20],
+      "default": 9,
+      "coupling": "resolution"
+    },
+    "waxGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.6, 2],
+      "default": 1.2,
+      "coupling": "none"
+    },
+    "pixelScale": {
+      "type": "integer",
+      "unit": "px",
+      "range": [6, 24],
+      "default": 12,
+      "coupling": "resolution"
+    },
+    "groundColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#0F3B66",
+      "coupling": "view-transform"
+    },
+    "floatColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E8402F",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、三档节拍（每分钟 120、144、180 拍，一拍 12、10、8 帧）的镜头表，只凭帧号算出当前是哪一关或主舞台、口令字的砸入与缩成角标、浮标计时、各关动作、推拉缩放、过关与失手章、命数、关卡牌、主持人节拍、加速横幅与彩纸",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画整段 10 秒短片（三关分别在离屏缓冲里按蜡笔、水墨、像素的通道做法渲染），object.process(rgba, [W, H]) 把任意画面按当前镜头的画种重画（蜡笔纸齿、水墨干湿、像素块加描边或主舞台扁平色加墨线）"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "能拆成五到八个小动作的题材：一天的流程、一道工序、一次出航、产品上手步骤、科普里的连续环节",
+      "需要高速、热闹、一眼看懂规则的短视频、游戏预告、上手引导与社交短片"
+    ],
+    "notWhen": [
+      "要一种统一画风从头到尾的作品，或需要写实光影与细腻表演",
+      "严肃、悲伤、灾难与医疗决策类题材",
+      "动作讲不清一句口令、要长段说明文字才看得懂的内容"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证三档节拍每档整数帧且节拍、关长、舞台停留、口令停留、角色帧步一起提速，每关开始在本轮拍点、敲钟推屏在八分音符上、命数裂开在拍点上，浮标计时的火花恰在第 k 拍经过第 k 个浮标，口令三帧砸入后在第一个动作前缩成角标，三关画种互不相同且主角两个记号贯穿，推屏最后一帧屏幕恰好铺满画面、缩回过程单调且屏幕里始终有画面，屏上文字全部来自仓库字体子集且不写回退字体、横幅字母由代码笔画画出，蜡笔覆盖随压力单调增加且满压完全盖住纸齿，像素滤镜输出按块恒定，乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "蜡笔层透明度当覆盖率用，底色从蜡缝里漏出来，该实心的地方发花",
+      "fix": "蜡笔画在透明缓冲里，透明度只当压力，按纸齿阈值决定蜡粘不粘；必须实心的轮廓用满压，满压时阈值低于零、一定盖满"
+    },
+    {
+      "symptom": "水墨块像一团烟或乌云，看不出是鲲尾",
+      "fix": "圆墨团阶段只留三帧，随后换成有结构的叉形尾鳍笔触，湿墨边缘聚墨加深、干笔飞白留在笔尾"
+    },
+    {
+      "symptom": "离屏缓冲里画关卡时，画到了主画布上，或主舞台缩放把关卡画面拉糊",
+      "fix": "每关按输出分辨率在自己的离屏画布里渲染，主舞台只把它当一张图贴进屏幕框；同一关同一帧走缓存，舞台停留时不重复渲染"
+    },
+    {
+      "symptom": "口令角标越堆越多，或口令盖住了动作结果",
+      "fix": "每关只有一个口令，在第一个动作之前缩成左上角标；一次性的加速横幅从右边飞出，不留角标"
+    },
+    {
+      "symptom": "推进屏幕与缩回屏幕之间出现空帧或淡入淡出",
+      "fix": "屏幕框正好是画面宽的五分之二，推进到 2.5 倍正好铺满后直接切进全屏关卡；缩回从 2.5 倍开始，屏幕里一直显示关卡画面，不做淡化"
+    },
+    {
+      "symptom": "子集里没有的字（叹号、英文字母）被浏览器悄悄换成系统字体",
+      "fix": "字体名只写一个、不写回退；叹号画成图形，加速横幅的字母用代码笔画画出，自测逐字核对"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#five-second-arcade"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-five-second-arcade"
+  ]
+}

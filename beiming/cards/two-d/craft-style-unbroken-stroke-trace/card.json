@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-unbroken-stroke-trace",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "一笔不断线：一条不抬笔的墨线从海浪画到鲲、旋风、鹏与朱日",
+  "intent": "整片只有一条连续墨线：以按弧长重采样的单一点列、曲率加权的行笔时刻、速度决定笔压的填充多边形墨线、停笔积墨、跟随笔尖的镜头与悬空笔影合成暖白纸上的一笔画短片，并提供按单程描线顺序逐步显出的墨线像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-unbroken-stroke-trace/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-unbroken-stroke-trace/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-unbroken-stroke-trace/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-unbroken-stroke-trace/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "strokeWeight": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "pressureGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "followWeight": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    },
+    "paperTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F2ECE0",
+      "coupling": "view-transform"
+    },
+    "accentInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#B83C2A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 一拍一输出笔尖位置、弧长、笔速与笔压、抬笔量、停笔积墨进度、强调色段进度、镜头（中心、缩放、滚转）与片名书写进度 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 渲染纸面锚定纹理上的单线墨迹与笔影，以及 object.process(rgba, [W, H]) 把输入帧转成按单程描线顺序逐步显出的暖纸墨线"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "题材本身是一件连续的事（一段旅程、一次演化、一条时间线、一个变形链），需要不剪辑、靠线条变形转场的极简手绘短片"
+    ],
+    "notWhen": [
+      "需要平涂色块、明暗排线、多种线宽并存或多镜头硬切的画面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、确定性与乱序不变性、参数敏感性与越界拒收，以及整条轨迹相邻采样无断口、行笔时刻单调、停笔处弧长不动而积墨增长、慢笔粗快笔细、强调色只出现在一段连续弧上、画线期间笔尖留在镜头安全区",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "章节之间多出的连接线在拉远全景时读成多余的皱纹或杂线",
+      "fix": "先定终局全图，再按欧拉路径排章节出入口，让连接线落在画面本来就有的线上（浪线、气流、尾迹），必要时原路回描"
+    },
+    {
+      "symptom": "拉远到全景时线条变成铅笔细丝，失去墨线分量",
+      "fix": "线宽按缩放放大，但用于线宽的缩放设下限，全景时仍保持约 3 像素"
+    },
+    {
+      "symptom": "停笔积墨画成正圆，读成痣或污点",
+      "fix": "积墨只放在有含义的停笔处（这里是鲲的眼睛），边缘加不规则起伏与略深的水线"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#unbroken-stroke-trace"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-unbroken-stroke-trace"
+  ]
+}

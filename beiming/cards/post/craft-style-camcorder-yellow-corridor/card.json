@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-camcorder-yellow-corridor",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "黄廊手持录像：一盘家用摄像机录像带里的无尽黄色走廊",
+  "intent": "一条不剪的第一人称手持录像：灯光平而无影的芥末黄隔断走廊、跟着局部灯光变暗的雾、自动对焦与自动曝光的追赶，再过一层家用录像带机芯（四比三加黑边、行抖动、磁头切换带、跟踪撕裂、亮度带宽与色度拖右、增益噪点）和不随镜头弯曲的屏显字",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-camcorder-yellow-corridor/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-camcorder-yellow-corridor/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-camcorder-yellow-corridor/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-camcorder-yellow-corridor/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "wallTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#D2B450",
+      "coupling": "view-transform"
+    },
+    "signalColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#25E27A",
+      "coupling": "view-transform"
+    },
+    "tapeWear": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "barrel": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.16
+      ],
+      "default": 0.06,
+      "coupling": "none"
+    },
+    "handheld": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 画出四比三窗口里的走廊场景，或调用 object.process(rgba, [W, H]) 把任意画面过一遍家用录像带机芯并压上屏显字"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要发现录像式的新怪谈：空无一人的熟悉室内、守则与表格、摄像机自己的机械毛病讲故事，靠空旷和重复让人后背发凉"
+    ],
+    "notWhen": [
+      "需要怪物特写、血腥、跳吓或配乐重击的恐怖片",
+      "需要显像管扫描线、红绿蓝栅格或字符终端质感（改用荧光字符终端一式）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证四比三黑边恒为纯黑、屏上字全在仓库字体子集或卡内点阵表里、场景主色落在黄色一族且唯一饱和色只给导航灯牌、走廊尽头沉入暗处、跟踪撕裂前后屏显时间跳变而电量下降、对焦锁定时才看得见远处的影子、屏息时手持晃动全停、熄灯后自动曝光过冲再回落、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整片都亮，读起来像医院走廊，没有空旷感",
+      "fix": "隔断按网格随机留缺口，走廊尽头的大厅成片死灯，雾色跟着局部灯光变暗，远处沉进黑里而不是一面亮墙"
+    },
+    {
+      "symptom": "行抖动把告示上的字抖成斜体，读不出来",
+      "fix": "行抖动压在三分之一像素以内；拍告示时把机身降到和纸面平行，不俯拍"
+    },
+    {
+      "symptom": "屏显字跟着桶形畸变一起弯，看起来像贴在画面里的道具",
+      "fix": "桶形畸变和暗角只作用于画面，屏显字在机芯处理之后按点阵直接压上"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#camcorder-yellow-corridor"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-camcorder-yellow-corridor"
+  ]
+}

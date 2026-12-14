@@ -1,0 +1,155 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-faceted-islet-turntable",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "棱面小岛转台：正交等距视角下少面数平涂小岛缓慢转动，地块与房屋踩着十六分音符一块块落成，光的颜色就是钟",
+  "intent": "在北冥的海上用尖顶六边形柱、方盒房、三棱坡顶、锥形松和二十面体圆树搭一座渔村小岛，全片一镜到底的正交转台：拂晓空海里地块按十六分音符一格格破水而出（先慢后快）、圭表与房屋叠落带弹跳和保体积挤压、树木弹出，太阳按真实日行轨迹扫过一天，圭表的影子正午指北，暮色里窗灯一盏盏亮起，入夜鲲尾从岛边破水而立，片名两字像地块一样从水线下升起",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-faceted-islet-turntable/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-faceted-islet-turntable/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-faceted-islet-turntable/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-faceted-islet-turntable/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "turnRate": {
+      "type": "number",
+      "unit": "deg/s",
+      "range": [
+        2,
+        20
+      ],
+      "default": 9,
+      "coupling": "none"
+    },
+    "facetJitter": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.1
+      ],
+      "default": 0.04,
+      "coupling": "none"
+    },
+    "tiltShiftPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        6
+      ],
+      "default": 2.4,
+      "coupling": "resolution"
+    },
+    "gradeSaturation": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.8,
+        1.3
+      ],
+      "default": 1.06,
+      "coupling": "view-transform"
+    },
+    "seaColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2E8FA8",
+      "coupling": "view-transform"
+    },
+    "lampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFC27A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、96 BPM 的十六分音符格给出正交相机（方位匀速转、仰角与取景高度平滑变化，投影永不变透视）、钟点与由钟点算出的日月方向和天光色、每块地块与每个道具的落成时刻与音高、窗灯亮度、鲲尾与片名的到达状态的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用自带正交投影与画家算法画屏幕空间天色渐变、随世界转动的棱面海与浅滩、按地面深度排序的六边形柱与平涂道具、贴地平面投影影子、窗灯辉光与轻移轴，以及 object.process(rgba, [W, H]) 的随时段变化的粉彩调色与暗角",
+      "所有面一面一色、不贴图、不描黑边；到达只靠位置与缩放曲线，落成后不再移动"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要把一个小世界当作摆件从各个侧面看一遍：搭建过程本身就是表演的建设类、规划类、季节与一天的时间流逝、产品或聚落的组装、安静治愈的世界观短片"
+    ],
+    "notWhen": [
+      "需要透视纵深与真实照片质感、圆滑卡通着色、方块体素游戏感、黑色描边的扁平插画或大段文字说明"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、所有落成事件都在十六分音符格上且每格至多一件并带五声音阶音高、地块先于其上道具落成且密度由八分加速到十六分、破水与叠落与弹出三种到达曲线收敛到静止且叠落挤压保体积、投影每帧都是正交且方位按设定角速度匀速转、钟点单调且正午太阳最高时圭表影子指向正北且最短、任意时段任意朝向的面都不出纯黑、窗灯按落成顺序点亮、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "海一直铺到画面顶上，出现一条硬地平线，像透视照片",
+      "fix": "天色用屏幕空间竖向渐变，海面按画面高度在上三分之一处融进同一渐变，投影保持正交、只改取景高度来推拉"
+    },
+    {
+      "symptom": "地块之间糊成一整块、看不出是一格一格",
+      "fix": "每格柱半径缩一点留缝，顶面盖一层薄唇色、侧面越近水越暗，每格明度抖动几个百分点"
+    },
+    {
+      "symptom": "几件东西落在同一个拍点上，节奏发糊",
+      "fix": "所有落成事件排在十六分音符格上，每格至多一件，加速靠加密度（八分到十六分），不靠提速"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#faceted-islet-turntable"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-faceted-islet-turntable"
+  ]
+}

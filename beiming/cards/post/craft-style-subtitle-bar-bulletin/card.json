@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-subtitle-bar-bulletin",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "字条快讯：大字条逐块砸入、唯一关键词色块与静音可读的快讯画面",
+  "intent": "画面铺满一层统一调色的“素材”，大号中文字条贴左下角逐块砸入、每条只有一个关键词落进亮黄色块，下面一行英文；第 4 帧就亮出全片最大的数字并滚到位，台标、来源条与素材署名常驻边角；剪辑全落在一拍一格的网格上，只用硬切、定格白闪、分屏与圈注推近，静音也看得懂",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-subtitle-bar-bulletin/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-subtitle-bar-bulletin/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-subtitle-bar-bulletin/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-subtitle-bar-bulletin/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "bpm": {
+      "type": "number",
+      "unit": "bpm",
+      "range": [
+        96,
+        144
+      ],
+      "default": 120,
+      "coupling": "none"
+    },
+    "keyColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFC52E",
+      "coupling": "view-transform"
+    },
+    "alertColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F2483A",
+      "coupling": "view-transform"
+    },
+    "grade": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.12
+      ],
+      "default": 0.035,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染整幅快讯画面（素材层、统一调色与压暗、字条、台标、来源条、署名、数字钩子、定格、分屏与圈注），或调用 object.process(rgba, [W, H]) 把任意画面过同一层调色、字条压暗与颗粒，作为可以直接压字条的素材底"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "静音也要看懂的社交快讯、报告解读、数据短讯：一句一条大字幕，每条一个关键词，数字一出现就带来源"
+    ],
+    "notWhen": [
+      "需要主播、演播室、滚动字幕条或台标动画的电视新闻包装",
+      "整片都是图表、没有素材底的数据叙事"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证剪点全落在一拍网格上、每条字条单行且至多一个关键词并在屏上停够、第 4 帧已有数字钩子且计数单调滚到位、定格后画面时间冻结并降饱和、分屏两侧数字与回复台账自洽、屏上每个字都在仓库字体子集里且英文全由描线字形绘出、调色偏暖并压暗字条区、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "中文字条折成两行，画面变成幻灯片",
+      "fix": "一条只放一行，超过约 14 个字就拆成两条；关键词只给一个色块"
+    },
+    {
+      "symptom": "字条、数字和英文用了字体子集外的字，浏览器回退到系统字体，换机器出片不同",
+      "fix": "中文只用仓库思源黑体子集里有的字，数字用 Barlow 子集，英文全部由卡里的描线字形画出，缺字形就报错而不是回退"
+    },
+    {
+      "symptom": "数字没有来源、或者计数滚动时数字左右抖",
+      "fix": "数据镜头里来源条和数字同框；数字按固定字宽逐位排，滚动时只换字不挪位"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#subtitle-bar-bulletin"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-subtitle-bar-bulletin"
+  ]
+}

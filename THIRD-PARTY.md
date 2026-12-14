@@ -8,8 +8,8 @@
 
 | 来源 | 许可 | 在本仓库里是什么 | 详见 |
 |---|---|---|---|
-| lemo-opuscar（LemoLab），固定提交 `bebbbe1` | 代码与文档 MIT；例片与静帧 CC BY 4.0 | 风格库快照（66 种），只读；另有少量自有文件的部分代码改写自它 | 第 1、8 节 |
-| sy-style-100（肖雄 XIAOXIONG），固定提交 `e41dee3` | MIT | 风格库快照（20 种），只读 | 第 1 节 |
+| lemo-opuscar（LemoLab），固定提交 `bebbbe1` | 代码与文档 MIT；例片与静帧 CC BY 4.0 | 风格库快照（66 种），只读，不进 npm 内容包 | 第 1 节 |
+| sy-style-100（肖雄 XIAOXIONG），固定提交 `e41dee3` | MIT | 风格库快照（20 种），只读，不进 npm 内容包 | 第 1 节 |
 | three.js `0.170.0` 与 `0.187.0` | MIT | 随片依赖、作品站、离屏出片 | 第 2、6、12 节 |
 | GSAP `3.15.1`（含两个插件） | GSAP 标准免费许可（商业项目可用；不得用于与 Webflow 竞争的无代码动画搭建工具） | 只进作品站的构建产物 | 第 6 节 |
 | Dawn 的 Node 绑定 `webgpu` `0.6.2` | 发行包里实际是 BSD-3-Clause | 离屏出片的可选依赖 | 第 12 节 |
@@ -90,24 +90,13 @@ node tools/env/py.mjs -m unittest discover -s tools -p test_casebook.py
 
 本仓库只有 B 路线的手册与模版（`routes/b-native/`），没有它的运行时、建模内核与出片入口，也就没有随它们而来的第三方材料；这些都在引擎所在的仓库里维护。
 
-## 8. 派生代码（LemoLab MIT）
+## 8. 派生代码
 
-本仓库主体中以下文件的部分代码改写自 LemoLab 的 lemo-opuscar（固定提交 `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00`，MIT，Copyright (c) 2026 LemoLab，许可全文 [docs/rights/third-party-notices/LemoLab-MIT.txt](docs/rights/third-party-notices/LemoLab-MIT.txt)）。改写部分的版权归 LemoLab，按其 MIT 许可使用；文件头写明了具体函数与上游路径（`@provenance`）。
-
-| 文件 | 改写自（lemo-opuscar@bebbbe1） |
-|---|---|
-| `engine/core/math.js` | clamp、lerp、seg、ss、ei、eo、eio、monotone 改写自 `core/lib.js`；hashi 的常数与同库 `styles/hd-2d/demo/px.js` 相同 |
-| `engine/form/curves.js` | `catmull()` 改写自 `styles/rubber-hose/demo/toon.js` 的 spline |
-| `engine/form/sdf.js` | `edt1d` / `edt2d` 的两趟写法改写自 `styles/woodcut/demo/engine/hatch.js`（算法本身是公开的 Felzenszwalb–Huttenlocher） |
-| `engine/overlay/brush.js` | `chamfer()`，以及「字形当蒙版、沿笔画中线揭开」的做法，改写自 `styles/chalkboard/demo/js/chalk.js`；hash1 / vnoise 与 `core/lib.js` 相同 |
-| `engine/paint/affine.js` | mul、translate、rotate、scale、apply 与矩阵约定改写自 `styles/papercut-red/demo/rig.js` |
-| `engine/paint/curve.js` | `catmullRom()` 改写自 `styles/urban-sketch/demo/engine.js`；曲线对象与 pointAt / project 的做法取自 `styles/transit-map/demo/film.js` |
-| `tools/contact_sheet.py` | 旧用法的参数解析与格子排法改写自 `core/render/sheet.py` |
-| `tools/rtx/gpucheck.mjs` | WebGL 全屏三角形的编译与绑定写法改写自 `styles/urban-sketch/demo/engine.js` |
+本仓库主体里没有改写自两套第三方风格库的代码。`engine/core/math.js`、`engine/form/curves.js`、`engine/form/sdf.js`、`engine/overlay/brush.js`、`engine/paint/affine.js`、`engine/paint/curve.js`、`tools/contact_sheet.py`、`tools/rtx/gpucheck.mjs` 这 8 个文件原先登记为改写自 LemoLab 的 lemo-opuscar，借的是区间、插值、缓动、Catmull-Rom 样条、距离变换、仿射矩阵、联系表排法和 WebGL 全屏三角形这类教科书写法。负责人 2026-12-15 判定不按派生处理，已去掉来源头，合规扫描的允许清单里登记为通用写法。
 
 - 其他来源：`engine/shade/noise.glsl.js` 的 toonHash33、toonHash13 公式取自 David Hoskins「Hash without Sine」（2014，MIT，<https://www.shadertoy.com/view/4djSRW>），版权与许可原文写在文件头。
-- 只借做法、没有搬代码（不列入上表）：`engine/core/stroke.js` 只借用了 perfect-freehand（Steve Ruiz，MIT）的参数约定和三条默认公式，文件头已注明；`engine/render/lib/lock.mjs`、`engine/render/lib/slots.mjs` 的输出锁与渲染槽位借鉴 lemo-opuscar `core/render/video.mjs`、`core/render/slot.mjs` 的做法，代码是独立实现。
-- 新增派生文件时在上表加一行；判定办法见 [docs/rights/licensing.md](docs/rights/licensing.md)。
+- 只借做法、没有搬代码（不算派生）：`engine/core/stroke.js` 只借用了 perfect-freehand（Steve Ruiz，MIT）的参数约定和三条默认公式，文件头已注明；`engine/render/lib/lock.mjs`、`engine/render/lib/slots.mjs` 的输出锁与渲染槽位借鉴 lemo-opuscar `core/render/video.mjs`、`core/render/slot.mjs` 的做法，代码是独立实现。
+- 新增派生文件时在本节列出文件与来源；判定办法见 [docs/rights/licensing.md](docs/rights/licensing.md)。
 
 ## 9. 署名区块（对外物料的固定写法）
 

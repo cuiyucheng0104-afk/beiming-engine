@@ -1,0 +1,150 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-exploded-parts-callout",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "零件爆炸标注：暗棚里的器物沿轴线逐层升起，名字和尺寸挂在零件上",
+  "intent": "在石墨灰无缝背景前逐像素求交一只按毫米建模的航海罗盘：主光、跟随镜头的冷色轮廓光与灯条反射把黄铜、木座、纸质方位盘和漆面指针各自的材质拍出来；开场指针带阻尼摆回北方并在合拢的器物上画出透视尺寸线，随后螺钉成波、五层自上而下沿轴线升起，右侧固定一列用引线挂上编号、零件名和一行规格，舱灯暗下时方位盘夜光点亮，结尾停成一张逐件标注的零件图",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-exploded-parts-callout/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-exploded-parts-callout/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-exploded-parts-callout/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-exploded-parts-callout/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F0683A",
+      "coupling": "view-transform"
+    },
+    "explodeGap": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "liftStagger": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.1,
+        0.3
+      ],
+      "default": 0.18,
+      "coupling": "none"
+    },
+    "cardGlow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 一拍一输出轨道相机、各层升起量、指针方位、跟随镜头的灯架强度与标注、尺寸线时序 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 逐像素求交渲染器物并在 Canvas2D 上画引线标注、透视尺寸线与片名，object.process(rgba, [W, H]) 为任意画面施加随主光变化的影棚石墨调子、暗角与高光晕"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一件器物或产品拆开讲清结构：零件沿一条轴线逐层散开、每件挂上名字与尺寸，并用连续环绕的镜头和真实的材质光感呈现"
+    ],
+    "notWhen": [
+      "需要线稿、蓝图或平涂说明书那样画出来的而不是拍出来的画面",
+      "需要分镜切换、幻灯片式文字页或把数字列成表格放在器物旁边"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证各层自上而下依次起升且合拢时零间距、散开后层间距均匀、相机插值不冲过关键帧、标注列横坐标全片不变且每块牌子完整留在画面内、规格数字与模型尺寸一致、背景比器物暗、强调色只出现在指针北半段、屏上文字全部落在仓库字体子集或代码字形里、乱序求值一致及越界参数拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "黑色或深色零件在深灰背景上消失",
+      "fix": "深色件抬到深灰而不是纯黑，并靠跟随镜头的冷色轮廓光与背后灯条的反射把边缘勾出来"
+    },
+    {
+      "symptom": "相机经过慢下来的停点时冲过头再回来，停住的镜头不稳",
+      "fix": "关键帧逐分量用单调三次插值，斜率按相邻差分修正，不用会冲过头的样条"
+    },
+    {
+      "symptom": "散开后层间距忽大忽小，薄零件还卡在外壳里",
+      "fix": "按每层合拢时的竖向范围自下而上累加升起量，让相邻两层包围盒之间的净空相等，不给每层写死固定升起量"
+    },
+    {
+      "symptom": "标注牌随镜头横向漂移、叠在一起或被裁出画面",
+      "fix": "牌子固定在右侧一列，按锚点的投影高度排序后，在最小间距约束下取离锚点最近的排法（保序回归），整列再整体平移回安全区"
+    },
+    {
+      "symptom": "屏上出现字体子集里没有的字，浏览器悄悄换成系统字体",
+      "fix": "零件名用代码画的等线字，规格只用子集里的数字与字母，自测逐字核对子集字表"
+    },
+    {
+      "symptom": "泛光在高光边上出现红黄彩边",
+      "fix": "按亮度取阈值并按比例保留原色，不按通道分别减阈值"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#exploded-parts-callout"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-exploded-parts-callout"
+  ]
+}

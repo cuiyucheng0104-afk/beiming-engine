@@ -1,0 +1,156 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-primary-form-sheet",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "原色构成海报：漆成红黄蓝黑的胶合板悬在画室里，镜头绕到唯一的机位时拼成一张平面海报",
+  "intent": "把一张圆、方、三角拼成的原色海报拆成十七块漆过色的胶合板，按不同远近悬在暖白纸面的画室里：同一个圆被劈成两半挂在一前一后，同一条海平线断成三截，从侧面看只是一座零散的抽象雕塑。镜头从斜上方绕着它转，木板踩着 120 BPM 的拍子一块块翻正、露出层叠的木边，到第 13 拍镜头落进唯一的机位，所有碎片在画面上严丝合缝地拼成一张平面海报：鲲的蓝色脊背露出海平线，红日挂在右上，黄色尾鳍翘起，一串黑点是喷起的水柱；对齐那一下景深收到最小、画面轻轻一震。之后 K、U、N 三块字母板一拍一块翻进来，题字「远航未止」从左往右划开，朱红的「北冥」印章盖下，四角裁切线把整张版面框住，镜头极慢地推近一点",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-primary-form-sheet/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-primary-form-sheet/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-primary-form-sheet/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-primary-form-sheet/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "orbitDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        20,
+        75
+      ],
+      "default": 52,
+      "coupling": "none"
+    },
+    "shadowSoft": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.026,
+      "coupling": "resolution"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.2,
+      "coupling": "none"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E9E1D0",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps（渲染器给了交付帧率就跟它走）给出环绕机位（眼睛、看点、焦距、滚转、对齐那一下的震动）、景深光圈、十七块板各自的翻转角、缩放和下落、题字划开进度、印章盖下进度与裁切线的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：用 math3d 的视图矩阵把画室的墙、地和每块板投到画面上，先画墙地与多次偏移叠出的软影，再按远近画每块板的分层木边和朝镜头的漆面（朝光亮、背光暗、转到某个角度时闪一下高光），离焦的板按光圈虚化，对齐后在屏幕空间压题字、印章和裁切线；以及 object.process(rgba, [W, H]) 给任意画面加逐帧颗粒、纸纤维和暗角",
+      "海报只用红、黄、蓝、黑四种漆色加暖白纸墙；拼合的那个机位必须让每块板的投影与设计稿的位置重合，题字只用仓库字体子集里有的字"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "片头、章节卡、品牌或展览海报的揭晓：先给观众一堆看不懂的碎片，再用一次运镜把它们拼成一个图形或一句话；也适合讲「换个角度才看得懂」「零件凑成整体」「视角决定结论」这类科普与发布会开场"
+    ],
+    "notWhen": [
+      "需要人物表演、写实场景或大段文字说明，画面必须一直看得懂、没有拼合前的抽象段落，或者镜头要自由走位而不是落到一个固定机位"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、对齐机位上每块板的轮廓投影都落回设计稿位置（推近后按同一比例放大）、对齐之前劈开的圆和断开的海平线在画面上明显错开且错位随镜头靠近单调变小、板按拍子一拍一块翻进来、各板远近拉开且互不重叠、漆色只有红黄蓝黑四种、对齐时光圈收到零、跟随交付帧率换算时间、屏上文字全在仓库字体子集里、renderCanvas 每帧画得完且没有 NaN",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "镜头落到机位后，劈开的两半圆之间留着一条缝或错开一点",
+      "fix": "每块板的位置和大小按它离对齐机位的距离等比放大（距离除以焦距），对齐后的推近只改焦距、不挪机位，震动在三分之一秒内衰减干净"
+    },
+    {
+      "symptom": "从侧面看所有板挤在一个平面上，看不出是一座雕塑",
+      "fix": "相邻碎片的远近至少差半个单位，同一个形状劈出来的两半一前一后放，整体远近跨度三个单位以上"
+    },
+    {
+      "symptom": "拼成海报后漆色发灰发暗，不像印出来的原色",
+      "fix": "朝镜头的漆面在对齐机位上的受光系数正好为一，只在翻转和绕行时才变亮变暗；软影只落在墙和地上，不压在漆面上"
+    },
+    {
+      "symptom": "翻转中的板只剩一道细线，或者转过头露出没上漆的背面",
+      "fix": "两面都上漆，木边按五层胶合板分深浅两色画，翻转用带一点过冲的弹簧，在拍点前一点开始、拍点上落定"
+    },
+    {
+      "symptom": "题字或印章用了字体子集里没有的字，回退成系统字体",
+      "fix": "屏上文字写进白名单并在自测里逐字查子集；字母板 K、U、N 用代码画成几何字形，不用字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#primary-form-sheet"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-primary-form-sheet"
+  ]
+}

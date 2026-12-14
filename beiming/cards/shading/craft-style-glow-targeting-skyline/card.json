@@ -1,0 +1,171 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-glow-targeting-skyline",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "霓虹瞄准都市：激光扫描把夜城扫成发光点云，整套飞行仪表叠在上面，瞄准框踩拍收紧、锁定目标",
+  "intent": "夜里一架巡检无人机沿运河飞进北冥港城：一道激光扫描脉冲从机身推开，前锋一圈冷白，两岸楼群、桥、霓虹刀片招牌、运河水面和港口吊机被逐层扫成近青远紫的叠加发光点云；同时整套飞行仪表按顺序通电：四角框、顶部航向带、两侧高度与地速带、俯仰梯、径向扫描雷达与遥测卡。瞄准框在楼间咬住一只掠过的大鹏，踩 120 BPM 每两拍一声回波收紧一档，冷青转琥珀，第三声后一拍锁定成粉红菱形并放出一圈脉冲环；故障切片一闪，无人机倾斜转向出海，「北冥」毛笔题字带红青错位落在下方。整片只有点、线与字，没有实面，扫描线与暗角压在最上层",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-glow-targeting-skyline/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-glow-targeting-skyline/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-glow-targeting-skyline/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-glow-targeting-skyline/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "scanSpeedMps": {
+      "type": "number",
+      "unit": "m/s",
+      "range": [
+        120,
+        400
+      ],
+      "default": 230,
+      "coupling": "none"
+    },
+    "pointGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.4,
+        1.8
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "hudColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#4DE8FF",
+      "coupling": "view-transform"
+    },
+    "lockColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FF4596",
+      "coupling": "view-transform"
+    },
+    "glitchGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "scanlineDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.2,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.45,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 给出飞行相机（位置与偏航、俯仰、横滚）、扫描脉冲与回波环的原点和半径、大鹏的位置与扑翼角、瞄准框各档尺寸与颜色角色、仪表通电量与读数、故障量与片名出场量 tracks.styleState；合成宿主先 apply(f, dt) 定帧，再调 object.renderCanvas(ctx2d, [W, H], state) 用逐像素 JS 叠加点云、用 Canvas2D 画仪表与笔画字，最后由 object.process(rgba, [W, H]) 施加故障切片、红蓝错位、扫描线、滚动亮带与暗角"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "机器视角的夜间城市与港口：无人机巡检、搜寻与追踪、激光测绘被“看见”的那一刻、科幻片头与游戏化的识别锁定段落；需要观众跟着一个目标被一步步认出来"
+    ],
+    "notWhen": [
+      "白天写实街景、需要实面材质与阴影的建筑展示、真实测量数据要当证据讲的勘测片；或者只想要一块安静的读数面板而不要飞行与锁定"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；拍点全部落在 120 BPM 整拍上且是 30 fps 的整帧；扫描脉冲之前点云一个点都不出现、扫过的点不会再消失；瞄准框的基准尺寸从出现到锁定只缩不涨、颜色只按冷青→琥珀→锁定色前进、锁定后不再抖；目标全程在画面安全区里；建筑点只用冷色一族、暖色只给窗灯招牌与信标；故障只在故障窗内出现；扫描线按行压暗；相机全片不停不跳；屏上每个字都在仓库字体子集或卡内笔画字里",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "点云整片同时出现，像粒子淡入而不是被扫出来",
+      "fix": "每个点只在扫描脉冲走过它之后出现，前锋一圈冷白亮边；回波环只提亮、不负责显隐"
+    },
+    {
+      "symptom": "城市糊成一团亮雾，看不出楼",
+      "fix": "楼用楼层环、四角立线和屋顶边三种线索拼出来，角线最亮；按深度近青远紫并加雾衰减，远处自然变暗变稀"
+    },
+    {
+      "symptom": "瞄准框平滑缩小，看不出“被认出来”的节奏",
+      "fix": "瞄准框每声回波咬紧一档并白闪一下，颜色冷青→琥珀→锁定色只前进不后退，锁定那一拍转成菱形、放一圈脉冲环、抖动归零"
+    },
+    {
+      "symptom": "仪表上的英文字母回退成系统字体，换机器出片不一样",
+      "fix": "仓库字体子集只有数字和少数字母，仪表的拉丁字母一律用卡内的笔画字画，汉字只用子集里有的字"
+    },
+    {
+      "symptom": "故障特效从头抖到尾，画面一直不稳",
+      "fix": "故障只放在三个事件上（第一声回波、锁定、转向出海），其余时间只留扫描线和暗角"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#glow-targeting-skyline"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-glow-targeting-skyline"
+  ]
+}

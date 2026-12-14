@@ -1,0 +1,122 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-figure-sign-loop",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "标识小人循环：圆头粗笔小人踩拍做循环动作，格子花纹整行错位",
+  "intent": "用同一套圆头粗笔画的标识小人逐卡做一个循环动作（摇橹、升帆、收网、挑担回港），关键姿态落在整拍上；背景是五阶同色相的方格花纹，节点大圆跨格、半数格子嵌小图案，整行左右交替错位并承担网格转场；大字由代码按同一笔画画出，角落带读数与刻度条；提供数据态求值、1280x720 合成画布与纯像素五阶色加整行错位滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-figure-sign-loop/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-figure-sign-loop/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-figure-sign-loop/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-figure-sign-loop/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "tempoBpm": {
+      "type": "number",
+      "unit": "bpm",
+      "range": [108, 132],
+      "default": 120,
+      "coupling": "none"
+    },
+    "gridRows": {
+      "type": "integer",
+      "unit": "cells",
+      "range": [5, 8],
+      "default": 6,
+      "coupling": "resolution"
+    },
+    "motifDensity": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.2, 0.8],
+      "default": 0.52,
+      "coupling": "none"
+    },
+    "farLimbMix": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.2, 0.6],
+      "default": 0.4,
+      "coupling": "none"
+    },
+    "creamColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f7f1e3",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 与节拍计算镜头表、网格转场进度、每行花纹错位、遮罩上滑进度与标识小人关节坐标 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 渔人一日短片与 object.process(rgba, [W, H]) 五阶色整行错位滤镜",
+      "人物、道具与环境只在文字栏右侧；浅色相配深字深人，深色相配奶白；转场只走网格（整行滑、整列落、格角四分之一圆、方砖翻转）"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "公共服务、行业流程与器物科普的目录式短片、品牌与活动识别片、用标识和小人讲一件事的说明片"
+    ],
+    "notWhen": [
+      "需要人物表情、写实质感、景深与三维运镜，或画面以长篇正文为主的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、切点落整拍、动作两拍一圈首尾相接、人物不进文字栏、五阶色阶单调与字底对比度、屏上文字全在字库子集里、滤镜只出色阶内颜色",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#figure-sign-loop"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-figure-sign-loop"
+  ]
+}

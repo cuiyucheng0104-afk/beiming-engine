@@ -1,0 +1,169 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-frosted-gradient-bead",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "磨砂渐变珠：弥散霞光渐变底上会融合、分裂、放大的半透明磨砂玻璃珠",
+  "intent": "先用 Canvas2D 画一张有清晰细节的弥散渐变背景（大色团、极光带、海图细线、星点、毛笔大字），再逐像素把一组圆角形体当成玻璃盖上去：形体的有向距离经平滑并集融成液态玻璃，边缘斜面把背景向内折射并在最外一圈分出红蓝边，珠身磨砂模糊并带一点乳白，左上一道主高光、右下一道内反光，下方落软投影；透镜珠不磨砂，中心放大背景",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-frosted-gradient-bead/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-frosted-gradient-bead/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-frosted-gradient-bead/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-frosted-gradient-bead/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "frost": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.65,
+      "coupling": "none"
+    },
+    "refraction": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.2,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "dispersion": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "rimLight": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.6
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "meltRadius": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        80
+      ],
+      "default": 44,
+      "coupling": "none"
+    },
+    "warmGlow": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FF8A3C",
+      "coupling": "view-transform"
+    },
+    "coolGlow": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#3E55FF",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 画弥散渐变背景、逐像素盖玻璃并写玻璃上的文字，或调用 object.process(rgba, [W, H]) 把当前帧的这组玻璃形体盖到任意画面上"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要现代界面那种半透明磨砂玻璃：信息卡、按钮、滑块、指示珠浮在柔和的彩色渐变上，形体之间像液体一样融合、分裂、拉伸",
+      "需要一颗透明透镜珠在画面上游走、把底下的字和星点放大给人看"
+    ],
+    "notWhen": [
+      "需要真实三维玻璃器物、厚玻璃色散与焦散（改用折射瓶体渲染一式）",
+      "背景是纯色或没有细节：玻璃只会变成一块灰白色，看不出折射和磨砂"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部落在仓库字体子集里、平滑并集让靠近的两颗珠长出液桥而硬并集不会、透镜珠中心放大背景、边缘红蓝分离随参数开关、磨砂压低细节反差而透镜珠保持清晰、左上主高光亮于右下、投影只落在形体下方、故事节点（三珠落下融成面板、浮球串、透镜放大鲲星、滑珠到港计数归零）、全片形体逐帧位移连续、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "玻璃盖在纯渐变上只是一块发白的半透明圆角块，看不出是玻璃",
+      "fix": "背景里必须有清晰的细东西让玻璃去弯：细网格、星点、地平线、大字；折射只在边缘一圈斜面里最强，中间只轻微放大"
+    },
+    {
+      "symptom": "大面积渐变出现一圈圈色阶断层",
+      "fix": "整帧最后加幅度约四分之三级的确定性抖动噪点，色团用大半径柔边渐变而不是硬边圆"
+    },
+    {
+      "symptom": "两颗珠相碰时直接穿插或硬切成一个大块，不像液体",
+      "fix": "形体距离用带半径的平滑并集合并，靠近时先长出液桥再融合，分开时液桥拉细再断；融合半径和珠子半径同一个量级"
+    },
+    {
+      "symptom": "磨砂开太大，所有玻璃都糊成一片，边缘的折射和红蓝边也被抹掉",
+      "fix": "磨砂只作用在珠身采样上，高光和描边在磨砂之后叠加；透镜珠不磨砂，和磨砂面板形成对比"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#frosted-gradient-bead"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-frosted-gradient-bead"
+  ]
+}

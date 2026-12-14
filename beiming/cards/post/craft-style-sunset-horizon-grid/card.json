@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-sunset-horizon-grid",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "落日地平线：紫红条纹落日、发光透视网格海面与录像带质感的夜航",
+  "intent": "贴着发光网格海面向一轮被横条切开的紫红落日低飞：天空从地平线的珊瑚粉经品红、紫到深靛，两侧是只画线框的山脊，近处航标灯柱掠过；整幅画面再过一层霓虹辉光与家用录像带机芯（色度向右拖、行抖动、跟踪带、扫描线、暗角）并压上点阵屏显",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-sunset-horizon-grid/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-sunset-horizon-grid/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-sunset-horizon-grid/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-sunset-horizon-grid/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "gridColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FF3DC8",
+      "coupling": "view-transform"
+    },
+    "peakColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#3CE6FF",
+      "coupling": "view-transform"
+    },
+    "cruiseSpeed": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        3,
+        14
+      ],
+      "default": 7,
+      "coupling": "fps"
+    },
+    "sunBands": {
+      "type": "integer",
+      "unit": "none",
+      "range": [
+        3,
+        12
+      ],
+      "default": 7,
+      "coupling": "none"
+    },
+    "tapeWear": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.45,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 画出落日、网格海面、线框山脊和片名，或调用 object.process(rgba, [W, H]) 把任意画面过一遍霓虹辉光与录像带机芯并压上点阵屏显"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要八十年代复古未来感：夜色、紫红落日、无限延伸的发光网格、镀铬大字和录像带回放质感，用于片头、音乐片段、怀旧科技题材"
+    ],
+    "notWhen": [
+      "需要写实光照、真实材质或白天自然色的场景",
+      "需要冷静可读的信息图或大段文字说明（辉光和色度拖影会吃掉小字）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证落日横条只切下半轮且越往下越宽、天空明度从地平线向天顶递减且全片不出现绿色、海峡始终平坦而两侧山脊升起、网格纵线汇聚于地平线上的灭点、鲲在最高点时落在日轮之内而出水前与落水后都不在水面之上、落水后才有涟漪且波前按水速外扩、录像带机芯奇偶行明暗交替且色度只向右拖、屏上字全在仓库字体子集或卡内点阵表里、磁带噪声按 30 Hz 换花样、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "地平线附近网格线挤成一团闪烁的摩尔纹",
+      "fix": "网格线随距离同时变细、变淡、并向地平线的粉色雾气混色，远处横线自然熔成一条亮带而不是一根根抖动的细线"
+    },
+    {
+      "symptom": "落日条纹等宽等距，读起来像百叶窗而不是落日",
+      "fix": "条纹只切日轮下半部，切口从中线附近的一丝细缝向下逐条加宽，并缓慢向下滑动"
+    },
+    {
+      "symptom": "辉光把镀铬片名和屏显字一起糊掉",
+      "fix": "辉光只取高亮部分、先于录像带处理加上；屏显点阵字在机芯处理之后直接压上，不进辉光、不被色度拖影"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#sunset-horizon-grid"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-sunset-horizon-grid"
+  ]
+}

@@ -1,0 +1,151 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-smooth-vector-blobs",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "平滑矢量图形：无描边的圆润平涂色块，一镜到底穿过层层嵌套的画中世界再回到起点",
+  "intent": "把一段要一口气看完的短片做成无描边的圆润矢量动画：所有形体都是填色的圆、胶囊、圆角矩形、圆角多边形和样条团块，没有线框、渐变、模糊和位图；体积只靠同色系的分档色阶（同心光晕圆盘、横向色带、裁在形体里的一块深一档的面）和半透明的平涂叠层（偏移投影、镜面反光、灯塔光束）表现；镜头在对数空间里一镜到底，从静止加速、匀速巡航、再减速停回静止，依次穿过四个世界的入口（望远镜镜片、灯塔窗、航海日志的插图页、鲲的眼睛），每个入口都正好装下下一个 16:9 世界，最后一个世界里映出的又是第一个世界，于是结尾正好回到开头那一帧，循环无缝；只有正在满屏的那个世界的远层按深度滞后放大形成视差，入口上的反光、窗棂和书签在穿过前融化；循环合拢后标题牌与印章弹出定格",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-smooth-vector-blobs/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-smooth-vector-blobs/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-smooth-vector-blobs/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-smooth-vector-blobs/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "parallax": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1.5],
+      "default": 1,
+      "coupling": "none"
+    },
+    "roundness": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.4, 1.6],
+      "default": 1,
+      "coupling": "none"
+    },
+    "shadowAlpha": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.4],
+      "default": 0.16,
+      "coupling": "none"
+    },
+    "flatten": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1],
+      "default": 0.85,
+      "coupling": "none"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F2614C",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 只凭帧号算出镜头在对数空间里走了多深、当前满屏的是哪个世界、在这个世界里推进了多少、定点、入口附属物的融化程度和标题牌印章的弹出比例",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用 Canvas2D 只填色、不描边地画整段 10 秒短片，object.process(rgba, [W, H]) 把任意画面按当前世界的色板压平成平涂色块",
+      "屏上文字只用仓库字体子集里已有的字：思源黑体写「远航」，马善政只写「北冥」，不写回退字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "想要明亮、干净、亲切的扁平插画动画：品牌片头、科普小故事、产品场景串联、节日短片",
+      "一镜到底的嵌套穿越：从一件器物的镜面、窗口、屏幕或眼睛里钻进下一个场景，可以首尾相接做成循环"
+    ],
+    "notWhen": [
+      "需要写实光影、材质纹理、柔和渐变或景深虚化的画面",
+      "需要手绘笔触、墨线轮廓或印刷错版味道的画面",
+      "需要大段文字或密集数据的讲解"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证整片只有填色没有描边、不用渐变位图与模糊、长方形全部带圆角且圆角不小于短边的一成二、实心长条只用作贯穿画面的背景色带、每帧实心色数受控；光晕色阶由外向内逐档变亮；四个入口都正好装下 16:9 世界、圆形入口的内接画框四角落在圆上、推到底时入口正好铺满屏幕；镜头对数深度只增不减、每帧增量不超过巡航速度、首帧与循环合拢后的镜头完全相同、每个世界至少停留一秒；视差层在静止时不缩放、推进时不露边；入口附属物只在当前世界淡出；屏上字全部来自仓库字体子集；压平滤镜把像素拉向当前世界的色板，以及乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "画面像带描边的卡通或线稿，形体靠黑线分开",
+      "fix": "不描边：相邻形体用明度或色相拉开，细东西（眉毛、桅杆、窗棂）画成填色胶囊；自测拦截任何描边调用"
+    },
+    {
+      "symptom": "用渐变和模糊做光，扁平味道没了",
+      "fix": "光源周围叠两三层同心圆盘，每层比外面亮一档；反光、光束、投影用半透明的平涂形状"
+    },
+    {
+      "symptom": "嵌套世界交接时跳一下，或者入口圆角在屏幕四角漏出上一层",
+      "fix": "入口宽高比固定 16:9，圆形入口用内接画框且四角落在圆上，圆角入口裁切区外扩圆角的三成；推到底那一帧入口正好铺满屏幕再换下一个世界"
+    },
+    {
+      "symptom": "远景和近景一起放大，像平面图片被拉近，没有纵深",
+      "fix": "只给正在满屏的世界加视差：远层按深度滞后放大，入口所在的那一层和入口前的东西不滞后，保证交接处像素对得上"
+    },
+    {
+      "symptom": "穿过入口时窗棂、反光把下一个世界挡住",
+      "fix": "入口上的附属物在推进到这一层的五成以后开始融化，九成时全部消失；嵌套在里面的世界不融化"
+    },
+    {
+      "symptom": "字体子集里没有的字被浏览器悄悄换成系统字体",
+      "fix": "字体名只写一个、不写回退，屏上只放子集里已有的字，自测逐字核对字形表"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#smooth-vector-blobs"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-smooth-vector-blobs"
+  ]
+}

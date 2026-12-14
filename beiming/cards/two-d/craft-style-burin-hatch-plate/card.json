@@ -1,0 +1,129 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-burin-hatch-plate",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "刻刀排线铜版：明暗全靠刻线疏密与粗细，水彩淡彩最后手工上色",
+  "intent": "以单色刻线完成全部明暗：每根线两端尖、中段鼓，随形体走向排布，由三族线（顺形轮廓线、斜交线、短碎线）按明度门槛逐层叠加，光统一来自左上；轮廓与外缘高光留白，衬线罗马大写字逐字刻出；版面为博物图版式样，双线边框、压印版痕、放大圆框加引线标注、指北针与比例尺；彩色只在全部刻线完成后以透明水彩手工淡染，压在墨线之下、略出界并留水痕。配合铜版近景跟刻刀、揭纸见正像、对数拉远、圆框飞出放大的镜头语法，实现纯代码铜版画短片与任意画面的排线刻版滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-burin-hatch-plate/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-burin-hatch-plate/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-burin-hatch-plate/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-burin-hatch-plate/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "hatchSpacing": {
+      "type": "number",
+      "unit": "px",
+      "range": [2.8, 7.0],
+      "default": 4.2,
+      "coupling": "resolution"
+    },
+    "swellGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.5, 1.8],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "washStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1],
+      "default": 0.8,
+      "coupling": "none"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ede3c7",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#211914",
+      "coupling": "view-transform"
+    },
+    "accentPigment": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#a9483a",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 求出铜版、揭纸、纸面三段表面，刻刀位置与切屑、镜像铜版相机与纸面对数拉远相机、两个放大圆框的飞出与半径、各块水彩的晕开进度 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 铜版画短片与 object.process(rgba, [W, H]) 三族排线刻版加淡彩滤镜",
+      "墨线只用一种墨色，明暗只靠线的疏密与粗细；水彩只在刻线全部完成后出现；标题与图注为代码刻出的衬线罗马大写字，不调用系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "博物图鉴、古籍异兽、器物与机械说明、地图与航海、历史档案、需要庄重精细的单色线刻质感与图版式排版的短片"
+    ],
+    "notWhen": [
+      "需要大面积平涂或渐变、强烈饱和色、快速剪切的动作场面，或大段需要阅读的中文正文"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、刻线两端尖中段鼓的剖面、三族线明度门槛递增、刻刀匀速与镜像铜版开场、圆框半径按对数增长、刻线全部完成后才上色、滤镜在不上色时只出墨与纸两值",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#burin-hatch-plate"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-burin-hatch-plate"
+  ]
+}

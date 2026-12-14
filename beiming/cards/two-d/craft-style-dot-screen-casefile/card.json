@@ -1,0 +1,166 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-dot-screen-casefile",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "网点案卷：档案纸上的套印网点、错位大字与落章",
+  "intent": "把一个题材做成一份逐件呈上的旧案卷：奶黄档案纸打底，明暗只靠两层不同网角的网点点径，大标题逐字弹入并带错位套印影，粗墨线角色慢速沸腾，字幕条、档案角标、网点转场和砸下的印章撑起办案的框架；另附把任意画面印成网点案卷页的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-dot-screen-casefile/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-dot-screen-casefile/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-dot-screen-casefile/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-dot-screen-casefile/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "screenPitchPx": {
+      "type": "integer",
+      "unit": "px",
+      "range": [
+        9,
+        30
+      ],
+      "default": 15,
+      "coupling": "resolution"
+    },
+    "dotReach": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        0.8
+      ],
+      "default": 0.68,
+      "coupling": "none"
+    },
+    "misregPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        12
+      ],
+      "default": 5,
+      "coupling": "resolution"
+    },
+    "boilHz": {
+      "type": "integer",
+      "unit": "Hz",
+      "range": [
+        6,
+        15
+      ],
+      "default": 10,
+      "coupling": "fps"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#EFE4CB",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1D2A42",
+      "coupling": "view-transform"
+    },
+    "stampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#D8432E",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps、120 BPM 给出四页案卷的时间轨：逐字弹入、字幕条、印章落下、镜头抖动与闪光、网点转场、10 Hz 沸腾节拍与每两帧换一次的纸屑",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 渲染 10 秒案卷短片，object.process(rgba, [W, H]) 把任意画面印成档案纸上的两层套印网点"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把题材包装成立案、呈证、结论的解说：科普里的嫌疑对象、物种或器物档案、事故复盘、结论揭晓，语气可以一本正经地搞笑，也可以严肃"
+    ],
+    "notWhen": [
+      "需要柔和渐变、发光或写实光影的画面",
+      "需要整屏网格排版或孔版双色颗粒印的质感（改用对应的式）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、乱序求值确定性与参数敏感；屏上每个字都在仓库字体子集里且不写回退字体；网点转场在切点那一帧盖满、硬切藏在闪光里；印章 0.1 秒砸下并与抖动、封顶 0.5 的闪光同帧；沸腾按 10 Hz 换稿而镜头逐帧动；滤镜里越暗网点越大、中灰没有中间调",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "字和网点跟着角色一起沸腾，字发抖、网点糊成一片",
+      "fix": "沸腾只加在角色和手绘道具的轮廓上，标题、字幕、角标和网点一律不动"
+    },
+    {
+      "symptom": "网点转场在切点那一帧没盖满，露出硬切",
+      "fix": "每颗点的最大半径不小于半个格对角线，并让切点那一帧所有点都处在满格平台上；自测逐点检查"
+    },
+    {
+      "symptom": "屏上用了字体子集以外的字（感叹号、英文缩写等），浏览器回退到系统字体，换机器出片不同",
+      "fix": "屏上文字只从子集里挑字，缺的符号用代码画；字体名不写回退栈，自测逐字核对"
+    },
+    {
+      "symptom": "整屏全白闪光看着像掉帧",
+      "fix": "拍照闪光峰值不过 0.85，盖章闪光封顶 0.5，都在零点几秒里按平方衰减"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#dot-screen-casefile"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-dot-screen-casefile"
+  ]
+}

@@ -1,0 +1,151 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-finger-draw-playboard",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "手绘战术标注：停住比赛画面，在真实画面上画圈、画箭头、铺空当",
+  "intent": "把一段比赛画面做成解说员的战术分析：先照常播放，再倒带、定格，在画面上逐层画出谁（地面上的透视圈）、发生了什么（连线、红色空当、标记箭头、描出的线）和一句结论，然后慢放、再定格，最后两个机位并排定格在同一瞬间；所有标注与画面共用同一台摄像机和同一个推近，数字全部从画面里量出来，外面由台标、比分条、源时码与秒表包装起来",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-finger-draw-playboard/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-finger-draw-playboard/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-finger-draw-playboard/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-finger-draw-playboard/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "oursColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFD21F",
+      "coupling": "view-transform"
+    },
+    "rivalColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#45D3F6",
+      "coupling": "view-transform"
+    },
+    "spaceColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F4473B",
+      "coupling": "view-transform"
+    },
+    "freezeDesat": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.42,
+      "coupling": "none"
+    },
+    "punch": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1,
+        1.08
+      ],
+      "default": 1.035,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 画出整段分析画面（代码搭的比赛画面、同机位的世界坐标标注、包装与转场），然后可调用 object.process(rgba, [W, H]) 给任意画面做母版调色与颗粒"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一段有全景机位的动作拆开讲：比赛复盘、战术讲解、赛艇赛车的超越、港口船队的进出港、任何“看一遍再拆开”的段落"
+    ],
+    "notWhen": [
+      "没有可以先看一遍的动作画面，只有数据（改用数据叙事或图表一式）",
+      "要克制、以时间线为主角的多机位证据片，而不是带包装和热情的解说节目"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部落在仓库字体子集或卡内笔画字库里、每次定格都在播放之后且一次只说一件事、画的顺序是先圈人再画事最后落结论、标注随定格推近与机位贴在画面上、三种身份色各管各的、比分只在越线那一帧翻、秒表按源帧计数、双机位同时到达定格帧、拖尾不超过 0.6 秒、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "定格推近时圈和箭头从船身上滑开",
+      "fix": "标注写在世界坐标的水面上，和船用同一台摄像机投影，再套同一个推近变换；包装和文字卡才放在屏幕坐标里"
+    },
+    {
+      "symptom": "屏上数字和画面对不上（空当写 9 米，量出来却是 7 米）",
+      "fix": "空当、余量、秒表和比分都由卡里的同一套世界模型算出，自测逐项核对，不手填"
+    },
+    {
+      "symptom": "英文小字用了字体子集以外的字母，浏览器回退到系统字体",
+      "fix": "拉丁字母一律走卡内的单线笔画字库，缺字直接报错，不回退"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#finger-draw-playboard"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-finger-draw-playboard"
+  ]
+}

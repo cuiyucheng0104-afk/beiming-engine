@@ -41,7 +41,7 @@ npm run check                                 # 全部检查：仓库规范、�
 - 在本仓库做动画、短片、风格化渲染，先用仓库自带的 skill：`beiming-film`（选路线 → 建作品 → 导演方法与 look → animatic → final 闸门 → 验收）与 `beiming-review`（机器 QA 门、代理审片、闸门记录）。
 - 做声音设计、音效检索、拟音、配乐与混音，先用仓库自带的 skill：`sound-design`（[.claude/skills/sound-design/SKILL.md](.claude/skills/sound-design/SKILL.md)），贯彻 BYO 多根目录 FTS5 实录优先（`npm run audio:sfx` + `engine/audio/resolve_sfx.py` 默认 `real_first` / 可选 `gpu_bne_first`）、`audio.lock.json` 渲染期 Fail-Closed 锁（`BEIMING_AUDIO_LOCK`）与 `(mix→cuecheck) || video` 并行混音闭环。
 - 改 Three.js TSL / WebGPU 离屏渲染管线（`engine/offscreen/tsl/`）或给它调参、加 pass 时用 [skills/beiming-tsl/](skills/beiming-tsl/)：主题路由、脚本生成的模块符号索引与调试/基线规则，索引漂移用 `npm run tsl:index:check` 拦。
-- 内容总目录：风格（外部 86 式与自研 33 式）、卡、手册、路线模版、案例、影片都登记在 [content/catalog.json](content/catalog.json)（生成物）。跨类别找用 `npm run content -- find <关键词>`，取一份带齐引用文件的副本用 `npm run content -- get <编号> --to <空目录>`；登记表变了重跑 `npm run content`。风格、卡、手册、路线模版另发成 npm 内容包 `beiming-engine`（`npm run content -- pack --to <空目录>` 生成发布目录，发布由用户做，见 [tests/ci/README.md](tests/ci/README.md)「发布」）。
+- 内容总目录：风格（两套外部风格库快照 86 式与自研 119 式）、卡、手册、路线模版、案例、影片都登记在 [content/catalog.json](content/catalog.json)（生成物）。跨类别找用 `npm run content -- find <关键词>`，取一份带齐引用文件的副本用 `npm run content -- get <编号> --to <空目录>`；登记表变了重跑 `npm run content`。风格、卡、手册、路线模版另发成 npm 内容包 `beiming-engine`（快照不进包，包里是自研 119 式）（`npm run content -- pack --to <空目录>` 生成发布目录，发布由用户做，见 [tests/ci/README.md](tests/ci/README.md)「发布」）。
 - 风格只在仓库的固定快照里查：[routes/c-style/STYLES.md](routes/c-style/STYLES.md)（`npm run c:styles -- find <题材关键词>`）。其他全局视频、动画类 skill 只在用户点名时用，产出同样只写 `films/<名字>/`。
 - 命令用仓库的 `npm run` / `node` 入口（退出码、`--json` 约定与全部 npm 脚本见 [docs/CLI.md](docs/CLI.md)），不在归档目录里运行上游脚本。
 
@@ -52,7 +52,7 @@ npm run check                                 # 全部检查：仓库规范、�
 - **能力与边界自查**：开工或不确定本机可用能力边界时先跑 `npm run capabilities`（机器读加 `-- --json`，需要探测本机回环服务时才加 `-- --probe-loopback`），按真实可用状态选路与落方案。
 - **网格整备**：网格修复、重拓扑、UV 与物理审计模块在 `engine/form/`；程序化建模内核不在本仓库（[D22](docs/decisions/2026-12-14-content-first-main-repo.md)）。
 - **多视角贴图绘制与 DCC 同步**：贴图投射用 `npm run film -- paint-plan|paint-approve|paint-act|paint-status`（或 `tools/paint` 的 `npm run paint`）并过 `npm run qa -- projection`；涉及花钱的 `paint-approve` 必须记录用户原话审批，agent 严禁自批。导出 Blender/Unreal 同步包用干跑优先的 `npm run dcc:sync`（[tools/dcc/README.md](tools/dcc/README.md)）。
-- **内容卡（`beiming/cards/`）**：168 张工艺卡与风格卡，查法和写法见 [beiming/cards/README.md](beiming/cards/README.md)；契约制片系统、技术卡和制片接口不在本仓库。
+- **内容卡（`beiming/cards/`）**：254 张工艺卡与风格卡，查法和写法见 [beiming/cards/README.md](beiming/cards/README.md)；契约制片系统、技术卡和制片接口不在本仓库。
 - **统一 MCP 入口**：MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（`6` 个工具：`beiming_capabilities` 与 `5` 个 `film_*`，严格排除 `paint-approve`）。既有独立入口 `tools/mcp/server.mjs` 保持向后兼容。
 
 ## 做引擎工程（仅在用户明确要求时）

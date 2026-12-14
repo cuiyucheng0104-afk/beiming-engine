@@ -1,0 +1,145 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-cube-district-facts",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "立方街区图表：等角方块街区浮在底板上，数字用一格格方块和小图标数出来",
+  "intent": "把北冥渔港做成一块浮在米白纸底上的等角底板：海、码头、街区、山林全是只靠顶亮、左中、右暗三档色分面的平涂方块，不描边；三十六条渔船按拍点回港，先四分、再八分、最后成批涌进，每靠一条船就有一块朱红方块落进码头的数据塔，墨线标签和计数卡跟着滚数；最后一条船还在远洋时整张图褪成暖灰、只留它的颜色和追踪圈，它靠岸后镜头一口气拉回全景，所有标签同时在场，图例卡在空角落写明总数",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-cube-district-facts/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-cube-district-facts/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-cube-district-facts/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-cube-district-facts/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "focusDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        1
+      ],
+      "default": 0.9,
+      "coupling": "none"
+    },
+    "haloPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        2,
+        8
+      ],
+      "default": 4.5,
+      "coupling": "resolution"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.06
+      ],
+      "default": 0.018,
+      "coupling": "none"
+    },
+    "subjectColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E8A23A",
+      "coupling": "view-transform"
+    },
+    "dataColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#C4432F",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出世界中心加对数插值缩放的机位、每条船的靠泊时刻表、每座数据塔已落定的方块数、已回与未回计数、褪色深度和各个标签的显现进度的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用真等角投影和画家排序画纸底点阵、带地层剖面的底板、按法线取三档色的方块、墨线航道与标签、追踪圈、计数卡和图例卡，以及 object.process(rgba, [W, H]) 的轻颗粒与微暗角",
+      "投影角度全片不变，镜头只平移和缩放；实体只靠运动入场，不做半透明淡入；屏上每个数都能在画面里数出对应的船和方块"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一个系统（港口、园区、城市、流程）摊成一张看得全的等角地图，在方块和小图标上直接标数字：科普、年报、规划说明、流程总览，结尾停在一张完整的信息图上"
+    ],
+    "notWhen": [
+      "需要透视和真实光影的三维场景、纸面墨线线稿、蓝底白线工程图，或者只有一条曲线、不需要空间位置的纯图表"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、真等角投影全片不旋转只平移缩放、每座塔的方块数等于已靠泊到这座码头的船数且三座塔合计等于总船数、靠泊间隔按四分到八分到成批逐段变密、方块和船只靠运动入场且落定后不再移动、任意两条船不相撞且不擦灯塔礁、只在聚焦段褪色、镜头缩放逐帧连续且收尾时整块底板和全部标签都在画内、三档色明暗顺序正确、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "画家排序把船画到长码头上面，或者码头盖住靠在它后侧的船",
+      "fix": "长构件按泊位长度切段再排序，深度键取每段中心的 x+y+z；船、灯塔这类组合件整体入队，内部按固定顺序画"
+    },
+    {
+      "symptom": "成批回港时船挤在一条航道上互相穿过",
+      "fix": "每座码头两侧各一条子航道，同一子航道先靠内侧泊位，间距不小于一个船长；最后那条船走另一侧的独立航线"
+    },
+    {
+      "symptom": "拉回全景时标签互相压住，或者压住正在跟踪的那条船",
+      "fix": "每个标签按位置选朝向（上左、上右、下左），塔的标签都朝右上，追踪圈的读数标在圈的右上角，收尾机位先算好让图例卡落在底板外的空角"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#cube-district-facts"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-cube-district-facts"
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-bubble-lettering-burst",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "气泡花字：多层描边立体花字与音效炸屏合成",
+  "intent": "纯代码合成实景微距暗调器物底片与综艺气泡花字套件：含三层圆角描边、斜向立体挤出、果冻高光糖果渐变字、逐字抖动拟声词、白边模切矢量贴纸、放射炸裂光束、弹推震屏闪白与双环满分印章，同时提供暖调高亮冲击像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-bubble-lettering-burst/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-bubble-lettering-burst/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-bubble-lettering-burst/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-bubble-lettering-burst/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "outlineScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.6, 1.6],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "punchIntensity": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.0, 1.5],
+      "default": 1.0,
+      "coupling": "none"
+    },
+    "candyGold": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ffc824",
+      "coupling": "view-transform"
+    },
+    "contourInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2d0b4e",
+      "coupling": "view-transform"
+    },
+    "stampVermilion": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f22e3e",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 驱动六段综艺花字节拍、双次重击弹推震屏与闪白脉冲、玄贝开盖露珠与定版五星印章 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 10 秒纯代码北冥玄贝开珠综艺花字短片与 object.process(rgba, [W, H]) 暖艳对比与冲击闪白边缘色散像素后处理",
+      "屏上文字仅使用仓库内置字体子集与纯代码矢量花字标点，零系统字体回退，贴纸全部采用纯矢量白边模切绘制"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "美食器物开箱、节奏明快的综艺感短片、高情绪密度娱乐解说与爆点提示花字叠层"
+    ],
+    "notWhen": [
+      "需要冷峻极简纪录片克制排版、纯黑白网点或低饱和静谧抒情画面的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、双次重击弹推闪白峰值、定版五星印章态、字体零系统回退约束及全部参数敏感度",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#bubble-lettering-burst"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-bubble-lettering-burst"
+  ]
+}

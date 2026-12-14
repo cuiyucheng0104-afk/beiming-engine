@@ -1,0 +1,159 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-woodblock-wave-tint",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "浪纹木版彩画：墨线版加三块平涂色版，一块一块印在和纸上，海浪是一排排带纸白浪头的蓝",
+  "intent": "把每个镜头当成一张完整的木版彩印：和纸打底，粗细两道墨框，墨线版（钝头收尖、宽度微颤的刻线）在最上，蓝、绿、红三块色版各自离屏画好，叠上木纹、搓印痕和胡麻点后，各差一两个像素套印；天空和海面用逐像素的手抹晕染（起边按列游走，没有竖缝）；白色一律是不印的纸：浪头、喷水、雾带和月亮都是从色版里挖空的；海是一排排带纸白浪头的蓝色浪纹，远排淡、无墨线，近排深、墨线粗。演示片《北冥 · 远航》：第一张港湾晨景当面一块一块印出来（墨线、蓝、绿、红，每块三分之一秒，带噪声斜扫并滑进套准），竖题签落下、红印一盖；画卷从右往左横移到第二张远洋，鲲背浮出浪纹、喷起纸白水柱，镜头极慢推近；随后同一块墨线版换一套暮色色版重印，月亮留白，渔船挂起红灯回航。人物与鸟一拍三（8 fps），快水一拍二（12 fps），镜头一拍一；另附把任意画面印成平涂色版加墨线的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-woodblock-wave-tint/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-woodblock-wave-tint/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-woodblock-wave-tint/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-woodblock-wave-tint/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "registerPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 6],
+      "default": 1.6,
+      "coupling": "resolution"
+    },
+    "grainAmount": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 2],
+      "default": 1,
+      "coupling": "none"
+    },
+    "figureStep": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [1, 4],
+      "default": 3,
+      "coupling": "fps"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f0e4c9",
+      "coupling": "view-transform"
+    },
+    "keyColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#221d1a",
+      "coupling": "view-transform"
+    },
+    "blueColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1f3d6b",
+      "coupling": "view-transform"
+    },
+    "beniColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#b5402e",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出每块版的印出进度与套准偏移（落版时滑进几像素）、画卷横移与极慢推近的镜头、鲲浮起与喷水、一拍三的人物和鸟、一拍二的快水、题签落下、红印盖下、底部字幕条与暮色重印进度的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 逐块合成两张木版彩印并在装裱纸上横移，object.process(rgba, [W, H]) 把任意画面按这一套颜料平涂分版、错位套印并刻上墨线",
+      "屏上的字只用仓库字体子集：题签“北冥”马善政，字幕“远航”“远洋已醒”“回航”思源黑体；序号一二三与印章图案由代码刻出，每个字体名只写一个、不写回退字体栈"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "旅程、港口与海上故事、季节与昼夜轮换、一个系列的几个场景：要平涂色块、墨线、纸白和手工印刷的质感，画面大部分静止、只有一两处小动作"
+    ],
+    "notWhen": [
+      "需要透视纵深、写实光影、体积或高光的画面",
+      "要晕开渗化的水墨（改用宣纸晕染），或只要黑白两值的刀刻（改用黑版木刻），或要不透明油墨叠出的招贴（改用丝网套色招贴）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、乱序求值确定性与参数敏感；屏上每个字都在仓库字体子集里；四块版按墨线、蓝、绿、红顺序各在三分之一秒内印出、落版时从六像素外滑进套准且各块套准方向不同；红印一盖在 0.2 秒内由 1.35 倍落到原大；人物一拍三、快水一拍二、画卷横移一拍一且从右往左；暮色重印沿用同一块墨线版；手抹晕染起边逐列连续、没有竖缝；刻线两头细中间粗；滤镜只出颜料和纸、没有比纸更白的颜料、颜色版按各自方向错位、墨线落在色调断开处",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "像矢量插画贴了一层纸纹：色块边缘严丝合缝、颜色均匀",
+      "fix": "每块色版单独画、单独叠木纹与搓印痕和胡麻点，再各差一两个像素套印"
+    },
+    {
+      "symptom": "天空和海面的晕染出现一条条竖缝",
+      "fix": "晕染逐像素生成，起边按列用低频噪声游走，不用一条条矩形拼"
+    },
+    {
+      "symptom": "浪花、喷水、雾和月亮用白颜料画，比纸还亮、像贴纸",
+      "fix": "这些都从色版里挖空、露出纸，纸就是最亮的颜色"
+    },
+    {
+      "symptom": "海浪像一排排一样大小的波浪线，没有远近",
+      "fix": "远排浪纹小而淡、不加墨线，近排浪大、墨线粗、浪头有两道纸白和溅珠，前排盖住后排"
+    },
+    {
+      "symptom": "整幅画都在动，像动画片而不是版画",
+      "fix": "画面大部分静止，每张只有一两处小动作；人物和鸟一拍三，快水一拍二，只有镜头一拍一"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#woodblock-wave-tint"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-woodblock-wave-tint"
+  ]
+}

@@ -213,7 +213,7 @@ smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 
 1. 在 main 上生成发布目录：`npm run content -- pack --to out/npm/beiming-engine`（预发布加 `--pkg-version 1.0.0-rc.0`）。目录必须是空的。
 2. 进目录看清单：`npm pack --dry-run`；想先自己装一遍，`npm pack` 出压缩包，在空目录里 `npm install <压缩包>` 后跑 `npx beiming-engine find 水墨`、`npx beiming-engine get <编号> --to <空目录>`。
 3. 发布：预发布 `npm publish --tag next`，正式版 `npm publish`。
-4. 两套外部风格库的快照（`cases/vendor/` 下的两个目录）现在随包分发，许可与署名一并带上；自研的净室版逐式替换完以后，下一版内容包去掉这两份快照，`THIRD-PARTY.md` 的许可清单同步删掉那两行。
+4. 两套外部风格库的快照（`cases/vendor/` 下的两个目录）从 2.0.0 起不进包，包里的总目录也不列它们（拿掉了能取的编号，按版本号规矩升大版本）；快照仍在仓库里，许可清单里那两行照旧。
 
 `node tests/ci/changelog.mjs notes vX.Y.Z --package package.json` 可以在本机预览说明，并检查版本号是否对得上；`notes --unreleased` 预览还没发布的部分（含片段）。
 

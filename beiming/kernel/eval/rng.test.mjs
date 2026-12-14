@@ -1,4 +1,4 @@
-// 命名随机流（rng.mjs）：流名的形状、同名同序列、加删无关对象不串流。33 式自研风格卡的画面靠它可复现。
+// 命名随机流（rng.mjs）：流名的形状、同名同序列、加删无关对象不串流。119 式自研风格卡的画面靠它可复现。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { stream, streamName } from './rng.mjs';

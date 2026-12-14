@@ -1,0 +1,176 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-noodle-limb-bounce",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "软管肢体弹跳：圆眼睛、软管手脚、白手套的老式黑白卡通，整个世界踩着乐队拍子呼吸",
+  "intent": "纯代码画一部放在 4:3 圆角片门里的老式黑白卡通：角色是平涂白、灰、墨三色加一条硬边阴影带，手脚是等宽无关节的软管，戴四指白手套、穿大圆鞋、长着带缺口瞳孔的圆眼睛，轮廓先换算到屏幕再描线所以推近也不变细，并在三张描线之间循环抖动；水彩感的港口背景只用中间灰、从不抖动；角色一拍二、镜头一拍一，所有道具在每拍上拉伸、反拍上压扁，乐队骤停时全世界一起定住；最后过一遍旧拷贝放映（片门遮罩、柔焦、反差、闪烁、暗角、划痕、灰尘、发丝、颗粒和单一灰阶）",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-noodle-limb-bounce/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-noodle-limb-bounce/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-noodle-limb-bounce/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-noodle-limb-bounce/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "beatFrames": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [
+        8,
+        12
+      ],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "breathAmp": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.1
+      ],
+      "default": 0.06,
+      "coupling": "none"
+    },
+    "inkPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        2,
+        7
+      ],
+      "default": 4,
+      "coupling": "resolution"
+    },
+    "boilPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        2
+      ],
+      "default": 0.8,
+      "coupling": "resolution"
+    },
+    "contrast": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1,
+        1.3
+      ],
+      "default": 1.13,
+      "coupling": "none"
+    },
+    "wear": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.6,
+      "coupling": "none"
+    },
+    "printTone": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        -1,
+        1
+      ],
+      "default": -0.35,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 与乐队拍子（每拍整数且为偶数帧，默认 12 帧）给出镜头表、一拍二的表演（乐队骤停与收尾亮相时定住）、一拍一的镜头、呼吸量、三张描线的循环序号和每帧的放映磨损（片门抖动、闪烁、划痕、灰尘、发丝）",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画出港口灯塔摘星点灯的整部短片，以及 object.process(rgba, [W, H]) 把任意画面过同一遍旧拷贝放映：4:3 圆角片门外纯黑，片门内是一条带轻微冷暖的灰阶"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "想要“整个世界都活过来、跟着乐队跳”的轻快短片：器物拟人、港口与渔船的日常、节庆开场、儿童科普、复古广告、吉祥物登场"
+    ],
+    "notWhen": [
+      "需要彩色、写实光影或细腻渐变的画面",
+      "严肃、悲伤或灾难题材（踩拍呼吸和滑稽表演会显得轻佻）",
+      "远景大场面：角色太小，表情和踩拍的笑点读不出来"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证每拍是偶数整帧且切点都落在拍上、角色一拍二而镜头一拍一、呼吸在拍上拉伸反拍上压扁、乐队骤停与收尾亮相时表演和呼吸完全定住、软管手臂伸长时粗细不变、背景灰阶夹在角色的白和墨之间、放映后片门外纯黑且片门内近乎无色、屏上每个字都在仓库字体子集里、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "画面灰蒙蒙一片，角色从背景里跳不出来",
+      "fix": "背景只用中间灰，纯白和墨黑留给角色，最后放映时再加约 1.1–1.15 的反差"
+    },
+    {
+      "symptom": "推近后角色描线变细、拉远后变粗",
+      "fix": "先把轮廓点换算到屏幕坐标再描线，线宽按屏幕像素定，不随镜头缩放"
+    },
+    {
+      "symptom": "镜头一格一格地跳",
+      "fix": "角色一拍二，镜头运动必须一拍一，按连续时间算机位"
+    },
+    {
+      "symptom": "远景里笑点读不出来",
+      "fix": "笑点和踩拍段落用中景或中全景，脸要看得清"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#noodle-limb-bounce"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-noodle-limb-bounce"
+  ]
+}

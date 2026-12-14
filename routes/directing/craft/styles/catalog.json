@@ -1,43 +1,43 @@
 {
   "schema": "beiming.assimilated-styles/1",
-  "count": 33,
+  "count": 119,
   "provenanceDoc": "routes/directing/SOURCES.md",
   "families": [
     {
       "id": "sketch-and-illustration",
       "title": "绘画插画与速写板书",
       "doc": "sketch-and-illustration.md",
-      "count": 5
+      "count": 17
     },
     {
       "id": "print-craft-and-flat",
       "title": "传统工艺、印刷版画与平面排版",
       "doc": "print-craft-and-flat.md",
-      "count": 7
+      "count": 27
     },
     {
       "id": "technical-diagrams",
       "title": "线稿图解与工程示意",
       "doc": "technical-diagrams.md",
-      "count": 5
+      "count": 14
     },
     {
       "id": "cartoon-and-film",
       "title": "卡通分格与胶片暗房",
       "doc": "cartoon-and-film.md",
-      "count": 4
+      "count": 16
     },
     {
       "id": "screen-and-luminous",
       "title": "屏幕像素与发光线条",
       "doc": "screen-and-luminous.md",
-      "count": 6
+      "count": 22
     },
     {
       "id": "spatial-and-instruments",
       "title": "立体微缩、仪器实证与数据地图",
       "doc": "spatial-and-instruments.md",
-      "count": 6
+      "count": 23
     }
   ],
   "styles": [
@@ -179,6 +179,375 @@
         "页角折卷掀页转场模块"
       ],
       "keywords": ["马克笔", "白纸", "推导", "数学", "科普", "一页一题"]
+    },
+    {
+      "id": "bm/slate-dust-lecture",
+      "name": "石板粉尘板书",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "slate-dust-lecture",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一，只有一只手、一次一笔，大字每笔不快于 0.06 秒；镜头正对板面三次缓动，写擦改时锁定机位",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深墨绿石板 + 白粉笔担全部结构 + 唯一强调色粉笔只追踪一个对象 + 浅黄粉笔只给学生的手",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-slate-dust-lecture/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-slate-dust-lecture/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/offscreen/c2d.mjs",
+        "engine/core/tempo.js",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "engine 层通用的粉笔笔画烘焙与显露模块（现在只在卡内）",
+        "按笔画起落同步的粉笔敲击、摩擦与毡擦声",
+        "更多汉字的中线骨架（现在只覆盖本片用到的字）"
+      ],
+      "keywords": ["石板粉尘板书", "黑板", "粉笔", "板书", "粉笔字", "擦黑板", "田字格", "课堂", "讲课", "教学", "科普", "纠错"]
+    },
+    {
+      "id": "bm/wax-stroke-storybook",
+      "name": "蜡笔涂抹绘本",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "wax-stroke-storybook",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "画出来的线、涂色、表情替换与标题一拍二（12 张/秒）并每两帧重描沸腾，镜头推拉与水彩笔头一拍一，故事落定后沸腾减半，纸齿不动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白有齿画纸 + 深靛蓝轮廓（不用纯黑）+ 不超过 12 支蜡笔、其中白蜡专做防染 + 唯一一管海蓝水彩承担最暗的大块明度",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-wax-stroke-storybook/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-wax-stroke-storybook/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "engine/core/clock.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/paint/watercolor.js",
+        "engine/overlay/skeleton.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "蜡笔压力层、纸齿与防染水彩合成器沉进 engine 成为通用模块",
+        "翻页与书本拉远的收尾转场",
+        "多页连续故事的页间翻转"
+      ],
+      "keywords": ["蜡笔涂抹绘本", "蜡笔画", "儿童绘本", "蜡笔水彩", "防染", "油水分离", "睡前故事", "童话", "白蜡显形", "排线涂色"]
+    },
+    {
+      "id": "bm/palette-knife-thick",
+      "name": "刮刀厚涂",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "palette-knife-thick",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "全片一拍一 24 fps 不抽帧；静止颜料只摆一次刀、永不重画，鲲、船、渔人、倒影、水花与标题按固定种子每帧重建；彩色按每一刀自己的时刻到来",
+      "assetMode": "code-only",
+      "colorRoleSummary": "同一层颜料的偏冷灰版开场 + 先被刮成金色的唯一太阳与金色倒影刀叠 + 以主角为中心逐刀扩散的彩色（靛紫到杏黄的天、暖灰紫到深蓝的海）+ 冷青绿主角配暖边与金眼 + 浅奶油到淡金的刀写标题",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-palette-knife-thick/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-palette-knife-thick/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/tempo.js",
+        "engine/look/grade.js",
+        "engine/audio/ambience.py",
+        "engine/audio/foley.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "任意三维场景或作品画面到分组参考稿的接入",
+        "GPU 版的逐像素斜光打光",
+        "颜料在帧间被刮掉或混色的体积更新",
+        "动画体的形变（现在只做平移与水线裁切）"
+      ],
+      "keywords": ["刮刀厚涂", "油画厚涂", "厚涂", "厚涂油画", "刮刀画", "调色刀", "油画", "厚油彩", "颜料肌理", "斜光", "日出", "海面倒影", "灰变彩"]
+    },
+    {
+      "id": "bm/brush-bleed-rice",
+      "name": "宣纸晕染",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "brush-bleed-rice",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "镜头、行笔、晕开、墨圈与鹏的飞行位置一拍一；人物与鹏的姿态一拍二（12 张/秒），只有人物与鹏的笔宽按一拍二换种子、三张循环沸腾；纸纹和已落纸的墨不动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白生宣占六成以上 + 焦浓重淡清五档墨（淡墨冷灰、浓墨暖黑，不用纯黑）+ 唯一朱砂只给印章和至多一处极小点睛",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-brush-bleed-rice/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-brush-bleed-rice/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "engine/paint/brushwork.js",
+        "engine/overlay/brush.js",
+        "engine/overlay/skeleton.js",
+        "engine/core/clock.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "鬃毛墨量模型、湿层晕开积墨与锚定纸纹沉进 engine 成为通用模块",
+        "接三维场景时按深度分墨档、按法线定侧锋方向的着色通道",
+        "多幅长卷连续横移的拼接与转场"
+      ],
+      "keywords": ["宣纸晕染", "水墨", "水墨画", "写意", "国画", "飞白", "枯笔", "宣纸", "晕染", "留白", "积墨", "山水", "国风", "印章", "鲲鹏"]
+    },
+    {
+      "id": "bm/diagonal-storybook-rooms",
+      "name": "斜角剖屋绘本",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "diagonal-storybook-rooms",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "30 帧一拍一：人走、箱子传递与滚动、盖板翻转、落字和镜头平移推拉每帧都动；字每隔 charStep 秒落一个，换手每隔 hopSec 秒一次；角度全片不变",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖纸地面主导 + 一种深海蓝主题色（箱、盖板顶面、鲲背）+ 一种藏红黄记号色（岸线、滚道、系缆桩）+ 四种压低的上衣色；每色三档：顶面往浅纸提、一侧本色、另一侧往暖棕压；柿红强调色只给站位格、顺序箭头和规则里的一个字",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-diagonal-storybook-rooms/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-diagonal-storybook-rooms/comp.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "engine/core/clock.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "斜角画单、画家排序、三档取色与盖板翻转沉进 engine 成为通用模块",
+        "从仓库字体子集取字形并平铺到地面的任意文字通路（演示只画了六个字）",
+        "多间房连排的剖屋与人走进屋内的遮挡"
+      ],
+      "keywords": ["斜角剖屋绘本", "等距插画", "等轴测插画", "等轴测绘本", "斜角俯视", "剖面房间", "剖屋", "掀屋顶", "平涂绘本", "背影小人", "排队动线", "地面大字", "isometric illustration", "cutaway room"]
+    },
+    {
+      "id": "bm/unbroken-stroke-trace",
+      "name": "一笔不断线",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "unbroken-stroke-trace",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "全片一拍一：整片是一次不抬笔的连续行笔，不剪辑；行笔时刻按章节时间窗与转弯率加权，停笔是唯一的静止；镜头是一条构图关键帧叠笔尖跟随的连续运动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸底 + 暖黑单线墨（随笔速变粗细、随段落变性格）+ 至多一种强调色只用在一段线上一次 + 悬空笔的淡暖灰投影",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-unbroken-stroke-trace/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-unbroken-stroke-trace/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/paint/curve.js",
+        "engine/audio/foley.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "从路径描述批量导入图形的通用单线轨迹构建器（目前图形以控制点写在卡里）",
+        "按笔速轨迹合成笔尖擦纸声、落笔声与停笔留白的独奏配乐（目前出片只混了分册通用底乐）",
+        "交接笔时的手影图层",
+        "可扩字的单线手写字形（目前只用仓库字体子集里已有的字）"
+      ],
+      "keywords": ["一笔不断线", "一笔画", "单线画", "连续线条画", "不抬笔", "线条变形转场", "拉远揭示", "笔尖跟随", "极简手绘", "旅程", "演化", "时间线"]
+    },
+    {
+      "id": "bm/reportage-stroke-tint",
+      "name": "街头速写淡彩",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "reportage-stroke-tint",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "人物、水柱与落款按一拍二换抖线，静态纸面不抖，镜头与飞鸟一拍一；先整页墨线后颜色，颜色从事件点带湿边漫开",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖奶油冷压纸（全片最亮）+ 单一暖深褐细钢笔线 + 错开溢出的透明淡彩（暗面统一混冷紫灰、远处统一混雾色）+ 一处暖黄焦点",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-reportage-stroke-tint/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-reportage-stroke-tint/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的颜色到达场生成器（目前事件点与漫开方式写在本卡里）",
+        "成片树冠与街头人群的批量生成",
+        "按笔画组起落生成笔尖刮纸声与湿笔刷声的音频模块"
+      ],
+      "keywords": ["街头速写淡彩", "钢笔淡彩", "速写淡彩", "城市速写", "写生", "现场写生", "旅行手账", "港口", "淡彩", "细钢笔"]
+    },
+    {
+      "id": "bm/wet-pigment-bloom",
+      "name": "湿润颜料晕",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "wet-pigment-bloom",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 60,
+      "cadence": "全片一拍一 60 fps 不抽帧；画完的物体缓存成纸面图块、永不重画，晕开前沿、正在画入的笔、镜头、小船起伏与水纹每帧都走",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖米色纸即是白（海天线上方留一条纸色亮带）+ 两层薄罩染的杏色与淡天蓝天空 + 远浅近深的淡紫岛与枯笔云 + 由地平线往近处加深的海蓝晕染 + 赭褐码头与深褐勾线 + 唯一朱红小帆",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-wet-pigment-bloom/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-wet-pigment-bloom/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/tempo.js",
+        "engine/audio/ambience.py",
+        "engine/audio/foley.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "手写体注记（仓库字体子集里没有手写体）",
+        "任意三维场景或作品画面到分层罩染的接入",
+        "湿中湿时两种颜料互相渗化混色",
+        "颜料画完后继续流动或回流",
+        "GPU 版的逐像素合成"
+      ],
+      "keywords": ["湿润颜料晕", "水彩", "水彩画", "透明水彩", "湿画法", "湿中湿", "晕染", "罩染", "留白", "飞白", "枯笔", "手记", "博物手记", "海", "鲲", "渔船"]
+    },
+    {
+      "id": "bm/felt-erase-lesson",
+      "name": "擦写板书讲解",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "felt-erase-lesson",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "一拍一，任何时刻只有一支笔在写，每笔慢落快行慢提，标题每笔不快于 0.07 秒；一块板一台二维相机不剪切，跟笔横移下潜、甩镜换区、写擦改时锁定，收尾拉开见整块板",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白亮面白板 + 深色笔担结构与一般文字 + 蓝色笔只画信号与测量 + 每个区域唯一一个强调色对象；旧课与擦后残影只压低几级亮度",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-felt-erase-lesson/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-felt-erase-lesson/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/offscreen/c2d.mjs",
+        "engine/core/tempo.js",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "engine 层通用的马克笔笔画烘焙与显露模块（现在只在卡内）",
+        "按笔画起落同步的马克笔嘶声、笔尖轻敲、毡擦摩擦、磁铁落板与笔回槽声",
+        "更多汉字的中线骨架（现在只覆盖本片用到的字）"
+      ],
+      "keywords": ["擦写板书讲解", "白板", "白板讲解", "马克笔", "板书", "板书讲解", "讲解", "科普", "擦除", "改写", "毡擦", "磁铁", "讲课", "推导", "纠错"]
+    },
+    {
+      "id": "bm/redrawn-each-frame",
+      "name": "逐帧重绘",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "redrawn-each-frame",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "30 fps 输出、每秒 12 张画（按 3、2、3、2 帧交替保持），线条与水彩边每张整体重画而沸腾，纸纹与画面边缘不动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白冷压纸留白 + 浅蓝构造铅笔 + 暖灰石墨线稿 + 透明水彩固有色（干后留深边）+ 淡紫冷色阴影罩染 + 黄昏粉金整体罩色 + 灯光留白",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-redrawn-each-frame/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-redrawn-each-frame/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/stroke.js",
+        "engine/paint/watercolor.js",
+        "engine/paint/wash.js",
+        "engine/look/paper.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "由三维 G-Buffer 驱动的逐张重绘着色（本卡的三维是 Canvas2D 自行投影的简单体块）",
+        "湿中湿渗化与回流水渍的流体模拟（本卡用洪水面揭示加干边描边近似）",
+        "按笔触与铺色事件触发的铅笔、水彩拟音轨"
+      ],
+      "keywords": ["逐帧重绘", "逐帧手绘", "手绘动画", "一拍二", "沸腾线", "线条抖动", "铅笔淡彩", "水彩绘本", "水彩", "冷压纸", "画好的画活过来", "童话绘本"]
+    },
+    {
+      "id": "bm/single-weight-contour",
+      "name": "等粗轮廓线",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "single-weight-contour",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "全片一拍一，关键动作踩 90 BPM 的拍或半拍（每拍 20 帧）；相机一条连续前推，不剪辑",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑深夜蓝底 + 暖金主线（远行偏冷灰蓝、只降亮度不改线宽）+ 唯一近白暖光强调色只描一条被发现的线",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-single-weight-contour/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-single-weight-contour/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/offscreen/c2d.mjs",
+        "engine/core/tempo.js",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "行式高度场加逐行填底消隐的通用描线器",
+        "把任意三维物体切成等距轮廓线的切片器（本卡尾鳍为手写轮廓）",
+        "随并线、喷气、连星事件生成拟音与配乐的音频模块"
+      ],
+      "keywords": ["等粗轮廓线", "线条动画", "线稿动画", "单线宽", "轮廓线", "等高线", "等距线", "线框地形", "金线", "极简线条", "丝线", "消隐线", "片头", "北冥"]
+    },
+    {
+      "id": "bm/dry-brush-scroll",
+      "name": "飞白卷轴",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "dry-brush-scroll",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "全片一拍一平滑多深度视差推镜，云带与孤帆柔缓游移，无画线沸腾",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖象牙生宣纸大留白 + 松烟五阶墨色(清淡重浓焦) + 唯一朱砂色专司晕日与压印",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-dry-brush-scroll/evaluate.mjs",
+        "beiming/cards/shading/craft-style-dry-brush-scroll/comp.mjs",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/paint/xuan.js",
+        "engine/paint/wash.js",
+        "engine/paint/brushwork.js",
+        "engine/look/paper.js",
+        "engine/look/fog.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "全分辨率 WebGL2 生宣毛细渗化与实时水波折射着色器",
+        "通用毛笔字骨飞白行笔渲染器"
+      ],
+      "keywords": ["飞白卷轴", "水墨", "水墨国风", "国风山水", "水墨山水", "宣纸留白", "枯笔飞白", "皴法", "朱印"]
     },
     {
       "id": "bm/goldleaf-miniature",
@@ -363,6 +732,615 @@
       "keywords": ["剪影", "卡点", "日落", "水面倒影", "定格", "音乐短片"]
     },
     {
+      "id": "bm/knife-cut-block",
+      "name": "黑版木刻",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "knife-cut-block",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "人物物件一拍二带停顿，镜头、水滴气泡与灯火一拍一",
+      "assetMode": "code-only",
+      "colorRoleSummary": "整块墨黑版 + 奶白纸刀痕与纸边 + 单一暖橙点缀只落纸白处且套印略错",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "形体到顺形刀痕的通用排线工具（卡内已有按受光方向沿轮廓内缩的做法，尚未提成 engine/ 模块；背景刀痕走向仍按场景手工指定）",
+        "衬线拉丁活字的仓库冻结字体子集（目前由卡内代码字形代替）",
+        "墨辊滚过版面的转场前段"
+      ],
+      "keywords": ["木刻", "黑版", "刀痕", "版画", "黑白", "套印", "寓言"]
+    },
+    {
+      "id": "bm/brass-fan-motif",
+      "name": "黄铜扇形纹饰",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "brass-fan-motif",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "每分钟 120 拍，剧情打点落在八分之一拍整帧上；主角一拍二，镜头、门扇与光泽一拍一；门、扇、指针小幅过冲后锁扣落定，灯泡点亮冲到 1.6 倍再回落",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖漆黑底 + 带状黄铜金属色阶（暗铜→黄铜→亮金→热白）承担全部线、字、灯 + 一个饱和主角色 + 一个压低饱和的冷宝石色承托",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-brass-fan-motif/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-brass-fan-motif/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的刻金线描边器与装饰纹样生成器（鱼鳞、人字、阶梯拱、扇面）尚未进 engine/，目前只在这张卡里",
+        "按节拍表生成铜管、钟琴与灯泡继电器声的音频模块",
+        "屏上文字只覆盖仓库字体子集里的字"
+      ],
+      "keywords": ["黄铜扇形纹饰", "装饰艺术", "装饰派艺术", "装饰风", "爵士时代", "金线", "黄铜", "扇形", "放射线", "阶梯拱", "中轴对称", "灯泡招牌", "开幕片头", "邀请函"]
+    },
+    {
+      "id": "bm/burin-hatch-plate",
+      "name": "刻刀排线铜版",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "burin-hatch-plate",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一连续运动：刻刀与每根刻线按恒定速度生长，同组线按位置依次开刻；铜版近景跟刀、揭纸见正像、对数拉远时屏幕匀速移动，圆框沿弧线飞出、半径按对数增长，全部刻完后才逐块晕开水彩",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖米色纸 + 一种偏暖近黑的墨，明暗全靠刻线疏密与粗细；刻线完成后透明水彩淡染几块（冷灰绿、赭、淡青、琥珀、一块可调的点缀红），压在墨线之下",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-burin-hatch-plate/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-burin-hatch-plate/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按明度门槛叠三族顺形排线、按部位遮挡的刻线器尚未进 engine/，目前只在这张卡里，主体形状与顺形方向在卡内手写",
+        "衬线拉丁字的仓库字体子集；卡内用代码画出罗马大写字形，只覆盖演示用到的字母与数字",
+        "按刻线密度驱动刻刀刮擦声、揭纸声与湿笔声的音频模块"
+      ],
+      "keywords": ["刻刀排线铜版", "铜版画", "铜版雕刻", "雕刻版画", "线刻", "排线", "交叉排线", "凹版", "博物图版", "博物图鉴", "手工上色", "古籍异兽", "图版"]
+    },
+    {
+      "id": "bm/dot-screen-casefile",
+      "name": "网点案卷",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "dot-screen-casefile",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "30 fps 一拍一平滑运动，120 BPM 小节线上切页，元素带过冲弹入不淡入，角色与手绘道具 10 Hz 沸腾，印章前空一拍再砸下",
+      "assetMode": "code-only",
+      "colorRoleSummary": "奶黄档案纸 + 深墨（轮廓、正文、字幕条）+ 海蓝套印网点 + 芥黄重点字与大数字 + 印章红只给印章和警示",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-dot-screen-casefile/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-dot-screen-casefile/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "粗衬线标题字与胖圆数字字体的子集（目前标题用思源黑体最粗档，大数字用 Barlow 加描边）",
+        "通用的逐字弹入与字幕条排版器（目前写在卡里）",
+        "按印章、快门、转场拍点生成音效的音频模块"
+      ],
+      "keywords": ["网点案卷", "半调", "半色调", "网点印刷", "本戴点", "复古档案", "案卷", "盖章", "档案照", "身高尺", "套印错位", "网点转场"]
+    },
+    {
+      "id": "bm/diagonal-slab-collision",
+      "name": "斜块冲撞剪辑",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "diagonal-slab-collision",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一百二十拍每分钟，所有切点、撞入、盖数和擦都落在十六分拍格（八分之一秒、三帧）上；撞入缓出后硬停并整幅震一下；甲乙对切镜长逐段减半到三帧为止，地色逐刀交替；收尾前留一拍静默再接全片最重的一击",
+      "assetMode": "code-only",
+      "colorRoleSummary": "纸地 + 墨（字、框、影像暗部）+ 唯一的信号红只给盖上去的斜色块、红楔、红擦与计数块；影像与照片全部印成墨到纸的两调，地色在纸、墨、红之间逐镜交替，红上不压红",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-diagonal-slab-collision/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-diagonal-slab-collision/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "剪辑表与事件表接到作品描述的事件表（目前写在卡里）",
+        "仓库共用的拉丁描线标签字库（目前描线字形写在卡里）",
+        "按拍格生成鼓点、撞击、红擦纸刷与静默重击的音频模块",
+        "真实照片素材的印刷调子导入（目前画窗里的片子是逐像素程序景）"
+      ],
+      "keywords": ["斜块冲撞剪辑", "构成主义蒙太奇", "构成主义", "蒙太奇", "苏联蒙太奇", "冲撞蒙太奇", "红楔", "照片拼贴", "剪贴人形", "宣传海报", "斜构图", "红黑", "大字标题", "印刷调子", "加速剪辑"]
+    },
+    {
+      "id": "bm/confetti-shape-stage",
+      "name": "彩屑几何舞台",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "confetti-shape-stage",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 60,
+      "cadence": "60 fps 一拍一，96 BPM 小节重拍落大事件；只有画框边缘颗粒每秒翻 12 次",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸 + 深靛墨线 + 饱和撞色主物件（每面三档）+ 粉彩地面与三层海 + 冷紫相乘硬影带浅色网点 + 夜里唯一的暖黄灯光",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-confetti-shape-stage/evaluate.mjs",
+        "beiming/cards/shading/craft-style-confetti-shape-stage/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/procedural.py"
+      ],
+      "unimplemented": [
+        "参数化积木物件库（房子、树、船按参数搭建）还只在本卡里",
+        "按区域换状态（以地标为圆心的一圈）的通用调度",
+        "物件投在其他物件上的影子（目前影子只落在地面和海面）"
+      ],
+      "keywords": ["彩屑几何舞台", "孟菲斯", "微缩景观", "沙盘", "撞色几何", "模型世界", "三档平涂", "紫色硬影", "网点阴影", "颗粒画框", "港口", "街区", "昼夜", "天亮", "网页首屏", "环境循环"]
+    },
+    {
+      "id": "bm/backlit-cutout-box",
+      "name": "背光镂空盒",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "backlit-cutout-box",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一，纸层只平移和转角不变形；灯光由后往前逐层点亮只增不减，推镜入盒后盒框不再回画",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一个主色七阶纸层（后浅前近黑）+ 暖灯色只给透光孔 + 一枚朱红印章",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-backlit-cutout-box/evaluate.mjs",
+        "beiming/cards/shading/craft-style-backlit-cutout-box/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/paint/light.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/sampler.py"
+      ],
+      "unimplemented": [
+        "任意矢量剪影到上沿高度曲线或距离场的烘焙工具",
+        "层叠透光与层间投影的 GPU 合成器（目前 CPU 逐像素）"
+      ],
+      "keywords": ["背光镂空盒", "纸雕灯", "纸雕灯影", "光影纸雕", "剪纸灯箱", "纸雕夜灯", "shadow box", "paper cut light box", "灯箱", "镂空", "层叠剪纸", "夜景", "童话"]
+    },
+    {
+      "id": "bm/scarlet-lattice-cut",
+      "name": "红色镂花",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "scarlet-lattice-cut",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "每分钟 144 拍，一拍正好十帧，剪刀每两帧落一刀在八分音符上；关节式剪纸人物与道具一拍二，相机、灯光、光束、折纸展开揭纸等纸张动作与飞散纸屑一拍一；每一折展开由快到慢啪地弹开，全部展开时放大一成再回落",
+      "assetMode": "code-only",
+      "colorRoleSummary": "单一红纸承担主角、纹样与题签（近亮远暗、题签压暗一档）+ 另一色族的底纸（白天米色宣纸、夜里分五档明度的靛蓝染纸）+ 只从孔里透出的暖白到橙三档灯光 + 金箔只在片尾题签的字里出现一次",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-scarlet-lattice-cut/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-scarlet-lattice-cut/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "扇形单元按折数铺满一圈、纸层纤维与切口亮暗边、手剪抖动这几样做法尚未进 engine/，目前只在这张卡里",
+        "关节式剪纸人物只有鲲一个，其他角色需要另行设计剪法",
+        "按节拍表生成剪刀、折纸、展开声与民乐配乐的音频模块",
+        "屏上文字只覆盖仓库字体子集里的字（书法体只有「北冥」两字）"
+      ],
+      "keywords": ["红色镂花", "剪纸", "窗花", "团花", "红纸", "镂空", "对称纹样", "折剪", "逆光窗花", "年节", "民俗", "喜庆", "渔村", "片头"]
+    },
+    {
+      "id": "bm/figure-sign-loop",
+      "name": "标识小人循环",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "figure-sign-loop",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "一拍一踩拍循环：每个动作两拍一圈、关键姿态落整拍，花纹整行错位，切点落拍并做网格转场",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一章一色相五阶（最暗压底、中阶作底、浅阶垫花纹）+ 深中性墨 + 奶白字与小人（浅色相改深字深人）+ 单一道具强调色",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-figure-sign-loop/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-figure-sign-loop/comp.mjs",
+        "engine/core/tempo.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "首尾相接的方格花纹生成器",
+        "标识小人姿态库与器物零件库",
+        "代码笔画大字库",
+        "按镜头表逐切点落重音的配乐生成"
+      ],
+      "keywords": ["标识小人循环", "标识小人", "象形图形", "象形图标", "运动图标", "图标动画", "赛事识别系统", "导视标识", "几何花纹", "网格转场", "卡点", "工种目录"]
+    },
+    {
+      "id": "bm/scroll-sheet-pan",
+      "name": "卷轴长摇",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "scroll-sheet-pan",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "镜头一拍一不断地摇；纸的呼吸按固定每秒十二步跳；海鸟翅膀、摇橹姿势这类活物按固定帧换姿",
+      "assetMode": "code-only",
+      "colorRoleSummary": "墨与纸两值，灰只是刀的疏密；唯一的红只给渔灯与它在水里的倒影；暖黄只给太阳、日光路和天边被照到的刀",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-scroll-sheet-pan/evaluate.mjs",
+        "beiming/cards/camera/craft-style-scroll-sheet-pan/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "逐像素刻刀的世界目前只在本卡里，按层写死了天、远山锥、林带、鲲背和海面五种面；要给别的场景用，还得把「每层一种刀向与刀距、远处先并成实墨或实纸」提成 engine/ 的通用模块",
+        "浏览器里逐像素刻一帧 720p 约一百毫秒，整片能出但不能实时预览；要实时得把刻刀求值搬到着色器里",
+        "墨版上的字只能用仓库马善政子集里已有的字（目前只有「北冥」），别的标题要先补字体子集"
+      ],
+      "keywords": ["卷轴长摇", "刮版画", "刮画", "木口木刻", "版画长镜头", "一镜到底", "长镜头", "刀刻", "墨与纸", "海景", "日出"]
+    },
+    {
+      "id": "bm/spot-color-drum",
+      "name": "专色滚筒印",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "spot-color-drum",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps，120 BPM 小节线上换印张；角色一拍二、镜头与滚筒推进一拍一；套准整张固定，重音弹跳约 0.25 秒衰减，停顿一小节漂开、落拍归位；墨粒每印一张翻新约三分之一",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖米白纸 + 海蓝主版（单版撑得起剪影）+ 荧光桃红（渔火、落日、光柱）+ 向日黄（天空、月亮、灯）；新色只靠半透明叠印相乘，每块最多两版一层网点，三版全叠的近黑只留给高潮",
+      "engineModules": [
+        "beiming/cards/post/craft-style-spot-color-drum/evaluate.mjs",
+        "beiming/cards/post/craft-style-spot-color-drum/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "着色器版的上机印刷（现在是逐像素 JS，1280×720 每帧约 30 毫秒；更高分辨率和三维画面要移到 GPU）",
+        "推镜头直到网点变成形状的网点尺度招式",
+        "印张被叠放、折起、贴上墙的纸张招式",
+        "按滚筒上机、弹跳和停顿生成印刷机拟音的音频模块（现在成片配的是通用合成音轨）"
+      ],
+      "keywords": ["专色滚筒印", "孔版印刷", "速印", "专色印刷", "叠印", "套印错位", "半透明油墨", "网点", "墨粒", "针孔", "独立杂志", "zine", "小批量海报", "滚筒上机"]
+    },
+    {
+      "id": "bm/hinged-hide-screen",
+      "name": "关节皮偶幕",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "hinged-hide-screen",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 一拍一；皮偶只在铆钉处转动或整体平移并一直轻抖，挂件按预模拟的单摆与弹簧链晃，按上半秒贴实、揭下约一秒淡出，大事处定住亮相约一秒",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖奶油色亮幕 + 四五种染色透光皮（生皮、赭黄、朱红、玉绿）+ 镂空处最亮的灯色 + 深褐刻线与细件 + 漆红台框与暖棕暗角",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-hinged-hide-screen/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-hinged-hide-screen/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "engine/core/clock.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "皮片镂刻生成（按留皮条规则排月牙、菱格、铜钱、卷云）、两段反向求解的关节装配与挂件预模拟只在卡内，尚未提成 engine/ 通用模块",
+        "拍皮声、点灯锣鼓与梆子等专门拟音素材",
+        "台框横楣上的片名字（仓库书法字体子集只有「北冥」两字，片名只能刻在皮牌上）",
+        "皮偶走步与转身换片（演示片人物站在船上，没有演示行走循环）"
+      ],
+      "keywords": ["关节皮偶幕", "皮影", "皮影戏", "影戏", "灯影戏", "驴皮影", "牛皮影", "羊皮影", "纸影", "灯影", "镂刻", "铆钉", "关节人偶", "操纵杆", "亮幕", "神话", "民间故事", "戏台"]
+    },
+    {
+      "id": "bm/stencil-layer-landscape",
+      "name": "丝网套色招贴",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "stencil-layer-landscape",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps，120 BPM；一拍一刮、刮印线性不缓动，亮色在主墨之后半拍；信息条按八分音符从左往右逐项印；松版一小节按远近漂移，强拍上一下咬合归零；换墨一刀斜刮，刀口在拍点上划过画面中央",
+      "assetMode": "code-only",
+      "colorRoleSummary": "米色纸（全片最亮）+ 浅天 + 深天色带 + 远山 + 海 + 近景深墨（兼信息条底）+ 山脊与鲲背受光墨 + 唯一亮色（月亮或太阳、灯、关键数字）；明度远浅近深，渐变一律换成粗细色带，文字墨按对比度选；同一套镂版换夜色与黎明两套墨",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-stencil-layer-landscape/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-stencil-layer-landscape/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可复用的镂版形状库（山脊、松树、建筑、船、云），现在形状写在演示片里",
+        "网框抬起放下、推近直到看见网纹的两种招式",
+        "竖版带底部信息带的招贴模板与整面墙的系列招贴",
+        "按刮印、咬合和换墨生成拟音的音频模块（现在成片配的是通用合成音轨）"
+      ],
+      "keywords": ["丝网套色招贴", "丝网印刷", "丝印海报", "丝网版画", "套色", "旅行海报", "风景招贴", "国家公园海报", "平涂", "镂版", "套印错位", "刮印", "色带", "景区导览", "节庆海报"]
+    },
+    {
+      "id": "bm/leaded-pane-jewel",
+      "name": "铅条镶嵌窗",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "leaded-pane-jewel",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "光带、日色与镜头一拍一，窗里人物一拍三（8 fps 跳步）；每扇窗只在被光照着时动，光走后冻住",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑铅条与石墙 + 一种地色铺菱格（默认钴蓝）+ 一种热色给窗边与鳍尾（默认宝石红）+ 金只给太阳与金珠；只有光带照到的格子透出饱和色",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-leaded-pane-jewel/evaluate.mjs",
+        "beiming/cards/shading/craft-style-leaded-pane-jewel/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/paint/light.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/sampler.py"
+      ],
+      "unimplemented": [
+        "任意矢量图稿到玻璃片距离场与铅条走向的切片工具",
+        "透光玻璃、光图与光柱的 GPU 合成器（目前 CPU 逐像素）"
+      ],
+      "keywords": ["铅条镶嵌窗", "彩色玻璃窗", "彩色玻璃", "花窗", "教堂彩窗", "镶嵌玻璃", "铅条玻璃", "stained glass", "leaded glass", "玫瑰窗", "尖拱窗", "光斑", "丁达尔光柱", "神话"]
+    },
+    {
+      "id": "bm/grotesk-grid-kinetic",
+      "name": "网格无衬线动字",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "grotesk-grid-kinetic",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "一拍一平滑运动；所有吸附按 120 拍的音符值计时、提前一个音符值起步并落在整帧拍点上，唯一例外元素线性不吸附",
+      "assetMode": "code-only",
+      "colorRoleSummary": "浅暖灰页面 + 近白作品纸 + 近黑墨字与横条 + 两档浅灰栏线与第二声部 + 全片唯一一个信号色元素",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-grotesk-grid-kinetic/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-grotesk-grid-kinetic/comp.mjs",
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/overlay/text.js",
+        "engine/overlay/kinetic.js",
+        "engine/paint/canvas.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/foley.py",
+        "engine/audio/director.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "精准缓动加音符值时长的通用吸附轨道工具（目前只在本卡内）",
+        "格槽升起与刀切删除的通用文字转场",
+        "覆盖完整拉丁字母的无衬线字体子集（目前由卡内代码字形代替，只画到片中用到的大写字母）"
+      ],
+      "keywords": ["网格无衬线动字", "瑞士风格", "瑞士动态排版", "国际主义排版", "网格系统", "动态排版", "无衬线", "信号色", "刀切", "片头", "章节卡", "品牌规范"]
+    },
+    {
+      "id": "bm/woodblock-wave-tint",
+      "name": "浪纹木版彩画",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "woodblock-wave-tint",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "画面大部分静止；人物、船与鸟一拍三（8 fps），浪纹与喷水一拍二（12 fps），镜头横移与推近一拍一；每块版三分之一秒印出并滑进套准，红印 0.2 秒盖下",
+      "assetMode": "code-only",
+      "colorRoleSummary": "和纸本色当白 + 墨线版在最上 + 一个蓝色家族管天和海（远淡近深、带晕染）+ 绿与赭的次要版 + 红只给太阳、红印、灯和一条头巾；暮色重印换整套色版、墨线不变",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-woodblock-wave-tint/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-woodblock-wave-tint/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/clock.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "分版合成、木纹搓印胡麻点与带噪声斜扫印出还只在本卡内，尚未提成 engine/ 的通用模块",
+        "可扩字的刻字与竖排题签字库（目前只用仓库字体子集里的“北冥”“远航”“远洋已醒”“回航”，序号与印章图案由代码刻出）",
+        "冲出画框进到装裱纸上的大动作、三联画横摇与整卷拉远",
+        "搓印、卷轴滑动、盖印与三味线类乐器的专用声音模块"
+      ],
+      "keywords": ["浪纹木版彩画", "浮世绘", "锦绘", "多色木版画", "日式木版", "版画", "套色", "错版", "晕染", "浪纹", "青海波", "和纸", "题签", "红印", "画卷", "港口", "鲲"]
+    },
+    {
+      "id": "bm/smooth-vector-blobs",
+      "name": "平滑矢量图形",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "smooth-vector-blobs",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一流畅；镜头 0.4 秒起步、正弦加速到巡航、匀速穿过四个嵌套世界、7.6 秒减速停回首帧构图，交接约在 2.0、3.9、5.2、7.6 秒，每个世界至少停一秒；持有入口的器物不动，云浪鸟光束与热气持续小动；循环合拢后标题牌与印章依次回弹弹出并定格",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一个世界一套二十种上下的平涂墨色(暖杏黄昏海面、紫粉色带港口、青绿灯塔小屋、深蓝夜海) + 光源外三档逐级变亮的同心圆盘与横向色带代替渐变 + 珊瑚红强调色贯穿四个世界 + 深夜蓝半透明偏移投影与白色半透明反光，无描边、无纯黑纯白",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-smooth-vector-blobs/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-smooth-vector-blobs/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/curve.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的嵌套入口对数相机（交接定点、远层视差滞后、入口附属物融化；目前只在这张卡内）",
+        "只填色的圆润形体库（胶囊、圆角多边形、样条团块、弧形波峰带）提成 engine/ 共享模块",
+        "按交接帧生成呼啸、穿过入口的短音与落版音效的音频时间表（成片声音目前由渲染工具按类别合成）"
+      ],
+      "keywords": ["平滑矢量图形", "扁平矢量", "扁平插画", "扁平化", "扁平风", "矢量动画", "MG 动画", "无描边", "圆润色块", "色阶光晕", "一镜到底", "无限缩放", "嵌套穿越", "画中画", "循环动画", "视差"]
+    },
+    {
+      "id": "bm/diecut-label-slap",
+      "name": "描边贴纸弹出",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "diecut-label-slap",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一流畅；贴上动作落在每 4 帧一格的网格上，一站内图标、号码、标签相隔 4 帧，站与站相隔 32 帧；每张贴纸 6 帧重力落下、0.35 秒内按压回弹停稳；箭头 12 帧画杆、3 帧甩头；镜头逐段缓入缓出平移、对数缩放，最后拉远看全图",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深色冷调切割垫 + 低透明度浅青白网格与刻度；最亮的是贴纸白色模切边；标题暖黄配深藏青字，步骤标签各占一种饱和色，号码与里程小牌深藏青底；高潮主角深蓝压在橙红爆炸星上；便签浅黄、浅粉；阴影一律朝右下",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-diecut-label-slap/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-diecut-label-slap/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js"
+      ],
+      "unimplemented": [
+        "通用的「图形外扩模切白边 + 正面、轮廓、近影、远影四层烘焙」贴纸生成器尚未进 engine/，目前只在这张卡里",
+        "可复用的贴纸图标库（灯塔、罗盘、渔船、星空、鲲、鹏、眼睛、浪花、印章）与切割垫底板生成器",
+        "按贴纸落地帧生成拍贴、撕离型纸、记号笔擦写拟音的音频模块"
+      ],
+      "keywords": ["描边贴纸弹出", "贴纸风", "贴纸风科普", "贴纸讲解", "模切贴纸", "白边贴纸", "乙烯贴纸", "切割垫", "桌面俯拍", "手作", "记号笔箭头", "步骤拆解", "流程讲解", "清单盘点", "课堂感", "sticker"]
+    },
+    {
+      "id": "bm/torn-scrap-pasteup",
+      "name": "撕边剪贴",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "torn-scrap-pasteup",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "每秒 12 张定格（30 fps 下一张停两到三帧，张间不插值）；纸片滑入时抬起、带手抖，贴定后不再动；镜头缓推并每张定格微跳",
+      "assetMode": "code-only",
+      "colorRoleSummary": "牛皮纸暖棕铺底 + 深海蓝、青绿、柿橙、芥黄印刷色各管一两片 + 白芯白边给最亮点 + 朱红只给航线、朱印和一个拼字",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-torn-scrap-pasteup/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-torn-scrap-pasteup/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/paint/affine.js",
+        "engine/paint/light.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "任意图片到撕边剪报精灵的烘焙工具（目前纸片图案写在代码里）",
+        "从作品事件表读入纸片布局与贴入顺序（目前写死在卡的表里）",
+        "面光源接触硬化与随光向变化的纸纹受光（目前是剪影平移加模糊、纸纹按开场光向烘焙）"
+      ],
+      "keywords": ["撕边剪贴", "拼贴", "剪贴", "纸拼贴", "撕纸拼贴", "手撕纸", "剪报拼字", "勒索信拼字", "手账", "剪贴簿", "定格动画", "纸片定格", "collage", "paper collage", "scrapbook", "stop-motion", "旅行", "远航"]
+    },
+    {
+      "id": "bm/primary-form-sheet",
+      "name": "原色构成海报",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "primary-form-sheet",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "120 BPM 一拍一块翻板并在拍点落定，镜头先慢后快缓缓落进唯一机位，第 13 拍对齐轻震，之后只推焦距、字母板与题字逐拍上版",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸墙打底 + 红黄蓝三原色漆面各管一类形 + 黑只给线、环、点列与字母板 + 浅深两档原木色胶合板边 + 暖灰褐软影 + 朱红印章",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-primary-form-sheet/evaluate.mjs",
+        "beiming/cards/camera/craft-style-primary-form-sheet/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/tempo.js",
+        "engine/core/math.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "设计稿到按距离等比放大的板的通用工具（目前设计稿写死在卡内）",
+        "板与板之间互相投影（卡内影子只落在墙和地上）",
+        "影棚弯的真实圆弧与漆面的环境反射（卡内用虚化墙角和整面闪白近似）"
+      ],
+      "keywords": ["原色构成海报", "包豪斯", "构成主义", "几何构成", "红黄蓝", "三原色", "错觉拼合", "视角拼合", "胶合板", "悬挂雕塑", "海报揭晓", "片头"]
+    },
+    {
       "id": "bm/cad-cutaway-lines",
       "name": "线稿剖面图解",
       "family": "technical-diagrams",
@@ -498,6 +1476,287 @@
       "keywords": ["流水线", "工厂剖面", "流程图解", "生理机制", "供应链", "管道图例"]
     },
     {
+      "id": "bm/cyan-sheet-drafting",
+      "name": "青底白线图纸",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "cyan-sheet-drafting",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "一拍一层按制图顺序画出，镜头内缓推缓移，只在拍点硬切",
+      "assetMode": "code-only",
+      "colorRoleSummary": "斑驳普鲁士蓝晒图纸 + 冷淡白线 + 唯一真光 + 片尾唯一红章",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-cyan-sheet-drafting/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-cyan-sheet-drafting/comp.mjs",
+        "engine/core/tempo.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "通用单线制图字库（卡内只覆盖本片用到的字母、数字与符号）",
+        "带遮挡的多实体斜投影装配器",
+        "任意矢量图形转先纸后线墨层的转换器"
+      ],
+      "keywords": ["青底白线图纸", "晒图", "蓝晒图", "蓝图", "工程制图", "工程图纸", "技术图纸", "设计图", "图纸", "斜投影", "尺寸标注", "标题栏"]
+    },
+    {
+      "id": "bm/trace-solder-pcb",
+      "name": "焊点走线板",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "trace-solder-pcb",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一，板不动只动相机：骑着光头走、边骑边升、到站急推焊盘、拉出整板；交流摇摆、直流单向带余辉、第二种流平行流线中间最快",
+      "assetMode": "code-only",
+      "colorRoleSummary": "阻焊三档绿（裸板材 / 铺铜 / 亮边走线）+ 沉金焊盘与过孔 + 一种米白丝印 + 只有光是饱和色：琥珀为电流、银青为第二种流，红色只给故障",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-trace-solder-pcb/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-trace-solder-pcb/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py",
+        "engine/audio/director.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用八向自动布线器与元件封装库",
+        "嵌套子板之间的高精度相机换算",
+        "按屏幕运动量自动定子帧数的运动模糊",
+        "更大的手工布线汉字表与校字页"
+      ],
+      "keywords": ["焊点走线板", "电路板", "印制电路板", "PCB", "线路板", "铜走线", "焊盘", "阻焊绿油", "丝印", "电流", "信号通路", "能源", "供应链"]
+    },
+    {
+      "id": "bm/annotated-chart-story",
+      "name": "标注图表叙事",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "annotated-chart-story",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一逐点落笔：120 BPM 只细分不变速（12、6、3、2 帧一个点，全部落在整帧上），写注记时数据停；镜头是同一张纸上一条连续的二维推拉跟随，只在刺破时两帧急推",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸与世界坐标点阵 + 暖墨坐标与序列线 + 以参照期均值为中心、跨度对称的冷暖数值色阶（颜色只编码数值）+ 蓝笔写记忆、红笔写纪录两种笔芯",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-annotated-chart-story/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-annotated-chart-story/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可扩字的手写单笔画字库（目前只有数字、破折号、问号与鱼、风暴、翅膀三种小图形）",
+        "编码变形（点变色带、柱变方格）与比例切换到更长记录",
+        "按数值生成旋律、按图表操作生成石墨纸木拟音的音频模块"
+      ],
+      "keywords": ["标注图表叙事", "数据叙事", "数据新闻", "数据可视化", "图表动画", "折线图", "手写注记", "红蓝铅笔", "冷暖色阶", "逐点落笔", "刻度扩展", "科普图表"]
+    },
+    {
+      "id": "bm/cube-district-facts",
+      "name": "立方街区图表",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "cube-district-facts",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "逐帧 24 fps 一拍一：到达先按四分、再按八分、最后一拍多个，方块落地压扁回弹，镜头只平移与对数缩放、最后快速拉远成整图",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸底点阵 + 低饱和中性街区 + 海蓝与两档绿 + 唯一主角色给追踪对象 + 唯一数据色给计数方块 + 近黑墨只用于标签与引线",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-cube-district-facts/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-cube-district-facts/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "从数据表直接生成街区、数据塔与标签的工具",
+        "按方块落地时刻表驱动的木块拟音与配乐加密",
+        "标签之间与标签和主体的自动避让"
+      ],
+      "keywords": ["立方街区图表", "等距信息图", "等角信息图", "等距地图", "等角地图", "信息图", "等距沙盘", "方块城市", "数据地图", "港口数据", "城市数据"]
+    },
+    {
+      "id": "bm/exploded-parts-callout",
+      "name": "零件爆炸标注",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "exploded-parts-callout",
+      "routes": ["c", "d"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一，镜头持续环绕不停，零件自上而下错开约 0.18 秒逐层升起",
+      "assetMode": "code-only",
+      "colorRoleSummary": "石墨径向背景最暗 + 器物真实材质色与冷色轮廓光 + 单一测量强调色（尺寸线、编号与器物上一处细节）",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-exploded-parts-callout/evaluate.mjs",
+        "beiming/cards/shading/craft-style-exploded-parts-callout/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "一般网格零件的解析求交与包围体层次",
+        "多样本面光软阴影与环境光遮蔽",
+        "景深虚化",
+        "结尾反向逐层合拢落位"
+      ],
+      "keywords": ["零件爆炸标注", "爆炸图", "爆炸视图", "产品拆解", "零件图", "引线标注", "尺寸标注", "产品结构", "器物科普", "影棚"]
+    },
+    {
+      "id": "bm/octilinear-route-chart",
+      "name": "折线路线图",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "octilinear-route-chart",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "十秒一个连续镜头，笔尖逐站画线、过站略减速不停，镜头在单站与全图之间推拉，计数器只停在给定值上",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸 + 平涂浅蓝水面 + 一线一色的饱和线路 + 白底墨圈换乘站 + 深褐桌面与米白计数器铭牌",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-octilinear-route-chart/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-octilinear-route-chart/comp.mjs",
+        "engine/core/tempo.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "任意站点与连线自动排成四十五度折线的布线器（卡内线路为手排）",
+        "覆盖常用站名用字的单线笔画字库（卡内只有 16 个字）",
+        "立在纸面上的站牌等竖直物体（逐带贴图只能贴平面）"
+      ],
+      "keywords": ["折线路线图", "地铁线路图", "地铁图", "轨道交通图", "线路图", "示意图", "路线图", "站点", "换乘", "交通网络", "四十五度", "渡轮", "景深", "计数器"]
+    },
+    {
+      "id": "bm/evidence-chart-replay",
+      "name": "证据地图复盘",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "evidence-chart-replay",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一，硬切落在半秒网格上；只有圈注、引线和平面图逐笔画出，其余以三帧白闪剪入",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑底 + 稍亮面板 + 灰阶冲洗的来源 + 浅暖灰纸面证物卡 + 唯一只用来指向的红",
+      "engineModules": [
+        "engine/core/tempo.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/style/fonts.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/director.py",
+        "engine/audio/foley.py",
+        "beiming/cards/two-d/craft-style-evidence-chart-replay/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-evidence-chart-replay/comp.mjs"
+      ],
+      "unimplemented": [
+        "真实素材进来后按面板冲洗的通用素材面板图元",
+        "平面图与海图的矢量图元库（航迹、视锥、方位线、等深线、罗盘）"
+      ],
+      "keywords": ["证据地图复盘", "视觉调查", "可视化调查", "开源调查", "事件复盘", "证据复盘", "时间轴对齐", "多机位对时", "地图交叉定位", "目击核验"]
+    },
+    {
+      "id": "bm/newsprint-stat-column",
+      "name": "报版数据栏",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "newsprint-stat-column",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一对数缩放镜头巡游，图表与荧光笔顺滑绘制，印刷颗粒 24Hz 离散步进",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暗暖台面 + 暖白新闻纸 + 深炭墨 + 中暖灰对照组 + 单一新闻红数据强调 + multiply 荧光黄划亮",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-newsprint-stat-column/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-newsprint-stat-column/comp.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/paint/affine.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "全量衬线/黑体中文字库子集接入与通用多栏避头尾自动排版器",
+        "多子帧快门运动模糊累积与声明式报版模块配置器"
+      ],
+      "keywords": ["报版数据栏", "数据新闻", "编辑风", "报纸版面", "数据可视化", "折线图", "华夫图", "大数字", "荧光笔"]
+    },
+    {
+      "id": "bm/navy-draft-callout",
+      "name": "深蓝制图标注",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "navy-draft-callout",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "30 fps 一拍一无沸腾，爆炸显影、阻尼合拢、水平扫线转化与暗棚扫光连续推进",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深钴蓝方格晒图纸 + 冷白分级线稿 + 唯一冰青发光前沿与扫线 + 深炭暗棚中性金属实景",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-navy-draft-callout/evaluate.mjs",
+        "beiming/cards/shading/craft-style-navy-draft-callout/comp.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/math.js",
+        "engine/look/ink.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "任意三维网格深度与法线缓冲实时轮廓折痕抽取着色器",
+        "暗棚多矩形面光源物理反射与真景深后处理管线"
+      ],
+      "keywords": ["深蓝制图标注", "蓝图", "工程图纸", "重氮晒图", "爆炸视图", "引线标注", "尺寸标尺", "扫描转实物", "工程制图"]
+    },
+    {
       "id": "bm/paper-puppet-chronicle",
       "name": "搞笑历史卡通",
       "family": "cartoon-and-film",
@@ -602,6 +1861,379 @@
         "screen 滤色双曝与内外同源水线折射合成 pass"
       ],
       "keywords": ["双重曝光", "剪影窗口", "黑白摄影", "动物迁徙", "城市片头", "暗房"]
+    },
+    {
+      "id": "bm/plasticine-stopframe",
+      "name": "彩泥定格",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "plasticine-stopframe",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "每秒 12 张一拍二定格，张内静止；换张时泥面与指纹重抖、动过的物件手摆微偏、亮度微闪；镜头至多缓推且按张更新",
+      "assetMode": "code-only",
+      "colorRoleSummary": "沙色泥盘作最大色块(带焦糖与奶油斑块) + 暖橙主角配奶油肚皮 + 深红泥船象牙帆；背景冷淡虚化，前暖后冷、中部最亮、四角暖暗",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/core/noise.js",
+        "engine/look/bloom.js",
+        "engine/look/grade.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "可复用的泥件拼装与充气体积工具（目前在卡内手写拼件）",
+        "按张驱动的拟音时间表（落地闷响、船身轻磕与卡点）"
+      ],
+      "keywords": ["彩泥", "黏土", "定格动画", "桌面微缩", "微距浅景深", "指纹", "童趣"]
+    },
+    {
+      "id": "bm/camcorder-yellow-corridor",
+      "name": "黄廊手持录像",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "camcorder-yellow-corridor",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一镜到底 24 帧手持：步行颠晃、呼吸与害怕时的颤抖，屏息时整机冻住；自动曝光与对焦慢半拍追赶；带噪按每秒 30 场换；唯一的剪辑藏在跟踪撕裂里，收尾为没电冻结、竖滚、黑带",
+      "assetMode": "code-only",
+      "colorRoleSummary": "芥末黄墙纸与旧地毯一种病黄统治全场 + 天花灯面过曝成白块 + 尽头死灯区沉黑 + 唯一饱和异色给绿色应急导航牌；录像带托起黑位，纯黑只给四比三边条；屏显白字黑边加一个红色录制点",
+      "engineModules": [
+        "beiming/cards/post/craft-style-camcorder-yellow-corridor/evaluate.mjs",
+        "beiming/cards/post/craft-style-camcorder-yellow-corridor/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按事件驱动的摄像机声轨（灯嗡断续、继电器、自动增益抽吸、撕裂啸叫、马达降速）",
+        "录像带隐藏字幕条（需要更大的字体子集）",
+        "可编辑的隔断平面图（目前在卡内由种子生成）",
+        "长片用的分段并行投射"
+      ],
+      "keywords": ["黄廊手持录像", "发现录像", "伪纪录", "新怪谈", "规则怪谈", "阈限空间", "家用摄像机", "录像带", "VHS", "黄色走廊", "手持第一人称", "跟踪撕裂"]
+    },
+    {
+      "id": "bm/retro-acetate-airbrush",
+      "name": "复古赛璐璐喷绘",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "retro-acetate-airbrush",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "人物与道具一拍二（12 张/秒，可调 8），眨眼睁眼等表演落 8 张/秒，底板滑动、光带与海面闪光一拍一",
+      "assetMode": "code-only",
+      "colorRoleSummary": "喷枪渐变夜景底板 + 硬边双色赛璐璐与同色相彩线 + 按光照手调肤色 + 唯一主角强调色 + 只从发光层出的偏橙辉光",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-retro-acetate-airbrush/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-retro-acetate-airbrush/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/tempo.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/paint/curve.js",
+        "engine/look/bloom.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/overlay/cjk.js",
+        "engine/audio/foley.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "可复用的分层底板与发光孪生层缓存",
+        "按光照套色的调色指定表",
+        "八十年代头部构造的角色模版",
+        "不依赖浏览器模糊滤镜的辉光实现"
+      ],
+      "keywords": ["复古赛璐璐喷绘", "赛璐璐动画", "喷枪背景", "喷绘背景", "八十年代动画", "昭和动画", "怀旧动画", "录像带", "显像管", "扫描线", "背光", "镀铬标题"]
+    },
+    {
+      "id": "bm/timelapse-street-rush",
+      "name": "延时街景快剪",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "timelapse-street-rush",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "120 拍每分钟、一拍 15 帧，切点全落在半拍网格且越剪越密，分屏末拍每十六分音符换镜；刹车段 2.2 倍降到 0.3 倍慢放、日环冻结，倒放后在小节线上硬切黑",
+      "assetMode": "code-only",
+      "colorRoleSummary": "天光决定全片色温（正午冷灰蓝低饱和、晨昏一段暖金、深夜近黑带城市暖晕）+ 唯一强调色钠灯橙（人群轨迹、数字下划线、日环指针）+ 抬起的黑位与暖高光放映拷贝调色",
+      "engineModules": [
+        "beiming/cards/post/craft-style-timelapse-street-rush/evaluate.mjs",
+        "beiming/cards/post/craft-style-timelapse-street-rush/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/tempo.js",
+        "engine/production/timeline.js",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按剪辑表取真实延时素材、变速与混帧的素材流水线",
+        "按同一份剪辑表生成配乐、刹车留白与硬切静默的音频模块",
+        "旧影像与今天同机位并排的对位分屏"
+      ],
+      "keywords": ["延时街景快剪", "延时摄影", "城市交响", "城市一天", "卡点快剪", "光河", "车流光轨", "混帧", "分屏网格", "变速", "慢放刹车", "倒放", "硬切黑", "日环", "数字卡", "港口"]
+    },
+    {
+      "id": "bm/bouncy-quiz-stage",
+      "name": "弹跳答题台",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "bouncy-quiz-stage",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "每分钟 150 拍、一拍 12 帧，所有打点落在八分音符整帧上；选手每拍一跳、相邻错半拍，加速段改八分音符跳；受击 0.35 秒内阻尼压扁回弹；换场只在小节线上硬切并紧跟 3 帧白闪",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑粗墨线 + 纯白与暖奶油 + 约八种糖果色；一个场景一种底色配同色浅一档的波点、斜条或放射光，相邻场景不同色；选手各占一种身色、不撞布景；判定字粉、计数黄、答对红圈、答错蓝叉",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-bouncy-quiz-stage/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-bouncy-quiz-stage/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的豆形选手与姿势库、节目道具库（题卡、横幅、抢答台、计数牌、判定章）尚未进 engine/，目前只在这张卡里",
+        "可扩字的圆体笔画字库：字体子集外的字目前只有判定字与问号几个代码笔画字形",
+        "按画面事件表生成拍点拟音（落地、抢答器、盖章、计数滴答、判定重击）与短喊声的音频模块"
+      ],
+      "keywords": ["弹跳答题台", "综艺节奏扁平", "综艺扁平", "答题节目", "抢答", "知识问答", "综艺字幕", "节奏游戏", "糖果色", "扁平矢量", "粗描边", "硬投影", "豆形角色", "判定字", "计数器", "年度盘点", "榜单"]
+    },
+    {
+      "id": "bm/boxy-vector-retro",
+      "name": "方块复古卡通",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "boxy-vector-retro",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "每分钟 120 拍、一拍 12 帧，出场与动作起点落在半拍网格上；人物、手形与套版偏差一拍二换张，镜头缓推、圆形转场、翻页、箭头与指针每帧更新；手的动作反向预备后 0.25 秒内落拍再回弹，结尾定格三秒半",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一个场景一种底色(芥末黄、粉蓝、奶油纸色轮换) + 深一档地面带 + 产品全程一种青绿 + 人物强调色番茄红与产品和底色都拉开 + 暖近黑墨线配暖奶油纸 + 平涂色块错版到墨线右下方",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-boxy-vector-retro/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-boxy-vector-retro/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可复用的几何人物拼装与手形库（目前在卡内手写一个渔人）",
+        "通用的两层套印绘制与断续墨线工具（目前只在这张卡内）",
+        "按拍点生成木琴、盖章与弹簧音的音频时间表"
+      ],
+      "keywords": ["方块复古卡通", "五十年代卡通", "50s 扁平卡通", "中世纪现代卡通", "复古扁平卡通", "有限动画", "几何人物", "错版套色", "平涂", "断续墨线", "教育片", "说明书动画", "上手步骤", "编号徽章", "圆形转场"]
+    },
+    {
+      "id": "bm/jittery-reel-bulletin",
+      "name": "抖动旧闻片",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "jittery-reel-bulletin",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "热舞乐队拍点剪辑（默认每分钟 192 拍，一小节正好 30 帧），切点、拍落、推近都落在拍上；闪烁与片门抖动逐帧，划痕活 8–10 帧，灰尘只活一帧",
+      "assetMode": "code-only",
+      "colorRoleSummary": "1.37:1 片门外纯黑 + 片门内单一暖黑到奶白的银盐色阶 + 奶白与浅米字压近黑底板的文字层 + 略暖白油性笔，不用任何彩色强调",
+      "engineModules": [
+        "beiming/cards/post/craft-style-jittery-reel-bulletin/evaluate.mjs",
+        "beiming/cards/post/craft-style-jittery-reel-bulletin/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/overlay/cjk.js",
+        "engine/audio/foley.py",
+        "engine/audio/cues.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "真实旧素材的统一定级与限倍放大流水线（目前旧片段由代码画出）",
+        "播报员早期光学声带处理与乐队拍点配乐、拟音（目前成片用通用合成配乐）",
+        "按播报时长自动排字幕并核查停留时间的模块（目前字幕表手写）",
+        "描线字形之外的拉丁字符（目前只有片中用到的大写字母、数字和少量标点）"
+      ],
+      "keywords": ["抖动旧闻片", "旧新闻片", "新闻纪录片", "影院新闻片", "老电影", "黑白胶片", "放映片门", "划痕", "片门抖动", "旋转报纸", "地图航迹", "光圈转场", "油性笔圈注", "历史故事", "周年纪念"]
+    },
+    {
+      "id": "bm/noodle-limb-bounce",
+      "name": "软管肢体弹跳",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "noodle-limb-bounce",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "乐队拍子是时钟：每拍为偶数整帧（默认 12 帧，即每分钟 120 拍），切点都落在拍上；角色一拍二、描线三张循环抖动，镜头一拍一；全体角色和道具拍上拉伸、反拍压扁，乐队骤停与收尾亮相时一起定住",
+      "assetMode": "code-only",
+      "colorRoleSummary": "4:3 片门外纯黑 + 片门内单一灰阶（默认微冷银灰）：角色独占纯白与墨黑，水彩背景只用中间灰，阴影只有一条浅灰硬边带，没有任何彩色",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-noodle-limb-bounce/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-noodle-limb-bounce/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/paint/affine.js",
+        "engine/paint/ink.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按拍子写的乐队配乐与按材质的拟音（目前成片声音是出片工具的通用合成）",
+        "背景画缓存到离屏画布后再推近（目前每帧直接重画）",
+        "可复用的角色绑定（目前每个角色是一段手写绘制函数）",
+        "按旁白时长自动排字卡并核查停留时间"
+      ],
+      "keywords": ["软管肢体弹跳", "橡皮管动画", "软管手脚", "老式黑白卡通", "三十年代卡通", "爵士乐卡通", "白手套", "圆眼睛", "器物拟人", "踩拍呼吸", "旧胶片", "光圈转场", "港口", "灯塔", "吉祥物", "儿童科普", "复古广告"]
+    },
+    {
+      "id": "bm/chunky-outline-sitcom",
+      "name": "粗描边科幻喜剧",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "chunky-outline-sitcom",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "人物姿势、嘴型、眨眼、紧张抖动与墨线抖动一拍二换张，抖线三张一循环；镜头推拉、漩涡旋转、旋涡转场与飞行道具一拍一；漩涡张开过冲约一成二、三分之一秒内停稳，落地压扁约两成二后按衰减余弦回弹",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一个世界一套配色(家是暖奶油木板墙配砖红地板，异世界是深紫夜空色带配金色星月与珊瑚粉海) + 墨线近黑偏紫与眼白全片不变 + 发光青色只给传送漩涡与旋涡转场 + 平涂底色配一块朝右下的硬边暗面 + 读数标签字色随世界换",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-chunky-outline-sitcom/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-chunky-outline-sitcom/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可复用的屏幕空间抖线画笔与参数化眼睛、嘴巴、面条肢体（目前在这张卡内手写两个角色和一只怪物）",
+        "按台词音量与频谱驱动嘴型的口型表（目前按音节数估算）",
+        "按剪辑点生成合成配乐、世界动机与拟音的音频时间表"
+      ],
+      "keywords": ["粗描边科幻喜剧", "科幻情景喜剧卡通", "成人向动画", "情景喜剧", "粗描边", "抖线", "线条抖动", "平涂", "硬边阴影", "大白眼", "冷面喜剧", "传送门", "平行世界", "反应特写", "科技品牌", "社交短片"]
+    },
+    {
+      "id": "bm/title-card-flicker",
+      "name": "字卡闪烁默片",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "title-card-flicker",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "按 24 帧印出，画面动作按手摇每秒 16 格取样（慌乱段落 18 格），墨线与排线每 2 帧重描；闪烁、颗粒、灰尘逐帧换，划痕活 7–16 帧；字卡停留不少于字数 ÷ 4 + 0.6 秒且不少于 1.8 秒",
+      "assetMode": "code-only",
+      "colorRoleSummary": "片门外是唯一的颜色：被银幕反光照亮的暗红丝绒幕布加台口暖光；4:3 片门内单色暖银，深墨线与 45° 排线压在五档淡彩上，棕褐深浅随情绪变（平静暖、惊慌冷灰）；字卡黑底米白字与花边",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-title-card-flicker/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-title-card-flicker/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "engine/core/clock.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/cues.py",
+        "engine/audio/director.py",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "温情段落的藤蔓花饰字卡边框（目前只有隆重双线框和呼喊粗单线框两种）",
+        "立式钢琴即兴伴奏与放映机底噪（目前成片用通用合成配乐）",
+        "把真实拍摄素材转成墨线排线画面时按镜头校准轮廓阈值与淡彩分档（process() 能逐帧处理，但阈值是固定的）",
+        "字卡上的拉丁字母与字体子集外的符号（目前字卡只写中文，感叹号由卡内画出）"
+      ],
+      "keywords": ["字卡闪烁默片", "默片", "无声电影", "字幕卡", "字卡", "老电影", "黑白胶片", "剧院幕布", "光圈转场", "手摇放映", "墨线淡彩", "排线", "冷面喜剧", "肢体喜剧", "滑稽短片", "胶片闪烁", "划痕", "复古"]
+    },
+    {
+      "id": "bm/spiral-cutout-opener",
+      "name": "螺旋剪影片头",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "spiral-cutout-opener",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "人物、鱼与落字一拍二（各自对齐落点帧），镜头推移、螺旋旋转、字幕滑入与切条一拍一；每分钟 120 拍，字幕滑入在拍点急停，跃起最高点定格半拍，片名笔画落在相邻十六分音符上",
+      "assetMode": "code-only",
+      "colorRoleSummary": "墨、纸、朱红、金四色平涂：墨给人物字幕与海，纸给月亮螺旋与片名底，朱红给港口底与斜切线和唯一的围巾，金只给被追的小鲲；每个切点在四色里翻一次底色，背景道具只用底色压暗一档",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-spiral-cutout-opener/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-spiral-cutout-opener/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可换字的片名笔画拆分（目前只拆了「北冥」两字）",
+        "更多剪影角色与姿势（目前一个侧身渔人、八个姿势加跑步循环）",
+        "接入影片工作流的镜头表与配乐拍点"
+      ],
+      "keywords": ["螺旋剪影片头", "剪纸片头", "剪影片头", "复古片头", "六十年代片头", "间谍片头", "片头字幕", "字幕即布景", "剪纸剪影", "旋转螺旋", "匹配剪辑", "斜线切条", "定格", "开场"]
+    },
+    {
+      "id": "bm/bubble-lettering-burst",
+      "name": "气泡花字",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "bubble-lettering-burst",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "30 fps 一拍一高弹过冲入场与拟声逐字微抖，动作重击同步底片弹推震屏与瞬时闪白",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暗调微距高对比底片 + 糖果渐变三层描边(深色外廓/纯白模切/强调内边)花字 + 暖金爆点与朱红标牌印章",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-bubble-lettering-burst/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-bubble-lettering-burst/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "中文字体全量动态子集与语音拍点自动花字编排器",
+        "可编辑多套综艺花字配色模板与扩展矢量贴纸素材库"
+      ],
+      "keywords": ["气泡花字", "综艺花字", "描边花字", "立体花字", "模切贴纸", "音效炸屏", "美食开箱", "弹推卡点"]
     },
     {
       "id": "bm/formula-grid-sheet",
@@ -759,6 +2391,468 @@
       "keywords": ["霓虹灯管", "雨夜", "水洼倒影", "电路硬切", "城市片头", "灯牌"]
     },
     {
+      "id": "bm/phosphor-glyph-grid",
+      "name": "荧光字符终端",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "phosphor-glyph-grid",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一整格跳变，只有镜头缩放、屏幕物理（通电关机、闪烁、余辉）与飞行字连续；机器打字匀快、强调一字一顿、人打字时快时慢，方块光标固定半秒节拍",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖意近黑玻璃底 + 单一琥珀荧光色阶（深橙→琥珀→奶黄白）承担全部明度层级 + 至多一个冷色物体",
+      "engineModules": [
+        "beiming/cards/post/craft-style-phosphor-glyph-grid/evaluate.mjs",
+        "beiming/cards/post/craft-style-phosphor-glyph-grid/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可扩字的点阵字库（目前只覆盖仓库字体子集里的字）",
+        "整页上滚换页",
+        "按打字节拍生成键声与通电关机音的音频模块"
+      ],
+      "keywords": ["字符终端", "字符画", "琥珀荧光屏", "CRT", "等宽字格", "扫描线", "方块光标", "状态栏", "机器视角", "日志"]
+    },
+    {
+      "id": "bm/subtitle-bar-bulletin",
+      "name": "字条快讯",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "subtitle-bar-bulletin",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "120 拍每分钟、剪点全落在整拍（半秒）上，只用硬切；字条按块间隔约八分之一秒依次砸入并回弹落定，关键词色块八分之一秒刷过，英文晚十分之一秒淡入；第 4 帧出数字并在 0.6 秒内滚到位，定格与转场各一下白闪",
+      "assetMode": "code-only",
+      "colorRoleSummary": "统一暖调压暗的素材底 + 象牙白大字条 + 唯一蜂蜜黄强调色（关键词色块、数字块、台标、角框、圈注）+ 只给坏的一侧的橙红警示色 + 灰色来源与署名",
+      "engineModules": [
+        "beiming/cards/post/craft-style-subtitle-bar-bulletin/evaluate.mjs",
+        "beiming/cards/post/craft-style-subtitle-bar-bulletin/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按字条表自动排版断行的字幕模块（目前字条表手写）",
+        "接真实视频素材的素材层（目前素材由代码画出）",
+        "按字条节拍生成重击、擦刷与计数音的音频模块",
+        "描线字形之外的拉丁字符（目前只有大小写字母、数字和少量标点）"
+      ],
+      "keywords": ["字条快讯", "字幕新闻", "大字幕", "社交新闻", "快讯", "静音可看", "关键词色块", "数字钩子", "定格", "分屏对账", "圈注", "来源条"]
+    },
+    {
+      "id": "bm/split-clock-race",
+      "name": "分屏计时赛",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "split-clock-race",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "画面时间等于事件时间、一秒不剪；钟每整秒跳一位、十格秒段每十分之一秒走一格；换版式只落在喊话或可见事件上，约三分之一秒缓入缓出；格子数随零点逼近单调增加，零点约半秒合成一幅并暖白一闪",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑底 + 一像素浅灰细框与规整槽缝 + 单一强调色只给机位编号、钟的正负号与秒段、事件条与勾选（零后整块钟面翻成强调色）+ 偏红只表示有人在说话；各路画面过同一层暗部偏冷、亮部偏暖的调色",
+      "engineModules": [
+        "beiming/cards/post/craft-style-split-clock-race/evaluate.mjs",
+        "beiming/cards/post/craft-style-split-clock-race/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "版式表与事件表接到作品描述的事件表（目前写在卡里）",
+        "仓库共用的拉丁描线标签字库（目前描线字形写在卡里）",
+        "按任务钟生成每秒滴答、零点静默与重击的音频模块"
+      ],
+      "keywords": ["分屏计时赛", "实时倒计时", "倒计时分屏", "倒计时", "计时赛", "分屏", "多机位", "导播台", "实时同步", "零点", "发射直播", "T-", "秒表"]
+    },
+    {
+      "id": "bm/black-stage-reveal",
+      "name": "黑场发布会",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "black-stage-reveal",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "每分钟 120 拍、十六分音符一格：出场、锁定、打字和换场都落在格上，出场越来越密；冻结后一次按下，光扫约四分之三秒内逐个放飞，飞行带越过终点再回落的弹性",
+      "assetMode": "code-only",
+      "colorRoleSummary": "偏蓝近黑舞台 + 冷色微光与发丝网格 + 三档抬升暗色面板 + 唯一强调色只给主角 + 问题色只活到转折 + 三种低饱和分类色只在内容与拖影上",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-black-stage-reveal/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-black-stage-reveal/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可复用的暗色界面面板组件（窗口、侧栏、状态栏、胶囊字幕）",
+        "按规则生成卡片并按类型分配吸附格的通用布局模块",
+        "按出场与落格节拍生成界面音的音频模块"
+      ],
+      "keywords": ["黑场发布会", "发布会", "产品发布", "科技发布会", "产品演示", "软件演示", "暗色界面", "光扫揭晓", "大数字", "吸附网格", "强调色", "界面动效"]
+    },
+    {
+      "id": "bm/cyan-projection-readout",
+      "name": "青色投影读数",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "cyan-projection-readout",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一帧，卡每分钟 120 拍的网格（一拍 12 帧）；锁定框五帧收紧并闪三帧，读数从右往左逐位落定，镜头始终跟着当前部件不切，只在部件之间甩镜一次、点亮时故障闪一次",
+      "assetMode": "code-only",
+      "colorRoleSummary": "带一丝主色的近黑底 + 单一冷色承担全部线、面与界面（透明度分层，近白同色相表示热）+ 唯一暖色只给已落定的读数",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-cyan-projection-readout/evaluate.mjs",
+        "beiming/cards/shading/craft-style-cyan-projection-readout/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的线框建模工具（目前船模写在卡里）",
+        "隐藏线处理（目前线框全透明，不做遮挡）",
+        "覆盖更多字符的笔画字（目前只有大写拉丁字母、数字和少数符号）",
+        "按锁定与读数事件生成提示音的音频模块"
+      ],
+      "keywords": ["青色投影读数", "科幻全息界面", "全息投影", "全息", "HUD", "抬头显示", "线框", "投影台", "目标锁定", "读数", "规格页", "拆解", "扫描", "科幻界面"]
+    },
+    {
+      "id": "bm/real-ui-recording",
+      "name": "真机界面实录",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "real-ui-recording",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "30 fps 一拍一，96 BPM 四小节卡落点，录屏式一镜到底，只在像素方块转场的全覆盖帧下剪一次，只有快甩带运动模糊",
+      "assetMode": "code-only",
+      "colorRoleSummary": "真实界面的中性浅灰白（夜间深炭蓝）为底 + 强调蓝只标软件在响应的元素（聚焦、选中、航线、提醒）+ 朱红只属于像素吉祥物与它的转场方块 + 低饱和海雾青到沙色的壁纸 + 磨砂药丸信息层随所在画面的昼夜变",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-real-ui-recording/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-real-ui-recording/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "从真实产品截图或设计稿导入界面布局（卡内界面目前是手写的矢量代码）",
+        "由真实操作记录驱动光标轨迹（目前是关键帧缓动）",
+        "逐子帧的真实运动模糊（目前快甩用九次位移平均近似）",
+        "与界面事件同步的界面音效模块（点击、键盘、转场、吉祥物落地）",
+        "吉祥物精灵的姿势库与编辑工具（目前姿势写在代码的格子表里）"
+      ],
+      "keywords": ["真机界面实录", "实机录屏", "录屏", "屏幕录制", "产品演示", "功能演示", "软件演示", "App 演示", "软件教程", "界面演示", "版本发布", "像素吉祥物", "吉祥物", "光标", "screen recording", "product demo", "UI walkthrough"]
+    },
+    {
+      "id": "bm/five-second-arcade",
+      "name": "五秒小游戏",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "five-second-arcade",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "三档节拍一路加速（每分钟 120、144、180 拍），角色帧步随之从一拍三帧到两帧再到逐帧；镜头推拉、转场与计时火花始终逐帧；口令三帧砸入、动作前缩成角标",
+      "assetMode": "code-only",
+      "colorRoleSummary": "主舞台深海蓝底 + 青色放射光 + 珊瑚、柠檬、黄铜派对色，过关绿与失手红只给盖章和命数；每个画种自带调色，唯一跨画种的是主角的红浮标",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-five-second-arcade/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-five-second-arcade/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "蜡笔、水墨、像素之外的画种模块（孔版套印、蓝图、瑞士网格、字符终端等）",
+        "老虎机转轴与碎片翻转两种总结镜头",
+        "混用各画种的终局关与失手慢动作回放",
+        "按拍点表生成配乐与按画种拟音的音频模块"
+      ],
+      "keywords": ["五秒小游戏", "小游戏快闪", "微游戏", "迷你游戏合集", "派对游戏", "游戏综艺", "口令字", "换画风", "加速", "屏中屏", "命数", "游戏预告"]
+    },
+    {
+      "id": "bm/studio-lowerthird-reel",
+      "name": "演播室字幕条",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "studio-lowerthird-reel",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "每分钟 120 拍，切点和竖条带擦除都落在拍或半拍上；画面里每 0.5 到 1 秒一个包装动作，切点后半秒内必有一个强动作；字幕换字 0.32 秒竖翻，盖章 0.16 秒落定，插画底板颗粒隔帧换一次",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑墨底与墨色卡片 + 单一强调色（标版、分类标签、竖条带、越线段、盖章、读数大字）+ 偏金黄铜次色（日期行、来源行、门槛虚线、条带边）+ 暖纸色字幕条与折线；警示红只留给直播标签，插画底板统一过墨到纸的双色调",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-studio-lowerthird-reel/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-studio-lowerthird-reel/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可扩字的块体大写字库与中文按需扩字（目前只覆盖仓库字体子集里的字）",
+        "按事件表生成拍点音效、配乐与旁白闪避的音频模块",
+        "地图长镜头、引语卡、规格卡等其余全屏图形",
+        "片尾串联单逐行打勾与结尾卡"
+      ],
+      "keywords": ["演播室字幕条", "电视新闻包装", "新闻包装", "播出包装", "下三分之一字幕条", "字幕条", "滚动字幕条", "角标", "台标", "台标版", "串联单", "分类标签", "翻牌", "盖章", "新闻快报", "电视台"]
+    },
+    {
+      "id": "bm/tilemap-dialog-quest",
+      "name": "十六位冒险",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "tilemap-dialog-quest",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 出片，精灵四张一循环、默认每秒 8 张，镜头与窗口逐帧走但只落整像素；窗口 7 帧缓出滑入；打字每秒 10 字、打完提示符每秒闪三次；光标每秒跳四次、犹豫时停住；震屏 3-2-1 像素八帧收完；淡入淡出按调色板分四级",
+      "assetMode": "code-only",
+      "colorRoleSummary": "320×180 编号缓冲 + 48 色调色板（十条由暗到亮的色阶）：夜港深青海与暖木栈桥、遭遇战靛蓝夜空五条抖动带、黎明梅紫到金黄；窗口色独立；渔人的红围巾与红浮标是受保护色，白闪里只剩它",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-tilemap-dialog-quest/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-tilemap-dialog-quest/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可扩展的点阵字库与自动补字流程（目前只有演示用到的 13 个汉字与 15 个字母数字）",
+        "可复用的瓦片地图与精灵表数据格式（目前写在代码里）",
+        "战斗特效与伤害数字小部件",
+        "按帧号生成芯片音乐与界面音效的音频模块"
+      ],
+      "keywords": ["十六位冒险", "16-bit", "十六位", "像素 RPG", "像素角色扮演", "像素游戏", "复古游戏", "JRPG", "瓦片地图", "对话框", "指令菜单", "遭遇战", "调色板", "有序抖动", "点阵字", "游戏预告"]
+    },
+    {
+      "id": "bm/finger-draw-playboard",
+      "name": "手绘战术标注",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "finger-draw-playboard",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "先完整播一遍再拆开：直播、倒带、定格、慢放、再定格、双机位同帧定格；每个定格先圈人、再画事、最后落一句结论，笔与笔隔零点几秒；只有一次斜向擦除，其余硬切",
+      "assetMode": "code-only",
+      "colorRoleSummary": "黄色只给我方、青色只给对手、红色只给没人补的空当、粉笔白描参考线；定格时比赛画面去饱和偏冷并压暗四周，标注成为唯一高饱和色；转播包装黑底配黄色色块",
+      "engineModules": [
+        "beiming/cards/post/craft-style-finger-draw-playboard/evaluate.mjs",
+        "beiming/cards/post/craft-style-finger-draw-playboard/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "给任意已有画面挂世界坐标标注的通用模块（目前只认卡里自带的这场比赛）",
+        "可扩字的单线笔画字库（目前只覆盖卡里用到的大写字母和数字）",
+        "按标注节拍出声的音频模块"
+      ],
+      "keywords": ["手绘战术标注", "体育战术板", "战术分析", "画线解说", "定格分析", "赛事复盘", "比赛回放", "解说员画线", "透视圈", "箭头标注", "空当", "双机位", "比分条", "倒带"]
+    },
+    {
+      "id": "bm/dust-cloud-reshape",
+      "name": "粒云变形",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "dust-cloud-reshape",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一连续流动，每三拍（120 BPM）整池换一次形：按目标横坐标从左到右分批起飞、带旋风弧线飞约两拍、落地阻尼回弹；镜头一镜到底缓慢环绕",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深夜海蓝黑底占大半 + 每个形状一条从左到右的双色渐变 + 前段海色冷青、鲲化为鹏起转天色暖金的冷暖旅程 + 少数偏白火花微粒 + 暖奶黄小字",
+      "engineModules": [
+        "beiming/cards/particle/craft-style-dust-cloud-reshape/evaluate.mjs",
+        "beiming/cards/particle/craft-style-dust-cloud-reshape/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "从任意矢量图形或字体轮廓自动取样目标点（现在形状写在卡里的距离场中）",
+        "十万粒级显卡点渲染",
+        "按换形拍点自动配声的音频模块"
+      ],
+      "keywords": ["粒云变形", "粒子变形", "粒子形变", "粒子聚形", "粒子汇聚", "粒子文字", "粒子标志", "光点聚字", "星尘", "发光粒子", "标志开场", "片名聚字", "鲲化为鹏"]
+    },
+    {
+      "id": "bm/glow-targeting-skyline",
+      "name": "霓虹瞄准都市",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "glow-targeting-skyline",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "每分钟 120 拍、事件全落整拍（一拍 15 帧）；第一人称一镜到底连续飞行；扫描脉冲匀速外扩，瞄准框每两拍一声回波收紧一档并白闪，第三声后一拍锁定，故障只在回波、锁定、转向三处出现",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑深蓝夜空与地平线紫雾 + 按深度近青远紫的叠加发光点云 + 暖色只给窗灯、三色招牌与信标 + 仪表冷青常态、琥珀将识别、粉红只给锁定",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-glow-targeting-skyline/evaluate.mjs",
+        "beiming/cards/shading/craft-style-glow-targeting-skyline/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "可复用的点云城市生成器（目前港城写在卡里）",
+        "覆盖更多字符的笔画字库（目前只有大写拉丁字母、数字和少数符号）",
+        "按回波、锁定与故障事件生成提示音的音频模块"
+      ],
+      "keywords": ["霓虹瞄准都市", "赛博朋克", "赛博朋克界面", "HUD", "抬头显示", "飞行仪表", "瞄准框", "目标锁定", "追踪", "激光雷达", "点云", "点云城市", "扫描", "无人机", "夜城", "霓虹", "故障", "扫描线", "机器视角"]
+    },
+    {
+      "id": "bm/frosted-gradient-bead",
+      "name": "磨砂渐变珠",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "frosted-gradient-bead",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一全程连续：弹簧落位、正弦漂移，玻璃形体靠近长液桥融合、分开拉细断开、按速度顺向拉长，无硬切",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深靛暗紫底 + 五团滤色柔边色团（冷暖两团可调）承担全部色相 + 无色玻璃只加乳白、细亮边与软投影 + 唯一一枚三色渐变徽章",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-frosted-gradient-bead/evaluate.mjs",
+        "beiming/cards/shading/craft-style-frosted-gradient-bead/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "通用的二维距离场玻璃形体编排模块（目前形体与时间线写死在卡里）",
+        "大画幅用的分块或图形处理器版玻璃着色",
+        "按事件表生成液体与玻璃音效的音频模块"
+      ],
+      "keywords": ["磨砂渐变珠", "玻璃拟态", "毛玻璃", "磨砂玻璃", "液态玻璃", "弥散渐变", "极光渐变", "Glassmorphism", "透镜放大", "融合分裂", "界面动效"]
+    },
+    {
+      "id": "bm/sunset-horizon-grid",
+      "name": "落日地平线",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "sunset-horizon-grid",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一一镜到底，网格按航速匀速流过；冲刺拉广、见鲲减速；航标灯每分钟 120 拍一亮一暗，片名踩拍砸入、副题按 30 Hz 通断起辉；磁带噪声 30 Hz 换花样，只用磁带撕裂当剪辑",
+      "assetMode": "code-only",
+      "colorRoleSummary": "地平线珊瑚粉到天顶深靛的分段天空 + 黄橙品红横条落日独占暖色阶 + 品红网格海面与青色峰线两色霓虹对冲 + 近黑山体与海面 + 天空/地面两半的镀铬片名",
+      "engineModules": [
+        "beiming/cards/post/craft-style-sunset-horizon-grid/evaluate.mjs",
+        "beiming/cards/post/craft-style-sunset-horizon-grid/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "按条带精确遮挡的通用线框地形组件（现为条带画家算法近似，陡坡背面偶有线条露出）",
+        "可换字的镀铬片名（目前只有“北冥”两字的字体子集）",
+        "按节拍生成合成器配乐与磁带机械声的音频模块"
+      ],
+      "keywords": ["落日地平线", "合成器浪潮", "Synthwave", "Retrowave", "Outrun", "复古未来", "八十年代", "条纹落日", "霓虹网格", "线框山脉", "镀铬字", "录像带", "VHS", "夜航"]
+    },
+    {
+      "id": "bm/coarse-tile-sprites",
+      "name": "粗格像素块",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "coarse-tile-sprites",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "相机按整数逻辑像素滚动，角色步态 12 Hz 六帧离散循环，瀑布与潮纹色表循环推进",
+      "assetMode": "code-only",
+      "colorRoleSummary": "十二组色移索引色阶表 + 四阶 Bayer 有序抖动过渡 + 色阶跳档提灯光照 + 一像素深墨精灵轮廓",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-coarse-tile-sprites/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-coarse-tile-sprites/comp.mjs",
+        "engine/core/math.js",
+        "engine/core/clock.js",
+        "engine/paint/canvas.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/synth.py"
+      ],
+      "unimplemented": [
+        "通用低分辨率像素瓦片地图解析器与关卡滚动编排模块",
+        "可复用多帧像素精灵表与自动一像素轮廓烘焙工具"
+      ],
+      "keywords": ["粗格像素块", "像素风", "像素画", "点阵精灵", "索引色板", "Bayer 抖动", "横版卷轴", "16-bit", "pixel art"]
+    },
+    {
+      "id": "bm/tilted-card-dolly",
+      "name": "倾斜卡片推镜",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "tilted-card-dolly",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "30 fps 一拍一弹簧入场、三维偏航俯仰分层悬空、焦点平滑切换与慢推镜聚焦主视窗",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深蓝黑暗场 + 冷靛紫背光辉晕 + 炭灰半透玻璃卡 + 靛紫渐变按钮滑块 + 暖橙胶囊/翠青波形/绯红播放头",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-tilted-card-dolly/evaluate.mjs",
+        "beiming/cards/camera/craft-style-tilted-card-dolly/comp.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "通用网页截图离屏采集与多面板自动分卡管线",
+        "多快门子采样运动模糊与硬件加速连续光圈景深合成器"
+      ],
+      "keywords": ["倾斜卡片推镜", "2.5D推镜", "页面相机", "界面分层", "暗色工作台", "景深拉焦", "产品演示", "悬浮卡片"]
+    },
+    {
       "id": "bm/wax-crayon-diorama",
       "name": "蜡笔立体世界",
       "family": "spatial-and-instruments",
@@ -912,6 +3006,512 @@
         "三遍半径防穿模松弛器与实例化植绒微缩小偶组件"
       ],
       "keywords": ["模拟实验", "多智能体", "演化", "博弈", "植绒小偶", "统计直方图"]
+    },
+    {
+      "id": "bm/backlit-slide-sheet",
+      "name": "灯箱底片台",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "backlit-slide-sheet",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 一拍一，90 BPM 一拍 16 帧、提示点落半拍格；一台连续相机无切，放大镜只落下抬起（0.4 秒缓出，空中大 1.35 倍）",
+      "assetMode": "code-only",
+      "colorRoleSummary": "冷白背光灯箱 + 近黑桌面 + 近乎无彩的档案物件（负片暖银、纸张偏米、胶片冷灰）按透射密度分层 + 唯一信号色只给标注",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-backlit-slide-sheet/evaluate.mjs",
+        "beiming/cards/shading/craft-style-backlit-slide-sheet/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "真实扫描件（底片、纸档）的导入与密度标定",
+        "按提示点生成灯管、玻璃与放大镜落下音效的音频模块"
+      ],
+      "keywords": ["灯箱底片台", "灯箱", "看片灯", "底片", "玻璃负片", "幻灯片", "胶片条", "档案", "放大镜", "显影", "负片转正片", "证据", "考据", "测深记录"]
+    },
+    {
+      "id": "bm/studded-block-stopmotion",
+      "name": "颗粒积木定格",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "studded-block-stopmotion",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 24,
+      "cadence": "24 fps 下积木、角色与特效一拍二（12 张/秒）定格，相机推拉与对焦一拍一；零件弧线飞入后过冲约三分之一格、两张内咔哒坐实",
+      "assetMode": "code-only",
+      "colorRoleSummary": "饱和玩具原色积木 + 降饱和暖灰真实桌面道具永远暗半档 + 高光偏冷保住的真白 + 半透明浅天蓝积木特效",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-studded-block-stopmotion/evaluate.mjs",
+        "beiming/cards/shading/craft-style-studded-block-stopmotion/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "体素形状自动拆砖并排出有支撑入位顺序的拼装规划器",
+        "积木间相互遮挡的环境光遮蔽与透明积木焦散"
+      ],
+      "keywords": ["颗粒积木定格", "积木定格", "砖块动画", "积木动画", "积木玩具", "玩具摄影", "微距", "拼装", "定格动画", "桌面微缩"]
+    },
+    {
+      "id": "bm/pinned-spec-panel",
+      "name": "钉板规格简报",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "pinned-spec-panel",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 一拍一，一条连续手持机位，判断画面停两秒半以上，结尾唯一一次拉远看全墙",
+      "assetMode": "code-only",
+      "colorRoleSummary": "搪瓷白板中高调底 + 石墨深灰写名称事实 + 测量蓝只管水域尺寸与读数 + 决策红只下结论且拉远前同框不超过三处 + 照片剪影统一偏暖降饱和",
+      "engineModules": [
+        "beiming/cards/two-d/craft-style-pinned-spec-panel/evaluate.mjs",
+        "beiming/cards/two-d/craft-style-pinned-spec-panel/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "真实照片的抠图与统一冲印调色流程（卡内照片与剪影目前由代码画出再统一调色）",
+        "逐子帧的真实运动模糊（目前按半个快门内的位移与缩放做拖影近似）",
+        "与画面同步的板上拟音模块（马克笔吱声、磁钉、钢尺、印章）",
+        "读字时长与字号的自动检查工具（卡内自测只核对判断画面取景与红色数量）"
+      ],
+      "keywords": ["钉板规格简报", "工程简报板", "白板简报", "搪瓷白板", "尺寸标注", "比选", "方案比选", "磁钉", "照片剪影", "决策", "whiteboard", "briefing"]
+    },
+    {
+      "id": "bm/tangible-bar-column",
+      "name": "实物柱模数据",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "tangible-bar-column",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "逐帧 24 fps 一镜到底：一根柱半秒到一秒内自下而上叠落，最后一期增量每秒十六片喂入，相机单调三次插值永不停",
+      "assetMode": "public-data",
+      "colorRoleSummary": "暖灰无缝背景 + 深色石台浅色刻线 + 材质本色区分序列 + 青铜量尺砖 + 唯一信号橙强调 + 两档近黑墨色",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-tangible-bar-column/evaluate.mjs",
+        "beiming/cards/shading/craft-style-tangible-bar-column/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/math.js",
+        "engine/look/grade.js",
+        "engine/look/fog.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "按落地时刻表驱动的材质拟音与量尺音阶",
+        "实例化薄砖的物理材质（透射、清漆、拉丝金属）与真实阴影贴图",
+        "从数据表直接生成柱模与台面刻线的工具"
+      ],
+      "keywords": ["实物柱模数据", "数据实物化", "数据物理化", "数据雕塑", "实体柱状图", "叠片柱", "产品静物", "年报", "能源数据", "里程"]
+    },
+    {
+      "id": "bm/floating-window-dolly",
+      "name": "浮窗穿行",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "floating-window-dolly",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一连续一镜到底，起跳落地与弹出踩 120 BPM 十六分音符网格",
+      "assetMode": "code-only",
+      "colorRoleSummary": "冷淡紫灰点阵纸垫 + 浅橡木桌 + 纸白浮窗深墨字 + 单一青蓝强调色 + 珊瑚体素角色与芥黄小铃，影冷光暖",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-floating-window-dolly/evaluate.mjs",
+        "beiming/cards/camera/craft-style-floating-window-dolly/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs"
+      ],
+      "unimplemented": [
+        "按镜头表自动排站点、避让航线与读字区的布局器",
+        "按落地拍点事件表配声音的作品层声音编排"
+      ],
+      "keywords": ["浮窗穿行", "桌面漫游", "书桌微缩", "纸片界面", "体素角色", "一镜到底", "产品流程讲解", "App 功能演示", "点线航线"]
+    },
+    {
+      "id": "bm/refractive-bottle-render",
+      "name": "折射瓶体渲染",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "refractive-bottle-render",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 一拍一缓动，120 BPM 拍点硬切；扫光、爆炸视图强拍合拢与瓶内光脉冲都踩拍，镜头始终缓慢环绕或推拉",
+      "assetMode": "code-only",
+      "colorRoleSummary": "纯黑影棚 + 深灰径向背景 + 灯条白细轮廓 + 金属本色；唯一强调色族（海光青绿漂向蔚蓝）只给光脉冲、焦散与波纹，彩虹只在厚玻璃边缘与焦散的色散里",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-refractive-bottle-render/evaluate.mjs",
+        "beiming/cards/shading/craft-style-refractive-bottle-render/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs"
+      ],
+      "unimplemented": [
+        "A 路线 WebGL 透射缓冲与每帧烘焙灯条环境（卡内为纯 JS 逐像素追踪）",
+        "微距镜头的物理景深对焦拉移",
+        "按拍点表驱动的玻璃拟音与配乐"
+      ],
+      "keywords": ["折射瓶体渲染", "玻璃质感", "玻璃产品渲染", "透明材质", "暗场摄影", "灯条勾边", "色散", "焦散", "爆炸视图", "磨砂玻璃", "产品发布片", "器物"]
+    },
+    {
+      "id": "bm/tiltfocus-sprite-stage",
+      "name": "景深点阵舞台",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "tiltfocus-sprite-stage",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 60,
+      "cadence": "60 fps 下相机、灯光、焦带与水面一帧一动；平面精灵按整张换画，默认每秒 8 张（4 至 12 可调），走路四张一循环、站定两张呼吸交替",
+      "assetMode": "code-only",
+      "colorRoleSummary": "大面积蓝紫冷色环境对小面积暖色实灯 + 最暗处是暖墨色不落纯黑 + 主角独占唯一饱和色 + 奇观另起冷青自发光与暖灯对位",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-tiltfocus-sprite-stage/evaluate.mjs",
+        "beiming/cards/shading/craft-style-tiltfocus-sprite-stage/comp.mjs",
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/look/bloom.js",
+        "engine/look/fog.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "GPU 版的移轴焦带与精灵影卡",
+        "精灵姿势从外部图集导入",
+        "动态物体的月光阴影（当前只烘静态场景）"
+      ],
+      "keywords": ["景深点阵舞台", "移轴", "移轴微缩", "点阵精灵", "像素精灵", "2.5D", "微缩立体", "像素立体场景", "像素风三维", "景深", "游戏界面", "对话框"]
+    },
+    {
+      "id": "bm/scan-dot-terrain",
+      "name": "扫描点地形",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "scan-dot-terrain",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一连续一镜到底，扫出、剥层、凝面、点亮与读数落定都踩 120 BPM 半拍网格",
+      "assetMode": "public-data",
+      "colorRoleSummary": "深海蓝黑底 + 植被按离地高度走一条冷青色阶 + 低彩沙色地面回波 + 斜阳暖灰黏土实面 + 唯一琥珀强调（痕迹、剖面、读数）+ 冷白只给扫描前锋与凝面亮缝",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-scan-dot-terrain/evaluate.mjs",
+        "beiming/cards/shading/craft-style-scan-dot-terrain/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs"
+      ],
+      "unimplemented": [
+        "公开点云读入链（分类、抽稀、坐标换算）",
+        "百万点级显卡点渲染",
+        "按拍点事件表配声音的作品层声音编排"
+      ],
+      "keywords": ["扫描点地形", "点云测绘", "激光点云", "激光雷达", "LiDAR", "机载激光扫描", "海床勘测", "剥层", "地形剖面", "植被下遗迹", "测绘纪录片"]
+    },
+    {
+      "id": "bm/faceted-islet-turntable",
+      "name": "棱面小岛转台",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "faceted-islet-turntable",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "逐帧 24 fps 一镜到底：96 BPM 十六分音符格上一格至多落成一件（内圈八分、外圈十六分加密），正交转台每秒九度匀速转，取景随岛长大单调放大",
+      "assetMode": "code-only",
+      "colorRoleSummary": "随钟点换色的天海渐变（拂晓粉紫、白天青蓝、黄昏橙粉、入夜靛蓝）+ 最亮的沙草岩顶面 + 暗一档的土色侧面 + 浅色墙面与几种稍饱和的坡顶强调 + 夜里唯一的暖窗与码头灯",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-faceted-islet-turntable/evaluate.mjs",
+        "beiming/cards/shading/craft-style-faceted-islet-turntable/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/math.js",
+        "engine/look/grade.js",
+        "engine/look/fog.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "按落成时刻表与五声音高表自动生成的事件驱动配乐与拟音",
+        "跨地块、投到侧面的真实阴影与环境光遮蔽（本卡影子只落在道具所在地块顶面）",
+        "整帧阈值式夜景辉光（本卡是逐灯径向辉光）",
+        "从地块布局表直接生成小岛与到达时刻表的工具"
+      ],
+      "keywords": ["棱面小岛转台", "低多边形", "低面数", "low-poly", "等距", "正交", "转台", "小岛", "六边形地块", "平涂", "手办感", "建设过程", "一天的时间流逝", "渔港"]
+    },
+    {
+      "id": "bm/petri-dish-closeup",
+      "name": "培养皿视野",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "petri-dish-closeup",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "一镜对数螺线俯冲、缩放与转动一路朝同一点；物镜换档落在视野跨档处，每次一口虚焦呼吸；落地后慢推慢转不冻结，焦平面斜扫过画面；先画计数圆，扫描前沿逐个点亮并滚动计数，读数落地弹一下",
+      "assetMode": "code-only",
+      "colorRoleSummary": "米白暖玻璃底占大半 + 碘液琥珀到深棕的细胞（小球藻偏黄绿）+ 石墨台面只在开场 + 单一薄荷强调色只给读数、被计入的细胞与扫描前沿 + 标记一律带暗晕的细白线，读字靠磨砂暗面板",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-petri-dish-closeup/evaluate.mjs",
+        "beiming/cards/camera/craft-style-petri-dish-closeup/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "真实样本照片或扫描切片的分块金字塔读取（目前样本由代码生成）",
+        "样本表、标记与读数时刻接到作品描述的事件表（目前写在卡里）",
+        "按物镜换档时刻与计数生成咔哒、滴答的音频模块"
+      ],
+      "keywords": ["培养皿视野", "培养皿", "显微镜", "显微镜视野", "显微摄影", "镜下观察", "载玻片", "明场", "浮游生物", "硅藻", "细胞计数", "比例尺", "换物镜", "对数推镜", "科普实证"]
+    },
+    {
+      "id": "bm/fold-card-stage",
+      "name": "折叠弹起卡片",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "fold-card-stage",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 60,
+      "cadence": "60 fps 一拍一，卡片带过冲回弹由后往前错开弹立，拉杆、摆荡与微距镜头逐帧连续运动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "一跨页一个主色家族（青绿北方海）+ 米白纸边最亮 + 深棕墨线与同色硬月牙阴影 + 少数高饱和叙事主角 + 台灯暖光与黄昏冷影",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-fold-card-stage/evaluate.mjs",
+        "beiming/cards/shading/craft-style-fold-card-stage/comp.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "engine/core/math.js",
+        "engine/overlay/text.js",
+        "engine/audio/procedural.py"
+      ],
+      "unimplemented": [
+        "通用立体书铰链与卡片层级系统",
+        "距离场剪纸白边与硬纸板厚度边生成器",
+        "按深度分层的微距景深合成器"
+      ],
+      "keywords": ["折叠弹起卡片", "立体书", "纸片立体书", "弹出书", "翻翻书", "剪纸", "纸卡", "纸艺", "绘本", "微距", "浅景深", "拉杆机关", "港口", "灯塔"]
+    },
+    {
+      "id": "bm/orbital-tile-zoom",
+      "name": "轨道图块缩放",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "orbital-tile-zoom",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "轨道远景里括号游移后过冲锁定；一镜对数距离俯冲，图块按像素足迹逐级换细、父图块先闪格子；落地后慢收慢转不冻结；四次过境各一道由北往南的柔和扫描前沿，扫过才印出轮廓和时刻；测距线走一遍、数字滚动落定弹一下；颜色回到最后一处，括号张开成片名框，相机爬升",
+      "assetMode": "code-only",
+      "colorRoleSummary": "轨道上真彩（深蓝海、橄榄褐陆地、白云浮冰）+ 俯冲后分析员冷灰占全片，灰阶上限约七成亮、只留约五分之一原色 + 颜色只在最后那一处回来 + 单一琥珀强调色只给测距读数 + 标注一律带暗晕的细白线，旧轮廓用白色虚线",
+      "engineModules": [
+        "beiming/cards/camera/craft-style-orbital-tile-zoom/evaluate.mjs",
+        "beiming/cards/camera/craft-style-orbital-tile-zoom/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "beiming/cards/_style-lib/math3d.mjs",
+        "tools/styles-33/render-style-film.mjs"
+      ],
+      "unimplemented": [
+        "真实公有领域卫星影像的分块金字塔读取（目前地面由代码生成）",
+        "轨迹、过境时刻与读数接到作品描述的事件表（目前写在卡里）",
+        "图块换级、过境扫描与读数落定的音频模块"
+      ],
+      "keywords": ["轨道图块缩放", "卫星影像", "卫星图", "遥感", "遥感影像", "图块缩放", "瓦片金字塔", "轨道俯冲", "对数推镜", "过境扫描", "测距线", "开源情报", "实证影像", "分析员冷灰", "比例尺"]
+    },
+    {
+      "id": "bm/blur-band-miniature",
+      "name": "模糊带微缩",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "blur-band-miniature",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 24,
+      "cadence": "24 fps；快进段世界每秒 8 次更新（每 3 帧一换），2–6 倍时每秒 12 次，实时每帧更新；相机与清晰带每帧连续移动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "晴天模型漆：白墙为主 + 糖果色点缀 + 陶红屋顶 + 三层水色；阴影走偏蓝天光不压黑；唯一朱红主角船；读数琥珀为快进、绿为实时",
+      "engineModules": [
+        "beiming/cards/post/craft-style-blur-band-miniature/evaluate.mjs",
+        "beiming/cards/post/craft-style-blur-band-miniature/comp.mjs",
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/audio/ambience.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "显卡版可变半径清晰带模糊",
+        "真实建筑轮廓与高程数据导入"
+      ],
+      "keywords": ["模糊带微缩", "移轴", "移轴摄影", "微缩", "微缩景观", "假微缩", "小人国", "清晰带", "延时", "跳帧", "高位俯拍", "渔港"]
+    },
+    {
+      "id": "bm/plain-volume-projection",
+      "name": "素体体块投影",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "plain-volume-projection",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 24,
+      "cadence": "24 fps 逐帧，96 拍每分（一拍 15 帧）；关灯、点灯与每层光的起落落在拍上，镜头一直在动、模型不动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暗室 + 只在展厅灯下现白的中性白体块；投影开启后同时至多两套光：深海蓝到暖白的高度色、琥珀步行圈；暖白与冷白挑出单栋，象牙白量线",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-plain-volume-projection/evaluate.mjs",
+        "beiming/cards/shading/craft-style-plain-volume-projection/comp.mjs",
+        "engine/core/math.js",
+        "engine/core/clock.js",
+        "engine/overlay/text.js",
+        "engine/look/bloom.js",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "日照与阴影追踪层（太阳钟）",
+        "真实地块与建筑数据的导入",
+        "图片纹理投影（目前只有程序化光层）"
+      ],
+      "keywords": ["素体体块投影", "白模投影", "沙盘投影", "投影映射", "规划模型", "体块模型", "步行圈", "等时圈", "水平线", "城市数据", "展陈", "暗室"]
+    },
+    {
+      "id": "bm/cabinet-angle-blocks",
+      "name": "斜角积木场景",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "cabinet-angle-blocks",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "逐帧 30 fps 一镜到底：地台弹簧托入，楼体按离港口路口的距离成波浪弹起（每格约晚 0.12 秒），集装箱按 0.08 秒一拍落下，三秒起正交镜头慢转三十度并略推近，四秒半入黄昏、七秒半全夜",
+      "assetMode": "code-only",
+      "colorRoleSummary": "随时段换色的天空渐变（白天清蓝、黄昏紫到桃、入夜靛蓝）+ 嫩绿草皮与分层土方地台 + 九种亮色方块楼按顶面、迎光面、背光面三档明暗 + 砖红钴蓝青绿坡顶与六色集装箱强调 + 夜里唯一的暖色窗灯、路灯、灯塔与船灯",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-cabinet-angle-blocks/evaluate.mjs",
+        "beiming/cards/shading/craft-style-cabinet-angle-blocks/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/prng.mjs",
+        "beiming/cards/_style-lib/raster.mjs",
+        "tools/styles-33/render-style-film.mjs",
+        "engine/core/math.js",
+        "engine/core/clock.js",
+        "engine/look/grade.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py",
+        "engine/audio/ambience.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "按弹起与落箱时刻表自动生成的事件驱动拟音",
+        "能投到墙面、跨物体的真实阴影（本卡影子只落在陆地顶面）",
+        "整帧阈值式夜景辉光（本卡是逐灯径向辉光）",
+        "从地块布局表直接生成城区与到达时刻表的工具"
+      ],
+      "keywords": ["斜角积木场景", "等轴", "等距", "2.5D", "isometric", "轴测", "正交", "沙盘", "微缩城市", "浮空岛", "方块楼", "城市生长", "建设过程", "一天的时间流逝", "夜景灯光", "港口", "灯塔"]
+    },
+    {
+      "id": "bm/soft-studio-matte",
+      "name": "柔光影棚实体",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "soft-studio-matte",
+      "routes": ["c", "d"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "30 fps 连续运动，100 BPM 拍点网格（一拍 18 帧）；每次着地恰在拍点整帧压扁回弹，灯球在小节线亮起并每拍轻闪，镜头沿样条连续游走、不硬切",
+      "assetMode": "code-only",
+      "colorRoleSummary": "高调亮场：低饱和粉彩无缝弧形背景（默认杏粉）+ 同色加深的软影与贴地遮蔽；主体每件一种中饱和糖果色，白色件承担最亮面；镜面与玻璃各一件点睛，暖色发光只在灯球点亮后出现；片名用背景色系最深的梅褐",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-soft-studio-matte/evaluate.mjs",
+        "beiming/cards/shading/craft-style-soft-studio-matte/comp.mjs",
+        "beiming/cards/_style-lib/card-kit.mjs",
+        "beiming/cards/_style-lib/noise.mjs",
+        "beiming/cards/_style-lib/raster.mjs"
+      ],
+      "unimplemented": [
+        "D 路线真实面光源采样与漫反射全局光照（卡内为距离场半影估计与五次取样遮蔽）",
+        "玻璃灯球的焦散",
+        "按着地拍点表驱动的软胶拟音与配乐"
+      ],
+      "keywords": ["柔光影棚实体", "三维渲染", "影棚渲染", "柔光箱", "无缝背景", "弧形背景", "粉彩", "软胶玩具", "糖果色", "C4D 风", "黏土感三维", "产品静物", "软阴影", "环境光遮蔽", "压扁回弹", "浅景深"]
+    },
+    {
+      "id": "bm/mercury-blob-drift",
+      "name": "水银流体",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "mercury-blob-drift",
+      "routes": ["a", "c"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "一拍一变速仿真时钟（撞击银冠段降速慢镜），连续微距样条推轨运镜",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深黑曜暗室与镜面台板 + 铂银高反差主体 + 暖白顶柔光箱 + 冰蓝/玫粉双侧条灯 + 掠射薄膜微虹彩",
+      "engineModules": [
+        "beiming/cards/shading/craft-style-mercury-blob-drift/evaluate.mjs",
+        "beiming/cards/shading/craft-style-mercury-blob-drift/comp.mjs",
+        "engine/core/math.js",
+        "engine/core/clock.js",
+        "engine/form/sdf.js",
+        "engine/look/bloom.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js"
+      ],
+      "unimplemented": [
+        "全分辨率 GPU 隐式场实时步进与多样本运动模糊管线",
+        "带物理散景光斑圈的浮点景深合成器"
+      ],
+      "keywords": ["水银流体", "液态金属", "镜面铬银", "融球", "隐式曲面", "棚灯反射", "微距慢镜"]
     }
   ]
 }

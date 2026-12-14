@@ -1,0 +1,153 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-title-card-flicker",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "字卡闪烁默片：剧院帷幕间的 4:3 放映片门、墨线淡彩加排线的手绘画面、黑底花边字卡代替说话",
+  "intent": "把一段没有对白的小喜剧做成在影院里放映出来的样子：16:9 画面中间是 4:3 圆角片门，两侧是被银幕余光和脚灯照亮的丝绒帷幕，开场帷幕拉开；片门里的画面先只用灰度明暗画出（天、海、码头、关节人偶、鲲），再整帧重新上墨——淡彩压成五档柔和色阶、每条边的暗侧描轮廓、暗部 45 度排线、最暗处交叉排线，排线一拍二重画；最后过一遍放映拷贝（闪烁、密度不匀、高光晕、圆角片门暗边、暗角、断续竖划痕、一帧即逝的灰尘、片门里的头发、边缘烧黄、两层颗粒、按段落调的棕调）。人物动作按手摇放映的低帧率取样，放映瑕疵逐帧变化；剧情靠固定大全景里的身体表演和黑底花边字卡推进，花边随情绪变化，喊叫的字卡文字发抖；转场只用帷幕、光圈和直切",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-title-card-flicker/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-title-card-flicker/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-title-card-flicker/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-title-card-flicker/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "crankFps": {
+      "type": "number",
+      "unit": "fps",
+      "range": [
+        12,
+        20
+      ],
+      "default": 16,
+      "coupling": "none"
+    },
+    "sepia": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.4
+      ],
+      "default": 0.2,
+      "coupling": "none"
+    },
+    "wear": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.6,
+      "coupling": "none"
+    },
+    "hatchPitch": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        4,
+        10
+      ],
+      "default": 7,
+      "coupling": "resolution"
+    },
+    "curtainVelvet": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#5A171C",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出镜头表（字卡与固定大全景交替）、段落情绪（棕调、磨损、手摇帧率）、手摇取样后的动作时间、一拍二重画序号、帷幕开合、光圈、字卡内容与抖动、人物关键帧姿势、鲲与浮漂状态，以及逐帧的放映瑕疵（闪烁、片门抖动、跳格、划痕、灰尘、头发、污斑、烧边、颗粒）",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画出整段默片（灰度画面、重新上墨、放映拷贝、剧院帷幕），以及 object.process(rgba, [W, H]) 把任意画面放进 4:3 片门重新上墨并过同一层放映拷贝，两侧换成丝绒帷幕"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "没有对白也讲得清的小故事：一个人、一件东西、一个因果链在一个固定大全景里发生；老字号、复古品牌、周年回顾、科普里的“很久以前”段落、需要轻喜剧或温情收尾的短片"
+    ],
+    "notWhen": [
+      "需要口播讲解或大段文字信息的内容（字卡一张只放几个字）",
+      "需要彩色或现代界面元素的包装",
+      "用真实旧新闻素材讲时事（那是旧闻片的语法，有播报员、没有帷幕和字卡）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证镜头首尾相接铺满 10 秒且每张字卡停留够读两遍、手摇取样让动作时间按段落帧率前进而放映瑕疵逐帧变化、排线一拍二重画、亮部不排线而越暗排线越密、字卡花边随情绪分两种、平静段落比惊慌段落更暖更干净、关节姿势按关键帧缓动且只有转身是硬切、片门外是丝绒帷幕而片门内是偏暖单色、帷幕一秒内拉开、海报帧光圈同时框住鲲的眼睛与渔人和小鱼且末帧光圈全闭、屏上每个字都在仓库字体子集里不回退系统字体、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "看起来只是给现代动画加了黑白滤镜",
+      "fix": "画面先用灰度明暗画，再整帧重新上墨（五档淡彩、暗侧轮廓、暗部排线一拍二重画），放映瑕疵最后才加"
+    },
+    {
+      "symptom": "动作和瑕疵一起按 24 fps 走，像普通的低帧率动画",
+      "fix": "人物、浮漂、鲲和光圈只在手摇节拍上更新（平静 16、慌乱 18），闪烁、抖动、划痕、灰尘和颗粒逐帧变化"
+    },
+    {
+      "symptom": "人偶姿势一帧一跳",
+      "fix": "所有姿势都由带缓动的关键帧表驱动，只有转身和回头的双重反应是故意的硬切"
+    },
+    {
+      "symptom": "帷幕闭合时整块纯黑",
+      "fix": "帷幕除了银幕余光还要有脚灯从下往上照暖"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#title-card-flicker"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-title-card-flicker"
+  ]
+}

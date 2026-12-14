@@ -1,0 +1,149 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-plain-volume-projection",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "素体体块投影：白色体块模型摆在暗室底座上，数据只作为投影光一层层落在朝向它的面上",
+  "intent": "把一座概念港镇做成一比一千的纯白体块模型立在暗室的深色底座上：开场展厅灯下贴着屋顶滑过、浅景深；展厅灯继电器一声切黑，投影灯闪两下点亮；第一层是一道柔光水平线沿所有立面往上爬，矮房先满、最高的钟楼最后，读数跟着光线往上走到顶；钟楼被单独挑亮并拉出引线标签；第二层从钟楼脚下铺开一圈带宽暖边的光，五分钟步行圈内的房子按到达先后一栋栋闪亮、分钟数与覆盖比例跟着落地，圈外留成一片暗；最后投影描出钟楼到最远一栋房子的量线，刻度逐格长出，最远那栋被冷白光挑出，片名在留着最后一层光的模型旁淡入。模型从头到尾不动，变的只有落在它上面的光",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-plain-volume-projection/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-plain-volume-projection/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-plain-volume-projection/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-plain-volume-projection/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "reachMinutes": {
+      "type": "integer",
+      "unit": "none",
+      "range": [
+        3,
+        8
+      ],
+      "default": 5,
+      "coupling": "none"
+    },
+    "facingFloor": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.15,
+        0.7
+      ],
+      "default": 0.36,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.022,
+      "coupling": "none"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFB04E",
+      "coupling": "view-transform"
+    },
+    "modelTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#EEEEEA",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps（96 拍每分，一拍 15 帧）给出连续不停的相机、展厅灯与投影灯的开关、水平线高度与读数、步行圈前沿半径与已点亮栋数、量线进度与读数、各块文字淡入的 tracks.styleState；所有读数都从同一份体块数据算出",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用自带的逐像素深度缓冲把白色体块、底板水面嵌片与深色底座光栅化，再在每个像素上叠加展厅灯（主光阴影图、接地暗角）与投影光（按面朝投影机的程度衰减、只落在投射范围内、水面减弱），做浅景深、高光泛光与色调映射后写回画布，并画读数、引线标签与片名；object.process(rgba, [W, H]) 做轻颗粒与暗角",
+      "颜色从不画进材质：投影灯关着时体块是纯白中性灰阶；每层光都有柔边，不用一条硬线扫过模型"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "城市、港口、园区、展馆这类有真实体量的场地，要一层层回答一个关于它的问题：多高、谁在范围内、哪一片落空、某段距离有多长；展厅里的规划沙盘、科普展陈与数据短片"
+    ],
+    "notWhen": [
+      "需要插画式等距信息图、发光线框全息界面、卫星影像简报或没有实体模型的平面图表"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、投影灯关着时体块像素是中性白灰（颜色不进材质）、投影亮度随面朝投影机的程度单调变化且背向面不低于设定底值、投射范围外不受光且只越过底板一点、钟楼是全镇最高且水平线读数到顶时等于它的高度、步行圈内每一栋按距离先后点亮且圈外没有一栋被点亮、覆盖比例与最远距离由同一份体块数据算出、展厅灯切黑不超过 0.3 秒且投影灯在切黑之后才点亮、同屏数据配色不超过两套、相机每一帧都在动、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "白模在投影灯关着时就带了颜色，看起来像上了漆的模型",
+      "fix": "材质只有一种白，所有数据色都在投影项里按面朝投影机的程度加到受光面上；展厅灯阶段的体块像素必须是中性灰阶"
+    },
+    {
+      "symptom": "一条细硬线扫过模型，读起来像激光扫描",
+      "fix": "每层光都给宽柔边：水平线是带高斯光带的柔线，步行圈前沿是一圈宽暖边，房子点亮用逐栋短闪"
+    },
+    {
+      "symptom": "大景别下百米网格和楼层线出现摩尔纹或闪烁",
+      "fix": "所有投影细线按像素在世界里的覆盖宽度做抗锯齿，掠射角越大线越软；内部按两倍分辨率渲染再缩小"
+    },
+    {
+      "symptom": "标签漂在空中、跟着镜头滑",
+      "fix": "引线锚在楼顶最高那一块的中心，用同一台相机的世界到屏幕投影逐帧计算，标签只往读数区外侧放"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#plain-volume-projection"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-plain-volume-projection"
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-felt-erase-lesson",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "擦写板书讲解：亮面白板上三支马克笔按笔顺边画边擦，镜头在一块板上游走",
+  "intent": "一块亮面白板就是整堂课的地图：深色、蓝色、强调色三支马克笔按笔顺逐笔写字画图，墨迹正片叠底、带落笔积墨、干笔条纹和斑点；笔不用手，悬空带投影，停顿久了回到笔槽；一块毡擦匀速擦掉写错的半句、留下淡淡残影，在原处改写；圆磁铁滑过来压住主角；二维镜头跟着笔走、甩向下一块区域，最后拉开见铝框、笔槽和墙面。附带把任意画面转成白板马克笔的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-felt-erase-lesson/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-felt-erase-lesson/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-felt-erase-lesson/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-felt-erase-lesson/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#d4694b",
+      "coupling": "view-transform"
+    },
+    "inkLoad": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.3
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "dryness": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.45,
+      "coupling": "none"
+    },
+    "sheen": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.3
+      ],
+      "default": 0.13,
+      "coupling": "none"
+    },
+    "ghostLevel": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.2
+      ],
+      "default": 0.075,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧（ctx.fps 可覆盖）输出正在写的笔画与进度、三支笔的位置与抬笔高度、毡擦行程、磁铁位置、二维镜头与三幕阶段 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整幅白板逐像素渲染加道具矢量绘制，与 object.process(rgba, [W, H]) 白板马克笔像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "一块板讲清一个原理的科普短课：测量、换算、一个过程的几步、一道算式的推导",
+      "需要「写错、擦掉、原处改写」或「从一张小图拉开到整块板」来推进理解的讲解"
+    ],
+    "notWhen": [
+      "需要哑光白纸一页一题、写完翻页的推导（改用马克笔白纸速写），或深色石板、粉笔颗粒、田字格的课堂板书",
+      "需要纸底点阵、手绘图标铺满整页的视觉笔记，或排版好的整段文字与幻灯片翻页"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；屏上字都是手写骨架、汉字笔画数与标准笔顺一致、不用任何字体；落笔慢、行笔快、提笔慢，任何时刻只有一支笔在写，每块字在自己的时限内写完；深色、蓝色、强调色各有职责，每个区域只有一个强调对象；写字时笔尖压在笔画上，跳笔越远抬得越高，长停顿回笔槽；毡擦只抬走错的半句并留残影，改写落在原处；镜头一块板不切，缩放按 1/s 插值，定住的镜头里字不被画框切开，结尾见整块板与墙；高光漂移约为板面的 0.35 倍，快速运镜按不超过约 3 像素一个子帧平均；渲染出暖白亮面、交叉处墨色叠深、旧课残影很淡；道具是叠在像素板面上的矢量形状，磁铁最后压在鲲上；像素滤镜把任意画面转成白板马克笔",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "一支笔排了太多活，越写越晚，字没赶上旁白",
+      "fix": "每块字给一个时间窗，笔画按长度加跳笔距离分配时间，最后一笔正好落在窗口末尾；别的笔接下一块"
+    },
+    {
+      "symptom": "墨迹像矢量填色，叠在一起不加深，看不出是马克笔",
+      "fix": "每一笔单独成层后用正片叠底压到板上，边缘略积墨、起笔处在笔画内侧留一个积墨点，行笔快的地方带干笔条纹和零星白点"
+    },
+    {
+      "symptom": "快速甩镜时字一格一格地跳，像频闪",
+      "fix": "按一格内画面位移决定子帧数，子帧间距不超过约 3 像素，甩镜时多到几十个子帧"
+    },
+    {
+      "symptom": "擦过的地方干干净净，或者留下一块发亮的方框",
+      "fix": "毡擦脚印用圆角超椭圆、边缘软化，被擦的墨始终留一成残影，擦过的带子上加一层极淡的横向污痕"
+    },
+    {
+      "symptom": "缺字时回退到系统字体，换机器出片就变样",
+      "fix": "屏上所有字都是卡里手写的中线骨架，由马克笔引擎逐笔画出，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#felt-erase-lesson"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-felt-erase-lesson"
+  ]
+}

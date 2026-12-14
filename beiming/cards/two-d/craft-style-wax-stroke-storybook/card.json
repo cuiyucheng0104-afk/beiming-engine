@@ -1,0 +1,177 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-wax-stroke-storybook",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "蜡笔涂抹绘本：粗蜡笔在有齿暖纸上边画边涂，一道水彩扫过，白蜡藏着的鲲显形",
+  "intent": "把一页儿童故事书当场画出来：深色蜡笔先勾小渔船、再画海面，来回涂色把船身和雨衣涂上；蜡只粘在纸齿凸起处，压得越重吃进越深。白蜡画的鲲从第一帧起就藏在海里，一道海蓝水彩从左往右三笔扫过海面时被蜡推开，船下的大鲲才显形、睁眼，渔人脸红，最后用蜡笔一笔一笔写上北冥。画出来的东西一拍二沸腾，镜头和水彩笔头一拍一。附带把任意画面转成蜡笔涂抹纸面的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-wax-stroke-storybook/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-wax-stroke-storybook/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-wax-stroke-storybook/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-wax-stroke-storybook/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#efe8d8",
+      "coupling": "view-transform"
+    },
+    "outlineColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#232c55",
+      "coupling": "view-transform"
+    },
+    "waxBite": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.8
+      ],
+      "default": 1.2,
+      "coupling": "none"
+    },
+    "washStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.4
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "waxResist": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.9,
+      "coupling": "none"
+    },
+    "boilAmp": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "drawStep": {
+      "type": "integer",
+      "unit": "frame",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧输出一拍二定格时刻、沸腾步号与幅度、各组笔画的画入进度、三道水彩的笔头位置、鲲睁眼与渔人脸红、标题书写进度与一拍一镜头，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整页逐像素渲染（纸齿锚定在纸上、蜡按压力咬纸齿、水彩被蜡推开、人物在水彩之后合成并留白），与 object.process(rgba, [W, H]) 蜡笔涂抹纸面像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "睡前故事、儿童科普、绘本式的感谢或回顾：一页纸当场画完，画和涂色本身就是剧情，靠一道水彩揭开早就藏好的白蜡"
+    ],
+    "notWhen": [
+      "需要真实三维透视漫游、写实光影或平滑矢量渐变的画面",
+      "需要大段排版文字、表格数据或屏上大量中文的讲解"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；画出来的东西按一拍二定格而镜头与水彩笔头一拍一；蜡只粘纸齿凸起、压力越大盖得越满、咬纸参数越大越满；白蜡在水彩前几乎看不见、水彩扫过后鲲比周围海面明显亮；水彩只落在海上，船身在水彩之后合成仍是纸色；轮廓不是纯黑；蜡笔盒不超过十二支、水彩只有一种；屏上字全是代码画的蜡笔笔画；故事收尾沸腾减半；像素滤镜把任意画面转成蜡笔涂抹",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "蜡笔像套了滤镜的矢量图，颜色是平的",
+      "fix": "每一笔只写颜色和压力，上纸时由纸齿高度决定蜡粘不粘：轻压只剩凸起处的碎点，重压才几乎盖满；涂色用来回之字排线、每趟压力不同、越出轮廓几个像素"
+    },
+    {
+      "symptom": "水彩一扫，被涂过的人物和船跟着变暗、陷进海里",
+      "fix": "船、渔人、钓线与鲲的眼珠在水彩之后合成，船身轮廓内先留白回纸色再上蜡"
+    },
+    {
+      "symptom": "水彩带之间露出白条，或者带边起伏太大看成远山",
+      "fix": "三道带上下重叠，最后一道压过纸页下沿；带边只给小幅高频起伏，鬃毛条纹又细又淡"
+    },
+    {
+      "symptom": "白蜡涂得太轻，水彩一过鲲身发灰发糊",
+      "fix": "白蜡的轮廓、条纹和眼圈用满压力；身子排线每趟不低于七成压力再加一遍交叉排线，行缝里让水彩渗进去显出涂抹方向，蜡盖住的纸齿把水彩推开"
+    },
+    {
+      "symptom": "纸齿钉在屏幕上，推镜时纸纹不动、文件也变大",
+      "fix": "纸齿、斑驳和水彩晕染都按纸面坐标取样，随镜头一起移动；背景涂色不沸腾"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "屏上的北冥两个字是卡里写好的笔画骨架，用蜡笔引擎一笔一笔画出，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#wax-stroke-storybook"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-wax-stroke-storybook"
+  ]
+}

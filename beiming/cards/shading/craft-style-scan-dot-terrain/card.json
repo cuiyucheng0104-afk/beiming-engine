@@ -1,0 +1,160 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-scan-dot-terrain",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "扫描点地形：激光逐线扫出的回波点阵，切割面剥层、前锋凝面、琥珀细线量出藏在下面的东西",
+  "intent": "北冥浅海一片海藻林：黑底上一道冷白扫描前锋自西向东把整片海域逐线扫成按离底高度着色的回波点阵；一块水平切割面踩 120 BPM 每拍下降一层，被切到的海藻回波向上飘散发亮，右缘量尺与海藻高度直方图跟着走；只剩海床回波的半拍近静默之后，第二道前锋把海床点凝成低位斜阳照亮的黏土色实面（局部起伏夸张两倍并在仪表角注明），一道蜿蜒犁沟按长度方向依次亮起琥珀细线，读数滚动落定航距，再横切一刀给出由真实回波点算出的剖面深宽；收尾海藻以冷色幽影从海床长回，鲲的点影沿沟远去，北冥题字落左下。量区之外的点云始终是暗点，从不剥层、不凝面",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-scan-dot-terrain/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-scan-dot-terrain/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-scan-dot-terrain/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-scan-dot-terrain/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "dotSizeM": {
+      "type": "number",
+      "unit": "m",
+      "range": [
+        0.2,
+        1.2
+      ],
+      "default": 0.55,
+      "coupling": "none"
+    },
+    "reliefExag": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1,
+        3
+      ],
+      "default": 2,
+      "coupling": "none"
+    },
+    "sunElevDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        15,
+        40
+      ],
+      "default": 27,
+      "coupling": "none"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F2A23A",
+      "coupling": "view-transform"
+    },
+    "bloomGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 0.7,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.6
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出一条不停的样条相机、两道扫描前锋的位置、切割面高度（踩拍下降）、犁沟点亮进度、读数滚动值、剖面与幽影的出场量以及后期曝光与暗角 tracks.styleState；合成宿主先 apply(f, dt) 定帧，再调 object.renderCanvas(ctx2d, [W, H], state) 用逐像素 JS 画回波点、三角形光栅化的凝面与 Canvas2D 仪表字，或调 object.process(rgba, [W, H]) 只施加高阈值辉光、曝光与暗角"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一处地方当成测量数据来讲：先是点，再剥掉遮挡层，再凝成实面，最后用细线量出藏在下面的痕迹、沟渠、墙基或剖面；遗址考察、海床与河道勘测、工地与地形变化的实证短片"
+    ],
+    "notWhen": [
+      "需要花哨的科幻全息界面、彩虹高程色带、纯俯拍卫星照片或抽象线框扫描；或者只有编出来的点云却要当真实证据讲"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；关键动作都在 120 BPM 半拍格上；首道扫描前锋之前一个点都不存在；切割面在剥层段单调下降且每拍落在设定层高，剥完量区里只剩海床回波而量区外的海藻不动；凝面之前全片没有琥珀色像素、犁沟点亮后才出现；海藻色带色相不出青绿一族；读数按犁沟真实长度落定；剖面深宽由回波点算出并与地形相符；相机全片不停且无跳变；屏上文字全在仓库字体子集里",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "远看整片点云糊成一张平毯，看不出体积",
+      "fix": "剥层时把相机压到 20 度上下的低斜角、一两百米距离，让海藻立起来；远处交给雾"
+    },
+    {
+      "symptom": "点在整幅画面上随机淡入，像粒子特效而不是扫描",
+      "fix": "点只在扫描前锋走过的地方出现，前锋处一道冷白亮边，其余时间点相对位置一律不动"
+    },
+    {
+      "symptom": "地面细线远看断断续续或粗成一条带",
+      "fix": "细线宽度按每个三角形的屏幕导数换算成像素，并用有符号距离插值，远近都保持一两像素宽"
+    },
+    {
+      "symptom": "琥珀色到处用，读数、量尺、标题都发黄，发现的东西反而不跳",
+      "fix": "琥珀只留给被发现和被量的：犁沟、剖面、读数数字；量尺和前锋用冷白，海藻用青绿色带"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#scan-dot-terrain"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-scan-dot-terrain"
+  ]
+}

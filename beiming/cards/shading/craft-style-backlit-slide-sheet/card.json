@@ -1,0 +1,151 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-backlit-slide-sheet",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "灯箱底片台：背光灯箱上的玻璃负片、纸带档案与放大镜显影",
+  "intent": "整个画面是一张冷白背光灯箱：玻璃负片、幻灯片、胶片条、回声测深纸带和电报纸按真实尺寸平放在玻璃上，每一块都按自己的材质透光（负片按密度反相、纸张透出纤维、叠纸更暗）；一枚带黑色金属圈和亚克力裙边的放大镜是光学而不是贴图，镜内按放大倍率和径向畸变回采桌面、边缘分色，落下后负片在镜内显影成正片，镜头再穿进照片；一台相机连续推拉，标注、读数和索引只用一种信号色",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-backlit-slide-sheet/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-backlit-slide-sheet/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-backlit-slide-sheet/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-backlit-slide-sheet/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "signalColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F25C22",
+      "coupling": "view-transform"
+    },
+    "loupeMag": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1.6,
+        4
+      ],
+      "default": 2.5,
+      "coupling": "none"
+    },
+    "lensDistortion": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.35
+      ],
+      "default": 0.15,
+      "coupling": "none"
+    },
+    "tableGlow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.8,
+        1
+      ],
+      "default": 0.96,
+      "coupling": "view-transform"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.06
+      ],
+      "default": 0.018,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染整张灯箱、放大镜与标注，或调用 object.process(rgba, [W, H]) 把任意画面当成一张玻璃负片放上灯箱，由移动的放大镜在镜内显影成正片"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲证据、档案、历史记录与考据：要让观众看见真实物件本身（底片、纸带、电报、幻灯片），由放大、显影、点亮一行、量一段距离来揭示其中的事实"
+    ],
+    "notWhen": [
+      "需要彩色照片墙、浓重做旧滤镜或拼贴手账质感",
+      "需要自由漂浮的数据界面或三维场景漫游（改用数据叙事或全息界面类风格）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部落在仓库字体子集里、灯箱冷白而桌面深暗、负片按密度反相并在镜内显影成正片、镜内放大倍率等于参数、任何可见视图每贴图像素不超过约两个屏幕像素、放大镜落下 0.4 秒且在空中放大 1.35 倍、相机全程连续无切、读数避开下方字幕区、量尺停在回波深度、提示点全落在半拍格上、画面除信号色外近乎无彩、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "放大镜里的画面发糊、看不出比镜外多了什么",
+      "fix": "档案贴图本身要带比镜外更细的层次（银盐颗粒、细波纹、纸纤维），任何可见视图里每个贴图像素都不超过约两个屏幕像素"
+    },
+    {
+      "symptom": "放大镜像贴纸一样平移滑进画面，像界面而不像桌上的光学器件",
+      "fix": "放大镜只做落下和抬起：在空中更大、带投影，0.4 秒缓出贴到玻璃上，镜圈、裙边透射和脚下的导光都随之出现"
+    },
+    {
+      "symptom": "标签和读数跟着镜头一起被推出画面或被斜切",
+      "fix": "跟物件的标签锚在世界里，读数卡和索引锚在屏幕上，镜头转正被读的那件物件，读数避开下方字幕区"
+    },
+    {
+      "symptom": "整片套了泛黄做旧滤镜，灯箱的冷白和单一信号色都被吃掉",
+      "fix": "灯箱保持冷白，旧只来自物件本身的材质；全片只留一种信号色给标注"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#backlit-slide-sheet"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-backlit-slide-sheet"
+  ]
+}

@@ -1,0 +1,124 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-navy-draft-callout",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "深蓝制图标注：深蓝晒图线稿与扫线转暗棚实物",
+  "intent": "在深钴蓝重氮晒图方格纸上以三维透视轮廓与折痕线稿自上而下显影远洋航标镜仪爆炸图，配合世界锚定折线编号引线、动态尺寸标尺与标准工程标题栏，合拢落锁后经冰青发光扫描线实时转化为暗棚金属与光学玻璃实体器物，并提供对应纯像素蓝图扫线滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-navy-draft-callout/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-navy-draft-callout/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-navy-draft-callout/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-navy-draft-callout/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "explodeFactor": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.25, 1.5],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "lineGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.6, 1.8],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "paperNavy": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#104296",
+      "coupling": "view-transform"
+    },
+    "scanGlow": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#7ccbff",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 一拍一节奏输出三维透视相机轨道、爆炸合拢与阻尼落锁、显影前沿、六组编号引线、扫描线位置及暗棚扫光状态 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 远洋航标镜仪深蓝制图与暗棚实物双态渲染，以及 object.process(rgba, [W, H]) 深蓝线稿与扫描转换像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要深蓝方格工程图纸、三维零件爆炸标注、尺寸线追踪以及扫描线由线稿化为暗棚实体器物的工业与科普短片"
+    ],
+    "notWhen": [
+      "需要暖白纸黑墨线工程图、无透视正交平面图解或手绘沸腾线条的画面"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、30 fps 三幕节奏（显影、标注、合拢落锁、扫描转化、暗棚扫光）、乱序不变性、子集字库合规与蓝图扫线像素滤镜",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "扫描线经过时蓝图线稿与暗棚实物出现几像素错位或抖动",
+      "fix": "蓝图线稿与暗棚材质必须共用同一套三维几何顶点、同一相机投影矩阵与同一裁剪边界，确保切换切口亚像素严丝合缝"
+    },
+    {
+      "symptom": "标注引线与尺寸线在扫过暗棚区后依然浮在写实画面上方破坏沉浸感",
+      "fix": "将所有二维制图叠加层（中轴、引线、尺寸标尺、标题栏）严格裁剪在扫描线以下的图纸区域"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#navy-draft-callout"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-navy-draft-callout"
+  ]
+}

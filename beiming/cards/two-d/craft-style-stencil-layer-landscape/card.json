@@ -1,0 +1,159 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-stencil-layer-landscape",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "丝网套色招贴：一刮一色的不透明平涂油墨叠出风景招贴",
+  "intent": "把画面当成一张正在丝网台上套色的满版风景招贴：每种颜色是一块镂版、一刮一色，后刮的不透明油墨完全盖住先刮的；天空和海面用一条条由粗变细的色带代替渐变；每块版落纸差一两个像素，镂空处露出月牙形的纸白；墨边有一道浅亮边和一道深暗边、叠印处有一道深色重影，刚刮完的墨有一层很快褪去的湿亮；纸是带纤维的米色纸，墨面上有斑驳和露纸的针孔；明度从远（浅）到近（深）分层，只有一种亮色点缀，信息条最后印。演示片《北冥 · 远航》一拍一刮印出夜港，鲲浮出水面时各层版松开漂移、在强拍上一下咬合归位，信息条逐项印出，再一刀斜刮把同一套镂版换成黎明的油墨、片名印进天空；另附把任意画面印成分层平涂套色招贴的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-stencil-layer-landscape/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-stencil-layer-landscape/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-stencil-layer-landscape/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-stencil-layer-landscape/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "registerPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 6],
+      "default": 2,
+      "coupling": "resolution"
+    },
+    "looseDriftPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 48],
+      "default": 22,
+      "coupling": "resolution"
+    },
+    "bandSteps": {
+      "type": "integer",
+      "unit": "none",
+      "range": [3, 10],
+      "default": 6,
+      "coupling": "resolution"
+    },
+    "textureAmount": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 2],
+      "default": 1,
+      "coupling": "none"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#EFE4CC",
+      "coupling": "view-transform"
+    },
+    "moonInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F0C35A",
+      "coupling": "view-transform"
+    },
+    "sunInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E0552F",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 BPM 给出每块版的刮印进度（线性、不缓动）、套准偏移、松版漂移与咬合、湿亮余量、鲲的浮起、镜头、信息条逐项印出、斜刮换墨进度与片名刮印的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 逐版刮印 10 秒短片并做纸纤维、墨面斑驳与针孔的逐像素收尾，object.process(rgba, [W, H]) 把任意画面按明度分到这一套油墨、逐版错位、中间调变成粗细色带后印成平涂招贴",
+      "屏上的字只用仓库字体子集：“北冥”马善政、“远航”“航距”思源黑体、数字与 KM 用 Barlow，每个字体名只写一个、不写回退字体栈"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "目的地介绍、景区与步道导览、活动和节庆招贴、季节或营业时间告示、一个系列换一套配色：要大色块、少颜色、手工印刷感，信息按“先画面、后文字”一层层出现"
+    ],
+    "notWhen": [
+      "需要渐变、柔焦、发光、写实光影或照片质感的画面",
+      "要半透明荧光叠色和颗粒网点（改用专色滚筒印），或要粗黑主版线和三原色网点墙（改用波普艺术），或要刀刻线条（改用黑版木刻）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、乱序求值确定性与参数敏感；屏上每个字都在仓库字体子集里且不写回退字体；每块版落在拍点或半拍上、刮印线性且一拍内刮完、一刮一色不淡入；套准平时一两像素、松版时越近漂得越远、强拍上一下归零直到换墨；镜头始终在画内；明度远浅近深、纸是全片最亮的颜色、文字墨按对比度选；色带由粗变细；滤镜只出油墨和纸两类颜色、中间调成条纹而非渐变、套准偏移让边缘露出别的墨、针孔只在墨上",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "天空和海面用了渐变，画面像矢量插画而不是丝网印刷",
+      "fix": "渐变一律换成一条条由粗变细的同色色带，两种油墨之间不出中间色"
+    },
+    {
+      "symptom": "套准每块版都对得严丝合缝，看起来像电脑平涂",
+      "fix": "每块版一两个像素的固定偏移，镂空处留月牙形纸白，叠印边上加一道淡淡的深色重影"
+    },
+    {
+      "symptom": "松版漂移看上去像“山在动”",
+      "fix": "漂移时每块版带一道纸边和一层厚度阴影，在强拍上一下咬合归零，咬合那一下配一声响"
+    },
+    {
+      "symptom": "颗粒、斑驳和针孔加得太多，像孔版印刷或旧照片",
+      "fix": "斑驳只压暗一两成、针孔稀疏且只落在墨上，纸面只有极淡的纤维"
+    },
+    {
+      "symptom": "屏上用了字体子集以外的字，浏览器回退到系统字体，换机器出片不同",
+      "fix": "屏上只放“北冥”“远航”“航距”、数字和 KM；字体名只写一个，不写回退栈，自测逐字核对"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#stencil-layer-landscape"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-stencil-layer-landscape"
+  ]
+}

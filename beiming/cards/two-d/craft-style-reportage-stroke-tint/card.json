@@ -1,0 +1,171 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-reportage-stroke-tint",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "街头速写淡彩：细钢笔先把北冥渔港勾成一页速写，鲲在海平线上喷水，颜色从水柱处一圈圈漫过整页",
+  "intent": "一页现场写生的速写本：深褐细钢笔按真实笔顺把渔港画出来，海平线、岬角灯塔、防波堤、码头小屋、渔船和水纹一笔接一笔，线条略抖、出头、偶尔断笔，整页只有墨线和奶白冷压纸。鲲的脊背从海平线上浮起、喷出一道水柱，颜色就从水柱处以湿边往外漫开：海、天、灯塔、房子、船依次着色，淡彩比墨线错开几个像素、边缘积色、颗粒沉进纸纹；码头上的渔人被颜色碰到才开花上色，屋顶的海鸥被惊飞。最后镜头拉到整页，画面四边碎成色点和白洞，左下角留白处用同一支笔写上北冥和日期，鲲尾在远处扬起又沉下。纸面静止不抖，人物、鲲、海鸥与水柱按一拍二抖线，镜头一拍一。附带把任意画面转成钢笔淡彩的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-reportage-stroke-tint/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-reportage-stroke-tint/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-reportage-stroke-tint/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-reportage-stroke-tint/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f3ecdc",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2e2722",
+      "coupling": "view-transform"
+    },
+    "washStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.4,
+        1.3
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "misregister": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        6
+      ],
+      "default": 4,
+      "coupling": "resolution"
+    },
+    "bloomSpeed": {
+      "type": "number",
+      "unit": "px/s",
+      "range": [
+        260,
+        800
+      ],
+      "default": 440,
+      "coupling": "resolution"
+    },
+    "boilStep": {
+      "type": "integer",
+      "unit": "frame",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧输出一拍一的整页镜头、静态墨线的笔顺时钟、颜色到达的源点与速度、鲲的浮起下沉与鲲尾、水柱的画入与擦除、渔人的姿态与开花时刻、海鸥起飞与扇翅、页边落款的书写进度，以及按 boilStep 定格的抖线步号，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整页逐像素渲染（锚定在纸上的斑驳与纸齿、带时间的墨线层、错位叠乘并积边的淡彩层、颜色到达场与湿边、页边碎点留白、动态的鲲与人物与海鸥），与 object.process(rgba, [W, H]) 把任意画面转成钢笔淡彩的像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "城市与港口写生、旅行日记、一个地方的一天、生活片段：画面像当场几分钟画成，颜色可以晚到、可以由一个事件带来"
+    ],
+    "notWhen": [
+      "需要大面积饱和色块、硬边矢量图形或发光特效的画面",
+      "需要大量屏上文字、数据图表或写实三维材质的讲解"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；颜色到来之前整页只有墨线和纸色，之后大部分画面着色；墨线始终是同一种深褐；纸白是全片最亮的值；淡彩比墨线按 misregister 错开；湿边处的颜料比干后更深；人物与水柱按 boilStep 定格抖线而镜头一拍一；静态纸面在镜头不动时逐像素不变；整页拉远时四边与左下留白是纸色；屏上的字全由钢笔笔画写出、不加载字体；像素滤镜把任意画面转成钢笔淡彩",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "颜色边缘出现一条直线或直角，像被方框裁过",
+      "fix": "颜色到达场按到源点的真实距离加两层噪声起伏来算，淡彩形状用带噪声的有向距离来铺，任何地方都不按外接框裁"
+    },
+    {
+      "symptom": "淡彩把墨线完全盖住，或者正好压在线里像填色本",
+      "fix": "淡彩按 misregister 整体错开几个像素再叠乘，边缘带噪声溢出线外；墨线最后画，覆盖率留在九成六"
+    },
+    {
+      "symptom": "远处的海平线和屋后的线条从近处的人和鲲身上穿过去",
+      "fix": "静态墨线按前后关系只画露在外面的一段；动态的人物、鲲和海鸥先在纸上挖出留白，再上自己的颜色和线"
+    },
+    {
+      "symptom": "人物走进还没着色的地方又变回线稿",
+      "fix": "人物的开花时刻只在颜色第一次碰到他时取一次，此后一直着色，不按当前位置重新查到达场"
+    },
+    {
+      "symptom": "整页抖成一团，像在看一张不停重画的纸",
+      "fix": "纸面上的线与颜色都烘焙一次、锚定在纸上；只有人物、鲲、海鸥和水柱按一拍二换抖线种子，镜头一拍一平滑移动"
+    },
+    {
+      "symptom": "画面涂满到四边，失去速写本的感觉",
+      "fix": "颜色区域用带噪声的圆角边界收住，边内一圈白洞、边外一圈色点，左下角整块留白给手写落款"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "北冥二字、日期数字和小太阳都是卡里写好的笔画骨架，用同一支钢笔按笔顺写出，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#reportage-stroke-tint"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-reportage-stroke-tint"
+  ]
+}

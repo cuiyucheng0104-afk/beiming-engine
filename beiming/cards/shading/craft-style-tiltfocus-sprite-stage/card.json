@@ -1,0 +1,173 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-tiltfocus-sprite-stage",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "景深点阵舞台：点阵贴图的立体港口里站着平面精灵，实灯投影、移轴焦带与泛光",
+  "intent": "在一座按每米固定贴图密度铺满点阵贴图的夜港微缩立体场景里，让手绘点阵渔人精灵像纸片一样站在台上、受灯光照亮并投下剪影阴影；高位俯视相机逐帧平滑推拉，移轴焦带每帧跟着主体，精灵按 8 张/秒步进，桥灯一盏盏点亮时影子跟着跳转，结尾鲲背光点逐个亮起，配冷暖两温、雾、泛光与暗角",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-tiltfocus-sprite-stage/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-tiltfocus-sprite-stage/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-tiltfocus-sprite-stage/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-tiltfocus-sprite-stage/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "spriteRate": {
+      "type": "integer",
+      "unit": "drawing/s",
+      "range": [
+        4,
+        12
+      ],
+      "default": 8,
+      "coupling": "fps"
+    },
+    "texelDensity": {
+      "type": "integer",
+      "unit": "px/m",
+      "range": [
+        12,
+        48
+      ],
+      "default": 24,
+      "coupling": "scene-scale"
+    },
+    "tiltBlur": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        24
+      ],
+      "default": 12,
+      "coupling": "resolution"
+    },
+    "bandHalf": {
+      "type": "number",
+      "unit": "screen-height",
+      "range": [
+        0.03,
+        0.3
+      ],
+      "default": 0.085,
+      "coupling": "resolution"
+    },
+    "bloomGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 0.6,
+      "coupling": "view-transform"
+    },
+    "ambientTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#22345E",
+      "coupling": "view-transform"
+    },
+    "practicalTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFA24A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 60 fps 给出逐帧平滑的相机、对焦距离与移轴焦带中心，按 spriteRate 步进的渔人姿势张号，提灯与桥灯的亮度（闪烁为几条正弦相加），鲲的浮出量与背上光点数，以及章节牌、对话框逐字与片名的显隐 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：逐像素光线求交画出点阵贴图的箱体与坡顶、面向相机的平面精灵与鲲背，按点光源逐像素打光并让精灵投剪影阴影，再叠灯晕、按深度与屏幕高度合成移轴景深、泛光、色调映射与暗角，最后用 Canvas 2D 画金边对话框与片名；object.process(rgba, [W, H]) 对任意画面施加移轴焦带模糊、高光泛光与暗角调色",
+      "精灵只在整张之间换画，相机、灯光、焦点、粒子与水面逐帧变化；场景本身不动，只有相机与场景里的角色在动"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要「像把玩一座小模型」的珍视感：高位俯视的微缩立体场景、手绘点阵小人、灯一亮影子就跳的夜景故事、地点一章一换的角色扮演游戏式叙事"
+    ],
+    "notWhen": [
+      "需要方块体素角色、纯平面点阵游戏画面（没有立体光影）、或真实材质的移轴摄影微缩实拍"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、精灵按张步进而相机与焦带逐帧走、相机始终俯视、焦带中心钳在屏幕两成到八成之间且跟着主体、桥灯与鲲背光点只增不减、灯的亮度同时驱动光强与灯晕、提灯光源落在精灵前方朝向相机、移轴模糊让焦带内保留细节而带外变糊、渲染画面冷暖分明，以及屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "贴图满屏棋盘格噪点",
+      "fix": "抖动带要窄：精灵的明暗台阶只在边界附近抖动，场景贴图的抖动带略宽但仍远小于一个台阶"
+    },
+    {
+      "symptom": "提灯把拿灯的精灵照成一片死白",
+      "fix": "灯光位置从灯笼朝相机方向挪开约半米，精灵受光再封顶为固有色的 1.35 倍加自发光"
+    },
+    {
+      "symptom": "精灵背后的灯照不亮它（面片只有朝相机的一面）",
+      "fix": "精灵受光用包裹光照并在主角前方加一盏冷色前补光，不让精灵变成黑剪影"
+    },
+    {
+      "symptom": "没有角色可跟时焦带乱跳，或把移轴当成单独一遍模糊导致前景被远景糊过",
+      "fix": "焦带中心由主体投影高度算出并钳在 0.2–0.8，无主体时按镜头写死；移轴量与深度景深取同一个模糊半径，不另起一遍"
+    },
+    {
+      "symptom": "夜景暗到看不清",
+      "fix": "环境中间调整体提亮约两倍，只在故事要黑的那一拍放下来"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#tiltfocus-sprite-stage"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-tiltfocus-sprite-stage"
+  ]
+}

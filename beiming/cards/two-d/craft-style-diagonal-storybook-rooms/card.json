@@ -1,0 +1,165 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-diagonal-storybook-rooms",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "斜角剖屋绘本：斜角看下去的北冥港鱼棚，棚顶像纸片一样翻开，渔人排成一条线传箱，规则一个字一个字落在地上",
+  "intent": "把一条日常规矩讲成一页斜角绘本：固定斜角、满幅铺开的一处真实地方（码头、鱼棚、渔船、海），立体件只用平涂三档纸色、按落地位置前后排序；背对镜头、没有脸和手的小人按顺序行动，顺序本身就是讲解。开场亮起的站位格从远到近一个个点亮，走得最远的人最先出发；鱼棚顶盖铰在远边翻开、纸面朝上滑走，镜头升到全景；五个人只传不走，箱子一手接一手进棚，按隔一格的顺序把旧箱新箱织成格子；地上的字用代码画的衬线笔画，一个字一个字落下，只有讲规矩的那个字、站位格和箭头用强调色；最后远海鲲背浮起。附带把任意画面转成平涂纸色加地面石板格的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-diagonal-storybook-rooms/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diagonal-storybook-rooms/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-diagonal-storybook-rooms/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diagonal-storybook-rooms/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#efe5d1",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#cf4a2d",
+      "coupling": "view-transform"
+    },
+    "subjectColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2f4b66",
+      "coupling": "view-transform"
+    },
+    "umberDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.15,
+        0.6
+      ],
+      "default": 0.34,
+      "coupling": "none"
+    },
+    "charStep": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.08,
+        0.3
+      ],
+      "default": 0.14,
+      "coupling": "none"
+    },
+    "hopSec": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.38,
+        0.6
+      ],
+      "default": 0.42,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 整数帧输出镜头（只平移与缩放）、站位格点亮、五个渔人的位置与步态、五只新箱在传手链与滚道上的位置、棚顶翻开角度与滑走进度、两句地面字每个字的落地进度、强调箭头的头尾与远海鲲背浮起进度，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 用 Canvas2D 多边形画整页（先地面层，再按落地位置排序的立体件与人，最后棚顶盖板），与 object.process(rgba, [W, H]) 平涂纸色加地面石板格像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲一条日常规矩或一个先后顺序：排队、传递、上下船、进出场、分区就位；一处真实地方、几个小人按顺序做事就能讲清",
+      "儿童科普、公共须知、港口与渔村的生活片段，要冷静、干净、一眼看懂的绘本口吻"
+    ],
+    "notWhen": [
+      "需要透视纵深、旋转镜头、真实光影或表情戏的画面",
+      "大段文字、表格数据、多处并列信息的讲解"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；镜头只平移缩放、斜角不变，地面满幅铺到四边；立体件三档纸色亮面偏纸、暗面偏暖棕不偏灰紫；同一画面里先画远处、后画近处，按落地位置而不是高度排序；强调色只出现在站位格、箭头和规则字上；人走路不超过每秒 3 米、彼此不挨着、箱子每帧不跳；走得最远的人最先出发，站位格从远到近点亮；棚顶绕远边翻开后纸面朝上；新箱隔一格入位，滚道上从不穿过已占的格，最后两色织满；地上的字一个字一个字落下、读字时间够且整句在画内留边；屏上字全是代码画的衬线笔画；像素滤镜把任意画面转成平涂纸色",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "柜子、墙这种高件压在身后的人身上，或者人穿进箱子里",
+      "fix": "人和箱子按落地位置（x+z）排序；长墙不进排序，拆成远墙、棚内物件、近墙三层固定先后，再画棚外的人"
+    },
+    {
+      "symptom": "暗面发灰发紫，整页像脏了",
+      "fix": "每种颜色只出三档：亮面往暖纸色提，背光面往暖棕压，不用黑色或灰色去压暗"
+    },
+    {
+      "symptom": "强调色到处都是，眼睛不知道看哪",
+      "fix": "强调色只给站位格、箭头和规则里那一个字；站上人以后格子退成淡墨，箭头只标正在讲的那一段，走过就淡掉"
+    },
+    {
+      "symptom": "人朝镜头走过来，背影看着不对",
+      "fix": "路线都沿世界轴，人往右上（-z）走，背影始终合理；传箱时面朝海站定，只动手臂"
+    },
+    {
+      "symptom": "棚顶翻开时像穿过镜头，或者翻完露出的还是顶面颜色",
+      "fix": "盖板铰在远边（-x），往远处翻一百八十度，纸色底面朝上，翻完才往远处滑走淡出"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "地上的字是卡里写好的衬线笔画骨架（竖粗横细、横画收尾带三角），映射到地面平面画出，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#diagonal-storybook-rooms"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-diagonal-storybook-rooms"
+  ]
+}

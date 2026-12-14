@@ -1,0 +1,166 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-blur-band-miniature",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "模糊带微缩：高位斜俯拍的真实港口，只留一条横向清晰带，上下虚化，配高饱和晴天调色与延时跳帧，让实景读成桌上模型",
+  "intent": "纯代码搭一座晴天早晨的北冥渔港（白墙红瓦、松绿屋顶、绿松石港湾、防波堤与灯塔），相机从一百五十米上下的高处约 45 度斜俯、长焦小视场，每帧平滑地先前推、后升高把整座港收进画面；画面只有一条横向清晰带落在主体上，带外按离带距离加深虚化，近景当前景、远景当背景；整片高饱和、硬太阳、蓝影子、暖高光与暗角；世界按 8 次/秒跳帧（每 3 帧换一次，落在十六分音符上），渔船一艘艘出港、码头人群抖动、云影扫过；清晰带跟着最后一条红船出港口时时间从延时跌到实速、跳帧消失，鲲在船边浮起，片名写在防波堤顶上",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-blur-band-miniature/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-blur-band-miniature/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-blur-band-miniature/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-blur-band-miniature/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "stutterHz": {
+      "type": "integer",
+      "unit": "Hz",
+      "range": [
+        4,
+        12
+      ],
+      "default": 8,
+      "coupling": "fps"
+    },
+    "lapseRate": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        8,
+        120
+      ],
+      "default": 48,
+      "coupling": "none"
+    },
+    "bandHalf": {
+      "type": "number",
+      "unit": "screen-height",
+      "range": [
+        0.02,
+        0.25
+      ],
+      "default": 0.07,
+      "coupling": "resolution"
+    },
+    "blurMax": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        32
+      ],
+      "default": 19,
+      "coupling": "resolution"
+    },
+    "saturation": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1,
+        2
+      ],
+      "default": 1.45,
+      "coupling": "view-transform"
+    },
+    "shadowTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#6E8FD8",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 拍每分钟给出逐帧平滑的相机、清晰带中心与半宽，延时倍率曲线与它积分出的世界时钟，按 stutterHz 步进的「上一次更新帧」，各条渔船沿航线的位置与航向，鲲的潜游、浮起与喷气，片名两个字的显影进度，以及左上角钟表与倍率读数，写入 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：用自写的深度缓冲光栅器画出港口的箱体、坡顶、船、人、树和鲲，延迟着色里算太阳阴影图、云影、窗格、地面分区与水面波纹，再按「深度景深与屏幕清晰带混合」的模糊半径做可变半径模糊，最后高饱和调色、暖高光与暗角，片名用画布仿射变换写在防波堤顶面后再一起过后期；object.process(rgba, [W, H]) 对任意画面施加清晰带模糊与微缩调色",
+      "世界只在步进帧更新，相机与清晰带每帧都走；倍率降到 2 倍以下时步进消失、每帧都更新"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "城市、港口、工地、市集、交通一类「很多小东西在动」的系统，要让观众像俯看桌上模型一样一眼看懂全局，再用清晰带指向其中一个小角色；适合城市形象片、地产、交通与物流科普"
+    ],
+    "notWhen": [
+      "需要平视角度的人物表演、夜景低饱和气氛、手绘或玩具材质（这里的世界本身是写实的，只有镜头和时间让它变小）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数；快进时世界每 fps/stutterHz 帧才更新一次而相机每帧都动，倍率跌到 1 倍后每帧更新；世界时钟只增不减并与倍率曲线的积分一致；相机始终在约 40 到 55 度的高位斜俯角；清晰带内模糊为零、带外随距离加深、下方为负（前景）、随画面高度缩放；清晰带中心跟着主体的投影高度并钳在范围内；后期让带内保留细节、带外变糊、饱和度上升；渲染画面高饱和、阴影偏蓝不发灰；鲲只在时间跌到实速后才露出水面；屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "相机也跟着世界一起跳，看着像掉帧",
+      "fix": "只有世界（船、人、车、云影、水纹）读步进后的时钟，相机、清晰带和镜头运动每帧都读连续时间"
+    },
+    {
+      "symptom": "清晰带跟着主体一起跳",
+      "fix": "清晰带的目标点用不步进的连续世界时钟算主体位置，只有主体本身的画面在跳"
+    },
+    {
+      "symptom": "整片看着像无人机航拍而不像模型",
+      "fix": "清晰带要窄（约画面高的七分之一），带外模糊要够大；饱和度提到约 1.45 倍、阴影推蓝；相机至少 40 度俯角，不要看到地平线"
+    },
+    {
+      "symptom": "阴影一片灰，画面发闷",
+      "fix": "阴影里只留偏蓝的天光，暗部不能用中性灰去压；太阳按镜头朝向作弊，让看得见的立面都迎光"
+    },
+    {
+      "symptom": "跳帧和音乐对不上",
+      "fix": "120 拍每分钟、24 fps 下每拍 12 帧，8 次/秒的步进正好是十六分音符；关键动作写在拍上"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#blur-band-miniature"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-blur-band-miniature"
+  ]
+}

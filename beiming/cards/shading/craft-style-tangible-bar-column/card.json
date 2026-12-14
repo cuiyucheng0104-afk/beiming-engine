@@ -1,0 +1,145 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-tangible-bar-column",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "实物柱模数据：一片瓷砖一份数，按真实比例叠成柱，摆在鲲形石台上拍成静物",
+  "intent": "把鲲十二个月回北冥的游程做成实物：每片青瓷薄砖代表固定公里数、每第十片换成青铜作自带量尺，按月叠成柱立在鲲形石板上；暖色低角主光拉长软影、冷色轮廓光分开材质，相机从一片砖的微距贴边出发，侧移跟着柱子生长，最后一个月一片片喂上去、剩余距离跟着落地的砖往下滚，再升到近俯视让整组柱子显出鲲的轮廓，一枚刻着总里程的青铜圆饼落在鲲眼上",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-tangible-bar-column/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-tangible-bar-column/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-tangible-bar-column/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-tangible-bar-column/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "unitKm": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        25,
+        100
+      ],
+      "default": 25,
+      "coupling": "none"
+    },
+    "keyElevationDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        16,
+        42
+      ],
+      "default": 27,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.1
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    },
+    "tileColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#B5C4B1",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#CC4A1C",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出连续不停的相机（目标点、距离、仰角、方位走单调三次插值）、每片砖的落地时刻表、按已落地砖数滚动的剩余里程与读数、青铜圆饼下落与结论淡入的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用自带投影与画家算法画暖灰无缝背景、鲲形石板与嵌刻刻度、长软影、逐片带随机错位与明度的瓷砖与青铜砖、圆饼刻字和屏幕读数，以及 object.process(rgba, [W, H]) 的轻颗粒、暗角与微暖调色",
+      "砖只按落地时刻表平移旋转，落地后不再动；柱高一律由数值换算，不缩放、不变形"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要把一组真实数字做成看得见、数得清的实物，让观众相信尺度的年报、科普与数据短片：单一序列冲新高、一期增量逐片喂入、最后拉远让整组柱子成为一件摆件"
+    ],
+    "notWhen": [
+      "需要平面图标式信息图、纸面墨线图表、黑底霓虹发布会或带角色的积木玩具"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、每片砖代表的里程与柱高按真实比例换算（取整误差不超过半片）、每第十片且只有每第十片是青铜量尺砖、剩余里程只随已落地的砖滚动并单调归零、砖落地后位置不再变化、最后一个月的喂入速度在每秒 8 到 16 片之间、相机每一帧都在动、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "数字按时间匀速滚动，和桌上落地的砖数对不上",
+      "fix": "剩余里程只按已落地砖数换算，一个月的柱子叠完才换成精确值"
+    },
+    {
+      "symptom": "砖叠成一根光滑的方柱，看不出是一片片摞起来的",
+      "fix": "每片砖给几毫米的随机错位与小角度偏转、正负七个百分点的明度差和一条发丝暗缝，顶边留一线高光"
+    },
+    {
+      "symptom": "低角暖光下远处的浅色砖发脏、和深色石板糊在一起",
+      "fix": "背后加一道冷色轮廓光，石板永远比砖暗，远处按距离轻微融进背景色"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#tangible-bar-column"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-tangible-bar-column"
+  ]
+}

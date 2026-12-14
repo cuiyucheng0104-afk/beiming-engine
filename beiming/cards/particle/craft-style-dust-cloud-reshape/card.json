@@ -1,0 +1,154 @@
+{
+  "format": "card/0.1",
+  "id": "particle.craft-style-dust-cloud-reshape",
+  "version": "1.1.0",
+  "kind": "particle",
+  "title": "粒云变形：一池数量恒定的发光微粒乘着旋风，按从左到右的波次一次次聚成下一个立体剪影",
+  "intent": "北冥夜海里一池发光海尘：开场是一只缓缓转动的三臂漩涡，此后每三拍（120 BPM）整池微粒按目标位置从左到右分批起飞，在无散度旋风里打着弧线飞过去，落地带一下阻尼回弹，依次聚成鲲（摆尾游动）、卷起的大浪、展翅的鹏（落地后振翅）、罗盘（指针摆动后定住），最后凝成代码画出的「北冥」二字，在落定后的下一拍整体向外呼吸一次；小字「远航 · 45000 km」淡入。微粒总数全程不变、不生不灭，镜头始终缓慢环绕，形状像悬在空中的雕塑；前后离焦的微粒放大成散景，飞行中的离焦更强",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/particle/craft-style-dust-cloud-reshape/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/particle/craft-style-dust-cloud-reshape/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/particle/craft-style-dust-cloud-reshape/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/particle/craft-style-dust-cloud-reshape/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "dustCount": {
+      "type": "integer",
+      "unit": "count",
+      "range": [
+        3000,
+        14000
+      ],
+      "default": 9000,
+      "coupling": "resolution"
+    },
+    "swirl": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.32,
+      "coupling": "none"
+    },
+    "staggerSec": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.4,
+      "coupling": "fps"
+    },
+    "glow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.6
+      ],
+      "default": 0.9,
+      "coupling": "none"
+    },
+    "seaColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#46D2D8",
+      "coupling": "view-transform"
+    },
+    "skyColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFBE55",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 画出夜海底色、整池发光微粒与字幕，然后调用 object.process(rgba, [W, H]) 叠两档辉光、压暗四角并做开场渐显；process 也可单独施加在任意画面上"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要让同一群发光微粒先后变成几个不同的形状或字：标志开场、片名聚字、概念串讲（甲变成乙变成丙）、科普里一个东西演化成另一个东西"
+    ],
+    "notWhen": [
+      "要讲有动作表演的角色故事（改用萤火光点一式，那里角色有骨骼动作）",
+      "要硬切、平涂色块或线框界面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证微粒总数全程不变且坐标有限、目标点落在形状里且约三成五在轮廓带上、起飞按目标横坐标从左到右、飞行轨迹带旋涡弯曲、落定时贴合目标、换形起点踩 120 BPM 拍点且是整帧、冷色到暖色的色彩旅程、辉光只照亮亮处不抬黑底、屏上文字全在仓库字体子集里、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整池微粒同时起飞同时落地，换形像幻灯片叠化，看不出“被风吹过去”",
+      "fix": "起飞时刻按每颗微粒在目标形状里的横坐标错开（从左到右扫过约 0.4 秒），飞行中叠一层无散度旋风位移，位移量按 sin(π·进度) 在起落两端归零"
+    },
+    {
+      "symptom": "形状里的点均匀撒开，轮廓发虚，字和剪影认不出来",
+      "fix": "约三成五的微粒专门放在轮廓带上，其余撒在形状内部；字形用代码笔画的有符号距离场采样，不靠浏览器排字"
+    },
+    {
+      "symptom": "换形时有微粒瞬移",
+      "fix": "每颗微粒的起飞时刻加飞行时长不超过两次换形的间隔（错开时长上限 0.5 秒、飞行 0.95 秒、随机散布 0.05 秒，正好等于三拍）"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#dust-cloud-reshape"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:particle.craft-style-dust-cloud-reshape"
+  ]
+}

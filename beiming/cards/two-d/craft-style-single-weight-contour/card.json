@@ -1,0 +1,175 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-single-weight-contour",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "等粗轮廓线：七百多条同样粗细的金色细线从海流收拢成北冥夜海的等高线，鲲背顶起海面，北斗连星，标题只描外轮廓",
+  "intent": "整片只有一种线宽：深夜蓝底上七百多条发丝细的暖金线先顺着旋度噪声海流飘成丝绸，再按行由近及远一段段首尾接成透视里的海面等高线；海面转为不透明后逐行由远及近消隐，鲲的脊背从中景顶起海面，所有形体只靠等高线的弯折读出；喷气时一束细线水柱升起、一圈圈涟漪从喷气孔向外推开；北斗七星在天幕上逐颗连线，唯一的强调色沿鲲脊从尾到头描出一笔，片名只描字形外轮廓，最后加暗角与逐帧颗粒",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-single-weight-contour/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-single-weight-contour/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-single-weight-contour/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-single-weight-contour/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "lineWeight": {
+      "type": "number",
+      "unit": "px@720p",
+      "range": [
+        0.6,
+        2.4
+      ],
+      "default": 1.1,
+      "coupling": "resolution"
+    },
+    "rowCount": {
+      "type": "integer",
+      "unit": "none",
+      "range": [
+        36,
+        96
+      ],
+      "default": 64,
+      "coupling": "none"
+    },
+    "kunRise": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.6
+      ],
+      "default": 1,
+      "coupling": "scene-scale"
+    },
+    "lineColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E6BD7A",
+      "coupling": "view-transform"
+    },
+    "groundColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#070B16",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFF2DA",
+      "coupling": "view-transform"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.15
+      ],
+      "default": 0.05,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 一拍一给出 90 BPM 拍点上的海流生长、逐行并线、海面转实、鲲背抬升、喷气年龄与涟漪半径、北斗连线进度、强调脊线描出进度、标题描边进度、相机与淡入 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用同一线宽的 Canvas2D 描线画海流、等高线行（逐行先填底色再描线做消隐）、水柱、星线、脊线与标题外轮廓，再逐像素加暗角与逐帧颗粒；object.process(rgba, [W, H]) 把任意输入帧按亮度分档描成一像素宽的等距等亮度轮廓线"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要用极简的线条把一片地形、海面、山体或物体的体积讲出来：开场、片头、诗意的地理或天象段落、品牌标题落版；形体只靠等距轮廓线的弯折和前后遮挡来读"
+    ],
+    "notWhen": [
+      "需要平涂色块、明暗排线、粗细变化的笔触、写实材质或大量可读文字的画面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；拍点全部落在 90 BPM 的拍上且是 30 fps 的整帧；整帧里每一次描线（海流、等高线行、水柱、星线、脊线、标题轮廓）线宽完全相同且等于参数换算值；海面转实后每一行都是先填底色再描线、由远及近；每条海流线并线进度单调、按时归零归一，同一行的各段首尾相接拼成一整条；强调色在脊线描出之前一次都不出现；鲲背只升不降到位、涟漪半径只增；屏上文字全在仓库字体子集里",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "远处的行挤成一片亮带，近处的行又稀得像几根电线",
+      "fix": "行距按深度做幂次分布（近疏远密但不过密），远行压低不透明度并偏冷色，近行保持满亮；线宽始终不变，只用亮度和冷暖分远近"
+    },
+    {
+      "symptom": "海面看起来是透明的线框，鲲背后面的行穿过脊背",
+      "fix": "从最远一行画起，每画一行先用底色填满它下方的区域再描线，近行自然盖住远行；海流阶段先用加色叠出丝感，再在一拍内把填底不透明度推到满"
+    },
+    {
+      "symptom": "为了显得有层次给近处线加粗、加辉光描边，画种就变成了霓虹线框",
+      "fix": "所有描线共用一个线宽；需要发光时只在笔尖处放一团径向渐变的光点，不叠宽线"
+    },
+    {
+      "symptom": "海流收拢成行时所有线都塌到同一条曲线上，看着像一束线突然消失",
+      "fix": "一行分成若干段，每条海流线只负责其中一段，收拢时段与段首尾相接，拼成的就是那一行本身"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#single-weight-contour"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-single-weight-contour"
+  ]
+}

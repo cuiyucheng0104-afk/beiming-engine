@@ -1,0 +1,175 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-boxy-vector-retro",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "方块复古卡通：五十年代几何人物的平涂套色卡通，色块错版印在会断的墨线外，身体定住只动手",
+  "intent": "把一段要照着做的说明拍成五十年代课堂卡通：每个形状印成两层，平涂色块按每张画重抽的套版偏差落在墨线右下方，墨线粗细呼吸且留出缺口；人物是方块身子、鼻子长在脸轮廓上的几何小人，身体整段定住，只有手、眼和嘴按一拍二动，手的动作有预备、快动作和回弹并落在拍点上；一个场景一种底色，产品全程一种颜色；数字章盖在旧画面上再变成圆形转场，圆形放大框讲细节，数据落在画面上；结尾一排编号徽章定格三秒以上",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-boxy-vector-retro/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-boxy-vector-retro/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-boxy-vector-retro/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-boxy-vector-retro/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "registerPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 10],
+      "default": 4,
+      "coupling": "resolution"
+    },
+    "registerJitterPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 4],
+      "default": 1.2,
+      "coupling": "resolution"
+    },
+    "inkPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [1.5, 8],
+      "default": 3.4,
+      "coupling": "resolution"
+    },
+    "lineBreaks": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.4],
+      "default": 0.18,
+      "coupling": "none"
+    },
+    "holdFrames": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [1, 3],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "grainAmount": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.2],
+      "default": 0.07,
+      "coupling": "resolution"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.5],
+      "default": 0.18,
+      "coupling": "none"
+    },
+    "productColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#3E9C8F",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#D65A3A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、每分钟 120 拍（一拍 12 帧）的拍点表，只凭帧号算出当前场景与圆形转场、翻页转场、镜头推近、每张画的套版偏差、渔人的手眼嘴姿势、指南针指针、弹入缩放与箭头画出进度",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用 Canvas2D 画整段 10 秒短片，object.process(rgba, [W, H]) 给任意画面加印刷收尾：纸面斑驳、随色块套版一起移动的干笔齿痕、少量露纸白点与暖色暗角，墨线保持实色",
+      "屏上文字只用仓库字体子集里已有的字：思源黑体、马善政只写「北冥」、Barlow 只写数字；度数符号由代码画小圆圈"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "照着做的说明类短片：产品上手步骤、安全守则、操作提醒、服务须知，信息按「编号、标题、细节数据」的顺序到达",
+      "想要温和、手作、复古印刷感的讲解，字少，靠一个人物的手势和圆形放大框把一步讲清楚"
+    ],
+    "notWhen": [
+      "需要写实光影、渐变、体积感或镜头晃动的画面",
+      "需要大段正文、密集图表或快速剪辑的高能节奏片",
+      "黑白橡皮管卡通那种全身弹跳、热爵士的闹剧表演"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证一拍二（同一张画两帧完全一致、镜头和转场每帧在动）、色块套版偏差恒在墨线右下方且每张画重抽、墨线缺口约占 12% 到 25% 且粗细不超过上下四成、场景内身体位置不动只动手眼嘴、两个手部动作有反向预备与不超过 0.25 秒的快动作并正好落在拍点上再回弹 6 到 10 像素、弹入有明显过冲并在 0.25 秒内回到原大、所有打点在半拍网格上、结尾定格不少于 3 秒、产品与人物强调色不撞场景底色、指南针在拍点后摆动并停在 45 度、圆形转场半径逐帧增大、翻页逐帧上移、屏上字全部来自仓库字体子集且不写回退字体、画面不用渐变也不贴位图、印刷收尾不动墨线且四角暗于中心、齿痕随套版逐张移动，以及乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整片看起来像干净的矢量插画，没有手工套版的味道",
+      "fix": "每个色块都按这一张画的套版偏差往右下错开几像素，偏差每两帧重抽一次；墨线粗细要呼吸并留出缺口，轮廓不封口"
+    },
+    {
+      "symptom": "人物全身都在动，像普通补间动画，观众不知道该看哪",
+      "fix": "身体是一张定住的画，只换手、眼和嘴；一步只给一个手部动作，先反向预备，再用 0.25 秒以内的快动作落在拍点上，最后回弹停稳"
+    },
+    {
+      "symptom": "放大细节时把整个世界推近，墨线跟着变粗三倍",
+      "fix": "细节放进圆形放大框，用原始墨线粗细重画，外面的全景保持原比例"
+    },
+    {
+      "symptom": "产品或人物站在和自己同色的底色上，一眼看不出",
+      "fix": "产品全程一种颜色，场景底色在其余颜色里轮换；自测检查每个场景底色与产品色、人物强调色的色差"
+    },
+    {
+      "symptom": "字体子集里没有的字（比如度数符号）被浏览器悄悄换成系统字体",
+      "fix": "字体名只写一个、不写回退；子集外的符号用代码画出，自测逐字核对字形表"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#boxy-vector-retro"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-boxy-vector-retro"
+  ]
+}

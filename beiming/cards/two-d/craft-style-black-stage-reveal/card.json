@@ -1,0 +1,162 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-black-stage-reveal",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "黑场发布会：黑底聚光逐项揭晓的产品演示",
+  "intent": "把软件或仪器当主角放在近黑的舞台上：冷色微光、发丝网格、三档抬升的暗色界面面板（一像素描边加内顶光）、只给最关键元素的唯一强调色；问题色只在问题存在时出现；画面元素按规则批量生成并按类型出场，一次按下后沿弯曲轨迹飞进吸附格；光扫过的地方才亮起，大数字从乱码里一位位锁定，字幕是一个界面组件，换场只用界面的展开与收起。同时提供把任意画面压到黑场、只留强调色色相、按时间被一道光揭开的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-black-stage-reveal/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-black-stage-reveal/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-black-stage-reveal/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-black-stage-reveal/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#4FE3C1",
+      "coupling": "view-transform"
+    },
+    "problemColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F25A50",
+      "coupling": "view-transform"
+    },
+    "sweepSec": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.5,
+        1.3
+      ],
+      "default": 0.75,
+      "coupling": "fps"
+    },
+    "unlit": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.03,
+        0.15
+      ],
+      "default": 0.07,
+      "coupling": "none"
+    },
+    "glint": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.2
+      ],
+      "default": 0.16,
+      "coupling": "none"
+    },
+    "gridAlpha": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 拍每分钟的十六分音符格求出镜头、九十个回波的出场与飞行、光扫角度、信标表演、大数字与字幕；合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 用 Canvas 2D 矢量画整幅画面，或调用 object.process(rgba, [W, H]) 把任意画面压到黑场并按时间揭开"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "软件、仪器或系统功能的发布与演示：问题以批量生成的界面噪声出现，一次动作后归位，产品在光里亮出，一个关键数字独占一屏"
+    ],
+    "notWhen": [
+      "需要实物质感或玻璃渲染的产品（没有实体物件）",
+      "需要多色并列的图表、暖色手作质感或大段正文的段落"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性和参数敏感；屏上每个字都在仓库字体子集里且字体串不带回退；关键事件都落在十六分音符格上、出场越来越密；九十个回波每类正好三十个、填满三组两行的吸附格且落在四十八像素模数上；同类回波的弯曲方向一致、越过终点再回落；光扫角度决定起飞顺序；信标预备动作不少于八帧、接触正好两帧；数字从右往左一位一拍锁定，开头和回响是同一个数；问题色在转折之后再不出现；滤镜只保留强调色色相、未亮处压到设定亮度",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "几十个元素各自就近吸附格子，看起来像闪烁而不是归位",
+      "fix": "按类型分行，每类一个固定的弯曲方向，组内按原来的上下、左右顺序填格，路径不交叉，并带上分类色拖尾"
+    },
+    {
+      "symptom": "生成的元素数量对不上格子数，格子里留洞像出错",
+      "fix": "按规则生成后每类裁到或补到正好等于槽位数（本片每类三十个、两行十五列）"
+    },
+    {
+      "symptom": "光扫前沿是一道硬白边，像贴纸反光",
+      "fix": "前沿分五段柔化，高光不超过两成且只落在产品表面，整次扫光不超过一秒三"
+    },
+    {
+      "symptom": "两样东西都用了强调色，主次打架",
+      "fix": "强调色只给产品本身做的事：信标、行动按钮、确认勾、关键数字；问题色只活到转折为止"
+    },
+    {
+      "symptom": "屏上文字超出仓库字体子集，浏览器回退系统字体，换机器出片不同",
+      "fix": "字体串只写一个仓库字族不带回退，界面字尽量用数字和代码画的小图标，自测逐字核对字体子集"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#black-stage-reveal"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-black-stage-reveal"
+  ]
+}

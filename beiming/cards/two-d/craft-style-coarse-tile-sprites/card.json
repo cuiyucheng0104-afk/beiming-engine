@@ -1,0 +1,132 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-coarse-tile-sprites",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "粗格像素块：低分辨率索引色板视差与抖动提灯精灵",
+  "intent": "在低分辨率整数网格中以有限索引色阶表、4x4 Bayer 有序抖动、色表循环水体、多层横版视差背景、自动 1 像素暗描边精灵与色阶跳档提灯光照纯代码渲染 10 秒像素短片，并提供粗格索引色板像素化滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-coarse-tile-sprites/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-coarse-tile-sprites/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-coarse-tile-sprites/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-coarse-tile-sprites/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "pixelSize": {
+      "type": "integer",
+      "unit": "px",
+      "range": [2, 8],
+      "default": 4,
+      "coupling": "resolution"
+    },
+    "ditherStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.0, 1.0],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "lanternRadius": {
+      "type": "number",
+      "unit": "px",
+      "range": [12, 64],
+      "default": 38,
+      "coupling": "resolution"
+    },
+    "accentHue": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#dc4c3f",
+      "coupling": "view-transform"
+    },
+    "waterColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#34b2ac",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 驱动夜港渔童奔跑跳跃轨迹、12 Hz 6 帧离散步态周期、相机整数滚动、灵珠拾取与古灯楼启门状态 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 320x180 整数网格最近邻放大短片，以及 object.process(rgba, [W, H]) 有限索引色板 Bayer 抖动像素块滤镜",
+      "全部场景色彩、粒子、光晕与自绘点阵字形均严格映射自有限索引色阶表，禁用抗锯齿与连续透明混合"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "复古横版像素冒险、低分辨率色块角色与多层卷轴场景、游戏化叙事与点阵标题片头"
+    ],
+    "notWhen": [
+      "需要写实光影、连续柔渐变、高分辨率矢量排版或亚像素抗锯齿平滑缩放的画面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡格式契约、同构纯净度、确定性与乱序求值一致、索引色板离散色彩上限、像素网格对齐及参数变更响应",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "逻辑像素画布以非整数倍或双线性插值放大导致边缘发虚糊成灰块",
+      "fix": "采用能整除交付分辨率的逻辑画布尺寸（如 320x180 对应 1280x720 的 4 倍），并在最终绘制前关闭图像平滑"
+    },
+    {
+      "symptom": "提灯或光门使用半透明叠加破坏有限色板统一感并造成暗部色带混乱",
+      "fix": "维护索引与景深双缓冲，通过 4x4 Bayer 抖动仅对前景与舞台层执行所属色阶档位加一或加二的离散提亮"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#coarse-tile-sprites"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-coarse-tile-sprites"
+  ]
+}

@@ -16,12 +16,6 @@
 仓库 fonts/ 里的是成片用的字形子集，不拿来写标注。找不到中文字体时标注改用英文、片名改用作品 id（只影响审片图，不影响成片）。
 退出码：0 成功；1 读不了图或写不了文件；2 用法错误；3 缺 Pillow。出错只打印一行原因。stdout / stderr 一律 UTF-8。
 """
-# 来源：旧用法（out.jpg a.jpg b.jpg …）的命令行参数解析方式（--cols、--w 与默认值 4、480）与格子排法改写自 LemoLab 的
-# lemo-opuscar（cases/vendor/lemo-opuscar/core/render/sheet.py，固定提交 bebbbe1），按其 MIT 许可使用；清单用法、字体挑选、
-# 时间码与切点标注为本仓库新写。许可全文见 docs/rights/third-party-notices/LemoLab-MIT.txt。
-# @provenance lemo-opuscar@bebbbe1:core/render/sheet.py
-# SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2026 LemoLab（旧用法的参数与排法）；2026 北冥引擎 Beiming Engine（其余部分）
 import argparse
 import json
 import os

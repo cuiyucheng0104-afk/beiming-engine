@@ -1,0 +1,122 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-dry-brush-scroll",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "飞白卷轴：枯笔飞白与宣纸留白多层次水墨山水",
+  "intent": "在暖象牙生宣纸底上以一滴松烟墨毛细渗化入画，经五阶墨色多深度视差山峦、披麻皴与斧劈皴枯笔飞白、山腰游云、海松观澜亭、沧溟孤帆及竖排飞白题款朱印呈现北冥山水卷轴，并提供纯像素宣纸飞白水墨滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-dry-brush-scroll/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-dry-brush-scroll/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-dry-brush-scroll/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-dry-brush-scroll/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "dryBrushStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.1, 1.0],
+      "default": 0.62,
+      "coupling": "resolution"
+    },
+    "mistDensity": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.1, 1.0],
+      "default": 0.68,
+      "coupling": "none"
+    },
+    "paperGrain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.05, 0.45],
+      "default": 0.2,
+      "coupling": "resolution"
+    },
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f3ede2",
+      "coupling": "view-transform"
+    },
+    "vermilionAccent": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#c93b2b",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 一拍一平滑运镜输出墨滴落纸渗化半径、五层远近山峦显现度、海松与孤帆位姿、题款笔程与落印状态 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 北冥沧溟飞白卷轴渲染与 object.process(rgba, [W, H]) 宣纸纤维与枯笔飞白水墨像素滤镜",
+      "严守暖宣纸大留白、松烟五阶墨色与唯一朱砂印日点缀，不出现纯黑与多余杂色"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "东方水墨山水、诗意片头卷轴、节气物候与海洋山川抒情短片"
+    ],
+    "notWhen": [
+      "需要高饱和霓虹多色、硬边塑料高光或密集信息图表界面的画面"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性与乱序不变性、墨滴落纸与渗化时序、相机多深度推进、非纯黑松烟墨底与朱印按时落款",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#dry-brush-scroll"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-dry-brush-scroll"
+  ]
+}

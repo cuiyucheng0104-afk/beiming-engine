@@ -1,0 +1,179 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-leaded-pane-jewel",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "铅条镶嵌窗：黑铅条分隔的彩色玻璃窗格，只在日光照到的那一格透出宝石色，光带移到哪格、哪格的故事才动",
+  "intent": "整部片是昏暗石厅里的一扇三联尖拱窗和一只圆窗：每块玻璃自己不发光，只在窗外日光照到时按透射率透出深蓝、宝石红、金黄这些饱和色，没照到时暗而发乌、画面依稀可辨；块与块之间是一张连通的近黑铅条网，一种颜色一块玻璃，只在颜色相接处走铅条；脸、鳞、浪纹用半透明棕色釉绘线画在玻璃上，刮出的细亮线是唯一的高光；底子是手切的菱形小块，边框是带珠点的红边加白边。日光就是时钟：一条光带从左往右移动，颜色由黎明冷白到正午近白再到黄昏深橙；被照亮的窗在石地上投下模糊、偏淡、上下颠倒拉长的彩色光斑，室内有带浮尘的光柱，亮玻璃会把旁边的铅条吃细。角色由刚性玻璃片拼成，按低帧率定格跳步，光走了就冻住；裂窗时白色裂纹在零点几秒内炸开，碎片一拍一组沿铅条滑到新位置并留下焊花，裂纹变成补铅",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-leaded-pane-jewel/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-leaded-pane-jewel/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-leaded-pane-jewel/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-leaded-pane-jewel/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "groundColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2645A4",
+      "coupling": "view-transform"
+    },
+    "hotColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#B3162B",
+      "coupling": "view-transform"
+    },
+    "leadWidth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        2.2
+      ],
+      "default": 1,
+      "coupling": "scene-scale"
+    },
+    "sunGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.5,
+        1.8
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    },
+    "figureStepFps": {
+      "type": "integer",
+      "unit": "fps",
+      "range": [
+        4,
+        24
+      ],
+      "default": 8,
+      "coupling": "fps"
+    },
+    "shaftStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "weathering": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.4
+      ],
+      "default": 0.12,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 帧号给出镜头（推、横移、拉远与裂窗时两帧震动）、日光带的位置宽度与日色、三扇窗各自被照亮的比例、三扇窗里角色每片玻璃的刚体变换（只在本窗亮着时按角色帧率跳步）、裂纹扩展与闪白、三组重焊进度与焊花、石刻扫光和圆窗星点 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：纯 JS 逐像素，每块玻璃用有向距离场判定，只取最前一块并只让它和它前面各块的边界走铅条；玻璃色 = 背光 × 透射色 × 纹理（随片角度的拉丝、色偏、厚薄、气泡、近铅条的老化暗边）× 釉绘线，再加风化雾；石墙、窗洞斜面、铁拉条、窗台、腰线和地面按室内弱光加亮窗溢光着色；先在低分辨率算出被照窗的透射光图，模糊、去饱和后按日高反投到地面成光斑、沿光路积分成光柱并撒浮尘；最后泛光、暗角、保色相色调映射并编码成 sRGB；石刻字只在仓库字体已加载时用画布栅格",
+      "object.process(rgba, [W, H]) 把任意画面做成一扇铅条窗：先按颜色归到几种玻璃色，颜色相接处和手切菱形格的边走铅条，再按当前帧日光带的位置给背光、加片纹，照到的格子透出饱和色、没照到的暗下去"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲传说、寓言、一段历程或一件事的前后变化：要观众觉得眼前是一扇古老的彩窗，故事一格一格地被阳光点亮，转折处玻璃碎裂再被铅条焊合成新的图",
+      "讲步骤、章节、季节或一天里的几个时段：光带移到哪一格，哪一格就是「现在」"
+    ],
+    "notWhen": [
+      "需要角色细腻表情、对白口型或连续形变（玻璃片只能整片平移和转动）",
+      "需要大量屏上文字、数据图表或明亮通透的整体画面（这种画面大部分是暗的石厅）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数、铅条网的结构（最前一块挡住的后面那块的边不出铅条、相邻两色之间一定有铅条、铅条比两侧玻璃暗）、玻璃只在被照到时亮（照亮的窗比没照亮的窗亮数倍且颜色饱和、暗窗仍依稀可辨）、色调映射保色相（强背光下深蓝仍是深蓝、太阳盘可以烧白）、角色只在本窗亮着时动且按角色帧率跳步而光与镜头每帧都动、重焊时每片玻璃保持形状只做刚体变换且三组按拍依次到位并各有一点焊花、地面光斑上下颠倒（窗顶落得最远）且日越低光斑越长、光柱贴窗处近零并在中段最强、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "看起来像带黑描边的矢量插画或万花筒滤镜",
+      "fix": "每块玻璃都要有自己的拉丝方向、色偏、厚薄和气泡，近铅条处有老化暗边；脸、鳞和浪纹靠棕色釉绘线和刮出的细亮线；底子用手切的菱形小块，不用规则网格或泰森多边形"
+    },
+    {
+      "symptom": "深蓝玻璃一亮就变成粉蓝，或者黄昏红光把蓝玻璃染成泥色",
+      "fix": "色调映射按最大通道整体压缩、保住色相，只在极亮处才逐通道压向白；黄昏靠提高光强而不是加红"
+    },
+    {
+      "symptom": "后面那块的铅条透过前面那块露出来，或者同一种颜色被铅条乱切",
+      "fix": "只取最前一块玻璃，铅条只算它和它前面各块的边界；一种颜色一块玻璃，只在颜色相接或片太长需要分段处走铅条"
+    },
+    {
+      "symptom": "地上的光斑像贴图一样边缘锐利，或者上下摆反了",
+      "fix": "光斑取被照窗的低分辨率透射光图，模糊、去两成饱和、乘石纹并加一圈晕；按日高反投，窗顶落在离墙最远处"
+    },
+    {
+      "symptom": "光柱在窗口处一片白，把玻璃洗掉了",
+      "fix": "光柱强度贴窗为零，往下约四成处最强，再慢慢减到地面"
+    },
+    {
+      "symptom": "角色动起来像补间动画，或者没照到的窗里角色也在动",
+      "fix": "角色是刚性玻璃片，只按低帧率整片跳步；每扇窗的故事只在光照到时走，光走了就冻住；东西靠被照亮出现，不靠淡入"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#leaded-pane-jewel"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-leaded-pane-jewel"
+  ]
+}
