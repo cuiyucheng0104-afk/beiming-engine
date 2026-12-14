@@ -52,7 +52,7 @@ npm run check                                 # 全部检查：仓库规范、�
 - **能力与边界自查**：开工或不确定本机可用能力边界时先跑 `npm run capabilities`（机器读加 `-- --json`，需要探测本机回环服务时才加 `-- --probe-loopback`），按真实可用状态选路与落方案。
 - **网格整备**：网格修复、重拓扑、UV 与物理审计模块在 `engine/form/`；程序化建模内核不在本仓库（[D22](docs/decisions/2026-12-14-content-first-main-repo.md)）。
 - **多视角贴图绘制与 DCC 同步**：贴图投射用 `npm run film -- paint-plan|paint-approve|paint-act|paint-status`（或 `tools/paint` 的 `npm run paint`）并过 `npm run qa -- projection`；涉及花钱的 `paint-approve` 必须记录用户原话审批，agent 严禁自批。导出 Blender/Unreal 同步包用干跑优先的 `npm run dcc:sync`（[tools/dcc/README.md](tools/dcc/README.md)）。
-- **内容卡（`beiming/cards/`）**：168 张工艺卡与风格卡，查法和写法见 [beiming/cards/README.md](beiming/cards/README.md)；契约制片系统、技术卡和制片接口不在本仓库。
+- **内容卡（`beiming/cards/`）**：254 张工艺卡与风格卡，查法和写法见 [beiming/cards/README.md](beiming/cards/README.md)；契约制片系统、技术卡和制片接口不在本仓库。
 - **统一 MCP 入口**：MCP 客户端首选统一命令中枢 `node tools/mcp/hub.mjs`（`6` 个工具：`beiming_capabilities` 与 `5` 个 `film_*`，严格排除 `paint-approve`）。既有独立入口 `tools/mcp/server.mjs` 保持向后兼容。
 
 ## 做引擎工程（仅在用户明确要求时）

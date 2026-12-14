@@ -44,7 +44,7 @@
 | **2. 网格整备** | `engine/form/` 的网格修复、重拓扑、BVH、SDF/AO、UV、物理审计与事务回滚。程序化三维建模内核 `beiming-forma-3d`（`packages/forma`）已移出本仓库，随新内核维护 | [`engine/form/`](engine/form) |
 | **3. 多视角贴图绘制、PBR/KTX2 与 DCC 同步** | 本机可断点续画的逐视角投射绘制（程序化回退或本地 ComfyUI `127.0.0.1:8188` 回环直连），输出 `atlas.png`、`provenance.json` 与投影质检 `projection.json`；实验性干跑优先 DCC 同步包导出 Blender 与 Unreal 导入脚本 | [`tools/paint/cli.mjs`](tools/paint/cli.mjs)、[tools/dcc/](tools/dcc/README.md)、`npm run paint`、`npm run dcc:sync` |
 | **4. 确定性声音、拟音、配音与声源路由** | 统一声源路由 `resolve_sfx.py` 与 `audio.lock.json` 哈希锁（本地 BYO、参数 `.bne`、CC0 与程序化回退）、96 带 ERB 合成、本机 GPU 声源铸造、配音字幕口型（`dialogue.json`）、响度质检与声画拍点核对 | [`engine/audio/resolve_sfx.py`](engine/audio/resolve_sfx.py)、[配音与字幕](engine/audio/voice/README.md)、`npm run audio:qa` |
-| **5. 自动质检、像素基线与 Agent 控制面** | 统一出片编排与交付 QA 门（`tools/film/`、`tools/qa/`）、回归金标准像素锁、131 部展示成片与 96 条可还原归档；`beiming/cards/` 的 168 张内容卡（契约制片系统与技术卡已移出本仓库，随新内核维护） | [`beiming/cards/`](beiming/cards/README.md)、[QA 判据](docs/quality/QA-GATE.md) |
+| **5. 自动质检、像素基线与 Agent 控制面** | 统一出片编排与交付 QA 门（`tools/film/`、`tools/qa/`）、回归金标准像素锁、131 部展示成片与 96 条可还原归档；`beiming/cards/` 的 254 张内容卡（契约制片系统与技术卡已移出本仓库，随新内核维护） | [`beiming/cards/`](beiming/cards/README.md)、[QA 判据](docs/quality/QA-GATE.md) |
 
 **一条典型的端到端衔接链路**：先准备好水密 `.glb` 道具模型 → 经 `npm run film -- paint-plan` / `paint-approve` / `paint-act`（或 `npm run paint`）完成多视角贴图投射与 `npm run qa -- projection` 质检 → 按需通过 `npm run dcc:sync` 同步给 Blender/Unreal，或直接放进 `films/<名字>/` 用 `npm run film -- build` 与 `engine/audio/` 合成出片。
 
@@ -176,7 +176,7 @@ npm run cases:restore -- style-02-watercolor --source-only # 仅还原源码到 
 routes/     四条出片路线：总指引、注册表 routes.json、四份手册与模版、导演方法
 films/      具体作品目录（由 npm run new 生成；films/<名字>/out/ 不提交）
 engine/     画面引擎九层 + production / offscreen / pathtrace / audio
-beiming/    内容卡：cards/（168 张）及内容卡要用的少量文件；契约制片系统已移出本仓库
+beiming/    内容卡：cards/（254 张）及内容卡要用的少量文件；契约制片系统已移出本仓库
 tools/      能力自查 capabilities.mjs、统一 MCP 中枢 mcp/hub.mjs、出片编排 film/、多视角绘制 paint/、DCC 同步 dcc/、质检 qa/、规范检查 repo-check/、合规 compliance/、评测 eval/、环境与案例工具
 site/       作品站源码，构建输出至 out/site/
 cases/      96 条归档记录：entries/ previews/ source/ vendor/ catalog.json

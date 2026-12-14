@@ -41,7 +41,7 @@
 
 | 文档或入口 | 讲什么 |
 |---|---|
-| 契约制片系统、几何建模内核与 B 路线原生运行时 | 已移出本仓库，随新内核维护；本仓库的 `beiming/cards/` 只留 168 张内容卡 |
+| 契约制片系统、几何建模内核与 B 路线原生运行时 | 已移出本仓库，随新内核维护；本仓库的 `beiming/cards/` 只留 254 张内容卡 |
 | [逐视角贴图绘制 tools/paint](../tools/paint/cli.mjs) | 视角规划、逐视角出图、图集投射、接缝整合与投射质检记录（`npm run paint`） |
 | [DCC 同步 tools/dcc](../tools/dcc/README.md) | 将 GLB 与绘制输出打包为 Blender / Unreal 导入脚本与溯源同步包（`npm run dcc:sync`） |
 | [统一 MCP 命令中枢 tools/mcp/hub.mjs](../tools/mcp/hub.mjs) | 推荐的统一 stdio MCP 入口（`node tools/mcp/hub.mjs`，提供 6 个工具：`beiming_capabilities` 加 5 个 `film_*`，严格排除人工花费审批） |
