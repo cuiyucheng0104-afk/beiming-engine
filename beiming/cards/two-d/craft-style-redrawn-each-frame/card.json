@@ -1,0 +1,124 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-redrawn-each-frame",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "逐帧重绘：铅笔淡彩每秒重画十二张，线条与水彩边随张数抖动",
+  "intent": "在暖白冷压纸上按蓝色起稿线、石墨线稿、水彩铺色并干出深边、阴影二遍罩染与暗部排线的顺序画出一幅三维港湾，每秒整张重画十二次，线条位置、笔压与水彩边缘随张数抖动；画面画完后变成可走进去的世界，镜头绕行、鲲浮出水面再扬尾下潜、天色转入黄昏。提供数据态求值、1280x720 合成画布与把任意画面重画成铅笔淡彩的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-redrawn-each-frame/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-redrawn-each-frame/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-redrawn-each-frame/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-redrawn-each-frame/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "drawingsPerSecond": {
+      "type": "integer",
+      "unit": "drawing/s",
+      "range": [6, 24],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "boilAmp": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 3],
+      "default": 1.2,
+      "coupling": "resolution"
+    },
+    "paperTooth": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.05, 0.6],
+      "default": 0.3,
+      "coupling": "resolution"
+    },
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f5f0e4",
+      "coupling": "view-transform"
+    },
+    "graphiteTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#433d38",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 渲染帧号换算整数张号（默认每秒 12 张），全部动画在张号时钟上取值，输出起稿、线稿、铺色、罩染、排线、镜头绕行、鲲的出水与扬尾、黄昏进度的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 港湾铅笔淡彩短片绘制与 object.process(rgba, [W, H]) 逐张重画滤镜",
+      "纸纹与画面边缘的干笔留白锁定在纸上不动；线条、水彩边缘、文字与张号随张数整体重画"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "绘本感叙事、童话与神话场景、需要观众感到「这是一张张画出来的」开场或片尾",
+      "先在白纸上画完一幅画、再让画变成可走进去的三维世界的过渡"
+    ],
+    "notWhen": [
+      "需要稳定不抖的信息图、读数与小字",
+      "厚涂油画、版画或数字平涂这类不透明颜料画面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、确定性与乱序不变性、参数响应，以及同一张内各帧完全相同、相邻两张必然不同、作画顺序先起稿后线稿再铺色罩染排线、镜头在画完前静止、纸边不上色、屏上文字全在字体子集内",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#redrawn-each-frame"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-redrawn-each-frame"
+  ]
+}

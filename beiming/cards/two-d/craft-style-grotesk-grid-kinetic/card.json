@@ -1,0 +1,122 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-grotesk-grid-kinetic",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "网格无衬线动字：无衬线大字与色块在严格网格上按拍吸附，只有一个信号色元素脱离网格",
+  "intent": "在浅纸页上以十二栏版心、六乘十六的图表纸、单一无衬线字族与唯一信号色完成网格排版动画：所有元素按四分音符一百二十拍、单一精准缓动落在格线上，大字逐格爬升、刀切删除、就近重排，唯一的红色元素线性脱离网格；支持数据态求值、1280x720 合成画布与纯像素印上网格滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-grotesk-grid-kinetic/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-grotesk-grid-kinetic/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-grotesk-grid-kinetic/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-grotesk-grid-kinetic/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "columns": {
+      "type": "integer",
+      "unit": "none",
+      "range": [10, 14],
+      "default": 12,
+      "coupling": "resolution"
+    },
+    "gutterPx": {
+      "type": "integer",
+      "unit": "px",
+      "range": [8, 28],
+      "default": 16,
+      "coupling": "resolution"
+    },
+    "signalColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#dc2a1c",
+      "coupling": "view-transform"
+    },
+    "pageColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e8e6df",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#161616",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、每拍 12 帧计算相机（平移、四分之一转）、版心栏线生长、图表纸横条吸附与就近重排、大字逐格爬升与刀切、信号色元素的线性脱格轨迹与坐标读数 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 跨页短片与 object.process(rgba, [W, H]) 纸、墨、两档灰、单一信号色量化加栏线滤镜",
+      "只用一种缓动加线性；入场是裁切升起或擦出，删除是刀切；同屏只有一个信号色元素；拉丁大写由卡内代码字形绘制，数字用仓库 Barlow 子集，绝不回退系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "规则、步骤、时刻表、数据一类能被写成一套网格系统加一个例外的题材：品牌规范、科普步骤、片头与章节卡"
+    ],
+    "notWhen": [
+      "需要渐变、发光、阴影、手绘笔触、弹跳回弹或多种强调色的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、精准缓动不越界、所有吸附落在整帧的十六分音符上、例外元素匀速线性且只停一个八分音符、其余横条始终在格上、屏上文字只用仓库字体子集或代码字形、滤镜输出只有一种饱和色",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#grotesk-grid-kinetic"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-grotesk-grid-kinetic"
+  ]
+}

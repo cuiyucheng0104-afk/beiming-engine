@@ -1,0 +1,149 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-bouncy-quiz-stage",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "弹跳答题台：高饱和扁平色块、粗墨描边与硬偏移投影的抢答舞台，一切动作踩在固定节拍网格上",
+  "intent": "把一段知识做成一局抢答：糖果色平涂、一道近黑粗墨线、实心硬偏移投影，不用渐变、模糊与纹理；同一套豆形选手（靠身色、一个头饰和号码牌区分）踩拍弹跳、受击压扁回弹；每个场景一种底色配同色浅一档的波点、斜条或放射光；切场只在小节线上硬切加白闪，题卡、抢答、轮盘、计数、判定字全部落在八分音符网格上",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-bouncy-quiz-stage/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-bouncy-quiz-stage/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-bouncy-quiz-stage/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-bouncy-quiz-stage/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "outlinePx": {
+      "type": "number",
+      "unit": "px",
+      "range": [3, 16],
+      "default": 8,
+      "coupling": "resolution"
+    },
+    "shadowPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 24],
+      "default": 12,
+      "coupling": "resolution"
+    },
+    "hopPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 40],
+      "default": 18,
+      "coupling": "resolution"
+    },
+    "punchGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1.5],
+      "default": 1,
+      "coupling": "none"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1E1A24",
+      "coupling": "view-transform"
+    },
+    "stageColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1FA67A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps、每分钟 150 拍（一拍 12 帧、一小节 48 帧）的拍点表，只凭帧号算出场景、硬切白闪、镜头冲击量、选手的落地、弹跳、压扁回弹与举手姿势、题卡与抢答灯、轮盘、计数器和判定章",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画整段 10 秒抢答短片，object.process(rgba, [W, H]) 把任意画面压成糖果色平涂、色块交界描粗墨线、主色块上叠同色浅一档的斜条"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "知识问答、科普冷知识、年度盘点、榜单与里程碑这类能拆成「一问一答」或「一轮一轮」的题材",
+      "需要强节奏、轻松热闹、一眼读懂的短视频片段，字少、靠形状和数字说话"
+    ],
+    "notWhen": [
+      "需要写实光影、材质质感、柔和渐变或氛围烟雾的画面",
+      "严肃、悲伤、灾难与医疗决策类题材",
+      "需要大段文字说明、角色细腻表演或长镜头慢推的叙事"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部来自仓库字体子集且不写回退字体、判定字逐笔由代码画出、所有打点落在八分音符网格且切场只在小节线并紧跟三帧白闪、相邻场景底色不同且选手身色不撞底色、落地前加速下落并恰在拍点着地压扁、受击压扁在 0.35 秒内阻尼回弹、相邻选手错半拍弹跳且轮盘小节加倍到八分、镜头冲击总量不超过 0.06、轮盘停在答对者且计数器落在其答案、renderCanvas 只依赖传入状态、像素滤镜只出平涂色加墨线且墨线随 outlinePx 变粗、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "并行分段渲染时某一段的选手、得分或贴纸停在初始状态",
+      "fix": "每个姿态、计数与贴纸进度都只由帧号重新算出，不沿用上一帧的状态；自测对同一帧先后求值与乱序求值必须一致"
+    },
+    {
+      "symptom": "镜头冲击叠加过大，画框边缘露出黑边",
+      "fix": "同时生效的冲击量相加后封顶 0.06，并按 punchGain 统一缩放后再封顶"
+    },
+    {
+      "symptom": "判定字、问号这类字体子集里没有的字被浏览器悄悄换成系统字体",
+      "fix": "字体名只写一个、不写回退；子集外的字用代码笔画字形（墨线粗描一遍、彩色细描一遍）画出，自测逐字核对"
+    },
+    {
+      "symptom": "选手身色和场景底色接近，站在台上看不清",
+      "fix": "每个选手身色固定，自测检查与舞台底色、与其他选手的色差；换舞台色时同步检查"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#bouncy-quiz-stage"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-bouncy-quiz-stage"
+  ]
+}

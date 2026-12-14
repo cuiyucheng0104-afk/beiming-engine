@@ -1,0 +1,160 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-tilemap-dialog-quest",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "十六位冒险：索引调色的低分辨率格子地图、逐字对话框与指令菜单，用游戏系统本身讲故事",
+  "intent": "整片画在 320×180 的调色板索引缓冲里，最后经一张查色表、按最近邻放大出片；渐变与光晕只用 4×4 有序抖动，淡入淡出、白闪和昼夜交替都是整格换表而不是透明度混合。夜港用 16 像素格子地图俯视铺开，渔人在栈桥上按 spriteRate 换画行走，底部对话框带头像逐字打出「北冥有鱼」；巨鱼的影子从水下滑过，叹号、三二一像素震屏、旋涡加马赛克转场进侧面遭遇战：鲲出水，顶部信息条打出「其名为鲲」，指令菜单在「钓」与「观」之间犹豫后选「观」，调色板分步变白，只有被保护的红色围巾与浮标不变；白场里鲲化为鸟，黎明配色顺着有序抖动的波前从它身上漫开，镜头按整像素上摇，最后是点阵大字「北冥」",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-tilemap-dialog-quest/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-tilemap-dialog-quest/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-tilemap-dialog-quest/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-tilemap-dialog-quest/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "spriteRate": {
+      "type": "integer",
+      "unit": "drawing/s",
+      "range": [
+        4,
+        12
+      ],
+      "default": 8,
+      "coupling": "fps"
+    },
+    "typeRate": {
+      "type": "number",
+      "unit": "glyph/s",
+      "range": [
+        4,
+        20
+      ],
+      "default": 10,
+      "coupling": "fps"
+    },
+    "fadeSteps": {
+      "type": "integer",
+      "unit": "step",
+      "range": [
+        2,
+        8
+      ],
+      "default": 4,
+      "coupling": "none"
+    },
+    "windowTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2C5CB4",
+      "coupling": "view-transform"
+    },
+    "keepColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E2463A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、只凭帧号算出当前镜头（夜港地图、旋涡转场、遭遇战、黎明）、精灵换画张号、镜头与窗口的整像素位置、逐字打出的字数与提示符闪烁、指令光标的停留与跳动、震屏表、调色板的变暗与变白级数、鲲的出水量与光晕、鸟的位置与翅膀张号、黎明波前半径和片名溶入进度，即 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 把整段 10 秒短片画进 320×180 索引缓冲（格子地图、精灵图层自动描一像素墨边、三层边框窗口、卡内自带的 12×12 汉字与 5×7 数字点阵），经调色板查表后最近邻放大；object.process(rgba, [W, H]) 把任意画面按原生格子分块、加有序抖动偏移后映射到当前镜头的调色板，再套当前的调色板级数",
+      "屏上文字只来自卡内点阵，不调用任何字体；被保护的三种红色不受变暗、变白与光晕影响"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "题材里藏着一套游戏系统：出航是一次冒险，选择是一个指令菜单，成长是升级，告别是一份不会被覆盖的存档，一场危机是一次遭遇战",
+      "游戏预告、回顾与怀旧短片、科普里的「第一次遇见」、需要用对话框和菜单代替旁白的短片"
+    ],
+    "notWhen": [
+      "需要景深、泛光、实时光影的高清像素立体场景，或需要扫描线与噪点的显像管怀旧",
+      "大段说明文字、需要很多不同汉字的内容（点阵字要逐字手画）",
+      "严肃的灾难、医疗决策题材，不宜用游戏界面去讲"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、乱序求值确定性与参数敏感；精灵按 spriteRate 整张换画而镜头逐帧按整像素走，窗口整像素缓出滑入并在 7 帧内停稳，打字每 1/typeRate 秒一字、打完才出提示符且按每秒三次闪烁，调色板变暗与变白只取整数级，渲染出的每个像素都是调色板里的颜色，白场最亮那帧里保护色仍在，震屏按三二一像素衰减，黎明波前只扩不退且某一帧里同时有新旧两套天色，光标在「钓」上按每秒四次跳动、移到「观」后停住，角色始终站在底部窗口之上，屏上每个字都在卡内点阵里且源码不调用字体，像素滤镜按原生格子分块且只输出当前调色板里的颜色",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "淡入淡出或白闪用透明度混合，画面出现调色板以外的中间色，像普通视频转场",
+      "fix": "每种颜色沿自己的明暗色阶走整格：变暗走到墨色、变白走到纸白，按 fadeSteps 分几级、每级停几帧；被保护的颜色不进色阶"
+    },
+    {
+      "symptom": "子集里没有的汉字被浏览器换成系统字体，或者矢量字放大后带灰边",
+      "fix": "所有屏上文字用卡内手画的 12×12 汉字点阵和 5×7 数字点阵写进索引缓冲，渲染层不调用任何字体；要换字就先补点阵并让自测逐字核对"
+    },
+    {
+      "symptom": "水下巨鱼的影子一整块压成墨黑，看着像画面破了个洞",
+      "fix": "影子只把水色往暗推一级，边缘按有序抖动渐出，只有身体正中再推一级"
+    },
+    {
+      "symptom": "角色或船被底部对话框挡住半截",
+      "fix": "镜头跟随时把角色脚底固定在对话框上沿以上 38 像素，遭遇战里船底和鲲的水线都定在窗口上沿以上"
+    },
+    {
+      "symptom": "黎明换色像一刀切的硬圈或者整屏突然变色",
+      "fix": "两套天色各画一遍，按到波前的距离算覆盖率，再与有序抖动阈值比较逐像素取色，波前留一条约 26 像素的抖动带"
+    },
+    {
+      "symptom": "指令光标一直匀速跳动，看不出角色在犹豫",
+      "fix": "光标停在第一项时每秒跳四次，移到第二项后立刻停住不动，直到选定后该项按每秒十二次闪烁"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#tilemap-dialog-quest"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-tilemap-dialog-quest"
+  ]
+}

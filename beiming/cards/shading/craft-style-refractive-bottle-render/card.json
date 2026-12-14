@@ -1,0 +1,164 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-refractive-bottle-render",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "折射瓶体渲染：暗场灯条勾边、厚玻璃色散与瓶内光脉冲的产品镜头",
+  "intent": "在纯黑影棚里逐像素光线追踪一只虚构的厚壁玻璃瓶：背后灯条经折射与掠射反射把透明瓶身勾成带色散虹边的细白轮廓，瓶内镀铬鲲与暗色导光螺旋透过厚玻璃放大可见，爆炸视图在强拍上合拢后光脉冲沿螺旋上行，地面焦散环随脉冲扩散",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-refractive-bottle-render/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-refractive-bottle-render/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-refractive-bottle-render/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-refractive-bottle-render/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#38E6C2",
+      "coupling": "view-transform"
+    },
+    "accentDriftColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#4D8DFF",
+      "coupling": "view-transform"
+    },
+    "ior": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1.3,
+        1.9
+      ],
+      "default": 1.52,
+      "coupling": "none"
+    },
+    "dispersion": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.04,
+      "coupling": "none"
+    },
+    "stripGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.4,
+        2
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    },
+    "backdropFalloff": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.9
+      ],
+      "default": 0.45,
+      "coupling": "view-transform"
+    },
+    "glintStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 0.9,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 逐像素追踪玻璃瓶、灯条环境、地面焦散与磨砂字幕条，或调用 object.process(rgba, [W, H]) 施加按镜头变化的影棚暗角与片名斜向扫光"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要透明或磨砂玻璃器物在纯黑影棚中靠灯条勾边、厚玻璃透镜放大与色散虹边呈现，并让看不见的能量化作瓶内光脉冲与地面焦散的产品发布镜头"
+    ],
+    "notWhen": [
+      "需要白底棚拍目录图、线框界面或平面幻灯片式的产品说明",
+      "需要满屏高饱和色彩或把强调色铺在表面与文字上的画面"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证所有切点落在节拍网格、爆炸视图恰在强拍合拢且瓶内光脉冲同帧点亮、合拢前画面保持中性而合拢后出现强调色、色散开关改变红蓝通道差、暗场画面平均亮度低而轮廓高光存在、乱序求值一致及越界参数拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "透明瓶身在黑底上整个消失，只剩一团灰",
+      "fix": "灯条放在瓶身背后两侧和远处地平线，让掠射反射与折射把边缘勾成细白线；瓶内必须有不透明的金属件或发光件，玻璃才有东西可透"
+    },
+    {
+      "symptom": "爆炸视图垂直于轴线看过去，零件叠成一排扁线",
+      "fix": "爆炸时整组沿屏幕斜向倾斜并向镜头前倾，零件按近大远小排成有纵深的对角线"
+    },
+    {
+      "symptom": "强调色染满整个瓶身或铺在字上，画面变成彩色玻璃",
+      "fix": "强调色只给光：导光螺旋的脉冲、地面波纹与焦散环；彩虹色只出现在厚边缘与焦散的色散里"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#refractive-bottle-render"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-refractive-bottle-render"
+  ]
+}

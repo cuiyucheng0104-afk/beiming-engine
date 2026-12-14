@@ -1,0 +1,157 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-hinged-hide-screen",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "关节皮偶幕：染色透光的镂刻皮偶贴在白布幕上，被幕后油灯照透，靠铆钉关节和操纵杆表演",
+  "intent": "整部片是一面被幕后油灯照亮的白布幕：皮偶是染了色的半透明薄皮，镂得像花边，贴着幕布被灯照透——颜色是透过来的光，镂空处最亮，两片皮重叠处自然更暗；每个皮偶拆成十来片，在铆钉处转动，由几根细杆从幕下撑着，手一直轻轻地抖，挂着的小件（钓线、灯笼、尾羽）跟着身体的加速度晃荡。灯的盏数就是世界的亮度：多点一盏，整面幕更亮更白，但不会烧穿。登场是从灯前被按上幕布：又大又虚，一下贴实；退场反过来变大、变虚、淡出。演示片讲北冥的渔人钓起了鲲、鲲在幕上化为鹏，镜头从观众席推进幕布，最后退回观众席，一块镂出「北冥」的皮牌按上幕布",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-hinged-hide-screen/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-hinged-hide-screen/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-hinged-hide-screen/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-hinged-hide-screen/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "lampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFCC8E",
+      "coupling": "view-transform"
+    },
+    "lampCount": {
+      "type": "integer",
+      "unit": "count",
+      "range": [
+        1,
+        5
+      ],
+      "default": 4,
+      "coupling": "none"
+    },
+    "tremorAmp": {
+      "type": "number",
+      "unit": "cloth-unit",
+      "range": [
+        0,
+        8
+      ],
+      "default": 2.4,
+      "coupling": "scene-scale"
+    },
+    "clothWeave": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.6,
+      "coupling": "none"
+    },
+    "bloomGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.2
+      ],
+      "default": 0.45,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 帧号给出相机（观众席 → 推进幕布 → 速推一下 → 上摇 → 退回观众席）、每盏灯的亮起与闪烁、按亮灯数的 0.6 次方取倒数定的曝光、渔人与船的关节位置（两段反向求解的手臂、躯干、头、鱼竿）、钓线与船头灯笼的单摆、鲲与鹏的按上/揭下（缩放、虚化、透明度）与铆钉转角、鹏尾羽的弹簧链、皮牌按上与各皮偶的手抖 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：先在画布上铺白，用正片叠底把每片皮按奇偶填充画上去（镂空的洞不填，重叠处自然变暗），叠皮纹、墨线描边和铆钉，正在按上或揭下的皮偶先画到离屏层再整体虚化；然后读回这张透光图，逐像素乘上幕后油灯的光场（每盏一大一小两团高斯，带闪烁）和布纹，用 1−exp 压缩成画面，加暖色泛光、暖棕暗角和颗粒；最后画漆木台框、幕边的暖色漫光和观众后脑剪影。字只用马善政子集里的「北冥」",
+      "object.process(rgba, [W, H]) 把任意画面当作一张透光图贴到同一面幕上：亮的地方像镂空处被灯照透，暗的地方像厚皮挡光，套上同一套灯场、布纹、色调压缩、泛光和暖色暗角"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲神话、民间故事、寓言或一段古老的手艺，要观众觉得是在一间小戏台前看人演一出戏：角色侧身、动作靠关节转动和定住的亮相，情绪靠灯亮灯灭、皮偶按上和揭下来讲"
+    ],
+    "notWhen": [
+      "需要角色细腻表情、口型或正面对镜头的表演（皮偶只有侧面，脸不会变）",
+      "需要大量屏上文字、数据图表或写实三维空间（画面就是一面平的布幕）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；合成侧：镂空处比皮面亮、两片重叠比一片暗、整面幕偏暖、灯越多越亮但曝光按灯数的 0.6 次方压住、不烧白、暗角朝暖棕而不是灰；灯按次序亮起并带过冲、亮了不再熄、闪烁不超过约百分之五、灯数参数生效；皮偶只做刚体运动：上臂与前臂长度恒定、两只手都握在鱼竿上、鲲尾与鹏翼的铆钉不脱开、尾羽每节长度恒定；定住亮相的一秒里渔人的姿态完全不变而钓线与灯笼还在晃；鲲按上时由大而虚到贴实、揭下时变大变虚淡出，鹏在同一处按上；手抖幅度有界；镜头在幕布段停住时不露幕外；每片皮的镂空都在轮廓内且互不相交、镂空面积占比够密；屏上文字全在仓库字体子集内；任意画面经 process 后亮处暖、暗处仍暗",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "画面像扁平剪贴画或矢量卡通，看不出是被灯照透的皮",
+      "fix": "每片皮都要用正片叠底画在白底的透光图上，再整体乘灯场；皮面叠一层斑驳的皮纹，镂空要密（留细条、挖掉大部分），每块颜色都描一圈深色刻线"
+    },
+    {
+      "symptom": "灯一多整面幕烧成白色、颜色全褪光",
+      "fix": "曝光按亮着的灯数的 0.6 次方取倒数，再用 1−exp 压缩高光；暗角朝暖棕走，不能让四角发灰"
+    },
+    {
+      "symptom": "皮偶动作像补间动画：手臂伸缩、身体变形",
+      "fix": "每片皮只在铆钉处转动或整体平移；手臂用两段反向求解，长度锁死；软的小件用单摆或弹簧链预先模拟"
+    },
+    {
+      "symptom": "细杆、钓线、鱼竿在亮幕上看不见",
+      "fix": "细的东西一律用深色，操纵杆是幕外的灰色软线；浅色的细件在亮布上会消失"
+    },
+    {
+      "symptom": "角色登场像淡入或从画外滑进来",
+      "fix": "从灯前按上幕布：先大而虚、半透明，约半秒内贴实；退场反过来变大、变虚、淡出；替换角色就在同一处揭下一片、按上一片，不做变形"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#hinged-hide-screen"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-hinged-hide-screen"
+  ]
+}

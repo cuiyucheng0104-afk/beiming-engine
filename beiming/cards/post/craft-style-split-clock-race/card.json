@@ -1,0 +1,141 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-split-clock-race",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "分屏计时赛：左右两块大数字倒计时同秒对跑，格子越近零越多、零点合成一幅",
+  "intent": "两处现场各有一块大数字倒计时，左右并排同秒走字：屏幕时间就是事件时间，一秒不剪；每次换版式都落在一句真实喊话或一个画面里看得见的事件上，格子数随着接近零点一路增加（二分屏、三格、四格、四乘三网格，空格先以待机虚框占位、每喊一个数开一格），零点所有格子各回到整幅里自己的那一块、叠化成同一幅画面并闪一下暖白，时钟翻成强调色底；零后只留几格交代后果并压片名",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-split-clock-race/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-split-clock-race/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-split-clock-race/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-split-clock-race/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "zeroAt": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        6,
+        7.5
+      ],
+      "default": 7,
+      "coupling": "none"
+    },
+    "accent": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FF6326",
+      "coupling": "view-transform"
+    },
+    "grade": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.1
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染整幅分屏画面（逐像素画的各路“镜头”、统一调色、硬边格子、机位牌与同步标、两块大数字倒计时、节点清单、深度表、实时喊话、事件条、待机虚框、零点合成与反色时钟），或调用 object.process(rgba, [W, H]) 把任意画面过同一层调色、暗角与颗粒，当作可以直接切进格子的素材"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "有一个确定零点的事件（开船、发射、开闸、截止、开赛），两处或多处现场同一秒发生，要让观众盯着秒数等它到来"
+    ],
+    "notWhen": [
+      "时间要跳、要倒叙或要加速的蒙太奇",
+      "格子长期不动的监控墙，或一格一页的幻灯片"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏幕时间等于事件时间且两块时钟永远同一秒、数字按固定字宽逐位排、每次换版式都落在喊话或可见事件上、格子数在零前单调增加且零点合成为一幅、合成时各格走向整幅里自己的块且两块时钟落到同一块底板、零点时钟反色、待机虚框按喊数逐个打开、喊话每条单行且停够时长、屏上每个字都在仓库字体子集里且拉丁字母全由描线字形画出、调色冷暗暖亮并压暗四角、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "数字是比例字宽，每跳一秒整串左右抖",
+      "fix": "数字逐位画在等宽字槽里，冒号和小数点单独占槽；新一秒从上方落下到位，旧字不平移"
+    },
+    {
+      "symptom": "换版式卡在配乐的拍子上，而不是落在喊话或画面事件上，看起来像剪辑师在表演",
+      "fix": "版式表里每一行都写明落在哪句喊话或哪个可见事件上；配乐跟着切点走，自测检查每个切点都对得上"
+    },
+    {
+      "symptom": "零前的倒数一次性整句出字幕，提前剧透；或者网格一开就三格黑洞",
+      "fix": "倒数按喊到的数逐个上字；还没开的格子先画成待机虚框，喊一个数开一格"
+    },
+    {
+      "symptom": "屏上用了字体子集外的字，浏览器回退到系统字体，换机器出片不同",
+      "fix": "中文只用仓库思源黑体子集里有的字，数字用 Barlow 子集，正负号和 T 用代码画，拉丁标签全部由卡里的描线字形画出，缺字形就报错而不是回退"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#split-clock-race"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-split-clock-race"
+  ]
+}

@@ -1,0 +1,128 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-newsprint-stat-column",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "报版数据栏：新闻纸多栏排版与巡游数据图表",
+  "intent": "在暗台面之上构筑整张暖白新闻纸专题大版，融合报头双线、通栏头条、荧光笔叠乘划亮、双曲线对比折线图、巨型跳数与百格华夫矩阵、双栏正文与拉引金句，并以对数平滑缩放摄像机逐区巡游后大拉远呈现整版全貌",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-newsprint-stat-column/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-newsprint-stat-column/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-newsprint-stat-column/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-newsprint-stat-column/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#c43129",
+      "coupling": "view-transform"
+    },
+    "markerYellow": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f7d036",
+      "coupling": "view-transform"
+    },
+    "paperTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f3efe4",
+      "coupling": "view-transform"
+    },
+    "tiltStrength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.0,
+        0.14
+      ],
+      "default": 0.055,
+      "coupling": "view-transform"
+    },
+    "grainOpacity": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.0,
+        0.08
+      ],
+      "default": 0.028,
+      "coupling": "resolution"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 计算报页巡游摄像机（对数空间平滑缩放与 2.5D 拉远斜切）、荧光笔划亮进度、折线生长与拐点标注、巨型倍率计数与百格华夫点亮及引文盒出场 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 10 秒 1280x720 纯代码报版数据栏短片与 object.process(rgba, [W, H]) 新闻纸油墨分级与分栏颗粒像素滤镜",
+      "所有屏上文字仅使用仓库内置子集字体或纯代码矢量字形，严禁缺字回退系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "数据新闻、调研报告解读、周期指标对比与纸媒版面质感的可视化叙事短片"
+    ],
+    "notWhen": [
+      "需要暗底霓虹发光、三维写实材质光照或高饱和多色块碰撞的画面"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、对数缩放摄像机巡游轨迹、折线与华夫矩阵单调增长、全屏字集零越界以及报纸油墨像素滤镜确定性与参数响应",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#newsprint-stat-column"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-newsprint-stat-column"
+  ]
+}

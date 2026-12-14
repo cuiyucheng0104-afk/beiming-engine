@@ -1,0 +1,193 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-plasticine-stopframe",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "彩泥定格：哑光泥面着色与逐张手摆抖动",
+  "intent": "把圆钝手捏的彩泥小件按体积着成哑光泥面（宽弱高光、局部指纹、细坑点、色块接缝），配暖主光冷环境光与背侧暖边光、柔边投影加窄深接触影、微距浅景深与暖暗角颗粒，并以每秒 12 张的定格节拍逐张重抖泥面、手摆偏差与亮度闪动，呈现北冥小鲲跳上泥船的桌面微缩短片",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-plasticine-stopframe/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-plasticine-stopframe/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-plasticine-stopframe/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-plasticine-stopframe/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "holdFrames": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "placementJitter": {
+      "type": "number",
+      "unit": "frame-width",
+      "range": [
+        0,
+        0.01
+      ],
+      "default": 0.004,
+      "coupling": "resolution"
+    },
+    "flickerAmp": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    },
+    "squashDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.05,
+        0.3
+      ],
+      "default": 0.15,
+      "coupling": "none"
+    },
+    "stretchDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.03,
+        0.25
+      ],
+      "default": 0.1,
+      "coupling": "none"
+    },
+    "focusDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "grainAmount": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.12
+      ],
+      "default": 0.035,
+      "coupling": "resolution"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.6
+      ],
+      "default": 0.26,
+      "coupling": "none"
+    },
+    "clayColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#E9792C",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 逐像素渲染桌面泥塑微缩场景并叠加平面粗体标题，或调用 object.process(rgba, [W, H]) 对任意画面施加微距镜头收尾（暖泛光、亮暖暗冷、暖棕暗角、逐张闪动与颗粒）",
+      "标题字只用 NotoSansSC 子集内已有的字形，字重 900"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要桌面泥塑定格质感：圆钝手捏形体、哑光泥面与局部指纹、每秒 12 张的阶梯动作与逐张微抖、微距浅景深的童趣短片",
+      "角色动作以起跳、落地、挥手这类挤压拉伸为主，单机位低角度一镜到底"
+    ],
+    "notWhen": [
+      "需要光滑塑料或陶瓷那种镜面高光、硬边阴影或平滑连续的 24 张补间",
+      "需要大段可读正文或密集信息图：浅景深和颗粒会吃掉小字"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证定格节拍（同张两帧像素完全相同、相邻两张有差异）、起跳前压扁约 15%、腾空拉长约 10%、落地压扁、眨眼一两张、手摆偏差与亮度闪动幅度上限、主角占画面高度比例、四角暗于中心、前暖后冷、主角层比背景和前景锐利、中景小件比远景清楚、色块接缝是看得见的细暗线、主角暗面偏冷且轮廓有一圈暖边光，以及标题用字都在内置字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整片泥面每帧都在沸腾，静止的岛和卵石也在抖，看起来像噪点而不是手作",
+      "fix": "抖动只按张更新：同一张内一切不变；手摆偏差只加在这一张姿势真的变了的物件上，没动作的东西纹丝不动"
+    },
+    {
+      "symptom": "高光做成小而亮的点，泥偶看起来像塑料或糖果",
+      "fix": "泥面只给宽而弱的哑光高光；尖高光只留给刻意磨亮的小珠（眼睛、桅顶珍珠）"
+    },
+    {
+      "symptom": "全画面一样清晰，桌面微缩感消失，像普通三维卡通",
+      "fix": "只让主角所在的一条深度带清晰；泥盘按深度逐像素虚化，背景虚成色块和大圆斑，近镜前缘和前景泥块明显发虚"
+    },
+    {
+      "symptom": "标题也被泥面颗粒、闪动和景深一起处理，读不清",
+      "fix": "标题在所有像素处理之后用平面粗体加粗描边直接画上，不跟泥一起抖"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#plasticine-stopframe"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-plasticine-stopframe"
+  ]
+}

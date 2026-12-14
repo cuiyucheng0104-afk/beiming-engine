@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-tilted-card-dolly",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "倾斜卡片推镜：暗色多面板界面分层悬空、焦点切换与景深推镜",
+  "intent": "将多面板暗色工作区界面拆解为五张带纵深层级的圆角玻璃卡片，在深蓝工作室柔光底幕中以真透视倾角、Z 轴层距拉开、景深焦点切换、三维浮空光标点击反馈与流畅推镜拉入中央主监视器，同时提供单帧倾斜卡片透视投影与暗场柔光像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-tilted-card-dolly/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-tilted-card-dolly/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-tilted-card-dolly/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-tilted-card-dolly/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "tiltYawDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        -32,
+        -4
+      ],
+      "default": -19,
+      "coupling": "none"
+    },
+    "tiltPitchDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        2,
+        18
+      ],
+      "default": 8,
+      "coupling": "none"
+    },
+    "depthSpread": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.3,
+        2.0
+      ],
+      "default": 1.15,
+      "coupling": "scene-scale"
+    },
+    "dollyScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1.05,
+        1.65
+      ],
+      "default": 1.13,
+      "coupling": "none"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#687eff",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 确定性求解五张界面卡片的弹簧入场、Z 轴分层悬空、三维偏航俯仰倾角、焦点深度切换、浮空光标轨迹点击涟漪、时间线片段飞入与主监视器推镜轨迹 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 10 秒 1280x720 纯 Canvas2D 三维透视网格投影暗色工作区推镜演示片，以及 object.process(rgba, [W, H]) 纯 JS 倾斜卡片逆透视投影加暗场辉晕像素滤镜",
+      "所有界面文字严格限定在仓库 OFL 字体子集之内，不回退系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "软件界面展示、网页截图立体推镜、产品功能演示、工作台交互流程拆解与多面板分层科普"
+    ],
+    "notWhen": [
+      "需要无界自然风光实拍、手绘纸面插画或扁平零透视数据表格的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、三幕分层倾角与焦点切换演进、主监视器推镜放大趋势、倾斜卡片逆透视像素变换及字体子集白名单约束",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "只做二维错切（affine skew）导致卡片左右边等高、丧失真实纵深透视感",
+      "fix": "用三维透视投影矩阵将每张卡片细分网格逐顶点映射至屏幕，并按视深度由远及近绘制投射阴影与玻璃厚边"
+    },
+    {
+      "symptom": "终幕推镜完全拍平或切死在监视器内部导致海报失去倾斜分层卡片辨识度",
+      "fix": "推镜放大主监视器时保留克制的残余倾角与分层厚边，让顶栏、属性条与亮红播放头时间线在四周形成立体画框"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#tilted-card-dolly"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-tilted-card-dolly"
+  ]
+}

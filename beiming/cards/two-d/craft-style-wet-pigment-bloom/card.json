@@ -1,0 +1,180 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-wet-pigment-bloom",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "湿润颜料晕：一滴颜料在湿纸上晕开成北冥的海，透明颜料一层层叠出天、岛、码头、小船与浮起的鲲，最后在纸边写下手记",
+  "intent": "把一页北冥晨海手记当场画在暖白棉纸上：特写里一滴普蓝落在湿纸上，颜料被水推向外圈，前沿积出菜花状的深边；镜头拉远，这团晕开顺着湿纸铺满整片海，在海天线遇到干纸处停成一道深线，途中停过的几圈留下淡淡的水渍。接着暖杏色与淡蓝两层天从左往右刷上、叠出灰紫过渡，海天线上方留一条纸色亮带；远岛淡紫、往下化进雾里，近岛深一点。码头、桩与倒影用赭褐一笔一笔写出，系在码头边的小船挂着全片唯一的朱红帆，渔人几笔带过。鲲先在水下晕开一团淡紫影子，再压出露出水面的深色背脊（叠成靛色），背上留两道纸色反光，三圈飞白水纹从它身边荡开。最后在纸边用笔写下北冥、远洋与时间，从鲲背拉一根引线标出 1.2 km。全片 60 fps 一拍一，画入、镜头与起伏都是连续的，画完的颜料不再动。附带把任意画面转成湿画透明颜料的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-wet-pigment-bloom/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-wet-pigment-bloom/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-wet-pigment-bloom/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-wet-pigment-bloom/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#efe6d3",
+      "coupling": "view-transform"
+    },
+    "accentPigment": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#c4462b",
+      "coupling": "view-transform"
+    },
+    "pigmentLoad": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.4
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "dryBrush": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "edgePool": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 0.8,
+      "coupling": "none"
+    },
+    "granulation": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.55,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 60 fps 整数帧输出颜料晕开的前沿半径与停顿留下的水渍半径、各组东西的画入进度、一拍一的镜头（特写→拉远→横移→微推）、小船起伏、三圈水纹的年龄与纸面由湿到干的程度，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整页逐像素渲染（锚定在纸面上的棉纸、按光学密度相乘的透明颜料、湿边积色与颗粒、笔毛飞白、唯一朱红，字用仓库字体子集写在最上层），与 object.process(rgba, [W, H]) 湿画颜料像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "自然与天象科普、旅行与地理、博物手记、海洋与季节题材：大面积留纸，东西一笔一笔画出来，一团晕开或一层罩染就是一个转折，手写标注讲清楚画的是什么"
+    ],
+    "notWhen": [
+      "需要大块不透明纯色、霓虹或高饱和品牌色的画面",
+      "需要硬边矢量图形、写实三维透视或屏上大量文字的讲解",
+      "节奏很快、一秒好几刀的剪辑"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；60 fps 一拍一、镜头与晕开每帧都在走；画完的颜料不沸腾（镜头、小船与水纹固定时两帧逐像素相同）；颜料按光学密度相乘、两笔交叠比任一笔都深且永远到不了纯黑；任何像素都不比底下的纸亮，海天线上方留一条纸色亮带；晕染的湿边比中间深；枯笔笔毛之间露纸、越往笔尾越多，湿笔几乎不露；一笔画到一半时已画部分与画完时逐像素相同；远岛比近岛浅；颜料前沿比落点附近深；朱红只出现在帆上且画帆之前没有；屏上的字只用仓库三套字体子集里的字；像素滤镜把任意画面转成比纸暗的五档色阶，纸越干晕得越少",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "颜料像半透明的数码色块，叠在一起只是变混不变深",
+      "fix": "每种颜料存三通道吸光系数，每一层只往光学密度里加，最后纸色乘 exp(-密度)；同一笔内部取最大，不同笔之间才相加"
+    },
+    {
+      "symptom": "晕染边缘又软又匀，像高斯模糊",
+      "fix": "水边用两档噪声推出不规则的轮廓，再用「填充减去大半径模糊」取出贴着边的一条带子加深，就是颜料在干燥的湿边上积成的深线"
+    },
+    {
+      "symptom": "飞白一格一格很规则，像虚线",
+      "fix": "每根笔毛的颜料沿笔画按指数耗尽，是否碰到纸由长尺度噪声和纸纹高低共同决定，断口长短不一、只落在纸纹凸起处"
+    },
+    {
+      "symptom": "镜头横移时颗粒在颜料里闪动，画到一半的笔画飞白在爬",
+      "fix": "纸纹锚定在纸面（会动的小船锚定在自己的局部坐标），画入只截断不重新采样；水纹的断口按固定参考长度取，所以圈放大时飞白跟着放大而不爬"
+    },
+    {
+      "symptom": "画面越画越满，没有亮处",
+      "fix": "纸就是白：海天线上方、海面反光和鲲背反光都是不着色的纸；远岛只用淡紫、往下化进雾里；天用两层薄罩染而不是一层厚色"
+    },
+    {
+      "symptom": "朱红到处出现，抢了主角",
+      "fix": "朱红只给小船的帆一件东西；其余全部在五种颜料和赭墨里"
+    },
+    {
+      "symptom": "颜料里满是胡椒盐似的噪点，看着像加了胶片颗粒而不像纸上的颜料",
+      "fix": "颗粒只按纸纹高低把密度上下调一成左右，纸纹本身是拉长的纤维而不是逐像素白噪声；默认颗粒感取 0.55，往上调到 1 也只到两成"
+    },
+    {
+      "symptom": "几层深色叠在一起糊成纯黑一片",
+      "fix": "合成前给光学密度加一道饱和拐点：过了拐点越叠越难再深，最深只到颜料本色，纸吃不下更多颜料"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "屏上只写北冥、远洋、时间与一个数，全部从仓库三套字体子集里取，自测逐字核对"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#wet-pigment-bloom"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-wet-pigment-bloom"
+  ]
+}

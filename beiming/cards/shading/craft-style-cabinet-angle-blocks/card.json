@@ -1,0 +1,158 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-cabinet-angle-blocks",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "斜角积木场景：一块浮空的地台上，亮色方块按波浪从港口向外弹起长成小城，正交斜角镜头慢慢绕转，一天由白到夜、窗灯与灯塔逐一点亮",
+  "intent": "把北冥渔港做成一块浮在云上的积木地台：正交斜角相机（仰角约三十度）从下方把地台托进画面，道路从路口向两头铺开、港池注水并从开口处泻下瀑布，几十栋亮色方块楼与渔家坡顶小屋按离港口路口的远近像波浪一样弹起，灯塔、吊车、集装箱一件件落定，小车在路上跑、渔船在港池里绕；之后镜头慢转近三十度、略推近，天色经黄昏入夜，窗灯一盏盏亮起、灯塔光束扫过夜空，一条渔船挂着灯驶出港口、越过瀑布向云海远航，片名两字最后浮现",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-cabinet-angle-blocks/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-cabinet-angle-blocks/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-cabinet-angle-blocks/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-cabinet-angle-blocks/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "orbitDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        -40,
+        40
+      ],
+      "default": -30,
+      "coupling": "none"
+    },
+    "tiltDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        22,
+        42
+      ],
+      "default": 30,
+      "coupling": "none"
+    },
+    "riseStagger": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.04,
+        0.2
+      ],
+      "default": 0.12,
+      "coupling": "none"
+    },
+    "nightDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.2,
+        0.55
+      ],
+      "default": 0.42,
+      "coupling": "view-transform"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.16,
+      "coupling": "view-transform"
+    },
+    "lampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFD47E",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 给出正交斜角相机（托入弹簧、绕转方位、固定仰角、推近缩放）、白天到黄昏到入夜的光照与天色进度、道路铺开与港池水位、灯塔光束角度与片名淡入的 tracks.styleState；每栋楼、每只集装箱、每辆小车、每条船在任一时刻的状态由同一模块的纯函数按时间直接算出",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用自带正交投影与按地面深度排序的画家算法画天色与云、分层地台与港池瀑布、道路与地块、合并成一层的投影影子、方块楼与窗格、坡顶小屋、树、路灯、小车、渔船、吊车、集装箱、灯塔，夜里叠加辉光与光束，以及 object.process(rgba, [W, H]) 的随时段调色与暗角",
+      "每个面一面一色：顶面最亮、迎光侧面次之、背光侧面最暗，不贴图、不描黑边；楼体只靠竖向弹起长出来，落定后不再动"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一座城、一个港口、一个园区当成沙盘从斜上方看全：城市规划与基建科普、产品或服务的“小世界”说明、地方宣传、一天的时间流逝、建设过程本身就是看点的开场与片尾"
+    ],
+    "notWhen": [
+      "需要透视纵深、写实材质与真实光影；需要描黑边的扁平插画；需要大段文字说明或数据读数；画面主体是人物表演"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、投影每帧都是正交（竖边竖直、等高的楼在任何位置屏上等高、平行边仍平行）、楼体按离港口路口的距离成波浪弹起且三秒多内全部落定之后不再动、集装箱按拍落下且先下后上、顶面亮于迎光面亮于背光面的三档明暗且任何时段都不出纯黑、天色与夜色单调推进且窗灯与路灯只增不灭、小车不出车道、渔船出发前不出港池而后从开口驶出、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "楼与楼之间互相穿插、远处的楼盖在近处的楼上",
+      "fix": "所有东西按占地中心在视线方向的地面深度排序后从远到近画，每个凸体只画朝向相机的面；长臂吊车这类跨格的东西把低处零件先画、高处横臂后画"
+    },
+    {
+      "symptom": "方块读不出体积，顶面和侧面糊成一片",
+      "fix": "太阳放在侧前上方，让一个可见侧面迎光、另一个背光，顶面再亮一档；墙脚压一条暗脚线，顶面朝镜头的两条棱提一道亮边"
+    },
+    {
+      "symptom": "入夜后整座城压成黑剪影",
+      "fix": "夜色只是把环境光染成偏蓝紫、降一点漫射，不把明度压到底；亮点交给窗灯、路灯、灯塔和车灯的叠加辉光"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#cabinet-angle-blocks"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-cabinet-angle-blocks"
+  ]
+}

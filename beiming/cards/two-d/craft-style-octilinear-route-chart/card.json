@@ -1,0 +1,144 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-octilinear-route-chart",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "折线路线图：桌上一张纸里，由笔尖一站站画出的四十五度站点路线图",
+  "intent": "把一张印在纸上的站点路线图当成实物来拍：线路只走 0/45/90 度、拐角统一圆角，线画到哪里才存在，站点在笔尖经过时弹出，第二条线真正到站时换乘环才落下；水面是平涂的浅蓝带与海面，线路过河改成虚线加套管；纸张有纹理、斜射光和桌面边缘，相机用透视俯仰与景深在单站与全图两种尺度之间移动，屏幕左上只留一块鼓轮计数器。演示片：北冥海边港镇的一条红色航线从东门画到灯台，绿线落成鱼市换乘站，其余线路一齐长出、渡轮横穿海面到远洋岛，镜头升起看到整张图与桌面",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-octilinear-route-chart/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-octilinear-route-chart/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-octilinear-route-chart/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-octilinear-route-chart/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "tiltGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.2
+      ],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "apertureGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "lineWeight": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.6
+      ],
+      "default": 1.0,
+      "coupling": "scene-scale"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#D8352B",
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染纸面路线图短片，或调用 object.process(rgba, [W, H]) 施加路线图配色、墨色描边与移动笔尖光的像素滤波"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一条路线、一段迁移、一个逐步生长的网络或一份路线图讲成站点路线图：每一站是一个去处，线是一种身份，换乘是两件事第一次相遇，过水是跨过一道门槛，镜头在单站与全图之间移动"
+    ],
+    "notWhen": [
+      "需要真实地形、立体城市楼块、自由曲线的手绘地图、蓝底白线图纸、滚动图表或幻灯片式标题页"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证线路与水面只用 0/45/90 度、站名都有代码字形且互不重叠、笔尖单调前进且站点只在笔尖经过后才亮、鱼市在第二条线到站时才落下、渡轮只在两端各碰不超过半格陆地、计数器只在给定值上停且每次停够读字时间、片尾整张图与纸边在画内且不压计数器、片名按读字时长留在画内、屏上文字只用仓库字体子集里的字，以及像素滤波的配色、描边与乱序一致",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "全程正俯视，画面像一页幻灯片在缩放",
+      "fix": "相机要有俯仰角和景深，过河时压低，收尾升到能看见纸边和桌面"
+    },
+    {
+      "symptom": "站名随线路生长跳来跳去，或被后来的线压住",
+      "fix": "站名在第一帧之前按画完的整张图一次排定，八个方位逐个打分，字下擦出纸色描边"
+    },
+    {
+      "symptom": "拉远后满屏小字糊成灰点",
+      "fix": "按缩放分级：普通站名与小站先隐去，换乘名其次，枢纽和本片路线上的站一直保留并随拉远放大"
+    },
+    {
+      "symptom": "计数器在两站之间显示插值出来的数字",
+      "fix": "鼓轮只停在给定的值上，中间一律转动模糊，每次停下至少留够读字时间"
+    },
+    {
+      "symptom": "缺字时浏览器悄悄换成系统字体",
+      "fix": "站名用卡内的单线笔画字，其余文字逐字核对仓库字体子集，缺字直接报错"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#octilinear-route-chart"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-octilinear-route-chart"
+  ]
+}

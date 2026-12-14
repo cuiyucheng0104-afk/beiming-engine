@@ -1,0 +1,170 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-diagonal-slab-collision",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "斜块冲撞剪辑：纸、墨、一种红印成一张海报，斜色块沿一条轴线撞进来，大字当梁，画窗装片，按十六分拍剪",
+  "intent": "把影像、照片和字都印成同一张纸上的墨色两调，红是唯一的颜色、作为印上去的元素压在上面；斜色块和大字沿一条约负二十度的轴线撞入、缓出硬停并震一下，画窗顺着色块的边斜切，剪下来的人形带一道纸白剪边，大数一格一个地盖上去；所有切、撞、擦、盖都落在 120 BPM 的十六分拍格上，地色在纸、墨、红之间交替让每一刀都落得下去，一段甲乙两种画面越切越快直到计数说出意思，收尾前留半拍静默再重击",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-diagonal-slab-collision/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diagonal-slab-collision/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-diagonal-slab-collision/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-diagonal-slab-collision/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "axisDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        -30,
+        -15
+      ],
+      "default": -20,
+      "coupling": "none"
+    },
+    "printCurve": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    },
+    "flicker": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.06
+      ],
+      "default": 0.025,
+      "coupling": "fps"
+    },
+    "fibre": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.45,
+      "coupling": "resolution"
+    },
+    "signalRed": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#cf2a1f",
+      "coupling": "view-transform"
+    },
+    "inkTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#17130f",
+      "coupling": "view-transform"
+    },
+    "paperTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ebe2cc",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出以十六分拍格（0.125 s，三帧）为单位的剪辑表：当前镜头与地色、每个撞入和盖数事件距今的秒数、撞击震动（震幅按 exp(−14·Δt) 衰减）、红擦进度、九格点亮与计数、甲乙对切的刀序与航距读数、收尾缓推与斜窗上摇 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：逐像素算出画窗里的灰度景并按每卷固定的黑白点、S 曲线印成墨到纸，Canvas2D 画斜色块、红楔、斜切画窗、带纸白剪边的人形、大数与竖排字、描线字形标签，再整幅乘一层纸纤维；以及 object.process(rgba, [W, H]) 的印刷调子滤镜：任意画面转成墨到纸两调，只有明显偏红的像素印成信号红",
+      "屏上文字只取仓库字体子集里有的字，拉丁小字一律用卡内描线字形"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲很多人一起完成一件大事的片子：造船出海、开港、工程落成、周年纪念、一次集体行动；有一个能被数出来的结果（多少公里、多少人、多少天），要靠剪辑把两种画面撞出一个意思"
+    ],
+    "notWhen": [
+      "需要柔和渐变、彩色写实、居中标题配要点的讲解页、大面积留白的瑞士式网格，或者主角是一张特写人脸的抒情片"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、全片每个切点撞入擦和盖数都落在十六分拍格上、加速段镜长逐段减半且不短于三帧、相邻两刀地色必不相同、红地上的计数块翻成墨、色块与轴线同角而擦条与轴线垂直、静默只有半拍且其余每一帧都有画窗在走片、航距读数只增不减并在收尾停在终值、印刷调子曲线单调且两端不动、滤镜输出只剩墨到纸一条色带加信号红、屏上文字全在仓库字体子集或描线字形里",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "压在色块上的字跑出画框或歪在色块边上",
+      "fix": "从色块中线上取点、沿法线偏移来摆字，再按轴线角度旋转，不要凭眼睛对位置"
+    },
+    {
+      "symptom": "红色计数块落在红地上看不见",
+      "fix": "地色是红时块翻成墨，地色是墨时才用红；全片红上不压红"
+    },
+    {
+      "symptom": "加速对切段里放了说明短语，每刀三帧根本读不完",
+      "fix": "加速段只留会跳的数字，说明文字放到之后停得住的那一镜"
+    },
+    {
+      "symptom": "画窗里的灰度景一帧一帧地抽动",
+      "fix": "黑白点按整卷定一组，不要每帧重算百分位；闪烁只给片子，照片和文件不闪"
+    },
+    {
+      "symptom": "整段每个元素都停着超过一秒，像幻灯片",
+      "fix": "停住读字的时候也让窗里的片子走、整幅缓推或计数在跳；只有半拍静默和读字停顿是计划内的例外"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#diagonal-slab-collision"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-diagonal-slab-collision"
+  ]
+}

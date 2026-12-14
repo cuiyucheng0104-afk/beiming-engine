@@ -1,0 +1,129 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-knife-cut-block",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "黑版木刻刀痕与奶白纸边套印",
+  "intent": "以整块墨黑木版为底、光只由钝头尖尾的白刀痕刻出：三档线宽（细勾线、中排线、宽楔形剜痕）顺形体或自光源放射，黑形体外围一圈细白隔离线，墨面带木纹细丝与零星白点，固定奶白纸边底宽上窄、图像外缘刀啃毛糙，单一暖橙点缀色只落在纸白处并略错开套印；配合一拍二姿态、刻出式出现、盖纸揭纸转场与底边衬线图注，实现纯代码黑版木刻短片与任意画面的刀痕打印滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-knife-cut-block/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-knife-cut-block/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-knife-cut-block/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-knife-cut-block/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "cutDensity": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.6, 1.8],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "registerOffsetPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [0, 8],
+      "default": 4,
+      "coupling": "resolution"
+    },
+    "cadenceStep": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [1, 3],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#efe6d0",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#161311",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e2622a",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 求出镜头、刻出进度、一拍二姿态（预备、快动作、停住余震）、相机、切镜错位与盖纸揭纸转场 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 黑版木刻短片与 object.process(rgba, [W, H]) 刀痕排线加纸边印刷滤镜",
+      "全部画面只出墨黑与奶白两值，点缀色只落纸白处；图注与标题为代码刻出的衬线大写字，中文只用仓库冻结字体已覆盖的字"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "寓言、民间故事、劳动与抗争题材、夜景与火光、需要强烈黑白对比与手刻质感的短片"
+    ],
+    "notWhen": [
+      "需要渐变、柔焦、发光、照片质感、多色平涂或大段可读小字的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、一拍二姿态与切镜错位时间线、刀痕钝头尖尾剖面、三档线宽比例、二值输出与纸边比例",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#knife-cut-block"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-knife-cut-block"
+  ]
+}

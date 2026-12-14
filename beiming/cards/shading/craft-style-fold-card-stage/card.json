@@ -1,0 +1,173 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-fold-card-stage",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "折叠弹起卡片：书板翻起后，带白边的纸卡沿底边折线由后往前弹立，台灯实光投下剪影影子，微距景深追着主角",
+  "intent": "把一本放在木桌上的立体书当舞台：封面书板翻起成为天空页，平躺在下页上的纸卡按离读者的远近由后往前绕底边折线弹起并回弹，每张纸卡都是描深棕墨线、一道硬月牙暗面、外加一圈米白纸边与灰纸板厚边的剪纸；条状海浪按拉片机关左右错动，渔船载着戴斗笠的渔人驶进港口挥手，太阳插在木签上沉到山后，暮色纸帘从书板顶上拉下，灯塔亮起光束、窗户亮灯，最后「北冥」纸牌挂着两根线落下摇摆；真实台灯的暖光、剪影形状的投影与分层景深负责把纸做实",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-fold-card-stage/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-fold-card-stage/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-fold-card-stage/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-fold-card-stage/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "popOvershoot": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1.0,
+        2.6
+      ],
+      "default": 1.8,
+      "coupling": "none"
+    },
+    "riseStagger": {
+      "type": "number",
+      "unit": "s/cm",
+      "range": [
+        0.01,
+        0.08
+      ],
+      "default": 0.045,
+      "coupling": "scene-scale"
+    },
+    "borderWidth": {
+      "type": "number",
+      "unit": "cm",
+      "range": [
+        0.15,
+        0.8
+      ],
+      "default": 0.36,
+      "coupling": "scene-scale"
+    },
+    "aperture": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2.5
+      ],
+      "default": 1.0,
+      "coupling": "resolution"
+    },
+    "lampWarmth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.35
+      ],
+      "default": 0.12,
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#40302A",
+      "coupling": "view-transform"
+    },
+    "borderColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FBF6EA",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 60 fps 一拍一给出整拍函数式的 tracks.styleState：微距相机（单调三次插值的机位、目标、视场）与对焦点，书板翻起角，每张纸卡按底边折线的弹起角（起弹时刻 = 起点 + 离书板的距离 × riseStagger，回弹量由 popOvershoot 决定）与折倒方向，海浪条的左右错动，渔船位置、起伏与侧倾，渔人挥手角与眨眼，海鸥翅膀张号，太阳下沉量，暮色纸帘下拉量，灯塔光束的亮度与摆角，窗灯亮度，片名纸牌的落下位移与摆角",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：首帧把每张纸卡的画稿画好，按精确欧氏距离场长出 borderWidth 宽的米白纸边与下移的灰纸板厚边并铺固定纸纹，另备纸背、清晰剪影与模糊投影四张图；每帧用透视投影把每张纸卡按水平条带逐条仿射贴上（背面朝相机时换纸背），先画剪影形状的投影再画卡，按深度分四层合成并按对焦距离给每层不同散焦，再叠台灯暖光、泛光与浮尘；object.process(rgba, [W, H]) 对任意画面施加台灯暖调、暮色暗部偏冷与暗角",
+      "屏上文字只用仓库字体子集：片名「北冥」用马善政体、船帆编号用 Barlow 数字，都画进纸卡画稿里随纸卡一起受光、投影与散焦"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要「桌上一本立体书变成舞台」的珍视感：翻页换场、纸卡弹起、拉片机关当剧情节拍，适合童书、科普分步讲解、港口与天象这类分层场景的小故事"
+    ],
+    "notWhen": [
+      "需要镂空单色剪纸逆光的皮影或窗花质感、圆润建模的三维卡通、会挤压变形的黏土动画，或完全平面不讲透视的拼贴动画"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；书板从合上翻到直立；纸卡由后往前起弹、过直立回弹再停稳在九十度；按页面进深选折倒方向使躺平时不出页；相邻海浪条反向错动；暮色、光束与窗灯只增不减且依次出现；纸牌落下后摆幅衰减；距离场长出的纸边宽度均匀、厚边只在下方露出；条带投影在正对相机时只需一条、平躺时自动加密且背面判定正确；屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "纸卡绕竖轴转身露出刀片一样的侧边和空白背面",
+      "fix": "纸卡只绕底边折线翻起或在自身平面内转动；需要转身就换一张反向的画稿"
+    },
+    {
+      "symptom": "影子是方块，纸卡一下子像贴在玻璃上的贴纸",
+      "fix": "投影用纸卡自己的剪影模糊后沿灯光方向往书板一侧挪，躺平时淡到没有，立起来才变深"
+    },
+    {
+      "symptom": "近处的浪条和礁石挡在镜头前糊成一片",
+      "fix": "最前一层只放矮卡并靠边，散焦半径设上限，主角所在层随对焦点保持清楚"
+    },
+    {
+      "symptom": "合书时躺平的纸卡被画到封面上面",
+      "fix": "书板翻起角小于相机仰角时先画书板外侧封面并跳过页面上的纸卡，超过仰角后书板改作背景先画"
+    },
+    {
+      "symptom": "插在木签上的太阳沉下去时木签从书页下面露出来",
+      "fix": "按纸卡在世界里的高度裁掉页面以下与书板顶以上的条带，暮色纸帘同样只露出书板以内的部分"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#fold-card-stage"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-fold-card-stage"
+  ]
+}

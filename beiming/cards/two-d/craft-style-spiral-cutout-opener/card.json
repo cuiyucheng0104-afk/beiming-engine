@@ -1,0 +1,176 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-spiral-cutout-opener",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "螺旋剪影片头：剪纸剪影人物、旋转螺旋与字幕搭成的场景",
+  "intent": "纯代码出一段四色平涂剪纸片头：每块纸片的剪刀毛边在自身坐标里只剪一次并缓存，块与块之间留底色切缝并投小纸影；人物是侧身剪影，肢体在离屏层里并成一个外形、只在关节留细缝，唯一的强调色是一条随跑动飘起的红围巾；字幕本身就是场景（字母是海里的桩子）；旋转螺旋、同位置同大小的圆形匹配剪辑、定格、沿 30° 斜线切条与片名笔画沿斜线飞入落在十六分音符上；另带把任意画面压成同一套四色纸面的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-spiral-cutout-opener/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-spiral-cutout-opener/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-spiral-cutout-opener/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-spiral-cutout-opener/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "holdFrames": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "cutGapPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        5
+      ],
+      "default": 1.8,
+      "coupling": "resolution"
+    },
+    "scissorPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        4
+      ],
+      "default": 1.5,
+      "coupling": "resolution"
+    },
+    "spiralTurnsPerSec": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.05,
+        1.2
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#151b29",
+      "coupling": "view-transform"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ede4cf",
+      "coupling": "view-transform"
+    },
+    "hotColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#d8482c",
+      "coupling": "view-transform"
+    },
+    "goldColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#eab23b",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 在 24 fps、每分钟 120 拍的网格上给出镜头表、切点、定格、镜头机位、人物骨架与路径、匹配圆的位置和半径、片名笔画的落点",
+      "comp 侧先 apply(f, dt) 定帧，再 object.renderCanvas(ctx2d, [W, H], state) 画整幅剪纸片头（需要浏览器的 OffscreenCanvas 做剪影层），或 object.process(rgba, [W, H]) 把任意画面压成同一套四色纸面",
+      "人物、鱼和落字一拍二；镜头、螺旋旋转、切条与字幕滑入一拍一"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "片头、开场、预告与发布会开场：一个目标、几处场景、最后揭晓片名，字幕要当成布景来用",
+      "追逐、送达、寻找类的小故事，或要把一个产品名、一个主题词作为“被追的东西”最后拼出来的段落"
+    ],
+    "notWhen": [
+      "需要渐变、柔光、半透明叠化或照片质感的画面",
+      "需要网点印刷、瑞士网格排版或大量正文阅读的画面",
+      "需要正脸表情表演的角色戏"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、源码纯同构、求值乱序确定性与参数响应；另查人物与鱼一拍二而镜头一拍一、定格期间整幅画面状态不变、每个切点换底色且底色都在四色之内、匹配剪辑前后圆心和半径一致、片名笔画与鱼都落在十六分音符上且鱼最后落、剪刀边缓存后同键同形且位移有界、屏上文字都在仓库字体子集里、像素滤镜只出四色及其暗色并随帧换颗粒",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "人物每个肢体都描了一圈切缝，看起来像木头关节人",
+      "fix": "肢体先在离屏层里并成一个外形，只在肩、肘、膝切细缝，整个人只在外圈加一次底色切缝和一次纸影"
+    },
+    {
+      "symptom": "纸片一动，剪刀毛边跟着闪烁蠕动",
+      "fix": "毛边在纸片自己的坐标里剪一次并缓存，之后只做平移旋转缩放"
+    },
+    {
+      "symptom": "匹配剪辑看不出是同一个圆",
+      "fix": "切点前后圆心和半径必须一致，镜头先推进到圆上再切"
+    },
+    {
+      "symptom": "金色小鱼落在金色底上消失",
+      "fix": "被追的东西永远垫一圈墨色衬底，并且是画面里最亮的东西"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#spiral-cutout-opener"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-spiral-cutout-opener"
+  ]
+}

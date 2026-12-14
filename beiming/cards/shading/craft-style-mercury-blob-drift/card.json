@@ -1,0 +1,150 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-mercury-blob-drift",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "水银流体：镜面金属液滴相融与棚灯反射",
+  "intent": "在暗调镜面实验台上以平滑并集隐式曲面、条形柔光箱环境映射、菲涅尔二次互反与微弱薄膜虹彩表现水银液滴坠落、张力相融、双旋升柱与凌空铸环扫光定格",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-mercury-blob-drift/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-mercury-blob-drift/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-mercury-blob-drift/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-mercury-blob-drift/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "mergeTension": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.15,
+        0.75
+      ],
+      "default": 0.38,
+      "coupling": "scene-scale"
+    },
+    "pearlTint": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.85
+      ],
+      "default": 0.34,
+      "coupling": "none"
+    },
+    "deckReflect": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.1,
+        1
+      ],
+      "default": 0.64,
+      "coupling": "none"
+    },
+    "coolStripColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#74c8ff",
+      "coupling": "view-transform"
+    },
+    "roseStripColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ff5cd8",
+      "coupling": "view-transform"
+    },
+    "bloomGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.46,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 变速仿真时钟输出水银液滴群、波纹皇冠、双旋液柱、悬浮星环、绕轨卫星珠、扫光方位与微距机位 tracks.styleState",
+      "comp 侧 create(ctx, params) 先调用 apply(f, dt) 定帧，再通过 object.renderCanvas(ctx2d, [W, H], state) 逐像素光追绘制 10 秒水银浑仪演示片，或通过 object.process(rgba, [W, H]) 施加液态镜面棚灯着色与底板镜像反射"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要高反差暗室棚灯映射、平滑表面张力融合、液态金属微距慢镜与精密器物雕塑感的产品揭示或天象科普短片"
+    ],
+    "notWhen": [
+      "需要哑光纸面插画、扁平几何色块或大面积明亮日光自然外景"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、零泄露、纯同构源码、变速仿真时钟单调性、银冠与升柱与星环三幕演进、扫光峰值窗口、像素镜面着色确定性及越界参数拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "金属液滴失去镜面质感而显得像灰白塑料或扁平渐变球",
+      "fix": "必须用高对比度矩形棚顶柔光箱、左右冷暖条形灯、暗调赤道地平带与菲涅尔反射共同塑造锐利曲率光带，并保留暗室底板倒影"
+    },
+    {
+      "symptom": "液滴融合瞬间跳变或体积失衡显得生硬",
+      "fix": "下落过程按拉伸比守恒横向半径，撞击后用欠阻尼弹簧叠加径向毛细涟漪，融合与脱离全程经平滑最小距离场衔接"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#mercury-blob-drift"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-mercury-blob-drift"
+  ]
+}

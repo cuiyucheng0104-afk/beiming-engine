@@ -1,0 +1,138 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-evidence-chart-replay",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "证据地图复盘：几路现场来源对上同一秒，再在海图上交到同一处",
+  "intent": "冷色调查台：灰度化的现场画面、电文卡、水听器波形与海图排在同一个事件时钟上，时钟就画在画面里（图表游标、定格读数、时间轴断点）；定格时白闪、红圈顺时针画出并开出同源放大镜，平面图上推断视锥与方位线交到一点，最后每一路来源都用红色虚线连到同一处示意剖面并逐个落勾。红色是唯一的颜色，只用来指；推断画成虚线加约等号。同时提供把任意画面冲成证据灰度底片、加逐帧轮换颗粒与红色同步线的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-evidence-chart-replay/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-evidence-chart-replay/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-evidence-chart-replay/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-evidence-chart-replay/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "pointerRed": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F0472C",
+      "coupling": "view-transform"
+    },
+    "sourceGrain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.2,
+      "coupling": "resolution"
+    },
+    "chartPush": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        1,
+        1.9
+      ],
+      "default": 1.7,
+      "coupling": "none"
+    },
+    "flashFrames": {
+      "type": "integer",
+      "unit": "frame",
+      "range": [
+        2,
+        5
+      ],
+      "default": 3,
+      "coupling": "fps"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 输出五段版式的切点与白闪、事件时钟读数、电文落卡与打字进度、红圈扫角、放大镜开合、海图推近倍率、平面图逐笔进度、证据连线与对勾的落点 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub) 定帧、object.renderCanvas(ctx2d, [W, H], state) 画整片证据版面（颗粒只上来源画面，不上字和线），以及 object.process(rgba, [W, H]) 把任意画面冲成证据灰度并加逐帧轮换颗粒与红色同步线"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "事件复盘、事实核查、事故与目击报告：几路独立来源（现场画面、记录、声音、位置）要对到同一秒、同一处，并把已知与推断分开画"
+    ],
+    "notWhen": [
+      "需要彩色写实画面、情绪化配乐或灾难奇观慢镜头",
+      "只有一路来源、没有可以对齐的时间点"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；切点全落在半秒网格上、五段版式依次出现；事件时钟单调不减、定格之后停在同一秒；电文按时钟到点落卡；红圈正好用半秒顺时针画完；海图推近不超过 1.9 倍；证据连线全部收在同一点、对勾间隔 0.12 秒且都在连线画完之后；屏上文字逐字落在仓库字体子集里、只经一处排字函数、无通用字体回退；像素滤镜输出除同步线外全是灰度，同步线是指定红色",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整帧都压了颗粒，字和红线也跟着发糊，红色被冲成灰",
+      "fix": "颗粒和灰度只上来源画面的矩形区域，标注、读数、连线最后画在上面"
+    },
+    {
+      "symptom": "推断的相机视锥画成实线，看起来像测量结果",
+      "fix": "推断一律虚线加代码画的约等号，已知位置用实线和实心标记"
+    },
+    {
+      "symptom": "屏上字超出字体子集，浏览器悄悄回退到系统字体",
+      "fix": "所有字只经一个排字函数，逐字查子集，缺字直接报错；需要的符号（喇叭、约等号、乘号、对勾）用代码画"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#evidence-chart-replay"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-evidence-chart-replay"
+  ]
+}

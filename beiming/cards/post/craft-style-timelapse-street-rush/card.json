@@ -1,0 +1,146 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-timelapse-street-rush",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "延时街景快剪：踩节拍剪接的延时港口与混帧光河",
+  "intent": "纯代码合成一天的港口延时片：所有切点只写在节拍上，越剪越密；高速延时用混帧把船灯车灯拖成光河，码头人群变成钠灯色轨迹，分屏格子按十六分音符换镜，中段一根羽毛慢放刹车、日环冻结，末小节倒放后在小节线上硬切黑；同时提供 1.85 遮幅、暖高光、抬黑位、高光溢光与中调颗粒的放映拷贝像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-timelapse-street-rush/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-timelapse-street-rush/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-timelapse-street-rush/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-timelapse-street-rush/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "shutter": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.1, 1.0],
+      "default": 0.45,
+      "coupling": "fps"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.0, 0.08],
+      "default": 0.03,
+      "coupling": "resolution"
+    },
+    "bloomNight": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.0, 0.4],
+      "default": 0.17,
+      "coupling": "none"
+    },
+    "printWarmth": {
+      "type": "number",
+      "unit": "none",
+      "range": [0.0, 1.0],
+      "default": 0.5,
+      "coupling": "view-transform"
+    },
+    "matteAspect": {
+      "type": "number",
+      "unit": "none",
+      "range": [1.78, 2.4],
+      "default": 1.85,
+      "coupling": "resolution"
+    },
+    "sodiumTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#d47b33",
+      "coupling": "view-transform"
+    },
+    "printWhite": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ebe4d8",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps、120 拍每分钟（一拍 15 帧）从同一张按拍写的切点表求出当前镜头、变速后的源时间、混帧光河窗口、日环小时与冻结倒转、分屏阶段、数字逐位锁定和字幕包络，写入 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 纯代码港口延时短片，与 object.process(rgba, [W, H]) 放映拷贝调色：S 形曲线、抬黑压白、暖高光冷阴影、降饱和、八分之一尺寸溢光、中调颗粒、暗角与上下遮幅",
+      "屏上只用仓库字体子集里有的字，子集外的拉丁大写与两个汉字在卡内用笔画画出"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "城市、港口、机场、市场与工厂的一天，音乐蒙太奇、片头与形象片，用剪辑节奏和时间快慢讲故事、不要旁白"
+    ],
+    "notWhen": [
+      "需要旁白讲解、人物对话或手绘画风的片子；切点不能跟音乐走的场合"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性；切点全落在半拍网格、硬切黑落在小节线；刹车段速度从 2.2 倍降到 0.3 倍且日环冻结变暗；倒放段日环倒转；分屏 2→4→9→16 格且末拍每十六分音符换镜；数字每十六分音符锁一位；光河窗口随快门变长；屏上每个字都在对应字体子集或卡内笔画表里；遮幅行纯黑与暖高光",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "白天云层混帧过多糊成灰浆，看不出是云",
+      "fix": "白天只用约四成快门，夜里才放满快门把灯拉成连续光河"
+    },
+    {
+      "symptom": "数字卡压在亮天空上读不出",
+      "fix": "数字卡放在画面下方暗的屋顶区，背后只加很淡的椭圆压暗，不加底板"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#timelapse-street-rush"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-timelapse-street-rush"
+  ]
+}

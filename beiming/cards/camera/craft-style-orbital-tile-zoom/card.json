@@ -1,0 +1,158 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-orbital-tile-zoom",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "轨道图块缩放：一台相机从近地轨道对数俯冲到一块海面，卫星图块按像素需要逐级换细，几次过境扫描把同一个影子的四个时刻摆出来，再拉一条测距线给出唯一的读数",
+  "intent": "把卫星影像当作证据来讲：开场在轨道上，地球边缘的薄大气在画面上方弯过，括号在海上寻找、过冲后锁定；随后一台相机按对数距离一镜俯冲，影像图块只在自己的像素和屏幕像素对得上时才淡入，父图块先闪出四乘四的格子、再在它的一格里换上更细的一块；俯冲中真彩色退成分析员的冷灰，白色只留给标注；落地后每一次过境都是一道柔和的扫描前沿，从北往南扫过画面、换掉影像的时刻，水下那个深色影子每次都换了位置，前沿走过之后才印出它的细白轮廓和过境时间；第一次括号锁不住，字幕写未能识别；最后一条测距线沿四个位置走一遍、数字滚动落定，唯一的强调色只给这个读数；颜色只在最后那个影子周围回来，锁定括号张开成片名框，相机开始爬升",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-orbital-tile-zoom/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-orbital-tile-zoom/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-orbital-tile-zoom/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-orbital-tile-zoom/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accent": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F4B24E",
+      "coupling": "view-transform"
+    },
+    "greyChroma": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.5
+      ],
+      "default": 0.2,
+      "coupling": "none"
+    },
+    "landingAltKm": {
+      "type": "number",
+      "unit": "km",
+      "range": [
+        120,
+        170
+      ],
+      "default": 150,
+      "coupling": "none"
+    },
+    "passMinutes": {
+      "type": "integer",
+      "unit": "min",
+      "range": [
+        2,
+        10
+      ],
+      "default": 6,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.03,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps（宿主给 ctx.fps 时跟宿主）求出球面相机（对数距离、俯仰、航向）、每级图块开始与完成加载的时刻、比例尺与高度读数、四次过境的扫描前沿与轮廓印出进度、测距线与滚动读数、括号、字幕与片名，全部是帧号的纯函数",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 逐像素求相机射线与地球的交点、按足迹在四级图块间混合，渲染整部 10 秒短片；object.process(rgba, [W, H]) 把任意画面过同一层分析员冷灰、过境扫描带、暗角与颗粒"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "用卫星或航拍影像当证据讲一件在地面或海面上发生过的事：某处的变化、某个东西去了哪里、两次拍摄之间隔了多远",
+      "需要从全球尺度一路落到一个具体地点，并且要让观众相信每一级放大都是同一处的更清楚的图"
+    ],
+    "notWhen": [
+      "发光线框、全息面板、准星满屏的科幻作战界面",
+      "画面里要出现可辨认的真实人员、车牌或私人住宅",
+      "只有一张图、没有时间先后可讲：这时用单张图注释更合适"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约与纯同构源码；俯冲高度一路单调下降一个数量级以上、落地后仍缓慢蠕动不冻结；每级图块的加载时刻由像素足迹和图块像素大小求出，依次落在俯冲里，且从第二级起每个细图块恰好是父图块四乘四格子里的一格；比例尺只取 1-2-5 且长度等于真实公里乘像素比；扫描前沿由北向南单调走过，轮廓只在前沿走过之后印出，过境时间跟着参数走；读数单调滚动并落在四个位置连线的真实长度上；强调色只在测距开始后出现；屏上每个字都在仓库字体子集里；分析员冷灰的亮度上限与留色比例；乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "图块换级的时刻卡在配乐拍子上，细图块在相机还很高时就出现，像一张贴上去的高清图",
+      "fix": "每级图块的加载权重只由屏幕中心像素在地面的足迹和图块像素大小之比决定；格子闪现、图块框和级别数字都跟着由相机求出的时刻走"
+    },
+    {
+      "symptom": "整段俯冲先平移再推近，或者在高度上线性下降，前半段飞快、后半段拖沓",
+      "fix": "距离按对数插值，地面目标点用先快后慢的缓动跟上；落地后保持很慢的蠕动和航向微转，相机从不停住"
+    },
+    {
+      "symptom": "扫描前沿是一条硬线，或者轮廓在前沿还没扫到时就画出来，看起来像预知",
+      "fix": "前沿是几公里宽的柔和过渡，影像时刻在过渡里混合；轮廓只画前沿以北的部分，旧的轮廓变成虚线、降低亮度"
+    },
+    {
+      "symptom": "读数是写死的数字，和画面上的测距线对不上",
+      "fix": "读数从四个位置之间折线的真实长度算出，测距线、刻度和滚动数字共用同一条折线"
+    },
+    {
+      "symptom": "屏上用了字体子集外的字（比如小数点以外的符号、卫星图标的字形），浏览器回退到系统字体，换机器出片不同",
+      "fix": "中文只用仓库思源黑体子集里的字，数字和 km 用 Barlow，卫星图标、层级图标和比例尺用代码画"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#orbital-tile-zoom"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-orbital-tile-zoom"
+  ]
+}

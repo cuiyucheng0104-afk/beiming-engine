@@ -1,0 +1,156 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-jittery-reel-bulletin",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "抖动旧闻片：放映片门里的暖银黑白、划痕抖动与踩乐队拍点剪辑的旧新闻",
+  "intent": "把一条旧新闻装进 1.37:1 圆角放映片门：报纸、地图、文件和柔软的“旧胶片”都过同一层暖银黑白、逐帧闪烁、片门抖动、存活数帧的竖划痕、一帧即逝的灰尘和颗粒；地名日期牌、字幕条和标签留在上面一层，清楚不抖；每个切点、拍落和推近都踩在乐队节拍上，转场只用自家的光圈、硬擦、钟面擦，结尾定格并用油性笔圈出证据",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-jittery-reel-bulletin/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-jittery-reel-bulletin/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-jittery-reel-bulletin/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-jittery-reel-bulletin/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "bpm": {
+      "type": "number",
+      "unit": "bpm",
+      "range": [
+        190,
+        220
+      ],
+      "default": 192,
+      "coupling": "none"
+    },
+    "weavePx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        3
+      ],
+      "default": 1.1,
+      "coupling": "resolution"
+    },
+    "flicker": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.035,
+      "coupling": "none"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.15
+      ],
+      "default": 0.085,
+      "coupling": "none"
+    },
+    "printHighlight": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F1EBDD",
+      "coupling": "view-transform"
+    },
+    "printShadow": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#110F0C",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 与乐队拍点（默认每分钟 192 拍，一小节正好 30 帧）给出镜头表、转场、片名仪式、报纸飞入、地图航迹、码头片段、定格圈注、地名日期牌、字幕条与放映瑕疵（闪烁、片门抖动、划痕、灰尘）",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画出整条旧新闻（画面层过一遍暖银放映、文字层清楚不抖），以及 object.process(rgba, [W, H]) 把任意画面过同一层片门遮罩、暖银色阶、闪烁、片门抖动、划痕、灰尘与颗粒"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "历史故事、旧时风潮、周年纪念、港口与航海快讯、科普里的“当年报道”段落：用报纸、地图、文件和旧片段讲一件新闻，口播轻快"
+    ],
+    "notWhen": [
+      "灾难与死亡题材（轻快的新闻腔会显得轻佻）",
+      "需要彩色、现代下三分之一字条或主播出镜的电视新闻包装",
+      "画出来的默片喜剧（字幕卡代替说话、幕布与钢琴伴奏）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证切点全落在拍点上且默认拍速下落在整帧、每种转场只用一次、片门外纯黑且片门内是偏暖单色、闪烁与片门抖动有上限、划痕存活多帧而灰尘只活一帧、定格后画面时间冻结、屏上每个字都在仓库字体子集里且拉丁字母全由卡内描线字形画出、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "字和画面一起抖、一起闪，地名牌读不清",
+      "fix": "抖动、闪烁、划痕只作用在画面层，地名日期牌、字幕条和标签画在放映之后的文字层"
+    },
+    {
+      "symptom": "画面看着像“加了旧滤镜的现代片”",
+      "fix": "画面限定在 1.37:1 圆角片门里、片门外纯黑；转场只用光圈、硬擦、钟面擦这类自家标点，不用交叉叠化和现代甩镜"
+    },
+    {
+      "symptom": "英文和数字用了字体子集外的字，浏览器回退到系统字体",
+      "fix": "拉丁字母一律用卡内描线字形画，缺字形就报错；中文只用仓库思源黑体子集与马善政的「北冥」"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/cartoon-and-film.md#jittery-reel-bulletin"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-jittery-reel-bulletin"
+  ]
+}

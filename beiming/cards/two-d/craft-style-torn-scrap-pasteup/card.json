@@ -1,0 +1,188 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-torn-scrap-pasteup",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "撕边剪贴：牛皮纸台面上撕边纸片、剪报与拼字逐片贴成一页手账，每秒 12 张定格、窗光落影",
+  "intent": "整部片是俯拍一张牛皮纸台面上的实物拼贴：手撕的纸边露出一条毛糙的白芯和纤维，剪刀剪的边笔直带小折点；剪报是半调网点印刷，邮票是双色错版的孔版印刷，拼字每个字一张不同的纸、字体在毛笔体和黑体之间轮换，垫着泡沫胶比别的纸高一截。每张纸都按离下层的高度投两道影：贴面的窄暗接触影和随高度变远变虚变淡的落影，所以纸在空中时影子又大又淡、落下时收紧。整片按每秒 12 张定格：纸片、镜头、灯光、蜡笔线在同一张之内完全不动，纸片滑入时每张带一点手抖，镜头每张轻轻一跳并缓推 8.5%；最后窗光西斜成黄昏，影子拉长、变暖、树影爬上桌面",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-torn-scrap-pasteup/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-torn-scrap-pasteup/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-torn-scrap-pasteup/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-torn-scrap-pasteup/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "drawingsPerSecond": {
+      "type": "integer",
+      "unit": "drawings/s",
+      "range": [
+        6,
+        30
+      ],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "jitterPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        4
+      ],
+      "default": 1.2,
+      "coupling": "resolution"
+    },
+    "tearRoughness": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.3,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "shadowLength": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.3,
+        3
+      ],
+      "default": 1,
+      "coupling": "scene-scale"
+    },
+    "goldenHour": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "boardColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#A27140",
+      "coupling": "view-transform"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.12
+      ],
+      "default": 0.045,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.7
+      ],
+      "default": 0.32,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 把帧号换成定格张号（默认每秒 12 张），给出每张纸的位置、转角、离台高度与厚度（入场滑入、落下、贴平后不再动）、镜头缓推与每张一跳的微抖、窗光的影子走向与影长、黄昏程度与树影位移、蜡笔航线与圈的进度、邮戳和朱印是否落下 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：首帧把牛皮纸台面、每张纸（撕边白芯与纤维毛、剪刀直边、半调网点与双色错版印刷、纸纹起伏、受光边与背光边）、邮戳、朱印和黄昏树影各烘成一张离屏画布；之后每张定格按贴的先后给每张纸先压接触影、再压随高度变化的落影、再贴纸，空中的纸放大并虚焦，最后叠蜡笔线、印章、窗光衰减与黄昏暖光；同一张定格只画一次，后面的帧直接复用",
+      "object.process(rgba, [W, H]) 是逐像素后期：每张定格的曝光微闪、轻 S 曲线、高光偏暖阴影偏冷（黄昏加重）、椭圆暗角、锁在定格张号上的颗粒"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "手账、旅行与地方记忆、杂志与海报感的开篇、展览与书的预告、科普里把几种来源的图片拼成一页来讲：要观众觉得是一双手在桌上一张张贴出来的"
+    ],
+    "notWhen": [
+      "需要角色连续表演、口型或细腻表情",
+      "需要大量屏上文字、精确数据图表或平滑流畅的补间运动",
+      "画面要求干净数码质感、发光特效或纯平面无影的扁平设计"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数；同一定格张之内画面状态完全相同、每秒 12 张时每张停 2 到 3 帧；纸片按贴的先后出现、出现后不消失，贴平后高度归零并停在落点不再抖；拼字按固定鼓点一张一张落；影子随高度变远变虚变淡、接触影离台即淡、黄昏影子变长并往水平方向转；镜头缓推单调、微抖不超过设定；手撕边的起伏有界且明显、剪刀边近乎笔直、白芯带宽在设定以内；后期在角上压暗、黄昏偏暖、颗粒锁在定格张号上；屏上文字全在仓库字体子集里且只用三套仓库字体",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "纸片像数码贴图：边缘太干净，看不出是撕的还是剪的",
+      "fix": "撕边一定要有大小两级起伏，外轮廓往里缩一条宽窄不匀的白芯带，边上冒几根纤维；剪刀边是直线带一两个小折点，角不是正直角"
+    },
+    {
+      "symptom": "整页像平面海报，没有实物感",
+      "fix": "每张纸都要投接触影加落影，影长按厚度算；拼字垫泡沫胶要明显比纸高；台面和纸面都要叠纸纹起伏，受光一侧的纸边亮一线、背光一侧暗一线"
+    },
+    {
+      "symptom": "动作像补间动画，太顺",
+      "fix": "纸片、镜头、灯光、蜡笔线全部按定格张号取整，同一张之内完全不动；纸只平移、转角、落下，不缩放变形（空中的纸只因离镜头近而略大）"
+    },
+    {
+      "symptom": "抖动太大，画面在晃",
+      "fix": "抖动只给镜头（每张一跳）和正在滑入的纸，贴平的纸纹丝不动；幅度控制在一两个像素"
+    },
+    {
+      "symptom": "屏上字缺字被系统字体替换，或字像浮在画面上",
+      "fix": "字只印在纸片上（拼字、船票、邮戳、朱印、海图刻度），只用仓库三套字体子集里有的字；缺字就少放字或换成代码画的图形"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#torn-scrap-pasteup"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-torn-scrap-pasteup"
+  ]
+}

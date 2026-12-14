@@ -1,0 +1,150 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-pinned-spec-panel",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "钉板规格简报：搪瓷白板上的标注墨线、钉住的实物剪影与一次拉远看全墙",
+  "intent": "把一块真实搪瓷白板当成拍摄对象：窗光衰减、擦掉的旧笔迹残影、铝框与笔槽；三色马克笔各有固定含义（石墨写名称与规则、蓝色只管量度与水、红色只给决定），尺寸线带箭头一敲落定、投影虚线把上方海图的起点与限距线带到下方同一比例尺的比对台；剪影实物从镜头一侧落下、弹跳、被磁钉钉住，标签摆动，印章压下后起走、整条线一段一段被评判；镜头一条连续路径跟着线走、在评判帧停住，只在结尾拉远一次看见整面墙并把它当海报。同时提供把任意画面做成钉在白板上的冲印照片的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-pinned-spec-panel/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-pinned-spec-panel/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-pinned-spec-panel/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-pinned-spec-panel/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "inkWidth": {
+      "type": "number",
+      "unit": "px",
+      "range": [4, 12],
+      "default": 7,
+      "coupling": "resolution"
+    },
+    "printLift": {
+      "type": "number",
+      "unit": "px",
+      "range": [2, 24],
+      "default": 10,
+      "coupling": "resolution"
+    },
+    "ghostLevel": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.2],
+      "default": 0.07,
+      "coupling": "view-transform"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.2],
+      "default": 0.045,
+      "coupling": "view-transform"
+    },
+    "enamelColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f1efe8",
+      "coupling": "view-transform"
+    },
+    "measureBlue": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2453b6",
+      "coupling": "view-transform"
+    },
+    "decisionRed": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#cc3a22",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 求出连续镜头（速度按 u^a(1-u)^b 缓动、呼吸与落地震动）、每条墨线与每个字的书写进度、剪影与道具的落下高度、标签摆角、印章起落、擦除与拉远进度 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 渲染白板短片，object.process(rgba, [W, H]) 把任意画面冲印成钉在搪瓷白板上的照片",
+      "屏上文字只用仓库 fonts/ 三个子集已覆盖的字（自测逐字对照字体文件），不回退系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "方案比选、工程与科普论证、限值判定（长度、距离、时间、容量对着一条红线逐个过）、需要观众看见量度和结论来源的简报片"
+    ],
+    "notWhen": [
+      "需要大段正文、整页图表、无实物证据的抽象情绪片，或要频繁硬切与转场特效的节奏"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性；所有屏上文字逐字落在仓库字体子集内；海图航线长度与比对台尺寸线同一比例尺且公里数由实测长度得出；拉远前镜头不超过板宽六成、不同时看见两侧边、不进揭示区；评判帧整行留在画面内；同屏红色记号不超过三处；拉远后看见整块板",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "文字只在镜头掠过时一闪而过，或比对行只拍了线头，观众不知道在比什么",
+      "fix": "每一行都给一个评判帧：整条线、起点线、限距线、标签与读数同框停住，再落印章或圈出结论"
+    },
+    {
+      "symptom": "红色到处都是，决定反而不显眼",
+      "fix": "红色只给决定（否决印、超出段、圈出的读数、结论关键字），同屏不超过三处；量度一律蓝色，名称与规则用石墨色"
+    },
+    {
+      "symptom": "整面墙太早露出，结尾的拉远没有分量",
+      "fix": "拉远之前镜头只看板宽六成以内、不同时看见两侧边、不进右侧揭示区；揭示区里的照片、便签、结论和片尾卡只在拉远时第一次出现"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#pinned-spec-panel"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-pinned-spec-panel"
+  ]
+}

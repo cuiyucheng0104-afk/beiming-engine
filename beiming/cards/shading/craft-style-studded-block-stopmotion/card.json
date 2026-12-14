@@ -1,0 +1,155 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-studded-block-stopmotion",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "颗粒积木定格：亮面塑料柔光箱高光、接缝暗角与一拍二咔哒拼装",
+  "intent": "在真实木桌上用带凸点的硬塑料积木搭出北冥的海、渔人小船与一条正在拼装的鲲：零件沿弧线飞来、过冲一点再咔哒入位，积木与角色按一拍二（12 张/秒）定格，相机与焦点按 24 帧逐帧平滑，配微距浅景深、柔光箱矩形高光、接缝与凸点根部暗角，以及偏冷保白的调色",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-studded-block-stopmotion/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-studded-block-stopmotion/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-studded-block-stopmotion/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-studded-block-stopmotion/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "stepFrames": {
+      "type": "integer",
+      "unit": "frame",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "snapOvershoot": {
+      "type": "number",
+      "unit": "stud",
+      "range": [
+        0,
+        0.6
+      ],
+      "default": 0.3,
+      "coupling": "scene-scale"
+    },
+    "apertureScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "coolGrade": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.4,
+      "coupling": "view-transform"
+    },
+    "flickerAmp": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.05
+      ],
+      "default": 0.012,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 给出逐帧平滑的相机、焦点与光圈，以及按 stepFrames 定格的零件飞行与入位、渔人姿势、积木水花与标题弹出 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 自投影画家算法绘制木桌、凸点底板海面、积木鲲与渔人小船，以及 object.process(rgba, [W, H]) 偏冷保白、饱和略提、软对比与按张曝光微闪的调色滤镜",
+      "积木只做刚体平移，不缩放、不变形；特效（水柱、水花、浪）一律由半透明圆形积木按张重摆"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要「玩具摆在真实桌面上」的微缩尺度感、拼装即叙事、失败变零件或镜头拉远揭示尺度的童趣科普与品牌短片"
+    ],
+    "notWhen": [
+      "需要黏土或毛毡那样会变形的定格、平涂低模等距小岛、或无桌面无景深的干净产品渲染"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、一拍二定格（同一张内零件与角色不动而相机照走）、入位过冲两张内归零、积木尺寸恒为整颗粒刚体、每块零件都落在先入位的支撑件上、屏上文字全在仓库字体子集内，以及调色保白偏冷与按张微闪",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "相机也按一拍二跳动，画面发顿像卡帧而不像定格",
+      "fix": "只有积木、角色和积木特效按张定格，相机、对焦与光圈逐帧平滑"
+    },
+    {
+      "symptom": "积木看着像贴上去的纸片，没有重量",
+      "fix": "每块侧面底边加接缝暗角、凸点根部加接触暗环、物体下加贴地接触影，主光再投一层软阴影"
+    },
+    {
+      "symptom": "暖色室内光把白积木染成奶油色",
+      "fix": "主光暖白、补光偏冷，调色只在高光端往冷偏一点，保证白砖读成白"
+    },
+    {
+      "symptom": "大块底板像镜面一样反出整片彩色光斑",
+      "fix": "底板做哑光，只给小积木亮面高光与边缘倒角亮线"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#studded-block-stopmotion"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-studded-block-stopmotion"
+  ]
+}

@@ -1,0 +1,169 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-floating-window-dolly",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "浮窗穿行：一镜到底穿过书桌上悬浮的纸质应用窗，体素小角色按十六分拍跳站",
+  "intent": "把应用界面印成几毫米厚、离桌垫半厘米悬浮的纸质窗片，铺在带点阵的冷色纸垫和浅橡木桌上；一个从像素贴纸立起来的体素小鲲按 120 BPM 的十六分音符格起跳、落地挤压，在导航、航距、提醒三扇浮窗之间传递一段航程；相机不剪切，低角度微距滑行、横甩追跳、升到近俯视读数、贴地跟拍，最后拉远看全整张书桌，标题卡落桌。低位暖色太阳投出约 2.7 倍长、偏蓝的软影，浮窗的影子与窗身脱开一指宽",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-floating-window-dolly/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-floating-window-dolly/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-floating-window-dolly/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-floating-window-dolly/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "sunElevDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        14,
+        32
+      ],
+      "default": 20,
+      "coupling": "scene-scale"
+    },
+    "squashAmt": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.45
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    },
+    "bankDeg": {
+      "type": "number",
+      "unit": "deg",
+      "range": [
+        0,
+        14
+      ],
+      "default": 6,
+      "coupling": "none"
+    },
+    "dofScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "warmGrade": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "view-transform"
+    },
+    "shutter": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "fps"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 给出一镜到底的相机（关键帧之间对活目标做 Hermite 插值、横甩时按方位角速度侧倾、远距横甩中途抬高）、体素小鲲的起跳落点挤压拉伸与贴纸立起、浮窗的落地震动与谢幕小跳、读数和柱条按十六分拍出现、航线点阵显现与波光、冲击环、步骤药丸与标题卡落桌 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：逐像素求视线与桌面、纸垫、各浮窗顶面的交点（橡木地板、点阵纸垫、航线点、透视正确的窗面印刷与 mip 采样、窗光斑、按太阳方向投到两层高度的软影遮罩、远处雾），再用 Canvas2D 按深度画窗片侧壁、体素格子、桌面道具与面向镜头的药丸；以及 object.process(rgba, [W, H]) 的横甩方向拖影、轻暖调色、对比与饱和、浅暗角",
+      "窗片、桌垫与道具除落地震动和谢幕小跳外不移动；屏上文字只取仓库字体子集里有的字"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲一个流程、一次交接或一条数据经过几个应用与工具的科普和产品说明：界面当成书桌上的地点，一个小角色带着事情跳站，镜头一镜跟到底再拉远看全"
+    ],
+    "notWhen": [
+      "需要真实录屏、发光显示器或真实软件界面与商标；要等距信息图那种无透视平面；或画面主体是人物表演而不是流程"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、起跳落地全在十六分拍格上、落地挤压与空中拉伸幅度、小鲲宽度占所站窗片的五分之一到三分之一、低位太阳影长约为物高 2 到 3 倍、全片相机无跳切且每帧转角有上限、横甩拖影不超过 8 像素、窗片除竖直震动外不移动、收尾全景三扇窗与航线占画面宽度七成以上且小鲲不小于 35 像素、屏上文字全在仓库字体子集里，以及调色保持纸垫明亮并轻微偏暖",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "横甩镜头扫过空桌面，几扇窗之间的关系看丢了",
+      "fix": "远距横甩中途把目标抬高，让中间的窗留在画面里；横甩起点让目标先停稳"
+    },
+    {
+      "symptom": "低角度时窗面上的字读不出来",
+      "fix": "要读的那一刻把相机升到 55 到 65 度俯角并停住，读完再走"
+    },
+    {
+      "symptom": "站着的小角色挡住了身后那一行字",
+      "fix": "让角色站在要读的字前方留白处或旁边，按读字时的俯角估一下它身后被遮的长度"
+    },
+    {
+      "symptom": "浮窗贴在桌上像一张纸，看不出悬浮",
+      "fix": "窗片离桌垫半厘米，低位太阳让影子和窗身之间留出一指宽的亮缝，并画出迎光侧壁"
+    },
+    {
+      "symptom": "全景里小角色只剩几个像素，脸看不见",
+      "fix": "收尾拉远时控制距离，让三扇窗占满七成画宽，同时小角色不小于约 35 像素宽"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#floating-window-dolly"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-floating-window-dolly"
+  ]
+}

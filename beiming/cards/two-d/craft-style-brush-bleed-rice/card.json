@@ -1,0 +1,171 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-brush-bleed-rice",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "宣纸晕染：毛笔蘸墨在留白宣纸上一笔一笔画出北冥，湿墨晕开、枯笔飞白，鲲化为鹏",
+  "intent": "把一幅水墨当场画在宣纸上：远山清墨从左往右晕开、往下化进雾里，左下角的石埠和系船桩用浓墨侧锋勾出、斧劈皴和苔点补上，小船和渔人几笔写意，船尾一盏朱红小灯。海面是留白，只有几道枯笔水痕。鲲从船下用淡墨湿染晕开，再用几道大侧锋压出脊背，墨圈一圈圈荡开；静一拍之后一道枯笔从鲲背横扫上天，鲲身的墨慢慢化进雾里，笔锋尽头画出大鹏，镜头像挂轴一样往上摇，跟着鹏飞远。最后在空白处竖写北冥二字，盖一方朱红的白文印。人物与鹏的姿态一拍二，镜头、晕开、墨圈和行笔一拍一。附带把任意画面转成宣纸水墨的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-brush-bleed-rice/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-brush-bleed-rice/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-brush-bleed-rice/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-brush-bleed-rice/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f1eadb",
+      "coupling": "view-transform"
+    },
+    "sealColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ad3226",
+      "coupling": "view-transform"
+    },
+    "inkLoad": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.3
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "dryness": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "bleed": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "drawStep": {
+      "type": "integer",
+      "unit": "frame",
+      "range": [
+        1,
+        4
+      ],
+      "default": 2,
+      "coupling": "fps"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 整数帧输出各组笔画的行笔进度、鲲身化雾进度、三圈墨圈的年龄、小船起伏、鹏的位置与大小（一拍一）、鹏扇翅与沸腾步号（按 drawStep 定格，默认一拍二）、印章落下进度与一拍一挂轴镜头，写进 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整幅逐像素渲染（锚定在画面上的宣纸、干湿两层墨、湿层晕开与边缘积墨、墨色由冷灰到暖黑、唯一朱红），与 object.process(rgba, [W, H]) 宣纸水墨像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "东方题材、诗词意境、文化品牌、自然与天象科普：大面积留白，东西是一笔一笔画出来的，一道干笔或一团晕开的墨就是剧情转折"
+    ],
+    "notWhen": [
+      "需要多种色相、彩色数据图表或品牌色块的画面",
+      "需要写实三维透视、硬边矢量图形或屏上大量文字的讲解"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；鹏扇翅与沸腾按一拍二定格而镜头、行笔与鹏的位置一拍一；五档墨色由浓到清严格递减，淡墨偏冷灰、浓墨偏暖黑且不是纯黑；整幅大部分是留白宣纸；朱红只出现在船灯与印章，其余像素都在纸与墨的连线上；枯笔的鬃毛之间露白、越枯露白越多，湿笔几乎不露白；笔画画到一半时已画部分与画完时逐像素相同（飞白不爬动）；湿墨晕出笔画边界且边缘比中间深；宣纸纹理锚定在画面上随镜头移动；鲲身的墨化进雾里而那道干笔留在纸上；印章是朱红方块里挖出白线；屏上的字全由毛笔笔画画出、不加载字体；像素滤镜把任意画面转成宣纸水墨",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "枯笔看起来像虚线，飞白一格一格很规则",
+      "fix": "每根鬃毛的墨量沿笔画按指数耗尽，纸面拦墨的门槛用长尺度噪声起伏，墨量低于门槛处才断开，断口长短不一"
+    },
+    {
+      "symptom": "一笔画到一半时飞白的断口在爬动、闪烁",
+      "fix": "断口只由整笔的归一化弧长乘固定参考长度决定，画入只截断不重算；沸腾只抖笔宽、按一拍二换种子"
+    },
+    {
+      "symptom": "大块墨面像平涂的矢量色块",
+      "fix": "墨面放在湿层：先在纸上晕开一圈纤维状的毛边，再在湿区内缘积一道深色水线，纸纹颗粒让墨面不匀"
+    },
+    {
+      "symptom": "人物和山石像几根平行的半透明管子",
+      "fix": "身体用一块淡墨湿染打底，再用两三道侧锋压出轮廓；侧锋的一侧墨重，自己带出边线"
+    },
+    {
+      "symptom": "画面越画越满，宣纸的留白没了",
+      "fix": "远山只用清墨、往下化进雾里；海面不着墨，只留几道枯笔水痕；画面里纸色始终占六成以上"
+    },
+    {
+      "symptom": "朱红到处出现，印章像贴图",
+      "fix": "朱红只给船灯和印章；印章是略不规整的朱红方块，白线从里面挖掉，印泥有斑驳空点，随画面一起移动"
+    },
+    {
+      "symptom": "缺字回退到系统字体，换机器出片就变样",
+      "fix": "北冥二字是卡里写好的笔画骨架，按笔顺用同一套毛笔一笔一笔写出：藏锋入笔、出锋收细，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#brush-bleed-rice"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-brush-bleed-rice"
+  ]
+}

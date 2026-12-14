@@ -1,0 +1,154 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-studio-lowerthird-reel",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "演播室字幕条：台标变角标、串联单翻入、常驻字幕条与分类标签、整块翻牌与越线图表的电视台包装",
+  "intent": "整片是一套电视台图形包装而不是一种画法：品牌标版砸入后飞到右上角变成常驻角标，串联单逐行竖翻进场，第一条新闻起一条纸色字幕条钉在画面下沿、左上带强调色分类标签、右端墨色收口块，换新闻时整块竖条带扫过、每个画面自带自己的字幕条与来源行；每个全屏图形只讲一件事（新旧值同板的分体翻牌、逐格推进到虚线门槛的折线），一枚斜盖章收尾；剪辑全落在每分钟 120 拍的半拍网格上。插画底板过同一道双色调色、侧边压暗、暗角与隔帧颗粒，图形本身永不加颗粒",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-studio-lowerthird-reel/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-studio-lowerthird-reel/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-studio-lowerthird-reel/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-studio-lowerthird-reel/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "bpm": {
+      "type": "number",
+      "unit": "bpm",
+      "range": [
+        100,
+        140
+      ],
+      "default": 120,
+      "coupling": "none"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F4AE1A",
+      "coupling": "view-transform"
+    },
+    "brassColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#C49E5E",
+      "coupling": "view-transform"
+    },
+    "wipeBeats": {
+      "type": "number",
+      "unit": "beat",
+      "range": [
+        0.4,
+        1
+      ],
+      "default": 0.6,
+      "coupling": "none"
+    },
+    "plateGrain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.15
+      ],
+      "default": 0.07,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染整幅包装画面（标版与角标、串联单、翻牌板、越线图表、盖章、字幕条与分类标签、来源行、角标签和竖条带转场），或调用 object.process(rgba, [W, H]) 把任意画面过同一道插画底板调色（双色调、侧边压暗、暗角与隔帧颗粒），作为可以压包装图形的底板"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要像电视台播报一样有秩序地连讲几件事：新闻快报、港口与航运通告、天象与海况播报、每周回顾、市场与数据更新，每件事压成一两张全屏图形，再由一条常驻字幕条托住标题"
+    ],
+    "notWhen": [
+      "静音社交快讯、以大号字幕砸入为主角、没有串联单和常驻字幕条（改用字条快讯一式）",
+      "整片只讲一张图表的数据叙事，或需要虚拟演播室、主播和三维飞越的节目"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证标版停靠后与角标同位同大、切点与竖条带全落在半拍网格且画面内每秒至少一个包装动作、擦除时两侧各带自己的字幕条且旧侧字幕冻结、字幕条从第一条新闻起不离场且同一时刻只有一组字、分类变了才闪白、翻牌新旧值同板且只翻变化的格、折线只在最后一步越过虚线门槛、读数与字幕条和翻牌板的数字自洽、盖章从约 1.9 倍落下、屏上每个字都在仓库字体子集里且拉丁字全部由块体大写字形画出、警示红只用在直播标签、底板调色是双色调且一侧压暗、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "字幕条、来源行和角标签画在所有画面之上，竖条带扫过时下面换了画面、字幕还是上一条，过半秒才追上",
+      "fix": "包装层属于画面：擦除时新旧两侧各自在自己的裁切里画自己的字幕条、标签和来源行，旧侧停在擦除开始前的状态"
+    },
+    {
+      "symptom": "屏上英文和数字用了字体子集外的字，浏览器回退到系统字体，换机器出片不同",
+      "fix": "中文只用思源黑体子集里的字，大数字用 Barlow 子集，拉丁字母全部由卡里的块体大写字形描出，缺字形直接报错"
+    },
+    {
+      "symptom": "图表给数据加了滚动计数，闪出从未存在过的数值，或者折线提前越过门槛",
+      "fix": "读数用遮罩上推一次落定；折线一步一格推进，只让最后一步越线，越线那一拍再震屏、放环、改强调色"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#studio-lowerthird-reel"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-studio-lowerthird-reel"
+  ]
+}

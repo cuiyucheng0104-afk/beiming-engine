@@ -1,0 +1,151 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-brass-fan-motif",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "黄铜扇形纹饰：暖漆黑底上的对称扇形、放射线与刻金线几何装饰",
+  "intent": "整幅画面围绕一根竖直中轴展开：刻金线（暗槽、带状黄铜渐变线、细高光三层）画出阶梯拱门、放射光芒、折扇与鱼鳞纹，硬边体块内做喷枪式明暗加受光侧金边；门沿中缝对开、扇面逐拍打开、灯泡逐个点亮，主角独占一种饱和色，其余全是金、暖黑与象牙白",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-brass-fan-motif/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-brass-fan-motif/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-brass-fan-motif/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-brass-fan-motif/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#C2412D",
+      "coupling": "view-transform"
+    },
+    "jewelColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#17524F",
+      "coupling": "view-transform"
+    },
+    "rayCount": {
+      "type": "integer",
+      "unit": "none",
+      "range": [
+        24,
+        96
+      ],
+      "default": 60,
+      "coupling": "none"
+    },
+    "fanRibs": {
+      "type": "integer",
+      "unit": "none",
+      "range": [
+        5,
+        15
+      ],
+      "default": 9,
+      "coupling": "none"
+    },
+    "glow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 0.8,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、每分钟 120 拍的拍点表给出中轴展开、门扇转角、相机推进、主角一拍二的上升、扇面逐拍开合与灯泡点亮亮度",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 画整幅短片，object.process(rgba, [W, H]) 把任意画面压成暖黑底上的黄铜色阶、保留主角色相、冷色转到宝石色并扫一道斜向光泽"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "庆典、开幕、发布、颁奖、邀请函式片头，或需要「门开、灯亮、倒数」这类有仪式感揭晓的段落",
+      "题材能落到一根中轴上：大门、高塔、日出、徽章、单一主角"
+    ],
+    "notWhen": [
+      "需要卷曲藤蔓、花卉与柔软曲线的装饰（那是另一种装饰画风）",
+      "需要写实光影、照片贴图或大面积多种饱和色并存的画面",
+      "构图天生不对称、主体必须长时间偏离中心的叙事"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部来自仓库字体子集且不写回退字体、门扇与扇面与灯泡都按中轴镜像、拱门左右对称、灯泡点亮瞬间 1.6 倍并在 0.18 秒内回落且一拍一组按序点亮、扇面一拍一对从顶向外打开、主角一拍二而相机一拍一、黄铜渐变暗亮热亮暗成带、刻金线三层由粗到细且底层最暗、像素滤镜只留主角一种饱和色、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "金色做成一层平涂黄或单一线性渐变，像塑料，不像金属",
+      "fix": "金色一律走带状渐变（暗、基色、亮、热点、亮、基色、暗），细线下垫一道更宽的暗槽、上压一道细高光，光泽靠移动热点位置而不是整体提亮"
+    },
+    {
+      "symptom": "开场只有一粒金点，整帧几乎纯黑，被黑场检测判成空镜",
+      "fix": "墙面放射楔形与中心光晕从第一帧就淡淡在，底色是偏暖的漆黑而不是纯黑"
+    },
+    {
+      "symptom": "门板转开后像贴纸缩放，看不出是门",
+      "fix": "门扇、海面用针孔相机真透视投影，门扇绕门轴转进景深，海面折线逐行向地平线收窄"
+    },
+    {
+      "symptom": "屏上中文用了字体子集里没有的字，浏览器悄悄换成系统字体",
+      "fix": "屏上文字集中写在一张表里，自测逐字核对字体子集；字体名只写一个，不写回退字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#brass-fan-motif"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-brass-fan-motif"
+  ]
+}

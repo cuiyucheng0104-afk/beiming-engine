@@ -1,0 +1,152 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-annotated-chart-story",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "标注图表叙事：一张纸上逐点落下的数据，被红蓝铅笔标注成故事",
+  "intent": "图表本身就是镜头、节奏和情节：暖白纸与世界坐标点阵上，一支红蓝铅笔按节拍逐点落下真实数值，每个点的填色只编码数值（以参照期均值为中心的对称冷暖色阶），坐标轴随故事生长，手写注记钉在数据坐标上、引线收在不闭合的圈里；出格的数值刺破图框后刻度分级棘轮式扩展，下一格留成虚线空格。同时提供把任意画面压上随镜头移动的纸纤维纹理的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-annotated-chart-story/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-annotated-chart-story/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-annotated-chart-story/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-annotated-chart-story/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F4EFE4",
+      "coupling": "view-transform"
+    },
+    "memoryLead": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#2F5E8E",
+      "coupling": "view-transform"
+    },
+    "recordLead": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#A32A3C",
+      "coupling": "view-transform"
+    },
+    "rampSpanKm": {
+      "type": "number",
+      "unit": "km",
+      "range": [
+        60,
+        400
+      ],
+      "default": 180,
+      "coupling": "none"
+    },
+    "dotRadius": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        3,
+        10
+      ],
+      "default": 6.5,
+      "coupling": "resolution"
+    },
+    "paperGrain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.55,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 BPM 输出相机、刻度上限、每个数据点的落点与新鲜度、注记书写进度、铅笔位置与抬笔高度、字幕与小标 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub) 定帧、object.renderCanvas(ctx2d, [W, H], state) 画整张图表纸面，以及 object.process(rgba, [W, H]) 把任意画面乘上随镜头移动的纸纤维纹理"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "数据新闻、报告、科普与随时间变化的记录：真实数值是主角，需要一个点一个事实、坐标轴随叙述生长、手写注记把数字变成人的尺度"
+    ],
+    "notWhen": [
+      "需要同屏多个指标的仪表盘或幻灯片式图表页",
+      "数据只是装饰、或为了戏剧效果要拉伸色阶夸大变化"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；屏上排印文字逐字落在仓库字体子集内且只经一处排字函数、无通用字体回退；手写注记全部用代码字形；落点全在整帧上、只细分节拍不改速度；颜色只编码数值、以首周均值为中心对称；注记钉在数据坐标上、刻度扩展后与数据点相对位置不变；圈不闭合；出格点刺破图框并保持至少半拍才棘轮式扩展、扩展后不外推；稠密段不起涟漪；换笔头发生在刺破之后；海报帧看得到全部数据点、空格与片名；纸纹理锚定在世界坐标",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "后来的数据点落在早先写的注记上，或刻度一扩展注记就和它说的那个点分家",
+      "fix": "注记按数据坐标加像素偏移钉住，刻度变化时随点一起移动；注记写在当时还空着、扩展后也不会被占的一侧"
+    },
+    {
+      "symptom": "出格点刚出现就被刻度收回去，观众根本没看到图框被刺破",
+      "fix": "刺破后至少停半拍再分级扩展，撕口作为疤痕一直留在图框上"
+    },
+    {
+      "symptom": "手写注记用了字体子集里没有的字，浏览器悄悄回退到系统字体，出片因机器而异",
+      "fix": "排印文字只走一个排字函数并逐字核对子集；手写的数字、问号和小图形全部在卡里用单笔画字形画出"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#annotated-chart-story"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-annotated-chart-story"
+  ]
+}

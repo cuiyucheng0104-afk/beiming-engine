@@ -1,0 +1,140 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-real-ui-recording",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "真机界面实录：重画的海图应用窗口里，一只大方格像素鲲替软件干活，录屏式镜头一镜到底",
+  "intent": "把一款海图导航应用的每个窗口、按钮、列表行和海图都用代码重画成高清矢量界面，浮在桌面壁纸上，像录屏软件那样一镜到底地推近、轻漂、甩镜和拉远；一只由大方格像素组成的鲲是软件本身的化身，只站在真实界面元素的上沿（每帧按界面布局实测），从空状态图标里爬出来、跳上标题、跟着光标插入点走、沿航线列表逐行读、踩夜航开关把整部片子切到夜色；光标始终代表使用者，每次点击和回车都在按键提示里看得见。高清抗锯齿界面与硬边低分辨率像素角色的反差就是这种画面的样子。同时提供把任意画面放进带标题栏的浮窗、落在桌面壁纸上并在窗顶站一只像素鲲的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-real-ui-recording/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-real-ui-recording/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-real-ui-recording/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-real-ui-recording/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "spritePx": {
+      "type": "number",
+      "unit": "px",
+      "range": [4, 9],
+      "default": 6,
+      "coupling": "resolution"
+    },
+    "whipBlur": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 1.5],
+      "default": 1,
+      "coupling": "fps"
+    },
+    "breathAmp": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 0.2],
+      "default": 0.08,
+      "coupling": "none"
+    },
+    "kunColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#e8452c",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1d6fa8",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps、96 BPM 求出录屏式相机（缩放不小于 1、取景不出屏幕、只在甩镜时有运动模糊）、界面布局与各元素状态、像素鲲的落脚元素与姿态、光标路径与点击、章节条、字幕条、按键提示、倍速标签、聚光与夜色圆形扩散 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 渲染桌面上的海图应用短片，object.process(rgba, [W, H]) 把任意画面放进桌面浮窗并在窗顶站一只像素鲲",
+      "像素鲲与它的道具只在屏幕整数像素格上画；屏上文字只用仓库 fonts/ 三个子集已覆盖的字（自测逐字对照字体文件），不回退系统字体"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "软件与应用的功能演示、新功能发布、上手引导、产品更新说明，以及需要把软件在做什么拍得看得见的科普片"
+    ],
+    "notWhen": [
+      "没有真实界面可依的抽象概念片、需要真人手部操作或实拍屏幕的画面、要虚构不存在的按钮和功能的宣传"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性；屏上文字逐字落在仓库字体子集内；像素鲲站立时脚底正好落在当帧存在的界面元素上沿；相机缩放不小于 1 且取景不出屏幕；运动模糊只出现在甩镜区间；鲲的像素格是整数像素且大小一致；鲲不压字幕条和章节条；光标不瞬移；点击与踩踏在同一帧引起界面状态变化；夜色圆形从开关扩散到盖满全屏；航线读数由线长量出且选中最短一条",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "像素角色悬在半空或随镜头漂移，和界面不贴合",
+      "fix": "角色的落脚点每帧从界面布局里取元素上沿，不手填坐标；只在跳跃时离开元素"
+    },
+    {
+      "symptom": "缩小或运镜时像素角色边缘发虚，和界面一样被抗锯齿，看不出两种分辨率",
+      "fix": "角色在屏幕坐标里按整数像素格逐格填色，格子大小随镜头缩放取整，界面照常抗锯齿"
+    },
+    {
+      "symptom": "缓慢推近也带拖影，或者为了“有景深”把要读的字也糊掉",
+      "fix": "运动模糊只按相机屏幕速度在甩镜时出现；虚焦只给当前不读的那一栏"
+    },
+    {
+      "symptom": "画面里出现手和手指，或者角色替使用者点按钮，因果关系说不清",
+      "fix": "光标就是使用者，所有点击和按键都由光标与按键提示完成；角色只演软件自己做的事"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#real-ui-recording"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-real-ui-recording"
+  ]
+}

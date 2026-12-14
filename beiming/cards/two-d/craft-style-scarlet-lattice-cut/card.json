@@ -1,0 +1,129 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-scarlet-lattice-cut",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "红色镂花：单张红纸折叠剪开、展开成对称团花，贴窗被灯从背后照亮",
+  "intent": "画面里一切都是剪出来的纸：一张红纸按折数对折成扇形，剪刀在叠层上逐刀剪出锯齿、月牙、旋涡、柳叶缝与一对鲲鱼，展开时每一折啪地弹开成镜像对称的团花，折痕留在纸上；纸面带纤维纹理与斑驳，每层纸有一像素切口亮暗边和贴得很近的投影，人物内侧再剪一圈轮廓缝；红色主角永远放在另一种纸色的底上（白天米色宣纸、夜里靛蓝染纸）；夜里窗花贴在灯塔灯窗上被灯从背后照亮，镂空处就是光，光束把团花的孔投到海浪和跃出的鲲身上；金箔只在片尾题签出现一次。人物关节式剪纸一拍二，相机、灯光、纸张动作与飞屑一拍一；同时提供把任意画面剪成单张红纸加纸底的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-scarlet-lattice-cut/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-scarlet-lattice-cut/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-scarlet-lattice-cut/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-scarlet-lattice-cut/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "foldDepth": {
+      "type": "integer",
+      "unit": "folds",
+      "range": [2, 4],
+      "default": 3,
+      "coupling": "none"
+    },
+    "holdFrames": {
+      "type": "integer",
+      "unit": "frames",
+      "range": [1, 3],
+      "default": 2,
+      "coupling": "fps"
+    },
+    "edgeWobble": {
+      "type": "number",
+      "unit": "none",
+      "range": [0, 2],
+      "default": 1,
+      "coupling": "resolution"
+    },
+    "heroRed": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#cc1f24",
+      "coupling": "view-transform"
+    },
+    "nightPaper": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1d2a60",
+      "coupling": "view-transform"
+    },
+    "goldFoil": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#d6a845",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps 求出折纸、逐刀剪、啪地展开、揭纸转场、飞贴灯窗、灯亮与光束、鲲跃出水、题签落下的 tracks.styleState；鲲与渔船按 holdFrames 一拍二，相机推进、光束与纸张动作一拍一",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 红色镂花短片与 object.process(rgba, [W, H]) 单张红纸剪影加内轮廓缝、切口亮暗边、右下投影与纸纹的像素滤镜",
+      "只用纸色平涂，不画渐变与描边；唯一的屏幕文字「北冥」用仓库冻结的马善政字体子集从红题签上镂空，下面露出金箔"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "年节、婚庆、民俗、海边渔村与传说题材，需要对称纹样、红纸镂空与逆光窗花质感的短片或片头"
+    ],
+    "notWhen": [
+      "需要写实光影、柔焦渐变、大段可读文字、多种主色并列或快速复杂人物表演的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、evaluate 与 process 确定性、一拍二姿态与一拍一相机光束、折与展开的时序和缓动、展开副本构成折叠对称群、剪刀停点对准每组剪口、花边在折线两侧对称、剪口不越出纸边、手剪抖动幅度、金箔只在题签后出现、屏幕字形全在字体子集内、红纸与底纸分属两种纸色、滤镜只出两种纸并带内轮廓缝与右下投影",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#scarlet-lattice-cut"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-scarlet-lattice-cut"
+  ]
+}

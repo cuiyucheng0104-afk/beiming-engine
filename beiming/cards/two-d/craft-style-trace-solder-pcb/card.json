@@ -1,0 +1,140 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-trace-solder-pcb",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "焊点走线板：绿油铜皮避让、金焊盘与沿铜走光的俯视电路板",
+  "intent": "以正俯视的绿色阻焊板为世界：铜皮按避让槽开窗并带斜面亮边，走线只走 0/45/90 度，焊盘与过孔为沉金，丝印用代码布线字逐笔绘出；信息以沿铜走线的光表达（琥珀色为电能、银青色为第二种流），合成鲲歌经海底拾音阵列传到港口灯塔的电路板短片及阻焊分层像素滤波",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-trace-solder-pcb/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-trace-solder-pcb/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-trace-solder-pcb/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-trace-solder-pcb/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "glowGain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.3,
+        1.6
+      ],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "traceScale": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.6
+      ],
+      "default": 1.0,
+      "coupling": "view-transform"
+    },
+    "currentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFB852",
+      "coupling": "view-transform"
+    },
+    "depthOfField": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.6,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染俯视电路板短片，或调用 object.process(rgba, [W, H]) 施加三阶绿油、沉金高光、丝印边线与沿铜扫光的像素滤波"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一条通路、一个流程或一段地理讲成电路板：去处是焊盘、路线是铜走线、字是白色丝印、流动的东西是沿铜走的光，相机在整板与单个元件两种尺度之间移动"
+    ],
+    "notWhen": [
+      "需要透视立体的电路城市、玻璃悬浮界面、蓝底白线图纸、照片拼贴或手写批注"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证走线、鲲形丝印与全部字形只用 0/45/90 度线段、每个丝印字都有代码字形、读字时长、拾音焊盘中间先亮、电流头单调前进且先到灯塔再闪、全程不调用 fillText，以及像素滤波的绿油分层与乱序一致",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整板只是一片平的中绿色，像空白幻灯片",
+      "fix": "铺铜上加缝合过孔网格、沿海岸的过孔围栏与阻焊斑驳，并保留确实存在的不亮走线（供电、地线）"
+    },
+    {
+      "symptom": "宽走线叠加辉光后变成一根发白的光棒",
+      "fix": "辉光线宽与闪光半径按屏幕像素封顶，只保留琥珀色主体与一条细亮芯"
+    },
+    {
+      "symptom": "镜头靠近板边时突然露出黑色桌面",
+      "fix": "非整板镜头把相机中心夹在板内（半幅加 4 毫米余量），只有整板做主体时才露板边"
+    },
+    {
+      "symptom": "字落在景深模糊带或跟车时滑出画面",
+      "fix": "读字镜头把景深调弱，跟车前打印的字要在跟车开始前读完，片尾标题块在拉远完成前打印"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#trace-solder-pcb"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-trace-solder-pcb"
+  ]
+}

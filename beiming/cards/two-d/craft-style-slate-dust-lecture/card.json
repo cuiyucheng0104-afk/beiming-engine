@@ -1,0 +1,149 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-slate-dust-lecture",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "石板粉尘板书：深色石板上粉笔按笔顺逐笔写出，一擦一改",
+  "intent": "在一块擦净的深墨绿石板上，用白、强调色、浅黄三支粉笔按标准笔顺逐笔写出中文骨架字与示意图：笔画带落笔压痕、出锋与捺脚，粉末只落在石板颗粒的凸起处；一遍毡擦把错的半句擦成极薄的粉雾，再在原处原机位改写；镜头始终正对黑板，最后拉开见木框、粉笔槽与墙面。附带把任意画面转成石板粉笔的纯像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-slate-dust-lecture/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-slate-dust-lecture/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-slate-dust-lecture/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-slate-dust-lecture/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "slateTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#16261e",
+      "coupling": "view-transform"
+    },
+    "accentChalk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#f39a52",
+      "coupling": "view-transform"
+    },
+    "chalkLoad": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.6,
+        1.4
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "grainBite": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.55,
+      "coupling": "none"
+    },
+    "eraseHaze": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.3
+      ],
+      "default": 0.08,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 整数帧输出当前在写的笔画与进度、擦除行程、正对黑板的镜头与三幕阶段 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, sub)、object.renderCanvas(ctx2d, [W, H], state) 整幅教室黑板逐像素渲染，与 object.process(rgba, [W, H]) 石板粉笔像素滤镜"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "一题一板的短课：字词来历、纠正一个常见误解、一道算式或一个科普原理的推导，靠写、擦、在原处改写推进"
+    ],
+    "notWhen": [
+      "需要彩色马克笔、亮面白板、漂浮道具或跨区域知识地图的讲解（改用视觉笔记或白板类画风）",
+      "需要排版好的整段文字、淡入淡出或幻灯片式翻页"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码与确定性；骨架字笔画数与标准笔顺一致、屏上不用任何字体；全片只有一只手（笔画绝不同时在写）且大字每笔不快于 0.06 秒；强调色只给被追踪的潮水；擦除只抬走错的半句、原处原机位改写；横画右上扬；整帧渲染只写像素、颗粒把粉笔咬出空隙、擦后只留极薄粉雾；像素滤镜把任意画面转成石板粉笔",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "等宽折线写出来像绘图仪，汉字容易被认错",
+      "fix": "按笔画类型给宽度与压力曲线：横竖起笔压痕、撇提出锋、捺脚放宽、钩快速提起；横画右上扬约两度、直画微弯"
+    },
+    {
+      "symptom": "粉笔字像白色矢量字，没有粉末感",
+      "fix": "笔画先算覆盖度，再让石板颗粒决定哪些点吃到粉（凸起留粉、凹坑不留），沿笔画方向加条纹，只在提笔处落两到五粒粉"
+    },
+    {
+      "symptom": "擦过的地方留下一块发亮的方框",
+      "fix": "毡擦脚印用超椭圆并把边缘拉宽软化，留下的粉雾只有几级亮度，擦掉的字只留约百分之二的残影"
+    },
+    {
+      "symptom": "缺字时回退到系统字体，换机器出片就变样",
+      "fix": "屏上所有字都是卡里手写的中线骨架，由粉笔引擎逐笔画出，不加载任何字体"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/sketch-and-illustration.md#slate-dust-lecture"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-slate-dust-lecture"
+  ]
+}

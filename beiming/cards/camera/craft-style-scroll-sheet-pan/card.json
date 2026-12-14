@@ -1,0 +1,158 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-scroll-sheet-pan",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "卷轴长摇：墨与纸刻成的立体海景，一镜不断地摇过去",
+  "intent": "把一整片北冥海景搭成立体的层（天、远山锥、林带雪岸、鲲背、海面、渔船、码头桩），每个面只决定是纸地刻墨刀还是墨地刻纸刀，色调只靠刀的宽窄与疏密；刀距钉在世界米制或天空的方向空间里，镜头横移、下沉、低掠、升起拉远时线条不游，远处刀痕挤进一个像素前先并成实墨或实纸。天从地平线往上一行行刻开，唯一的红只给渔灯与它在水里的倒影，暖黄只给太阳、日光路与天边被照到的刀；鲲背浮出时镜头沿着它的长背摇过，喷汽吞掉画面不到半秒，汽的另一边升高拉远，「北冥」两字刻成天上的一块墨版并停足读字时间。最后印刷一遍：纸纤维、墨面斑驳、纸张上沿的淡渍与按固定频率跳动的纸的呼吸",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-scroll-sheet-pan/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-scroll-sheet-pan/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-scroll-sheet-pan/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-scroll-sheet-pan/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "cutPitch": {
+      "type": "number",
+      "unit": "px",
+      "range": [3, 9],
+      "default": 4.6,
+      "coupling": "resolution"
+    },
+    "flickerHz": {
+      "type": "integer",
+      "unit": "Hz",
+      "range": [6, 15],
+      "default": 12,
+      "coupling": "fps"
+    },
+    "redMinPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [2, 7],
+      "default": 3.6,
+      "coupling": "resolution"
+    },
+    "paperColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#ece3cb",
+      "coupling": "view-transform"
+    },
+    "inkColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#17171b",
+      "coupling": "view-transform"
+    },
+    "redColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#c3342c",
+      "coupling": "view-transform"
+    },
+    "warmColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#dea445",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 给出一镜长摇的相机（两段关键帧单调三次插值，唯一的切点藏在纸白最满时）、天被刻开的前沿与星的消退、暖光与日出、鲲背浮出与水痕、喷汽与纸白、渔船位置与三个摇橹姿势、海鸟三档翅膀、墨版刻字进度，以及按固定频率跳的纸的呼吸序号 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：逐像素求视线落在哪一层并按层刻刀（方向空间的天与墨版、世界米制的海浪、过山尖的顺坡刀、顺身走向的鲲身刀、林带枝层），Canvas2D 按深度画喷汽、海鸟、渔船渔人与红灯、码头桩和纸白转场，最后印刷一遍；以及 object.process(rgba, [W, H]) 把任意画面的明暗换成横刀宽窄并印刷的滤镜",
+      "全片只有墨与纸两值，红只在渔灯与它的倒影，暖黄只给太阳与它的光；屏上文字只有仓库马善政子集里的「北冥」"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "旅程、海岸、自然与天象：一个地方从夜到晨、一条航路、一种生灵出现，需要一个不断的长镜头把几层景深依次摇过，并在世界里留几个刻上去的关键词或数字"
+    ],
+    "notWhen": [
+      "需要柔和渐变、高光反射或照片质感，需要大量屏上文字与图表，或画面主体要贴近镜头做细腻表演的场景"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、全片只有一处藏在纸白里的切点且其余每帧镜头都在动、满白不足半秒、纸的呼吸按固定频率跳且与输出帧率无关、天的刀痕只认方向不认镜头位置、海浪刀痕钉在世界里、灰只以刀痕疏密出现而没有成片灰底、红只在渔灯与倒影且渔灯不小于下限、每个非转场画面至少三层景深、墨版刻完后朝向锁住并停足读字时间、屏上文字全在仓库字体子集里，以及滤镜两值化",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "镜头一动，刀痕跟着在画面上游走，像贴在玻璃上的条纹",
+      "fix": "刀距钉在世界米制（海、山、鲲）或天空的方向空间（天、墨版）里，屏幕空间只留纸纹与转场"
+    },
+    {
+      "symptom": "远处海面和山体变成一片脏灰",
+      "fix": "按一个像素跨过多少行刀来判断，超过约四分之一行就让刀痕退成底色，海退成实墨、受光面退成实纸"
+    },
+    {
+      "symptom": "低掠时近处的桩子或船突然塞满画面",
+      "fix": "先沿镜头路径清掉附近的桩与船位，低掠段逐帧看有没有几乎全墨或全纸的帧"
+    },
+    {
+      "symptom": "渔灯在远景里缩成看不见的一点",
+      "fix": "红点按最小像素半径画，远了也不小于 redMinPx，外面始终套一圈细纸环，落在墨上也认得出"
+    },
+    {
+      "symptom": "天上的字跟着镜头晃，读不清",
+      "fix": "字刻在方向空间的墨版里，刻完后只让镜头平移、不再转向，停足按字数算的读字时间"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#scroll-sheet-pan"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-scroll-sheet-pan"
+  ]
+}

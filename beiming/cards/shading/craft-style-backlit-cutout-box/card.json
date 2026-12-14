@@ -1,0 +1,171 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-backlit-cutout-box",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "背光镂空盒：浅盒里一叠镂空卡纸被背后的灯照透，层层投影、窗格透光",
+  "intent": "整部片是一只放在桌上的浅灯箱：盒里平行插着七八层镂空卡纸，每层只有一种颜色，从后往前由亮而半透明渐变到近黑而不透光，这道明度阶梯就是纵深；背后一盏灯透过纸浆照出云絮状的亮斑（离灯越近越亮），每层上沿一道暖色受光边、镂空边下沿一道暗带，顶光让每层在身后那层上投下柔和的影子；窗格、星孔、月亮和镂刻的字是透光的孔，灯一开就亮并泛光。镜头从桌上的灯箱推进盒内到满画幅，纸片只做平移、绕支点转动和单轴展开",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-backlit-cutout-box/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-backlit-cutout-box/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-backlit-cutout-box/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-backlit-cutout-box/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "stackTint": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#4A64A6",
+      "coupling": "view-transform"
+    },
+    "lampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFB35C",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#C8302A",
+      "coupling": "view-transform"
+    },
+    "layerStagger": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.1,
+        0.8
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    },
+    "backlightRadius": {
+      "type": "number",
+      "unit": "m",
+      "range": [
+        0.06,
+        0.4
+      ],
+      "default": 0.17,
+      "coupling": "scene-scale"
+    },
+    "shadowSoftness": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.2,
+        2.5
+      ],
+      "default": 1,
+      "coupling": "scene-scale"
+    },
+    "paperGrain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.15
+      ],
+      "default": 0.08,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 30 fps 帧号给出相机（盒外到盒内的推进、平移与手持微晃）、对焦深度、灯源与各层透光的先后亮起、窗格与鲲背孔逐个亮起、浪纸来回滑动、鲲与鹏的位置和关节角、字条展开与印章翻落 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state)：逐像素按纸层从后往前合成——每层先把自己的软影子压在身后的画面上，再用剪影的有向距离画出抗锯齿（兼作景深）边缘、纤维纹、背光透纸的纸浆云斑、上沿受光边与下沿暗带、刻线和透光孔，最后叠盒框、桌面与房间、雪粒、泛光、暗角；镂空字只在仓库字体已加载时用画布栅格成透光孔",
+      "object.process(rgba, [W, H]) 把任意画面按亮度切成若干层镂空纸：亮的在后、暗的在前，套上同一套明度阶梯、背光云斑、层间投影、上沿受光边，最亮处变成透光窗"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "讲一个地方、一段路程、一份念想或一个传说：要观众觉得眼前是一件被人珍藏的手工物件，故事靠灯亮起、窗格一扇扇透光、纸片在层间升降来讲，而不是靠角色表演"
+    ],
+    "notWhen": [
+      "需要角色细腻表情、对白和口型，或大量屏上文字与数据",
+      "需要真实三维空间漫游、斜视角或纸片弯折（这里每层都平行于盒口）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约与同构纯函数、明度阶梯从后往前单调变暗且透光率单调递减、开灯顺序为灯源→由后往前各层→窗格→鲲背孔且亮了不再熄、闪烁幅度不超过约百分之五、盒框只在镜头运动时跨越画面边缘（静止时要么完整在画内、要么完全在画外）、手持微晃不超过 0.6 毫米、鲲与鹏只做刚体平移和绕支点转动（形状尺寸不变、翅膀绕固定肩点转）、发光点在字条出现期间不压字、渲染画面开灯前暗而开灯后亮、上沿受光边比层内更亮、前层比后层暗、屏上文字全在仓库字体子集内",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "整盒看起来像一张平面剪纸画，没有纵深",
+      "fix": "明度阶梯不能破：最后面的纸最亮最透，最前面的近黑不透光；每层都要在身后那层投下软影子，层距越大影子越偏越软"
+    },
+    {
+      "symptom": "纸像塑料或色块，看不出是被灯照透的卡纸",
+      "fix": "背光要乘纸浆云斑并按离灯距离高斯衰减，正面再叠一层细纤维纹；每层上沿留一道暖色受光边，镂空边下沿留一道暗带"
+    },
+    {
+      "symptom": "镜头推进时盒框停在画面边上露一半",
+      "fix": "盒框只在推拉途中穿过画边；停下的镜头要么完整看见盒框和桌面，要么完全在盒内满画幅"
+    },
+    {
+      "symptom": "窗格或月亮的光晕盖住了镂空字，字读不出来",
+      "fix": "字条放在最前层的暗带上，所有发光点在字条出现期间离字条至少留出一段距离；字只用仓库字体子集，缺字就少放字或用代码画"
+    },
+    {
+      "symptom": "动作像动画补间：纸片变形、挤压拉伸",
+      "fix": "纸片只平移、绕支点转、沿一个方向展开或亮灯；角色拆成身体和翅膀等几张纸，只在关节处转动"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#backlit-cutout-box"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-backlit-cutout-box"
+  ]
+}

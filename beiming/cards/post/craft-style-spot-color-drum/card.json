@@ -1,0 +1,187 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-spot-color-drum",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "专色滚筒印：两三只半透明专色滚筒错位叠印出的颗粒网点画",
+  "intent": "把每一帧当成一张刚从专色滚筒印刷机里出来的印张：画面先画成三只滚筒的墨量分色，再逐像素上机印到暖纸上，每只滚筒自带网角、套准偏移、墨粒、针孔和走纸条纹，叠印处相乘出第三种颜色；演示片《北冥 · 回航》用滚筒上机讲故事（暖色两版的渔人、只上海蓝一版的深海鲲、三版相遇、三版全开的鲲出水），另附把任意画面分色并印成三色专色印张的像素滤镜",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-spot-color-drum/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-spot-color-drum/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-spot-color-drum/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-spot-color-drum/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "screenPitchPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        3.5,
+        12
+      ],
+      "default": 6,
+      "coupling": "resolution"
+    },
+    "registerPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        6
+      ],
+      "default": 2.2,
+      "coupling": "resolution"
+    },
+    "kickPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        24
+      ],
+      "default": 11,
+      "coupling": "resolution"
+    },
+    "grainAmount": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "boilShare": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.33,
+      "coupling": "fps"
+    },
+    "seaInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#1F6EB5",
+      "coupling": "view-transform"
+    },
+    "peachInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FF4F9A",
+      "coupling": "view-transform"
+    },
+    "sunInk": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFD21F",
+      "coupling": "view-transform"
+    },
+    "paperTone": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F3ECDD",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps、120 BPM 给出四张印张的时间轨：哪几只滚筒在机上、滚筒推进位置、每只滚筒的套准偏移（整张固定、重音弹跳、停顿漂开落拍归位）、印张序号与一拍二的角色动作",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 先画三只滚筒的分色画布再逐像素上机印出 10 秒短片，object.process(rgba, [W, H]) 把任意画面按光学密度分色后印成三色专色印张"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要独立杂志、小批量海报、生活方式品牌那种手工印刷的颗粒感：两三种半透明专色、叠印出第三色、套印错位、网点和墨粒，题材里有“逐步加入”“两方相遇”“回到原点”的结构时最合适"
+    ],
+    "notWhen": [
+      "需要写实光影、连续渐变或发光的画面",
+      "需要粗黑主版线加三原色网点墙（改用波普艺术），或档案纸上单色网点与盖章的立案结构（改用网点案卷）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证卡契约、纯同构源码、乱序求值确定性与参数敏感；屏上每个字都在仓库字体子集里且不写回退字体；滚筒按印张上机、推进处只在推过的地方上墨；套准整张固定、重音弹跳 0.3 秒内衰减、停顿一小节漂开并在小节线归位；角色一拍二而镜头一拍一；叠印相乘出第三色、网点覆盖面积随墨量增长、网点钉在纸上、错位露出单色彩边；墨粒同一印张不变、换一张只翻新一部分；滤镜把单一专色的画面分回那一只滚筒",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "三层网点叠在同一块上，糊成一片泥色",
+      "fix": "每块面积最多两只滚筒、其中最多一只是网点，另一只是实地；三版全叠只留给高潮那一块"
+    },
+    {
+      "symptom": "套准每帧都抖，画面闪、编码体积暴涨",
+      "fix": "偏移一张印张定一次，只在重音处弹一下、停顿处慢慢漂开；墨粒一张印张只翻新约三分之一，滚筒条纹和斑驳只在切镜头时换"
+    },
+    {
+      "symptom": "网点跟着角色或镜头一起走，像贴在物体上的花纹",
+      "fix": "网点按纸面（屏幕）坐标出，推镜头时画面在固定的网点下面滑动，每一帧都像重新印了一张"
+    },
+    {
+      "symptom": "单版的那一张里主角只剩一颗脑袋浮着",
+      "fix": "主要颜色都含一点主版（海蓝）的墨，单版印出来照样是完整剪影；故意例外的只有等后面那只滚筒上机才显出来的东西"
+    },
+    {
+      "symptom": "屏上用了字体子集以外的字，浏览器回退到系统字体，换机器出片不同",
+      "fix": "屏上只放“北冥”（毛笔）、两个两字词和滚筒号码；字体名只写一个，不写回退栈，自测逐字核对"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#spot-color-drum"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-spot-color-drum"
+  ]
+}

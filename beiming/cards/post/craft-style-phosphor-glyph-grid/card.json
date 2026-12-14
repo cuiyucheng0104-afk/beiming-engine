@@ -1,0 +1,154 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-phosphor-glyph-grid",
+  "version": "1.1.0",
+  "kind": "post",
+  "title": "荧光字符终端：等宽字格点阵与琥珀荧光屏",
+  "intent": "整个画面由吸附在等宽格点上的真字符组成：字符疏密拼成图像、打字层与状态带共用格线，再过一层单色琥珀荧光屏物理（亮度门限辉光、细扫描线、桶形弯曲圆角、边缘压暗、余辉、闪烁与噪点）",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-phosphor-glyph-grid/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-phosphor-glyph-grid/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/post/craft-style-phosphor-glyph-grid/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/post/craft-style-phosphor-glyph-grid/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "phosphorColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFB13D",
+      "coupling": "view-transform"
+    },
+    "accentColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#8FD3FF",
+      "coupling": "view-transform"
+    },
+    "glow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.3,
+        1.6
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "scanline": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.85
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "curvature": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.12
+      ],
+      "default": 0.05,
+      "coupling": "none"
+    },
+    "afterglowSec": {
+      "type": "number",
+      "unit": "s",
+      "range": [
+        0.02,
+        0.4
+      ],
+      "default": 0.09,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染字符终端整幅画面，或调用 object.process(rgba, [W, H]) 把任意画面按格取亮度换成字符网格并过同一层琥珀荧光屏"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要旧式单色字符终端质感：日志、指令、系统独白、机器视角、黑客与数据题材，或用字符疏密拼出图像的段落"
+    ],
+    "notWhen": [
+      "需要多色霓虹、矢量平滑线条、照片贴图或自由漂浮的界面面板",
+      "需要纯矢量电子束波形（改用示波器数学一式）"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证屏上文字全部落在仓库字体子集里、所有字吸附格点、字符画三级疏密与亮边、单一琥珀色阶加唯一冷色物体、光晕宽度超过半个字格、扫描线亮处被压住、状态带全大写反白标签、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "辉光把密集字行糊成一整条亮带，近看认不出单个字符",
+      "fix": "辉光只取能量门限以上的部分，暗字和中等字几乎不溢光，只有亮边、标题和落点闪光才大范围发光"
+    },
+    {
+      "symptom": "屏上文字用了字体子集以外的字，浏览器回退到系统字体，出片因机器而异",
+      "fix": "字形预先从仓库字体子集栅格成点阵内嵌在卡里，脚本里每个字都要在点阵表里，自测逐字检查"
+    },
+    {
+      "symptom": "冷色眼睛被四周琥珀辉光染成白色，看不出冷暖对比",
+      "fix": "眼睛四周留一圈空格做眼窝，冷色单独走一层能量与色阶"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/screen-and-luminous.md#phosphor-glyph-grid"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-phosphor-glyph-grid"
+  ]
+}

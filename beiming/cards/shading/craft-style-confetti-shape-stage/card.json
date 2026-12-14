@@ -1,0 +1,156 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-confetti-shape-stage",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "彩屑几何舞台：撞色几何碎片搭成的小舞台，三档平涂、墨线描边、紫色硬影里排网点，一圈天光扫过整座沙盘",
+  "intent": "把北冥小渔港做成摆在暖白纸上的一座沙盘：一块边缘碎成颗粒的圆角画框从中心长开，框里是撞色平涂的房子、钟楼、灯塔、码头和树，每个面只取亮、中、暗三档色，外轮廓和折边都描深靛墨线，地上的影子是硬边冷紫色、影子里排一层浅色网点，草地点点、屋顶条纹、码头水磨石碎点都按世界坐标贴在物体上；夜里整幅画按亮度往紫里沉、窗灯和路灯是暖黄，钟楼先蹲再弹，天光从它脚下一圈圈铺开，圈过之处换成白天的颜色、灯灭、海鸥起飞；五条渔船一拍一条靠岸，远海的鲲浮上来喷水，画框下三行字随画框淡入淡出、换句时交叉淡化，最后画框收回",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-confetti-shape-stage/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-confetti-shape-stage/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-confetti-shape-stage/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-confetti-shape-stage/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "edgeGrainPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        6,
+        28
+      ],
+      "default": 18,
+      "coupling": "resolution"
+    },
+    "inkPx": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0.6,
+        3
+      ],
+      "default": 1.35,
+      "coupling": "resolution"
+    },
+    "shadeDotPitch": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.35,
+        1.2
+      ],
+      "default": 0.62,
+      "coupling": "none"
+    },
+    "nightDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.4,
+        0.85
+      ],
+      "default": 0.72,
+      "coupling": "none"
+    },
+    "lampColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#FFC75A",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 60 fps（渲染器给了交付帧率就跟它走）给出环绕机位、画框开合、钟楼蹲弹与钟摆、天光圈半径、五条船的位置朝向与靠岸点头、鲲的浮沉喷水、海鸥起飞与盘旋、行人、烟、云影、三行字的交叉淡化和钟点的 tracks.styleState",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 用透视投影和画家排序画夜、昼两套颜色的整座沙盘（天光圈内画白天），以及 object.process(rgba, [W, H]) 把画框外刷成暖白纸、画框边缘碎成按 12 次每秒翻动的颗粒，画框下的字区不动",
+      "只用平涂三档色、硬边冷紫影、影内网点和深靛墨线，没有渐变、模糊、景深、反光、泛光；太阳方向全片不变；夜色按亮度往紫里沉，不整体压灰"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要把一个地方（港口、街区、园区、校园）当成桌上的模型来看：网页首屏的会动场景、直播或屏保的环境循环、节气与季节系列、天亮天黑或停电来电这类按区域变化的过程、一个地方怎么运转的科普"
+    ],
+    "notWhen": [
+      "要演人物表演和近景、要照片质感和真实光影、要冷静的信息图或工程图、要深色压抑的气氛，或者画面里一定要放大段文字"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约、同构纯函数、画框从中心长开且中心和位置全片不动、颗粒按每秒 12 次翻动、画框外刷成纸色而字区不动、钟楼先蹲后弹且弹起那一刻天光圈从零开始单调长大、天光圈在画框能看到的整块地面都覆盖之前不提前收工、灯灭和海鸥起飞都按天光圈到达的时刻、夜色按亮度往紫里沉而黄色不发橄榄绿、三档色亮度顺序、影子染成冷紫、五条船一拍一条靠岸且靠岸后不漂且互不相撞、关键地标全程在画框里、每句字至少停 1.8 秒、屏上文字全在仓库字体子集里",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "白天看着发灰，不像晴天，影子像脏污",
+      "fix": "提高饱和度并偏暖，影子按冷紫色相乘而不是叠黑，影子里排一层浅色网点把暗面变成纹理"
+    },
+    {
+      "symptom": "入夜后黄色墙和屋顶发橄榄绿，整幅一片灰",
+      "fix": "夜色按亮度往紫色挪，蓝通道按亮度补一截，窗灯和路灯单独取同一种暖黄，不跟着沉"
+    },
+    {
+      "symptom": "细杆子和小鸟描完墨线只剩一道黑划痕",
+      "fix": "杆子至少四分之一单位粗，海鸥用白色宽笔压在墨线笔上，烟团整块描边而不是只画边"
+    },
+    {
+      "symptom": "长码头把靠在它侧面的船压住，或者船画到码头上面",
+      "fix": "码头按两单位一段切开分别入画家队列，船和每段码头各按自己中心到镜头的距离排序"
+    },
+    {
+      "symptom": "天光圈扫完之后远处的海还留着一角夜色",
+      "fix": "每帧把画框四角射到海面上，取离钟楼最远的那一点；圈没盖过它之前一直画夜、昼两遍"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/print-craft-and-flat.md#confetti-shape-stage"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-confetti-shape-stage"
+  ]
+}

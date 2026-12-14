@@ -1,0 +1,148 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-cyan-sheet-drafting",
+  "version": "1.1.0",
+  "kind": "two-d",
+  "title": "青底白线图纸：一张晒图纸上按制图顺序画出的会动的工程图",
+  "intent": "整片只在一张放在暗色桌面上的青底晒图纸上发生：白线按中心线、轮廓、细部、剖面线、尺寸、编号、文字的制图顺序逐拍画出，实体先用纸色填掉身后的线再描自己的边，线宽随缩放按次线性补偿，斜投影系数让立面长出厚度，全片只有一个符号离开线稿语言变成真的光、只有一枚红印",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-cyan-sheet-drafting/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-cyan-sheet-drafting/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/two-d/craft-style-cyan-sheet-drafting/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/two-d/craft-style-cyan-sheet-drafting/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "paperBlue": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#224A8D",
+      "coupling": "view-transform"
+    },
+    "lineGlow": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.45,
+      "coupling": "none"
+    },
+    "weightExponent": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.4,
+        0.9
+      ],
+      "default": 0.6,
+      "coupling": "resolution"
+    },
+    "obliqueDepth": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.2,
+        0.7
+      ],
+      "default": 0.5,
+      "coupling": "none"
+    },
+    "sealColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#B8352B",
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 渲染港口灯塔晒图纸整幅画面，或调用 object.process(rgba, [W, H]) 把任意画面换成青底白线并按制图顺序显影"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要冷静精确的工程图纸语气讲器物、结构、装置或规划：设计如何一步步成形、零件如何配合、方案如何修订与批准"
+    ],
+    "notWhen": [
+      "需要发光线框、三维环绕或屏幕界面质感（改用荧光或全息类风格）",
+      "需要白纸黑线的说明书或剖面图解（改用说明书插画或线稿剖面图解）"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证制图层逐拍按顺序落下、硬切只在重拍、线宽次线性补偿与虚线按纸面单位、实体先纸填再描边且斜投影保持画面平面、晒图纸只有蓝白、红印只出现一次、离开线稿的光只诞生一次并留下淡印、屏上文字全部在字体子集或单线字库里、注记框在空天不压主体、乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "近景线条变成粗香肠、全景细线消失",
+      "fix": "屏幕线宽取纸面线宽乘缩放的约 0.6 次方，虚线节距按纸面单位随缩放走，花纹始终留在纸上"
+    },
+    {
+      "symptom": "实体后面的中心线、海平线、栏杆穿透到实体前面",
+      "fix": "每个实体先在墨层上用纸色填掉自己的可见面，再描自己的边；中心线这类要盖在实体上的线排在实体之后画"
+    },
+    {
+      "symptom": "屏上文字缺字，浏览器悄悄回退到系统字体，出片因机器而异",
+      "fix": "西文与数字全部用卡内单线字库逐笔画出，中文只用仓库字体子集里有的字，组装画面时逐字核对，缺字直接报错"
+    },
+    {
+      "symptom": "注记压在主体或画面底边上，像普通字幕",
+      "fix": "注记框按镜头摆在空天里，底边留给海平线、地基与标题栏"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/technical-diagrams.md#cyan-sheet-drafting"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-cyan-sheet-drafting"
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "format": "card/0.1",
+  "id": "shading.craft-style-soft-studio-matte",
+  "version": "1.1.0",
+  "kind": "shading",
+  "title": "柔光影棚实体：无缝弧形背景上的圆润软胶模型，大柔光箱软影、贴地遮蔽与踩拍落成",
+  "intent": "在一间粉彩色的无缝弧形影棚里逐像素渲染圆角圆饼与椭球拼成的软胶玩具模型：顶侧一只大柔光箱按距离给出越远越虚的面光源软影，贴地处有环境光遮蔽把物体压实在台面上，表面是哑光加一层薄清漆的柔高光，只留一颗镀铬珠和一只玻璃灯球点睛；物体踩着拍子落下、着地压扁再回弹，镜头在宽景、微距浅景深与英雄镜头之间缓慢游走",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/shading/craft-style-soft-studio-matte/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-soft-studio-matte/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/shading/craft-style-soft-studio-matte/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/shading/craft-style-soft-studio-matte/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "keySoftness": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0.05,
+        0.45
+      ],
+      "default": 0.2,
+      "coupling": "none"
+    },
+    "aperture": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        2.5
+      ],
+      "default": 1,
+      "coupling": "view-transform"
+    },
+    "sheen": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1
+      ],
+      "default": 0.55,
+      "coupling": "none"
+    },
+    "cycColor": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F1CDBB",
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.28,
+      "coupling": "view-transform"
+    },
+    "grain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.08
+      ],
+      "default": 0.022,
+      "coupling": "view-transform"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "合成宿主先调用 apply(f, sub) 定帧，再调用 object.renderCanvas(ctx2d, [W, H], state) 逐像素渲染弧形影棚、软胶模型、面光源软影与环境光遮蔽并叠粗黑体片名，或调用 object.process(rgba, [W, H]) 施加柔和暗角与逐帧胶片颗粒"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "需要把抽象概念、器物或角色做成圆润、干净、可爱的实体模型，在明亮的粉彩影棚里像产品静物一样被柔光拍出来的片头、品牌短片与科普开场"
+    ],
+    "notWhen": [
+      "需要暗场戏剧光、硬阴影或写实脏旧质感的画面",
+      "需要大量正文、图表读数或密集界面文字的说明画面"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "验证每次落地都在 100 拍每分的拍点与整帧上、着地压扁保体积且贴地、柔光箱越大软影半影越宽、弧形背景从地面到背墙没有接缝且整体明亮低饱和、灯球只在点灯拍之后发暖光、屏上文字只用仓库字体子集里有的字、乱序求值一致及越界参数拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "物体像贴在背景上的剪纸，飘着不着地",
+      "fix": "软影要按遮挡物到受光点的距离放宽半影（贴地处实、远处虚），再加贴地环境光遮蔽；只靠一圈模糊黑影会把物体抬离台面"
+    },
+    {
+      "symptom": "地面和背墙之间出现一道横线，影棚一眼露馅",
+      "fix": "地面和背墙之间用四分之一圆弧过渡，法线连续，背墙本色只随高度极缓慢提亮；柔光池放在地面上让明暗自然流过弧面"
+    },
+    {
+      "symptom": "整个画面塑料感太强，到处是刺眼的小白点",
+      "fix": "主体用哑光加薄清漆：高光是柔光箱的一大块软边矩形倒影而不是针尖；镜面与玻璃各只留一件点睛"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#soft-studio-matte"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:shading.craft-style-soft-studio-matte"
+  ]
+}

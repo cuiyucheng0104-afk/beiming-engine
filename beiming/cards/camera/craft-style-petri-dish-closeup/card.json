@@ -1,0 +1,161 @@
+{
+  "format": "card/0.1",
+  "id": "camera.craft-style-petri-dish-closeup",
+  "version": "1.1.0",
+  "kind": "camera",
+  "title": "培养皿视野：一台相机从整只培养皿对数俯冲进一粒浮游生物，每个读数都从样本本身数出来",
+  "intent": "把一只放在亮台上的玻璃培养皿当作圆形视野：开场视场光阑由小圆张开、对焦由虚到实；随后用一台相似变换相机按对数螺线一镜俯冲进皿里的一小团金色浮游生物，物镜在视野真正跨档时才换档并换一口焦（呼吸），比例尺按 1-2-5 跳、视野读数滚动；落地时焦平面斜扫过画面，再用细白线画出计数圆，强调色扫描前沿走过、把每个认得出的细胞点亮并滚动计数，最后圈出最大的一枚圆盘硅藻、给出直径；所有数字都由同一张样本表与相机算出，读数只用一种强调色，放在磨砂暗玻璃面板里",
+  "visibleToAgent": true,
+  "livesIn": [
+    "data",
+    "comp"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/camera/craft-style-petri-dish-closeup/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-petri-dish-closeup/selftest.test.mjs"
+    },
+    {
+      "livesIn": "comp",
+      "entry": "cards/camera/craft-style-petri-dish-closeup/comp.mjs",
+      "shape": "create",
+      "hosts": [],
+      "selftest": "cards/camera/craft-style-petri-dish-closeup/selftest.test.mjs"
+    }
+  ],
+  "params": {
+    "accent": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#62E3C0",
+      "coupling": "view-transform"
+    },
+    "glass": {
+      "type": "color",
+      "unit": "none",
+      "space": "display",
+      "default": "#F2EEE5",
+      "coupling": "view-transform"
+    },
+    "landingFov": {
+      "type": "number",
+      "unit": "mm",
+      "range": [
+        1.1,
+        1.9
+      ],
+      "default": 1.4,
+      "coupling": "none"
+    },
+    "focusBreath": {
+      "type": "number",
+      "unit": "px",
+      "range": [
+        0,
+        5
+      ],
+      "default": 2.6,
+      "coupling": "none"
+    },
+    "stain": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        1.5
+      ],
+      "default": 1,
+      "coupling": "none"
+    },
+    "vignette": {
+      "type": "number",
+      "unit": "none",
+      "range": [
+        0,
+        0.8
+      ],
+      "default": 0.3,
+      "coupling": "none"
+    }
+  },
+  "ports": {
+    "in": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      }
+    ],
+    "out": [
+      {
+        "name": "frame",
+        "type": "scene-linear-rgba"
+      },
+      {
+        "name": "styleState",
+        "type": "tracks.styleState"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": [
+      "data 侧 evaluate(ctx, params, f, dt) 按 24 fps（宿主给 ctx.fps 时跟宿主）求出相机相似变换、物镜换档时刻与对焦、比例尺与视野读数、计数前沿与滚动计数、圈径读数、字幕与片名，全部是帧号的纯函数",
+      "comp 侧 create(ctx, params) 提供 apply(f, dt)、object.renderCanvas(ctx2d, [W, H], state) 渲染整部 10 秒短片，object.process(rgba, [W, H]) 把任意画面过同一层明场白点、碘液暖色、偏心照明与圆形视场光阑"
+    ]
+  },
+  "conditions": {
+    "appliesWhen": [
+      "要让观众亲眼看到一个很小的东西有多小、有多少：海水、培养液、涂层、粉末、纤维这类能放进培养皿或载玻片的样本",
+      "数字必须从画面里的样本本身数出来、并且要在屏幕上说明是怎么数的科普与实证短片"
+    ],
+    "notWhen": [
+      "需要发光线框、准星或悬浮全息面板的科幻界面",
+      "两个不同样本之间硬接推拉（不同样本不能互相放大进去）",
+      "要给出诊断或结论分数的场合：这里只说测量了什么"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "验证卡契约与纯同构源码；俯冲是一条对数螺线（视野单调缩小一百倍以上、落地后仍缓慢蠕动不冻结）；物镜换档恰好落在视野跨档处且每次都有一口焦；比例尺只取 1-2-5 且长度等于真实毫米乘像素比；计数滚动单调、落地值等于圆内认得出的在焦细胞数，未能识别数等于圆内碎屑数；圈径读数等于被圈硅藻的真实直径；强调色只在计数开始后出现；屏上每个字都在仓库字体子集里；process 的白点、碘液暖色、照明与视场光阑；乱序求值确定性、参数敏感与越界拒收",
+    "predicates": []
+  },
+  "pitfalls": [
+    {
+      "symptom": "换物镜的咔哒和对焦呼吸卡在配乐拍子上，和画面里放大倍数真正变化的地方对不上",
+      "fix": "物镜换档时刻由相机视野跨过各档门槛的瞬间求出，不手排；呼吸、转盘图标和大号倍数都跟着这些时刻走"
+    },
+    {
+      "symptom": "推镜是先平移再放大的两段，像在地图上找地方，不像钻进去看",
+      "fix": "关键帧之间按相似变换的对数螺线插值，绕两帧的不动点缩放带转，一路都朝着同一点钻"
+    },
+    {
+      "symptom": "读数是写死的漂亮数字，和画面里圈住的东西对不上",
+      "fix": "计数和直径都从同一张样本表算：圈内在焦且认得出的才计入，碎屑单列为未能识别；屏上同时给出圆的直径"
+    },
+    {
+      "symptom": "屏上用了字体子集外的字（比如 µ、×、斜杠），浏览器回退到系统字体，换机器出片不同",
+      "fix": "长度一律用毫米写，乘号、直径号、视野与物镜转盘图标用代码画；中文只用仓库思源黑体子集里的字"
+    }
+  ],
+  "provenance": {
+    "cases": [],
+    "note": "routes/directing/craft/styles/spatial-and-instruments.md#petri-dish-closeup"
+  },
+  "status": [
+    {
+      "level": "reproduced",
+      "host": "node",
+      "source": "c2d-comp",
+      "gpu": "apple-m5-pro",
+      "date": "2026-12-14"
+    }
+  ],
+  "exams": [
+    "cal:camera.craft-style-petri-dish-closeup"
+  ]
+}
