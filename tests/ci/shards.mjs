@@ -103,7 +103,8 @@ export function isGoldenPixelPath(p) {
 // 不在表里的代码路径一律全量：根配置、工作流、共享脚本、tests/ 下的非测试文件、未知目录（含 beiming/ 下 cards/ 以外的新目录），以及 engine/ 整个目录——有跨引用或不确定就 Fail-Closed。
 // engine/ 不进表有两个原因：页面在浏览器里加载这些模块，引用图看不到；engine/audio/ 还被出片链以 python -m engine.audio.voice / engine.audio.qa 调用，
 // tests/offscreen、tests/style 等多个域的测试都会跑到它。
-const ROUTE_COMMON_DOMAINS = ['assets', 'audio', 'beiming', 'c-style', 'ci', 'cli', 'env', 'film', 'governance', 'offscreen', 'production', 'qa', 'render', 'routes', 'style'];
+// tools：tests/tools/content.test.mjs 经内容总目录顺着路线模版的引用读到各路线目录
+const ROUTE_COMMON_DOMAINS = ['assets', 'audio', 'beiming', 'c-style', 'ci', 'cli', 'env', 'film', 'governance', 'offscreen', 'production', 'qa', 'render', 'routes', 'style', 'tools'];
 export const ROUTABLE = {
   'audio/': { domains: ['audio', 'env', 'film', 'production', 'render'], golden: true },
   // （style：tests/style/c14-craft.test.mjs 读风格卡；tools：tests/tools/content.test.mjs 经内容总目录读卡）

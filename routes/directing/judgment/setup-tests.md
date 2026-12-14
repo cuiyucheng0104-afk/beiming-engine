@@ -39,7 +39,7 @@
 
 对应 [导演十步](../DIRECTING.md) 步骤 6 镜头设计。主光怎么按镜头选看 [craft/toon.md](../craft/toon.md) 判据 2；焦段与景深看 [craft/two-five-d.md](../craft/two-five-d.md) §3.2、§4.4。姿势本身读不读得懂，见 [thought-reads.md](thought-reads.md)；尺度和光先查什么，见 [scale-and-light-first.md](scale-and-light-first.md)。
 
-景深按代码为准：A 路线的后期里已经有屏幕空间景深 `stage.dof`（`engine/look/stage.js:26-32`，在 `engine/look/index.js:202` 接入），A 路线作品 `films/wonderx-m0/world.js:93` 在用。A 路线手册（`routes/a-webgl/README.md:96`）和 `craft/two-five-d.md:507` 还写着“没有景深”，是旧说法。B、D 路线的手册和代码里没查到景深设置，北冥暂无做法，在 B、D 路线上第 5 步只能出全清晰一张，浅景深那张暂无。量两版画面差、逐帧找重影，北冥暂无现成工具，要在作品里自己写脚本。
+景深按代码为准：A 路线的后期里已经有屏幕空间景深 `stage.dof`（`engine/look/stage.js:26-32`，在 `engine/look/index.js:202` 接入），A 路线作品 `films/wonderx-m0/world.js:93` 在用。A 路线手册（`routes/a-webgl/README.md:96`）和 `craft/two-five-d.md:507` 也已写明这一点（只是屏幕空间景深，不是物理景深）。B、D 路线的手册和代码里没查到景深设置，北冥暂无做法，在 B、D 路线上第 5 步只能出全清晰一张，浅景深那张暂无。量两版画面差、逐帧找重影，北冥暂无现成工具，要在作品里自己写脚本。
 
 - `films/beiming-10s/src/shotB.js:1-2`：《北冥》镜头 B 是承担剧情的逆光侧脸剪影近景，天空底板“轻微虚焦当景深”，是还没有 `stage.dof` 时的替代做法。
 - `routes/directing/craft/toon.md:76`：先定这一镜要读的是剪影、体积还是表情，再选光向，正是主光试验要回答的问题。

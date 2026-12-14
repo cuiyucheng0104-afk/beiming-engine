@@ -23,6 +23,10 @@ test('自家内容引用的文件都在：风格卡、卡、路线模版、影�
   assert.deepEqual(dangling(ROOT, data.items), []);
   // 路线模版的引用按“复制到 films/<名字>/ 之后”的位置解析，所以能走到引擎文件
   assert.ok(filesOf(ROOT, byId('template:a')).files.includes('engine/core/clock.js'));
+  // 页面直接挂的脚本（<script src>）、.ts 源码里的引用也要顺着走；路线模版带上自己的手册
+  assert.ok(filesOf(ROOT, byId('style:sy/01-handdrawn')).files.includes('cases/vendor/sy-style-100/lib/core.js'));
+  const d = filesOf(ROOT, byId('template:d'));
+  assert.ok(d.files.includes('engine/pathtrace/index.js') && d.files.includes('routes/d-pathtrace/README.md') && d.needs.includes('@threert/scene'));
 });
 
 test('提交的总目录与登记表一致', () => {
@@ -88,6 +92,9 @@ test('打包：内容包里在空目录装好后，找和取直接读总目录�
   const film = cli('get', 'film:beiming-10s', '--to', path.join(tmp(), 'film'));
   assert.equal(film.status, 3);
   assert.match(film.stderr, /只在仓库里有/);
+  const kase = cli('get', data.items.find(it => it.kind === 'case').id, '--to', path.join(tmp(), 'case'));
+  assert.equal(kase.status, 3);
+  assert.match(kase.stderr, /cases:restore/, '案例在仓库里也不走 get，提示要给还原命令');
   assert.equal(cli('--check').status, 3, '包里没有登记表，生成与核对要回仓库做');
   fs.rmSync(path.dirname(to), { recursive: true, force: true });
 });

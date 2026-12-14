@@ -60,7 +60,7 @@ export function collect(root = ROOT) {
     add({
       id: `style:${s.id}`, kind: 'style', sub: s.library, title: strs([s.name?.zh, s.name?.en]).join(' · '), summary: clip(s.line?.zh || s.essence),
       tags: strs([s.code, s.category?.zh, s.category?.en, ...(s.uses ?? []), ...(s.surfaces ?? [])]),
-      path: `${l.path}/${s.upstreamPath}`, made: s.case?.id, license: l.license, notice: [`${l.path}/LICENSE`, 'cases/NOTICES.md'],
+      path: `${l.path}/${s.upstreamPath}`, made: s.case?.id, license: l.license, notice: [`${l.path}/LICENSE`, 'cases/NOTICES.md', ...(/CC-BY/i.test(l.license ?? '') || l.id === 'lemo' ? ['LICENSES/CC-BY-4.0.txt'] : [])],
     });
   }
 
@@ -144,27 +144,38 @@ export function find(items, words, { kind = null, top = 8 } = {}) {
 
 const ALIAS = { '@engine/': 'engine/', '@film/': 'src/' }; // 影片页面的 importmap 约定（engine/render/README.md）
 const IMPORT = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"\n]+)['"]/g;
+const ELSEWHERE = /^engine\/native\//; // B 路线的运行时在引擎所在的仓库（D22），模版引用它是对的，这里不追也不算缺
+const HTML_REF = /<(?:script|link)\b[^>]*?\s(?:src|href)\s*=\s*['"]([^'"\n#?]+)['"]/gi; // 页面直接挂的脚本与样式
 /** files：这一条自己的文件加上顺着相对引用连带用到的文件（仓库内相对路径）；needs：用到的 npm 包名，取出后要自己装；missing：引用了但仓库里没有的文件。 */
 export function filesOf(root, item) {
   const own = fs.statSync(path.join(root, item.path)).isDirectory() ? walk(root, item.path) : [item.path];
   // 路线模版里的相对引用是按“复制到 mount 之后”的位置写的（npm run new 做这一步），解析时按那个位置算
   const at = f => (item.mount && f.startsWith(`${item.path}/`) ? item.mount + f.slice(item.path.length) : f);
-  const seen = new Set(), needs = new Set(), missing = new Set(), stack = [...own.map(f => [f, null]), ...(item.notice ?? []).map(f => [f, null])];
+  const seen = new Set(), needs = new Set(), missing = new Set(), stack = [...own.map(f => [f, null]), ...(item.notice ?? []).map(f => [f, null]), ...(item.kind === 'template' && item.doc ? [[item.doc, null]] : [])]; // 路线模版带上它的手册
   while (stack.length) {
     const [f, from] = stack.pop();
     if (seen.has(f)) continue;
     if (!fs.existsSync(path.join(root, f))) { missing.add(`${f}（被 ${from} 引用）`); continue; }
     if (fs.statSync(path.join(root, f)).isDirectory()) continue; // 指向目录的引用（页面里的相对网址）不是要拷的文件
     seen.add(f);
-    if (!/\.(mjs|js|html)$/.test(f)) continue;
+    if (!/\.(mjs|js|html|ts|tsx)$/.test(f)) continue;
     // shortcut: 用正则认 import，注释行直接跳过；遇到跨行拼出来的路径会漏，真出现漏报再换成语法解析
     const code = fs.readFileSync(path.join(root, f), 'utf8').split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
-    for (const [, spec] of code.matchAll(IMPORT)) {
+    // 页面写了 <base href="/"> 时地址按仓库根算；否则不带 ./ 的地址哪边（页面目录、仓库根）有文件就算哪边，两边都没有就不追
+    const rootBase = f.endsWith('.html') && /<base\s+href\s*=\s*['"]\/['"]/i.test(code);
+    const html = !f.endsWith('.html') ? [] : [...code.matchAll(HTML_REF)].map(m => m[1]).filter(u => !/^([a-z]+:|\/\/|\/)/i.test(u)).flatMap(u => {
+      if (rootBase) { stack.push([posix.normalize(u), f]); return []; }
+      if (u.startsWith('.')) return [u];
+      if (fs.existsSync(path.join(root, posix.dirname(f), u))) return [`./${u}`];
+      if (fs.existsSync(path.join(root, u))) { stack.push([u, f]); return []; }
+      return [];
+    });
+    for (const spec of [...[...code.matchAll(IMPORT)].map(m => m[1]), ...html]) {
       const alias = Object.keys(ALIAS).find(a => spec.startsWith(a));
       if (alias) stack.push([ALIAS[alias] + spec.slice(alias.length), f]);
       else if (spec.startsWith('.')) {
         const target = posix.normalize(posix.join(posix.dirname(at(f)), spec));
-        if (!target.startsWith('..')) stack.push([item.mount && target.startsWith(`${item.mount}/`) ? item.path + target.slice(item.mount.length) : target, f]);
+        if (!target.startsWith('..') && !ELSEWHERE.test(target)) stack.push([item.mount && target.startsWith(`${item.mount}/`) ? item.path + target.slice(item.mount.length) : target, f]);
       } else if (!spec.startsWith('node:') && !spec.startsWith('/') && !builtinModules.includes(spec)) {
         needs.add(spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/'));
       }
@@ -180,7 +191,9 @@ export function dangling(root, items) {
 
 export function get(root, item, to) {
   if (!fs.existsSync(path.join(root, item.path))) {
-    throw new CliError('env.repo-only', `${item.id} 只在仓库里有，内容包里不带`, `到仓库检出里取：git clone ${REPO_URL}，再 npm run content -- get ${item.id} --to <空目录>`);
+    throw new CliError('env.repo-only', `${item.id} 只在仓库里有，内容包里不带`, item.kind === 'case'
+      ? `到仓库检出里还原：git clone ${REPO_URL}，再 npm run cases:restore -- ${item.id.slice('case:'.length)}`
+      : `到仓库检出里取：git clone ${REPO_URL}，再 npm run content -- get ${item.id} --to <空目录>`);
   }
   // 案例的归档源码带还原标记、授权范围各不相同，一律走已有的还原命令（它按授权范围把关），这里不另拷一份
   if (item.kind === 'case') {
@@ -265,6 +278,8 @@ export function pack(root, to, { version } = {}) {
     '',
     '取出来的东西如果用到别的 npm 包（取的时候会列出来），在目标目录里自己装。第三方材料与各自的许可见 `THIRD-PARTY.md`。',
     '',
+    '路线模版在包里只当脚手架看（带着它的路线手册）：出片要的渲染器、页面运行时读的样式清单与字体、声音工具都在仓库里，要出片到仓库检出里用 `npm run new`。',
+    '',
     '这一版带着两套外部风格库的快照（`cases/vendor/` 下，原许可与署名随附），包的大头是它们的样张和海报；自研的净室版替换完以后，后续版本会去掉它们。',
     '',
   ].join('\n'));
@@ -348,7 +363,7 @@ export const command = defineCommand({
       ctx.out(`取出 ${item.id}：${files.length} 个文件 → ${to}`);
       ctx.out(`   这一条在 ${item.path}${item.license ? `；许可 ${item.license}，署名文件已一并带上` : ''}`);
       if (needs.length) ctx.out(`   其中有文件用到 npm 包 ${needs.join('、')}，要跑它们先在目标目录装上`);
-      if (item.mount) ctx.out(`   这是路线模版：里面的引用按 ${item.mount}/ 的位置写，要先把模版目录复制到那里才能运行（仓库里用 npm run new）`);
+      if (item.mount) ctx.out(`   这是路线模版，只当脚手架看：引用按 ${item.mount}/ 的位置写；出片要的渲染器、页面运行时读的样式清单与字体、声音工具都在仓库里，要出片到仓库检出里用 npm run new`);
       return { data: { id: item.id, to, files, needs } };
     }
 
