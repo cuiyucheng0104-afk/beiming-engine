@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { URL, fileURLToPath } from 'node:url';
-import { scanCardLeaks, validateCard } from '../index.mjs';
+import { scanCardLeaks, validateCard } from '../validate-card-core.mjs';
 import { stream, streamName } from '../../kernel/eval/rng.mjs';
 import { resolveStyleParams } from './card-kit.mjs';
 

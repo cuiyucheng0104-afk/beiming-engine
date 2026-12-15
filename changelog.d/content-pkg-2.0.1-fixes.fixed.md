@@ -1,0 +1,5 @@
+- 修复 npm 内容包 `beiming-engine` 的许可清单与声明：`pack` 按 `REUSE.toml` 与文件头仅带入包内文件实际涉及的 `LICENSES/MIT.txt`（剔除 `LicenseRef-AllRightsReserved.txt`、`LicenseRef-Casebook-Archive.txt`、`CC-BY-4.0.txt`、`CC0-1.0.txt`、`OFL-1.1.txt` 与归档用 `cases/NOTICES.md`），生成与包内材料一致的 `THIRD-PARTY.md`，并将生成包 `package.json` 的 `license` 改为标准 SPDX 表达式 `MIT`。
+- 修复风格卡单条取用（`get style:bm/...`）拖出全家桶与依赖 `ajv`/`yaml` 的问题：拆出零外部依赖的 `beiming/cards/validate-card-core.mjs` 供 `selftest-kit.mjs` 与 `validate-card.mjs` 共用，断掉 `selftest-kit.mjs` 对 `beiming/cards/index.mjs` 桶导出的依赖；`style:bm/brush-bleed-rice` 等风格卡取出文件数由 30 个降至 16 个、`needs` 清零，可在无 `node_modules` 的空目录直接 `node --test .../selftest.test.mjs` 通过。
+- 修复已安装 npm 内容包的无参数 CLI 行为与路径泄露：安装态无参数运行 `beiming-engine` 直接打印帮助并返回退出码 `0`；`--check`、`pack` 等缺源报错路径脱敏不再回显宿主机绝对路径；未知编号与缺参提示在安装态统一改用 `beiming-engine find` / `get`。
+- 修复 `content/catalog.json` 生成逻辑中 `tags` 重复项（原 254 张卡与 1 条模版），改为保序去重并重生成 `content/catalog.json`。
+- 修复打包后包内 `.md` 手册与路线模版的相对 Markdown 断链：`pack` 自动将指向未入包仓库路径的相对/根路径链接改写为仓库 GitHub `blob/main` / `tree/main` 链接（保留已入包文件的相对链接，不修改仓库源码），实现包内 0 处相对 Markdown 断链。
