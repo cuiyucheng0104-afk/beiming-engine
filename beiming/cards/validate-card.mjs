@@ -1,37 +1,12 @@
-import Ajv2020 from 'ajv/dist/2020.js';
 import fs from 'node:fs';
 import { parseDocument } from 'yaml';
 import { join } from 'node:path';
-import { checks } from '../kernel/contracts/card-file/check.mjs';
 import schema from '../kernel/contracts/card-file/schema/card.schema.json' with { type: 'json' };
-import predicates from '../kernel/contracts/predicates/predicates.json' with { type: 'json' };
-import source from '../kernel/contracts/source/source.json' with { type: 'json' };
+import { scanCardLeaks, validateCard } from './validate-card-core.mjs';
 
-import { scanCardLeaks } from './scan-card-leaks.mjs';
+export { scanCardLeaks, validateCard };
 
-export { scanCardLeaks };
-
-const defaultRegistries = { predicates, source };
-const ajv = new Ajv2020({ allErrors: true, strict: false, ownProperties: true });
-const validateStructure = ajv.compile(schema);
 const cardId = new RegExp(schema.properties.id.pattern);
-/** 公开卡先过泄露门禁，再查结构和 CF 不变量。 */
-export function validateCard(cardObj, { registries = defaultRegistries } = {}) {
-  const leaks = scanCardLeaks(cardObj);
-  const result = { ok: false, schemaErrors: [], violations: {}, leaks };
-  if (leaks.length) return result;
-  if (!validateStructure(cardObj)) {
-    result.schemaErrors = validateStructure.errors.map(({ instancePath, message }) => `${instancePath || '/'} ${message}`);
-    return result;
-  }
-
-  for (const [id, check] of Object.entries(checks)) {
-    const problems = check(cardObj, { registries, schema: null });
-    if (problems.length) result.violations[id] = problems;
-  }
-  result.ok = Object.keys(result.violations).length === 0;
-  return result;
-}
 
 function copyOverlayFields(base, overlay, keys) {
   if (!overlay || typeof overlay !== 'object') return base;

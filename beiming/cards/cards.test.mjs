@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
 import test from 'node:test';
+import Ajv2020 from 'ajv/dist/2020.js';
 import {
   checkVersionBump, createCardRegistry, estimateTokens, getCardStatus, hashCardContents,
   makeStatusKey, mergeOverlay, runCardParity, scanCardLeaks, statusLevels, validateCard, verifyCardLock,
   verifyStatusUpdateAuthor,
 } from './index.mjs';
+import { validateCardSchema } from './validate-card-core.mjs';
+import cardSchema from '../kernel/contracts/card-file/schema/card.schema.json' with { type: 'json' };
 import fullCard from '../kernel/contracts/card-file/examples/full.json' with { type: 'json' };
 import minimalCard from '../kernel/contracts/card-file/examples/minimal.json' with { type: 'json' };
 import typedCard from '../kernel/contracts/card-file/examples/typed-params.json' with { type: 'json' };
@@ -559,5 +562,40 @@ test('S3 两个锁入口均拒绝 Windows 盘符绝对路径', () => {
     const lock = { version: fullCard.version, sha256: createHash('sha256').update(`${path}\n${syntheticHash}\n`).digest('hex') };
     assert.throws(() => hashCardContents(files), TypeError);
     assert.deepEqual(verifyCardLock(fullCard, files, lock).violations, [{ code: 'invalid-file-manifest' }]);
+  }
+});
+
+test('零依赖结构校验与 Ajv Draft 2020-12 逐项一致（正例、反例、全卡库与结构突变）', () => {
+  const ajv = new Ajv2020({ allErrors: true, strict: false, ownProperties: true });
+  const ajvCheck = ajv.compile(cardSchema);
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const diskCards = fs.readdirSync(here, { recursive: true })
+    .filter((p) => p.endsWith('card.json'))
+    .map((p) => [p, JSON.parse(readFileSync(join(here, p), 'utf8'))]);
+  const counterCards = counterexamples.map(({ file }) => [
+    file,
+    JSON.parse(readFileSync(new URL(`../kernel/contracts/card-file/counterexamples/${file}`, import.meta.url), 'utf8')),
+  ]);
+  const mutated = [
+    ['missing-required', (() => { const c = { ...fullCard }; delete c.intent; return c; })()],
+    ['extra-root-prop', { ...fullCard, extraField: 1 }],
+    ['bad-version', { ...fullCard, version: '1.0' }],
+    ['bad-kind', { ...fullCard, kind: 'unknown-kind' }],
+    ['empty-title', { ...fullCard, title: '' }],
+    ['dup-livesIn', { ...fullCard, livesIn: ['data', 'data'] }],
+    ['bad-param-name', { ...fullCard, params: { BadName: { type: 'number', unit: '1', default: 1, coupling: 'none' } } }],
+    ['bad-if-then-number', { ...fullCard, params: { x: { type: 'number', unit: '1', default: 'oops', coupling: 'none' } } }],
+    ['bad-if-then-int', { ...fullCard, params: { x: { type: 'integer', unit: '1', default: 1.5, coupling: 'none' } } }],
+    ['bad-if-then-bool', { ...fullCard, params: { x: { type: 'boolean', unit: '1', default: 1, coupling: 'none' } } }],
+    ['bad-if-then-str', { ...fullCard, params: { x: { type: 'string', unit: '1', default: 42, coupling: 'none' } } }],
+    ['bad-range-len', { ...fullCard, params: { x: { type: 'number', unit: '1', range: [0], default: 0, coupling: 'none' } } }],
+    ['neg-cost', { ...fullCard, cost: [{ host: 'page', msPerFrame: -1 }] }],
+    ['bad-ext-key', { ...fullCard, ext: { BadKey: 1 } }],
+    ['non-object', []],
+  ];
+  for (const [label, sample] of [['full', fullCard], ['minimal', minimalCard], ['typed', typedCard], ...counterCards, ...diskCards, ...mutated]) {
+    const ajvOk = Boolean(ajvCheck(sample));
+    const coreOk = validateCardSchema(sample).length === 0;
+    assert.equal(coreOk, ajvOk, `${label}: zero-dep (${coreOk}) !== Ajv (${ajvOk})`);
   }
 });
