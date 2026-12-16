@@ -16,7 +16,9 @@ import { pathToFileURL } from 'node:url';
 import {
   renderUsage, settleUsage, usageData, closeSession, METERED_COMMANDS, STOP_DEADLINE_MS,
 } from '../../tools/film/lib/session.mjs';
-import { exec, killAll } from '../../tools/film/lib/proc.mjs';
+import {
+  exec, killAll, killTree, parseWinProcessSnapshot, winProcessSnapshot, winDescendants, DEFAULT_KILL_ALL_DEADLINE_MS,
+} from '../../tools/film/lib/proc.mjs';
 import { pathtraceFrameMs, renderPathtraceFrames, createPathtraceStep } from '../../tools/film/lib/pathtrace-steps.mjs';
 import { preflight as envPreflight } from '../../tools/env/preflight.mjs';
 import { browserOk } from '../ci/browser.mjs';
@@ -722,5 +724,177 @@ test('端到端 film stills / film build（--renderer offscreen）：正常报 c
     cleanupTestRoot();
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     if (sockDir) fs.rmSync(sockDir, { recursive: true, force: true });
+  }
+});
+
+// ───────────────────────── BE258-P2-1 / P2-2 / P2-3：Windows 进程树快照、PID 复用防护与共享 deadline ─────────────────────────
+
+test('BE258-P2-2 回归：winProcessSnapshot 对空/异常 JSON 返回 null；winDescendants 保留原 rootStart 防 PID 复用换主覆盖', () => {
+  for (const bad of ['', '   \n', '{broken', 'null', '123', '[]', '{}', JSON.stringify([{ pid: -1, ppid: 0 }, { pid: 'NaN', ppid: 1 }])]) {
+    assert.equal(parseWinProcessSnapshot(bad), null, `异常输入应返回 null：${JSON.stringify(bad)}`);
+    assert.equal(winProcessSnapshot(1000, { execFileSyncFn: () => bad }), null);
+  }
+  assert.equal(winProcessSnapshot(0, { execFileSyncFn: () => '[{"pid":10,"ppid":1}]' }), null, '剩余超时 <= 0 须返回 null');
+  assert.equal(winProcessSnapshot(1000, { execFileSyncFn: () => { throw new Error('ETIMEDOUT'); } }), null);
+
+  // 单对象与数组均可解析为非空 Map
+  const single = parseWinProcessSnapshot(JSON.stringify({ pid: 100, ppid: 1, start: '2026-12-16T01:00:00Z' }));
+  assert.ok(single instanceof Map && single.size === 1);
+  assert.deepEqual(single.get(100), { pid: 100, ppid: 1, start: '2026-12-16T01:00:00Z' });
+
+  // PID 复用换主：传入原 rootStart='T0'，快照里同 PID 创建时间已变为 'T9' 并带着无关子进程 300
+  const reusedSnap = parseWinProcessSnapshot(JSON.stringify([
+    { pid: 100, ppid: 1, start: 'T9' },
+    { pid: 300, ppid: 100, start: 'T10' },
+  ]));
+  const reused = winDescendants(reusedSnap, 100, 'T0');
+  assert.equal(reused.sameRoot, false, 'PID 复用换主时 sameRoot 必须为 false');
+  assert.equal(reused.rootAlive, false);
+  assert.equal(reused.rootStart, 'T0', '必须保留原 rootStart，绝不覆写为新主 T9');
+  assert.equal(reused.descendants.size, 0, '换主后不得把新主子进程纳入待杀后代');
+
+  // 根已退出但传入了原 rootStart：保留原 rootStart
+  const goneSnap = parseWinProcessSnapshot(JSON.stringify([{ pid: 200, ppid: 100, start: 'T1' }]));
+  const gone = winDescendants(goneSnap, 100, 'T0');
+  assert.equal(gone.sameRoot, false);
+  assert.equal(gone.rootStart, 'T0');
+});
+
+test('BE258-P2-1 回归：Windows killTree 在双次 taskkill 间隙新生 R->C->G 后代时，二次快照合并身份并全部清理，且跳过换主 PID', async () => {
+  // 场景 1：snap1 见 R(100,T0) -> C(200,T1)；第一次 taskkill(100) 间隙 C 生出 G(300,T2)；retrySnap 确认同根并合并 G，二次清理全覆盖
+  let t = 0;
+  const killed = [];
+  const aliveSet = new Set([100, 200, 300]);
+  let snapIdx = 0;
+  const snaps = [
+    parseWinProcessSnapshot(JSON.stringify([
+      { pid: 100, ppid: 1, start: 'T0' },
+      { pid: 200, ppid: 100, start: 'T1' },
+    ])),
+    parseWinProcessSnapshot(JSON.stringify([
+      { pid: 100, ppid: 1, start: 'T0' },
+      { pid: 200, ppid: 100, start: 'T1' },
+      { pid: 300, ppid: 200, start: 'T2' },
+    ])),
+  ];
+  const res = await killTree(100, {
+    forceWaitMs: 200,
+    _win: {
+      isWin: true,
+      now: () => t,
+      sleep: async ms => { t += ms; },
+      alive: p => aliveSet.has(p),
+      snapshot: () => snaps[Math.min(snapIdx++, snaps.length - 1)],
+      taskkill: (p) => {
+        killed.push(p);
+        if (killed.length === 1 && p === 100) {
+          // 模拟首次 taskkill 未能立刻清掉已分叉的后代
+          return { status: 0, error: null };
+        }
+        aliveSet.delete(p);
+        return { status: 0, error: null };
+      },
+    },
+  });
+  assert.equal(res.exited, true, '合并间隙新生后代并二次清理后必须 exited=true');
+  assert.equal(res.count, 3, '应统计 R + C + 新生 G 共 3 个进程');
+  assert.ok(killed.includes(200), '必须清理原有子进程 C(200)');
+  assert.ok(killed.includes(300), '必须合并并清理间隙新生孙进程 G(300)');
+
+  // 场景 2：首次 taskkill(100) 杀死 R(100,T0) 后，OS 复用 PID 100 给无关进程 R'(100,T9)->X(400,T10)，二次清理绝不误杀 100 或 400
+  const killed2 = [];
+  let s2 = 0;
+  const snaps2 = [
+    parseWinProcessSnapshot(JSON.stringify([{ pid: 100, ppid: 1, start: 'T0' }])),
+    parseWinProcessSnapshot(JSON.stringify([
+      { pid: 100, ppid: 1, start: 'T9' },
+      { pid: 400, ppid: 100, start: 'T10' },
+    ])),
+    parseWinProcessSnapshot(JSON.stringify([
+      { pid: 100, ppid: 1, start: 'T9' },
+      { pid: 400, ppid: 100, start: 'T10' },
+    ])),
+  ];
+  const res2 = await killTree(100, {
+    forceWaitMs: 50,
+    _win: {
+      isWin: true,
+      now: () => t,
+      sleep: async ms => { t += ms; },
+      alive: p => p === 100 || p === 400,
+      snapshot: () => snaps2[Math.min(s2++, snaps2.length - 1)],
+      taskkill: p => { killed2.push(p); return { status: 0, error: null }; },
+    },
+  });
+  assert.deepEqual(killed2, [100], 'PID 复用换主后不得再对 100 或新主子进程 400 调 taskkill');
+  assert.equal(res2.exited, true, '原实例已消失且仅存换主进程时，原进程树判定已退出');
+});
+
+test('BE258-P2-3 回归与静态 Guard：killAll 透传共享 deadlineMs，单步超时随剩余预算递减并受总时限约束', async () => {
+  assert.ok(DEFAULT_KILL_ALL_DEADLINE_MS > 0 && DEFAULT_KILL_ALL_DEADLINE_MS < STOP_DEADLINE_MS, 'killAll 默认截止点须严格小于 session 30s 看门狗');
+
+  // 1. 通过模拟 Windows 同步 taskkill 耗时（每次阻塞 180ms），验证共享 deadlineMs=450 时单步 timeout 严格递减且耗尽后不再继续阻塞
+  let fakeNow = 1000;
+  const seenTimeouts = [];
+  const winKillWithClock = pid => killTree(pid, {
+    forceWaitMs: 2000,
+    deadlineAt: 1000 + 450,
+    _win: {
+      isWin: true,
+      now: () => fakeNow,
+      sleep: async ms => { fakeNow += ms; },
+      alive: () => true,
+      snapshot: () => null,
+      taskkill: (_p, timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        fakeNow += Math.min(180, timeoutMs);
+        return { status: 0, error: null };
+      },
+    },
+  });
+  const rA = await winKillWithClock(1001);
+  const rB = await winKillWithClock(1002);
+  const rC = await winKillWithClock(1003);
+  assert.equal(seenTimeouts.length >= 2, true, `应至少记录两次同步 taskkill 超时：${JSON.stringify(seenTimeouts)}`);
+  assert.ok(seenTimeouts[0] <= 450 && seenTimeouts[1] < seenTimeouts[0], `单步超时须随剩余预算严格递减：${JSON.stringify(seenTimeouts)}`);
+  assert.ok(fakeNow - 1000 <= 550, `多路共享 450ms deadline 后总耗时不得失控，实际 ${fakeNow - 1000}ms`);
+  assert.equal(rA.exited && rB.exited && rC.exited, false, '耗尽预算后未退出目标不得误报 exited=true');
+
+  // 2. 真实 killAll({ deadlineMs }) 多路透传测试：3 个活跃子进程共享 500ms deadline，总墙钟严格受控且收到递减/受限的 deadlineMs
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-killall-dl-'));
+  const pids = [];
+  try {
+    const received = [];
+    const running = [];
+    for (let i = 0; i < 3; i++) {
+      const started = path.join(dir, `s${i}`);
+      const script = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(started)},String(process.pid));setInterval(()=>{},1000);`;
+      running.push(exec(process.execPath, ['-e', script], {
+        quiet: true, label: `deadline-worker-${i}`,
+        killTree: async (pid, opts) => {
+          received.push(opts);
+          await sleep(Math.min(120, Math.max(10, opts.deadlineMs ?? 120)));
+          try { process.kill(pid, 'SIGKILL'); } catch { /* exited */ }
+          return { count: 1, exited: true };
+        },
+      }).catch(e => e));
+      for (let k = 0; k < 100 && !fs.existsSync(started); k++) await sleep(20);
+      pids.push(Number(fs.readFileSync(started, 'utf8')));
+    }
+    const t0 = performance.now();
+    const res = await killAll({ deadlineMs: 500 });
+    const elapsed = performance.now() - t0;
+    assert.equal(res.count, 3);
+    assert.equal(received.length, 3);
+    for (const o of received) {
+      assert.equal(typeof o.deadlineMs, 'number', 'killAll 必须向 killTree 透传 deadlineMs');
+      assert.ok(o.deadlineMs <= 500, `透传的 deadlineMs 不得超过总预算 500ms，实际 ${o.deadlineMs}`);
+      assert.equal(typeof o.deadlineAt, 'number', 'killAll 必须透传共享单调截止点 deadlineAt');
+    }
+    assert.ok(elapsed < 2000, `killAll 共享 500ms 预算时总墙钟应受控，实际 ${Math.round(elapsed)}ms`);
+    await Promise.all(running);
+  } finally {
+    for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch { /* exited */ } }
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

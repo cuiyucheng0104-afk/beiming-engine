@@ -554,10 +554,15 @@ export function buildLocalWorkerArgv({ coordinator, authTokenFile, workerId, opt
   ];
 }
 
-/** 独立 worker 退出门禁：耗尽 maxConsecutiveFailures（无论此前是否完成过切片）或零完成且遇环境/隔离异常时，保留原错误码抛 CliError 退出非 0。 */
+/** 独立 worker 退出门禁：耗尽 maxConsecutiveFailures 或遇环境/隔离异常提前终止（无论此前是否完成过切片）时，保留原错误码抛 CliError 退出非 0。 */
 export function assertWorkerOutcome(summary) {
-  if (summary.failureLimitReached || (summary.completed === 0 && summary.lastError && (String(summary.lastError.code).startsWith('env.') || summary.quarantined))) {
-    const err = summary.lastError ?? { code: 'failure.source-worker', message: `工作节点 ${summary.workerId} 连续失败达上限，已退出` };
+  if (summary.failureLimitReached || summary.quarantined || String(summary.lastError?.code ?? '').startsWith('env.')) {
+    const err = summary.lastError ?? {
+      code: summary.quarantined ? 'auth.policy-denied' : 'failure.source-worker',
+      message: summary.quarantined
+        ? `工作节点 ${summary.workerId} 已被协调器隔离，已退出`
+        : `工作节点 ${summary.workerId} 连续失败达上限，已退出`,
+    };
     throw new CliError(err.code, err.message, null);
   }
 }

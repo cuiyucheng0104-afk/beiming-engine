@@ -729,10 +729,17 @@ const live = new Set();
 export const childEnv = () => { const e = { ...process.env }; delete e.NODE_TEST_CONTEXT; return e; };
 // 结束整棵进程树（对齐 tools/run-tests.mjs 的 killTree）：POSIX 下子进程是进程组长（detached），向整组发信号，孙进程一起结束；
 // Windows 用 taskkill.exe /PID <pid> /T /F。子进程自己已经退出、孙进程还攥着管道时也要向整组补一刀，所以这里不先判它退没退。
-export function killTree(child, signal = 'SIGKILL') {
+// 支持透传共享 deadline（performance.now() 绝对截止点），防止 killLive 串行清理多路子进程时同步 taskkill 叠加超时。
+export function killTree(child, signal = 'SIGKILL', { timeoutMs = 15000, deadline = null } = {}) {
   if (!child || !child.pid) return;
   if (process.platform === 'win32') {
-    const res = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    const left = typeof deadline === 'number' && Number.isFinite(deadline) ? deadline - performance.now() : timeoutMs;
+    if (left <= 0) {
+      try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+      return;
+    }
+    const stepTimeout = Math.min(timeoutMs, Math.max(250, Math.ceil(left)));
+    const res = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: stepTimeout });
     if (res.error || (res.status !== 0 && child.exitCode === null && child.signalCode === null)) { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }
     return;
   }
@@ -761,8 +768,11 @@ export function runWithDeadline(args, deadline, { bin = process.execPath, env = 
   });
 }
 
-/** 主进程收到信号时，由这里登记的清理把还在跑的子进程树全部结束。 */
-export const killLive = () => { for (const c of live) killTree(c); };
+/** 主进程收到信号时，由这里登记的清理把还在跑的子进程树全部结束（共享 deadline 防止多路同步 taskkill 串行叠加超时）。 */
+export const killLive = ({ deadlineMs = 15000 } = {}) => {
+  const deadline = performance.now() + Math.max(0, deadlineMs);
+  for (const c of live) killTree(c, 'SIGKILL', { deadline });
+};
 
 async function run(ctx) {
   const withAffected = Boolean(ctx.opts['with-affected']);

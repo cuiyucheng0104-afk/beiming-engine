@@ -214,7 +214,10 @@ export function createLayerLook(renderer, w, h, o = {}) {
     const n = w * h;
     const mk = (data, fmt, type) => { const t = new THREE.DataTexture(data, w, h, fmt, type); t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true; return t; };
     const flip = (get, ch, Arr) => { const out = new Arr(n * ch); for (let y = 0; y < h; y++) { const so = (h - 1 - y) * w, dstRow = y * w; for (let x = 0; x < w; x++) for (let c = 0; c < ch; c++) out[(dstRow + x) * ch + c] = get(so + x, c); } return out; };
-    const rgba = (img, alpha) => flip((i, c) => (c === 3 ? alpha : img.data[i * img.channels + Math.min(c, img.channels - 1)]), 4, Uint8Array);
+    const rgba = (img, alpha) => {
+      const shift = img.depth === 16 || img.data instanceof Uint16Array ? 8 : 0;
+      return flip((i, c) => (c === 3 ? alpha : img.data[i * img.channels + Math.min(c, img.channels - 1)] >>> shift), 4, Uint8Array);
+    };
     const cT = mk(rgba(L.color, 0), THREE.RGBAFormat, THREE.UnsignedByteType);   // alpha 0 = Kuwahara 不保护
     cT.minFilter = cT.magFilter = THREE.LinearFilter;
     tex = [cT,

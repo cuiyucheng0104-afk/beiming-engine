@@ -67,17 +67,191 @@ function myGroup() {
   return ownGroup;
 }
 
+const WIN_SNAPSHOT_TIMEOUT_MS = 5000;
+const WIN_TASKKILL_TIMEOUT_MS = 15000;
+const WIN_MIN_STEP_MS = 100;
+export const DEFAULT_KILL_ALL_DEADLINE_MS = 25000;
+
+const WIN_PS_SNAPSHOT_CMD = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; start = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' } } } | ConvertTo-Json -Compress";
+
+function resolveDeadlineAt({ deadlineAt = null, deadlineMs = null } = {}, fallbackMs = null, now = () => performance.now()) {
+  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt)) return deadlineAt;
+  if (typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) && deadlineMs >= 0) return now() + deadlineMs;
+  if (typeof fallbackMs === 'number' && Number.isFinite(fallbackMs) && fallbackMs >= 0) return now() + fallbackMs;
+  return null;
+}
+
+function stepSyncTimeout(capMs, deadlineAt, now = () => performance.now(), minMs = WIN_MIN_STEP_MS) {
+  if (deadlineAt === null) return capMs;
+  const left = deadlineAt - now();
+  if (left <= 0) return 0;
+  return Math.min(capMs, Math.max(minMs, Math.ceil(left)));
+}
+
+function stepWaitTimeout(capMs, deadlineAt, now = () => performance.now()) {
+  if (deadlineAt === null) return capMs;
+  return Math.max(0, Math.min(capMs, deadlineAt - now()));
+}
+
+/** 解析 Windows 进程快照 JSON：空输出、非法 JSON 或无任何合法进程行时一律返回 null（防误判全员已退）。 */
+export function parseWinProcessSnapshot(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  const table = new Map();
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const pid = Number(row.pid ?? row.ProcessId);
+    const ppid = Number(row.ppid ?? row.ParentProcessId ?? 0);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(ppid) || ppid < 0) continue;
+    const rawStart = row.start ?? row.CreationDate ?? null;
+    const start = rawStart !== null && rawStart !== undefined && String(rawStart).trim() !== '' ? String(rawStart).trim() : null;
+    table.set(pid, { pid, ppid, start });
+  }
+  return table.size > 0 ? table : null;
+}
+
+/** 采集 Windows 进程表快照（PID / PPID / CreationDate）；超时、命令失败或空表时返回 null。 */
+export function winProcessSnapshot(timeoutMs = WIN_SNAPSHOT_TIMEOUT_MS, { execFileSyncFn = execFileSync } = {}) {
+  if (!(timeoutMs > 0)) return null;
+  try {
+    const out = execFileSyncFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', WIN_PS_SNAPSHOT_CMD],
+      { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, maxBuffer: 16 << 20 },
+    );
+    return parseWinProcessSnapshot(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从 Windows 进程快照中按父子关系遍历 rootPid 的全部后代。
+ * 若传入原 rootStart 且快照中同 PID 的创建时间与之不符，判定为 PID 复用换主：保留原 rootStart 不覆写，且不遍历新主后代。
+ */
+export function winDescendants(table, rootPid, rootStart = null) {
+  const empty = { sameRoot: false, rootAlive: false, rootStart: rootStart ?? null, descendants: new Map() };
+  if (!(table instanceof Map) || !table.size || !Number.isSafeInteger(rootPid) || rootPid <= 0) return empty;
+  const root = table.get(rootPid);
+  const keptStart = rootStart ?? root?.start ?? null;
+  if (!root) return { sameRoot: false, rootAlive: false, rootStart: keptStart, descendants: new Map() };
+  if (rootStart !== null && rootStart !== undefined && root.start !== null && root.start !== rootStart) {
+    return { sameRoot: false, rootAlive: false, rootStart, descendants: new Map() };
+  }
+  const kids = new Map();
+  for (const row of table.values()) {
+    if (!kids.has(row.ppid)) kids.set(row.ppid, []);
+    kids.get(row.ppid).push(row);
+  }
+  const descendants = new Map();
+  const seen = new Set([rootPid, process.pid]);
+  const queue = [rootPid];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const child of kids.get(cur) || []) {
+      if (seen.has(child.pid)) continue;
+      seen.add(child.pid);
+      descendants.set(child.pid, child);
+      queue.push(child.pid);
+    }
+  }
+  return { sameRoot: true, rootAlive: true, rootStart: keptStart, descendants };
+}
+
+function winSameInstanceAlive(snap, targetPid, expectedStart, aliveFn) {
+  if (snap) {
+    const cur = snap.get(targetPid);
+    if (!cur) return false;
+    if (expectedStart !== null && expectedStart !== undefined && cur.start !== null && cur.start !== expectedStart) return false;
+    return true;
+  }
+  return aliveFn(targetPid);
+}
+
 // 结束 pid 为根的整棵进程树（含被 Playwright 放进独立进程组的浏览器）；返回 { count, exited }（exited 为 true 表示整棵树确已退出）
-export async function killTree(pid, { graceMs = 2500, forceWaitMs = 2000 } = {}) {
+export async function killTree(pid, { graceMs = 2500, forceWaitMs = 2000, deadlineMs = null, deadlineAt = null, _win = null } = {}) {
   if (!pid) return { count: 0, exited: true };
-  if (WIN) {
-    if (!alive(pid)) return { count: 0, exited: true };
-    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 15000 });
-    // taskkill 退出码 0（已结束）或 128（进程已不存在）才算成功，再复核目标进程确已不在
-    const ok = !r.error && (r.status === 0 || r.status === 128);
-    const until = performance.now() + forceWaitMs;
-    while (alive(pid) && performance.now() < until) await new Promise(r => setTimeout(r, 50));
-    return { count: 1, exited: ok && !alive(pid) };
+  const isWin = _win?.isWin ?? WIN;
+  const now = _win?.now ?? (() => performance.now());
+  const sleepFn = _win?.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
+  const aliveFn = _win?.alive ?? alive;
+  const cutoff = resolveDeadlineAt({ deadlineAt, deadlineMs }, null, now);
+  if (isWin) {
+    const snapshotFn = _win?.snapshot ?? (t => winProcessSnapshot(t));
+    const taskkillFn = _win?.taskkill ?? ((targetPid, t) => spawnSync('taskkill', ['/PID', String(targetPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: t }));
+    const snapT1 = stepSyncTimeout(WIN_SNAPSHOT_TIMEOUT_MS, cutoff, now);
+    const snap1 = snapT1 > 0 ? snapshotFn(snapT1) : null;
+    let rootStart = null;
+    const descendants = new Map();
+    if (snap1) {
+      const d1 = winDescendants(snap1, pid, null);
+      rootStart = d1.rootStart;
+      for (const [dpid, info] of d1.descendants) descendants.set(dpid, info);
+    }
+    const rootAliveInitially = winSameInstanceAlive(snap1, pid, rootStart, aliveFn);
+    if (!rootAliveInitially && descendants.size === 0) return { count: 0, exited: true };
+
+    let allOk = true;
+    const runTaskkill = targetPid => {
+      const t = stepSyncTimeout(WIN_TASKKILL_TIMEOUT_MS, cutoff, now);
+      if (t <= 0) { allOk = false; return false; }
+      const r = taskkillFn(targetPid, t);
+      const ok = Boolean(r) && !r.error && (r.status === 0 || r.status === 128);
+      if (!ok) allOk = false;
+      return ok;
+    };
+
+    if (rootAliveInitially) runTaskkill(pid);
+
+    // 二次快照：确认同一根实例时合并双次 taskkill 间隙新生后代（R->C->G），同时追踪存活旧后代的新增孙进程
+    const snapT2 = stepSyncTimeout(WIN_SNAPSHOT_TIMEOUT_MS, cutoff, now);
+    const retrySnap = snapT2 > 0 ? snapshotFn(snapT2) : null;
+    if (retrySnap) {
+      const d2 = winDescendants(retrySnap, pid, rootStart);
+      if (rootStart === null && d2.rootStart !== null) rootStart = d2.rootStart;
+      if (d2.sameRoot) {
+        for (const [dpid, info] of d2.descendants) {
+          if (!descendants.has(dpid)) descendants.set(dpid, info);
+        }
+      }
+      // 即使根已退出，已登记且身份未换主的后代仍可能在间隙衍生孙进程，一并合并清理
+      const scanQueue = [...descendants.values()];
+      for (let i = 0; i < scanQueue.length; i++) {
+        const cur = scanQueue[i];
+        const sub = winDescendants(retrySnap, cur.pid, cur.start);
+        if (!sub.sameRoot) continue;
+        for (const [dpid, info] of sub.descendants) {
+          if (!descendants.has(dpid)) {
+            descendants.set(dpid, info);
+            scanQueue.push(info);
+          }
+        }
+      }
+    }
+
+    if (winSameInstanceAlive(retrySnap, pid, rootStart, aliveFn)) runTaskkill(pid);
+    for (const [dpid, info] of descendants) {
+      if (winSameInstanceAlive(retrySnap, dpid, info.start, aliveFn)) runTaskkill(dpid);
+    }
+
+    const tracked = [{ pid, start: rootStart }, ...descendants.values()];
+    const waitMs = stepWaitTimeout(forceWaitMs, cutoff, now);
+    const until = now() + waitMs;
+    while (tracked.some(t => aliveFn(t.pid)) && now() < until) {
+      const step = Math.min(50, Math.max(1, until - now()));
+      await sleepFn(step);
+    }
+    let stillAlive = tracked.some(t => aliveFn(t.pid));
+    if (stillAlive) {
+      const snapT3 = stepSyncTimeout(WIN_SNAPSHOT_TIMEOUT_MS, cutoff, now);
+      const finalSnap = snapT3 > 0 ? snapshotFn(snapT3) : null;
+      if (finalSnap) stillAlive = tracked.some(t => winSameInstanceAlive(finalSnap, t.pid, t.start, aliveFn));
+    }
+    const count = (rootAliveInitially ? 1 : 0) + descendants.size;
+    return { count: Math.max(1, count), exited: allOk && !stillAlive };
   }
   const mine = myGroup();
   const { procs, groups } = treeOf(pid, mine);
@@ -85,15 +259,15 @@ export async function killTree(pid, { graceMs = 2500, forceWaitMs = 2000 } = {})
     for (const g of groups) { try { process.kill(-g, sig); } catch { /* 组已不在 */ } }
     for (const p of procs) { try { process.kill(p.pid, sig); } catch { /* 已退出 */ } }
   };
-  const stillAlive = () => procs.some(p => alive(p.pid));
+  const stillAlive = () => procs.some(p => aliveFn(p.pid));
   if (!stillAlive()) return { count: 0, exited: true };
   send('SIGTERM');
-  const until = performance.now() + graceMs;
-  while (performance.now() < until && stillAlive()) await new Promise(r => setTimeout(r, 100));
+  const until = now() + stepWaitTimeout(graceMs, cutoff, now);
+  while (now() < until && stillAlive()) await sleepFn(Math.min(100, Math.max(1, until - now())));
   if (stillAlive()) {
     send('SIGKILL');
-    const killUntil = performance.now() + forceWaitMs;
-    while (performance.now() < killUntil && stillAlive()) await new Promise(r => setTimeout(r, 50));
+    const killUntil = now() + stepWaitTimeout(forceWaitMs, cutoff, now);
+    while (now() < killUntil && stillAlive()) await sleepFn(Math.min(50, Math.max(1, killUntil - now())));
   }
   return { count: procs.length, exited: !stillAlive() };
 }
@@ -137,24 +311,33 @@ function stopEntry(entry, opts = {}) {
   };
   const run = (async () => {
     const { child } = entry;
+    const deadlineAt = resolveDeadlineAt(opts, null);
     const graceMs = opts.stopGraceMs ?? entry.stopGraceMs ?? STOP_GRACE_MS;
     const killGraceMs = opts.killGraceMs ?? entry.killGraceMs ?? 2500;
     const forceWaitMs = opts.forceWaitMs ?? entry.forceWaitMs ?? 2000;
     const killer = opts.killTree ?? entry.killTree ?? killTree;
+    const killOpts = (g, f) => {
+      const rem = deadlineAt === null ? null : Math.max(0, deadlineAt - performance.now());
+      return {
+        graceMs: stepWaitTimeout(g, deadlineAt),
+        forceWaitMs: stepWaitTimeout(f, deadlineAt),
+        ...(deadlineAt !== null && { deadlineAt, deadlineMs: rem }),
+      };
+    };
     if (childDone(child)) {
-      const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
+      const swept = child.pid ? await killer(child.pid, killOpts(Math.min(killGraceMs, 1500), forceWaitMs)) : { count: 0, exited: true };
       return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: true, exited: Boolean(swept?.exited) });
     }
     if (entry.ipcStop && !entry.ipcSent && child.connected) {
       entry.ipcSent = true;
       try { child.send({ type: 'stop' }); } catch { /* 通道已断 */ }
-      if (await waitExit(child, graceMs)) {
-        const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
+      if (await waitExit(child, stepWaitTimeout(graceMs, deadlineAt))) {
+        const swept = child.pid ? await killer(child.pid, killOpts(Math.min(killGraceMs, 1500), forceWaitMs)) : { count: 0, exited: true };
         return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: true, exited: childDone(child) && Boolean(swept?.exited) });
       }
     }
-    const tree = child.pid ? await killer(child.pid, { graceMs: killGraceMs, forceWaitMs }) : { count: 0, exited: true };
-    const exited = tree?.exited ? await waitExit(child, forceWaitMs) : childDone(child);
+    const tree = child.pid ? await killer(child.pid, killOpts(killGraceMs, forceWaitMs)) : { count: 0, exited: true };
+    const exited = tree?.exited ? await waitExit(child, stepWaitTimeout(forceWaitMs, deadlineAt)) : childDone(child);
     return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: false, exited: Boolean(tree?.exited) && exited });
   })();
   entry.stopping = run;
@@ -168,8 +351,11 @@ function stopEntry(entry, opts = {}) {
 
 export async function killAll(opts = {}) {
   const list = [...active];
+  // 多路共享单调截止点（默认 25s，严格低于 session.mjs 30s 看门狗），防止多路同步 taskkill 叠加击穿总时限
+  const deadlineAt = resolveDeadlineAt(opts, DEFAULT_KILL_ALL_DEADLINE_MS);
+  const sharedOpts = { ...opts, deadlineAt };
   const results = await Promise.all(list.map(async entry => {
-    const res = await stopEntry(entry, opts).catch(() => ({ label: entry.label, pid: entry.child.pid ?? null, graceful: false, exited: false }));
+    const res = await stopEntry(entry, sharedOpts).catch(() => ({ label: entry.label, pid: entry.child.pid ?? null, graceful: false, exited: false }));
     if (res.exited || childDone(entry.child)) active.delete(entry);
     return res;
   }));

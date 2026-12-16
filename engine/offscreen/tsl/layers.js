@@ -220,10 +220,11 @@ export function createLayerLook({ THREE, TSL, renderer }, w, h, o = {}) {
     const expandRgba = (img, alpha) => {
       const out = new Uint8Array(n * 4);
       const ch = img.channels;
+      const shift = img.depth === 16 || img.data instanceof Uint16Array ? 8 : 0;
       for (let i = 0; i < n; i++) {
-        out[i * 4] = img.data[i * ch];
-        out[i * 4 + 1] = img.data[i * ch + Math.min(1, ch - 1)];
-        out[i * 4 + 2] = img.data[i * ch + Math.min(2, ch - 1)];
+        out[i * 4] = img.data[i * ch] >>> shift;
+        out[i * 4 + 1] = img.data[i * ch + Math.min(1, ch - 1)] >>> shift;
+        out[i * 4 + 2] = img.data[i * ch + Math.min(2, ch - 1)] >>> shift;
         out[i * 4 + 3] = alpha;
       }
       return out;

@@ -10,6 +10,28 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const IS_WIN = process.platform === 'win32';
+const FAKE_FFMPEG_TTL_MS = 20_000;
+const WAIT_PID_DEADLINE_MS = 5_000;
+
+/** 生成带显式内部 deadline 的 PID 等待片段（BE-PR251-P2-2 回归 Guard：禁止无界轮询依赖外层 15s 强杀）。 */
+function waitPidSnippet(pidFile, timeoutMs = WAIT_PID_DEADLINE_MS) {
+  return `
+          const _hasValidPid = () => {
+            if (!fs.existsSync(${JSON.stringify(pidFile)})) return false;
+            return fs.readFileSync(${JSON.stringify(pidFile)}, 'utf8').trim().split(/\\r?\\n/).some(l => /^\\d+$/.test(l.trim()) && Number(l.trim()) > 0);
+          };
+          const _pidDeadline = Date.now() + ${timeoutMs};
+          while (!_hasValidPid()) {
+            if (Date.now() >= _pidDeadline) throw new Error(\`等待桩 FFmpeg 写入有效 PID 超时（>${timeoutMs}ms）：\${${JSON.stringify(pidFile)}}\`);
+            await new Promise(r => setTimeout(r, 10));
+          }
+`;
+}
+
+/** 桩 FFmpeg 二级自毁兜底（BE-PR251-P2-3 回归 Guard：禁止无限 setInterval 产生永活孤儿进程）。 */
+function fakeFfmpegKeepAliveSnippet(ttlMs = FAKE_FFMPEG_TTL_MS) {
+  return `setTimeout(() => process.exit(0), ${ttlMs});`;
+}
 
 function makeSandbox(t, { scenario }) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-capbench-test-')));
@@ -38,7 +60,7 @@ if (args.includes('-f') && args[args.indexOf('-f') + 1] === 'rawvideo' && args.i
   process.exit(0);
 }
 fs.appendFileSync(${JSON.stringify(pidFile)}, String(process.pid) + '\\n');
-setInterval(() => {}, 1000);
+${fakeFfmpegKeepAliveSnippet()}
 `, { mode: 0o755 });
   }
 
@@ -88,7 +110,7 @@ export async function openFilm() {
     },
     async capture() {
       if (${JSON.stringify(scenario)} === 'lane-png-fail' && globalThis.__inLane) {
-        while (!fs.existsSync(${JSON.stringify(pidFile)})) await new Promise(r => setTimeout(r, 10));
+${waitPidSnippet(pidFile)}
         throw new Error('模拟截图取帧失败');
       }
       return Buffer.from('png');
@@ -190,7 +212,7 @@ const out = args.at(-1) || '';
 if (args.includes('image2pipe') && args.includes('rawvideo')) { process.stdout.write(Buffer.alloc(64)); process.exit(0); }
 if (out.includes('rgba-ws')) {
   fs.appendFileSync(${JSON.stringify(pidFile2)}, String(process.pid) + '\\n');
-  setInterval(() => {}, 1000);
+  ${fakeFfmpegKeepAliveSnippet()}
 } else {
   process.stdin.resume();
   process.stdin.on('end', () => {
@@ -224,7 +246,7 @@ export async function openFilm() {
         const src = String(fn);
         if (src.includes('__cap.open')) { log({ type: 'ws-open', id, url: arg }); return; }
         if (src.includes('__cap.send')) {
-          while (!fs.existsSync(${JSON.stringify(pidFile2)})) await new Promise(r => setTimeout(r, 10));
+${waitPidSnippet(pidFile2)}
           throw new Error('模拟 WebSocket 推帧失败');
         }
         if (src.includes('__cap.shut')) { log({ type: 'ws-shut', id }); return; }
@@ -259,4 +281,26 @@ export async function closeServer() { log({ type: 'close-server' }); }
     events.filter(e => e.type === 'open').map(e => e.id),
     `异常后所有浏览器均应关闭：${JSON.stringify(events)}`,
   );
+});
+
+test('BE-PR251-P2-2 / BE-PR251-P2-3 回归与静态 Guard：waitPidSnippet 带内部 deadline 明确报错，fake-ffmpeg 保活带安全自毁 TTL', async () => {
+  // 1. 行为校验：PID 文件缺失时 waitPidSnippet 在短 deadline 内抛出明确诊断错误，绝不无限空等
+  const missingPid = path.join(os.tmpdir(), `beiming-missing-pid-${process.pid}-${Date.now()}.pid`);
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runWait = new AsyncFunction('fs', waitPidSnippet(missingPid, 80));
+  const t0 = performance.now();
+  await assert.rejects(
+    () => runWait(fs),
+    err => /等待桩 FFmpeg 写入有效 PID 超时/.test(err.message) && err.message.includes('80ms'),
+  );
+  assert.ok(performance.now() - t0 < 2000, 'waitPidSnippet 应在内部 deadline 到期后立即报错退出');
+
+  // 2. 行为校验：fakeFfmpegKeepAliveSnippet 在短 TTL 到期后自行退出 0（孤儿进程二级兜底）
+  const ttlRun = spawnSync(process.execPath, ['-e', fakeFfmpegKeepAliveSnippet(120)], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(ttlRun.status, 0, 'fake-ffmpeg 桩进程到 TTL 须自动退出 0');
+
+  // 3. 静态 Guard：本测试文件内禁止裸无限保活与无内部 deadline 的 PID 忙等循环
+  const selfSrc = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('// 3. 静态 Guard')[0];
+  assert.doesNotMatch(selfSrc, /setInterval\s*\(\s*\(\)\s*=>\s*\{\s*\}/, '禁止在 fake-ffmpeg 中使用无自毁时限的 setInterval 无限保活');
+  assert.doesNotMatch(selfSrc, /while\s*\(\s*!fs\.existsSync\(/, '禁止无内部 deadline 的 PID 等待循环');
 });

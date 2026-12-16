@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 import * as pathtraceIndex from '../../engine/pathtrace/index.js';
@@ -20,9 +21,10 @@ import {
   validateLayeredManifest,
   writeLayeredFrameBundle,
 } from '../../engine/pathtrace/layers-bridge.mjs';
-import { decodeLayerPng, decodeLayerPngSync } from '../../engine/offscreen/io.mjs';
-import { decodePng as tslDecodePng, loadLayers as tslLoadLayers } from '../../engine/offscreen/tsl/layers.js';
-import { readPngInfo } from '../../tools/lib/png.mjs';
+import { decodeLayerPng, decodeLayerPngSync, decodeRgbaPng, decodeRgbaPngSync } from '../../engine/offscreen/io.mjs';
+import { createLayerLook as createTslLayerLook, decodePng as tslDecodePng, loadLayers as tslLoadLayers } from '../../engine/offscreen/tsl/layers.js';
+import { createLayerLook as createGlLayerLook } from '../../engine/look/layers.js';
+import { PngError, decodePng as libDecodePng, readPngInfo } from '../../tools/lib/png.mjs';
 
 const sha256File = filePath => crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 
@@ -508,5 +510,208 @@ test('Fail-Closed 安全边界：符号链接逃逸、../ 路径穿越、越界 
     assert.throws(() => validateLayeredManifest({ format: LAYER_BRIDGE_FORMAT, width: 8, height: 8, frames: [{ index: 0, depth_unit_m: 0.001, sha256: { color: 'a'.repeat(64) } }] }), err => err.code === 'contract.pathtrace-layers-manifest');
     class CustomManifest { constructor() { this.format = LAYER_BRIDGE_FORMAT; this.width = 8; this.height = 8; this.frames = [{ index: 0, depth_unit_m: 0.001 }]; } }
     assert.throws(() => validateLayeredManifest(new CustomManifest()), err => err.code === 'contract.pathtrace-layers-manifest');
+  });
+});
+
+/** 构造可记录上传纹理的极简离屏 TSL/THREE 桩，用于在无 GPU 环境验证 createLayerLook 的像素位宽映射。 */
+function makeMockTslEnv() {
+  const uploaded = [];
+  const makeNode = (initialValue = null) => {
+    const fn = () => makeNode();
+    fn.value = initialValue;
+    return new Proxy(fn, {
+      get: (target, prop) => {
+        if (prop === 'value') return target.value;
+        return makeNode();
+      },
+      set: (target, prop, val) => { target[prop] = val; return true; },
+    });
+  };
+  const TSL = new Proxy({}, {
+    get: (_t, prop) => {
+      if (prop === 'screenCoordinate') return makeNode();
+      if (prop === 'uniform' || prop === 'texture') return v => makeNode(v);
+      return (..._args) => makeNode();
+    },
+  });
+  class DataTexture {
+    constructor(data, width, height, format, type) {
+      this.data = data;
+      this.image = { data, width, height };
+      this.format = format;
+      this.type = type;
+      uploaded.push(this);
+    }
+    dispose() {}
+  }
+  class RenderTarget {
+    constructor(w, h) { this.width = w; this.height = h; this.texture = {}; }
+    dispose() {}
+  }
+  class Vector2 { constructor(x = 0, y = 0) { this.x = x; this.y = y; } set(x, y) { this.x = x; this.y = y; return this; } }
+  class Vector3 { constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; } set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; } }
+  class Color { constructor() { this.r = 0; this.g = 0; this.b = 0; } set() { return this; } getHex() { return 0; } toArray() { return [this.r, this.g, this.b]; } }
+  class QuadMesh { render() {} }
+  class NodeMaterial { dispose() {} }
+  const THREE = {
+    DataTexture, RenderTarget, Vector2, Vector3, Color, QuadMesh, NodeMaterial,
+    NearestFilter: 1, LinearFilter: 2, RepeatWrapping: 3, HalfFloatType: 4, UnsignedByteType: 5, FloatType: 6,
+    RGBAFormat: 7, RedFormat: 8, NoColorSpace: '', SRGBColorSpace: 'srgb',
+  };
+  let curRt = null;
+  const renderer = {
+    getRenderTarget: () => curRt,
+    setRenderTarget: rt => { curRt = rt; },
+    getClearColor: out => out,
+    getClearAlpha: () => 1,
+    setClearColor: () => {},
+    clear: () => {},
+    render: () => {},
+  };
+  return { THREE, TSL, renderer, uploaded };
+}
+
+test('PR499-P2-1 回归：TSL 与 WebGL createLayerLook 对 16-bit color/normal 执行高字节缩放 (>>> 8) 而非低字节截断，8-bit 保持不变', async () => {
+  await withTempDir('bm-pt-16bit-look-', async dir => {
+    const w = 2, h = 1;
+    // 像素 0: [0xFF00, 0x8000, 0x4000, 0x1234] -> 高字节 [255, 128, 64]（低字节截断会变成 [0, 0, 0]！）
+    // 像素 1: [0xFFFF, 0x00FF, 0x0100, 0xABCD] -> 高字节 [255, 0, 1]
+    const color16 = Uint16Array.from([0xFF00, 0x8000, 0x4000, 0x1234, 0xFFFF, 0x00FF, 0x0100, 0xABCD]);
+    const normal16 = Uint16Array.from([0x8000, 0x4000, 0xFF00, 0xFFFF, 0x0100, 0xC000, 0x00FF, 0x8000]);
+    const depth16 = Uint16Array.from([1000, 2000]);
+    const ids16 = Uint16Array.from([1, 2]);
+    writeLayeredFrameBundle(dir, { frame: 0, width: w, height: h, depthUnitM: 0.001, color: color16, depth: depth16, ids: ids16, normal: normal16 });
+    const layers16 = loadPathtraceLayersForTsl(dir, 0);
+
+    // 1. engine/offscreen/tsl/layers.js
+    const tslEnv = makeMockTslEnv();
+    const tslLook = createTslLayerLook(tslEnv, w, h);
+    tslEnv.uploaded.length = 0;
+    tslLook.render(layers16, { outline: false, paper: false, skipOutputDraw: true });
+    assert.equal(tslEnv.uploaded.length, 4, 'TSL upload 应上传 color/depth/ids/normal 四张 DataTexture');
+    const [tslColor, , , tslNormal] = tslEnv.uploaded;
+    assert.deepEqual([...tslColor.data], [255, 128, 64, 0, 255, 0, 1, 0], 'TSL 16-bit color 须按高字节缩放 (>>> 8)');
+    assert.deepEqual([...tslNormal.data], [128, 64, 255, 255, 1, 192, 0, 255], 'TSL 16-bit normal 须按高字节缩放 (>>> 8)');
+
+    // 1b. 8-bit 路径回归不变
+    const layers8 = {
+      width: w, height: h, depthUnit: 0.001,
+      color: { width: w, height: h, channels: 3, depth: 8, data: Uint8Array.from([255, 128, 64, 10, 20, 30]) },
+      normal: { width: w, height: h, channels: 3, depth: 8, data: Uint8Array.from([128, 64, 255, 1, 192, 0]) },
+      depth: { width: w, height: h, channels: 1, depth: 16, data: depth16 },
+      ids: { width: w, height: h, channels: 1, depth: 16, data: ids16 },
+    };
+    tslEnv.uploaded.length = 0;
+    tslLook.render(layers8, { outline: false, paper: false, skipOutputDraw: true });
+    assert.deepEqual([...tslEnv.uploaded[0].data], [255, 128, 64, 0, 10, 20, 30, 0], 'TSL 8-bit color 须保持原值');
+    assert.deepEqual([...tslEnv.uploaded[3].data], [128, 64, 255, 255, 1, 192, 0, 255], 'TSL 8-bit normal 须保持原值');
+    tslLook.dispose();
+
+    // 2. engine/look/layers.js (WebGL)
+    let capturedColor = null, capturedNormal = null;
+    const glRenderer = {
+      getRenderTarget: () => null,
+      setRenderTarget: () => {},
+      setClearColor: () => {},
+      clear: () => {},
+      readRenderTargetPixels: () => {},
+      render: mesh => {
+        const u = mesh?.material?.uniforms;
+        if (u?.tColor?.value?.image?.data) capturedColor = u.tColor.value.image.data;
+        if (u?.tNormal?.value?.image?.data) capturedNormal = u.tNormal.value.image.data;
+      },
+    };
+    const glLook = createGlLayerLook(glRenderer, w, h);
+    glLook.render(layers16, { paper: false });
+    assert.ok(capturedColor && capturedNormal, 'WebGL createLayerLook 应上传 color 与 normal 纹理');
+    assert.deepEqual([...capturedColor], [255, 128, 64, 0, 255, 0, 1, 0], 'WebGL 16-bit color 须按高字节缩放 (>>> 8)');
+    assert.deepEqual([...capturedNormal], [128, 64, 255, 255, 1, 192, 0, 255], 'WebGL 16-bit normal 须按高字节缩放 (>>> 8)');
+
+    capturedColor = null; capturedNormal = null;
+    glLook.render(layers8, { paper: false });
+    assert.deepEqual([...capturedColor], [255, 128, 64, 0, 10, 20, 30, 0], 'WebGL 8-bit color 须保持原值');
+    assert.deepEqual([...capturedNormal], [128, 64, 255, 255, 1, 192, 0, 255], 'WebGL 8-bit normal 须保持原值');
+    glLook.dispose();
+  });
+});
+
+/** 构造原始指定 IHDR 与任意 IDAT 载荷（合法 CRC）的 PNG，用于测试解压前 IHDR 预校验与解压炸弹拦截。 */
+function makeCustomPng({ width, height, depth, colorType, idatPayload }) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const chunk = (type, payload) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(payload.length, 0);
+    head.write(type, 4, 'latin1');
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(Buffer.concat([head.subarray(4), payload])) >>> 0, 0);
+    return Buffer.concat([head, payload, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = depth;
+  ihdr[9] = colorType;
+  return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', idatPayload), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('PR499-P2-2 回归与静态 Guard：错尺寸/超限 PNG 解压前拒收，zlib 炸弹受 maxOutputLength 拦截且三处解码器均带上限保护', async () => {
+  await withTempDir('bm-pt-png-bomb-', async dir => {
+    const syn = buildSyntheticLayerFixture({ width: 8, height: 6, frame: 0, depthUnitM: 0.001 });
+    writeLayeredFrameBundle(dir, syn);
+    const metaPath = path.join(dir, 'meta.json');
+    const updateSha = (ch, buf) => {
+      const m = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      m.frames[0].sha256[ch] = crypto.createHash('sha256').update(buf).digest('hex');
+      fs.writeFileSync(metaPath, JSON.stringify(m));
+    };
+
+    // 1. 错尺寸 PNG + 故意损坏的 IDAT：若先解压会报 contract.pathtrace-layers-png，
+    //    在解压前即校验 IHDR 尺寸必须报 contract.pathtrace-layers-dimension
+    const wrongDimBadIdat = makeCustomPng({ width: 10000, height: 10000, depth: 8, colorType: 2, idatPayload: Buffer.from([0x78, 0x9c, 0xff, 0xff]) });
+    fs.writeFileSync(path.join(dir, '000000.png'), wrongDimBadIdat);
+    updateSha('color', wrongDimBadIdat);
+    assert.throws(
+      () => loadPathtraceLayersForTsl(dir, 0),
+      err => err.code === 'contract.pathtrace-layers-dimension',
+      '错尺寸 PNG 必须在 zlib.inflateSync 前按 IHDR 尺寸拒收',
+    );
+
+    // 2. 合法尺寸 (8x6 RGB8，期望原始 150 字节) 但 IDAT 实为 512 KiB 全零压缩炸弹：
+    //    zlib.inflateSync({ maxOutputLength }) 必须在解压超限时立即中断并报 contract.pathtrace-layers-png
+    const bombIdat = zlib.deflateSync(Buffer.alloc(512 * 1024));
+    const bombPng = makeCustomPng({ width: 8, height: 6, depth: 8, colorType: 2, idatPayload: bombIdat });
+    fs.writeFileSync(path.join(dir, '000000.png'), bombPng);
+    updateSha('color', bombPng);
+    assert.throws(
+      () => loadPathtraceLayersForTsl(dir, 0),
+      err => err.code === 'contract.pathtrace-layers-png',
+      'layers-bridge 必须用 maxOutputLength 拦截超限 zlib 炸弹',
+    );
+
+    // 3. 同步核验 engine/offscreen/io.mjs 与 tools/lib/png.mjs 对炸弹与超大 IHDR 的保护
+    assert.throws(() => decodeLayerPngSync(bombPng), /Cannot create a Buffer|maxOutputLength|too large|超限/i);
+    await assert.rejects(() => decodeLayerPng(bombPng), /Cannot create a Buffer|maxOutputLength|too large|超限/i);
+    assert.throws(() => decodeRgbaPngSync(bombPng), /Cannot create a Buffer|maxOutputLength|too large|超限/i);
+    await assert.rejects(() => decodeRgbaPng(bombPng), /Cannot create a Buffer|maxOutputLength|too large|超限/i);
+    assert.throws(() => libDecodePng(bombPng), PngError);
+
+    // 超大 IHDR（16384x16384 RGBA16 = 2 GiB > 256 MiB 上限）带坏 IDAT，须在解压前直接按尺寸超限拒收
+    const hugeHeaderPng = makeCustomPng({ width: 16384, height: 16384, depth: 16, colorType: 6, idatPayload: Buffer.from([0x78, 0x9c, 0xff, 0xff]) });
+    assert.throws(() => decodeLayerPngSync(hugeHeaderPng), /超限/);
+    assert.throws(() => decodeRgbaPngSync(hugeHeaderPng), /超限/);
+    assert.throws(() => libDecodePng(hugeHeaderPng), err => err instanceof PngError && /超限/.test(err.message));
+
+    // 4. 静态 Guard：所有受保护 PNG 解码模块中的 zlib.inflateSync 调用均须传入 maxOutputLength（含负向变异自检）
+    const checkInflateGuard = src => {
+      const calls = [...src.matchAll(/zlib\.inflateSync\(([^;\n]*)\)/g)];
+      return calls.length > 0 && calls.every(m => /\bmaxOutputLength\b/.test(m[1]));
+    };
+    assert.equal(checkInflateGuard('zlib.inflateSync(buf)'), false, '负向变异：无 maxOutputLength 须拦截');
+    assert.equal(checkInflateGuard('zlib.inflateSync(buf, { maxOutputLength: n })'), true);
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    for (const rel of ['engine/pathtrace/layers-bridge.mjs', 'engine/offscreen/io.mjs', 'tools/lib/png.mjs']) {
+      const src = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      assert.equal(checkInflateGuard(src), true, `${rel} 中的 zlib.inflateSync 必须传入 maxOutputLength`);
+    }
   });
 });

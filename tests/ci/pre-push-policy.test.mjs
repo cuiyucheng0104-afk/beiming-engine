@@ -940,3 +940,17 @@ test('主命令端到端：默认快档与 --with-affected 双档信封、预算
   assert.equal(bad.code, 2);
   assert.equal(bad.json.error.code, 'usage.bad-value');
 });
+
+test('BE258-P2-3 Guard：tools/pre-push-check.mjs 的 killLive 向 killTree 透传共享 deadline，避免多路同步 taskkill 叠加超时', () => {
+  const prePushSrc = fs.readFileSync(path.join(REPO, 'tools/pre-push-check.mjs'), 'utf8');
+  assert.match(
+    prePushSrc,
+    /export const killLive = \([^)]*deadlineMs[^)]*\) => \{[\s\S]*?const deadline = performance\.now\(\)[\s\S]*?killTree\(c,[^)]*deadline/,
+    'tools/pre-push-check.mjs 的 killLive 必须计算共享 deadline 并透传给 killTree',
+  );
+  assert.match(
+    prePushSrc,
+    /export function killTree\([^)]*deadline[^)]*\)[\s\S]*?deadline - performance\.now\(\)/,
+    'tools/pre-push-check.mjs 的 killTree 必须按共享 deadline 计算剩余步超时',
+  );
+});

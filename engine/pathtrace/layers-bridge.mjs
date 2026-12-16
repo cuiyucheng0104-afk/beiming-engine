@@ -13,6 +13,7 @@ export const LAYER_BRIDGE_FORMAT = 'pathtrace-layers/0.1';
 export const REQUIRED_LAYER_CHANNELS = Object.freeze(['color', 'depth', 'object_index', 'view_normal']);
 
 const PNG_SIG = Object.freeze([137, 80, 78, 71, 13, 10, 26, 10]);
+const MAX_PNG_RAW_BYTES = 256 * 1024 * 1024;
 const COLOR_TYPE_BY_CH = Object.freeze({ 1: 0, 3: 2, 4: 6 });
 const CH_BY_COLOR_TYPE = Object.freeze({ 0: 1, 2: 3, 4: 2, 6: 4 });
 const FORBIDDEN_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
@@ -118,7 +119,7 @@ export function encodeLayerPng(spec) {
   return Buffer.concat([Buffer.from(PNG_SIG), pngChunk('IHDR', ihdr, Buffer, zlib), pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 }), Buffer, zlib), pngChunk('IEND', Buffer.alloc(0), Buffer, zlib)]);
 }
 
-function decodeLayerPngBytes(bytes) {
+function decodeLayerPngBytes(bytes, expected = null) {
   const { Buffer, zlib } = getNode();
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (buf.length < 8 || PNG_SIG.some((b, i) => buf[i] !== b)) throw fail('contract.pathtrace-layers-png', 'PNG 文件头非法');
@@ -138,10 +139,25 @@ function decodeLayerPngBytes(bytes) {
   const width = ihdr.readUInt32BE(0), height = ihdr.readUInt32BE(4), depth = ihdr[8], colorType = ihdr[9], interlace = ihdr[12];
   const channels = CH_BY_COLOR_TYPE[colorType];
   if (!width || !height || !channels || (depth !== 8 && depth !== 16) || interlace !== 0) throw fail('contract.pathtrace-layers-png', `不支持的 PNG 格式（${width}x${height} depth=${depth} ct=${colorType} interlace=${interlace}）`);
+  // 在 zlib 解压之前先核对 IHDR 尺寸/位深/通道与安全字节上限，防止错尺寸或解压炸弹先占用内存
+  if (expected) {
+    if (width !== expected.width || height !== expected.height) {
+      throw fail('contract.pathtrace-layers-dimension', `通道 ${expected.channelName} 尺寸 ${width}x${height} 与清单 ${expected.width}x${expected.height} 不一致`);
+    }
+    if (expected.isGray16 && (channels !== 1 || depth !== 16)) {
+      throw fail('contract.pathtrace-layers-bitdepth', `${expected.channelName} 必须是 16-bit 灰度图（收到 ${depth}-bit ${channels} 通道）`);
+    }
+    if (!expected.isGray16 && channels !== 3 && channels !== 4) {
+      throw fail('contract.pathtrace-layers-channel', `${expected.channelName} 仅支持 RGB/RGBA（收到 ${channels} 通道）`);
+    }
+  }
+  const bpp = (channels * depth) / 8, stride = width * bpp, expectedRawBytes = height * (stride + 1);
+  if (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes <= 0 || expectedRawBytes > MAX_PNG_RAW_BYTES) {
+    throw fail('contract.pathtrace-layers-png', `PNG 解压尺寸超限（${width}x${height} ${expectedRawBytes} 字节 > ${MAX_PNG_RAW_BYTES}）`);
+  }
   let raw;
-  try { raw = zlib.inflateSync(Buffer.concat(idat)); } catch (cause) { throw fail('contract.pathtrace-layers-png', `PNG 解压失败：${cause.message}`, cause); }
-  const bpp = (channels * depth) / 8, stride = width * bpp;
-  if (raw.length !== height * (stride + 1)) throw fail('contract.pathtrace-layers-png', 'PNG 解压像素长度与画幅不符');
+  try { raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expectedRawBytes }); } catch (cause) { throw fail('contract.pathtrace-layers-png', `PNG 解压失败：${cause.message}`, cause); }
+  if (raw.length !== expectedRawBytes) throw fail('contract.pathtrace-layers-png', 'PNG 解压像素长度与画幅不符');
   const px = new Uint8Array(height * stride);
   for (let y = 0; y < height; y++) {
     const f = raw[y * (stride + 1)], line = y * (stride + 1) + 1, cur = y * stride, prev = cur - stride;
@@ -365,11 +381,8 @@ export function loadPathtraceLayersForTsl(dir, frame = 0, options = {}) {
   for (const ch of REQUIRED_LAYER_CHANNELS) {
     const raw = readContainedFile(dirReal, files[ch]);
     if (fr.sha256 && sha256Hex(raw) !== fr.sha256[ch]) throw fail('contract.pathtrace-layers-integrity', `通道 ${ch} SHA-256 校验不通过（文件可能已被篡改）`);
-    const img = decodeLayerPngBytes(raw);
-    if (img.width !== manifest.width || img.height !== manifest.height) throw fail('contract.pathtrace-layers-dimension', `通道 ${ch} 尺寸 ${img.width}x${img.height} 与清单 ${manifest.width}x${manifest.height} 不一致`);
     const isGray16 = ch === 'depth' || ch === 'object_index';
-    if (isGray16 && (img.channels !== 1 || img.depth !== 16)) throw fail('contract.pathtrace-layers-bitdepth', `${ch} 必须是 16-bit 灰度图（收到 ${img.depth}-bit ${img.channels} 通道）`);
-    if (!isGray16 && img.channels !== 3 && img.channels !== 4) throw fail('contract.pathtrace-layers-channel', `${ch} 仅支持 RGB/RGBA（收到 ${img.channels} 通道）`);
+    const img = decodeLayerPngBytes(raw, { width: manifest.width, height: manifest.height, isGray16, channelName: ch });
     decoded[ch] = img;
   }
   return {

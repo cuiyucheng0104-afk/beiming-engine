@@ -579,6 +579,53 @@ test('P2 回归（失败阈值退出码）：独立 farm worker 耗尽 maxConsec
     workerId: 'node-recovered', completed: 2, failed: 1, quarantined: false, failureLimitReached: false,
     lastError: { code: 'failure.source-worker', message: 'recovered transient error' },
   }));
+
+  // PR489-P2-1 回归：完成 >=1 片后遇 env.* 或被协调器隔离提前退出，无论 completed 是否为 0，均须保留原错误码抛 CliError 退出非 0
+  assert.throws(
+    () => assertWorkerOutcome({
+      workerId: 'node-env-after-work', completed: 2, failed: 1, quarantined: false, failureLimitReached: false,
+      lastError: { code: 'env.missing-tool', message: 'ffmpeg missing on shard 3' },
+    }),
+    (e) => e?.code === 'env.missing-tool' && e?.exitCode === 3,
+    'completed >= 1 后遇 env.* 必须透传退出码 3',
+  );
+  assert.throws(
+    () => assertWorkerOutcome({
+      workerId: 'node-quarantined-after-work', completed: 1, failed: 2, quarantined: true, failureLimitReached: false,
+      lastError: { code: 'auth.policy-denied', message: '工作节点连续异常，已被隔离。' },
+    }),
+    (e) => e?.code === 'auth.policy-denied' && e?.exitCode === 4,
+    'completed >= 1 后被隔离必须透传退出码 4',
+  );
+  assert.throws(
+    () => assertWorkerOutcome({
+      workerId: 'node-quarantined-no-lasterr', completed: 3, failed: 0, quarantined: true, failureLimitReached: false, lastError: null,
+    }),
+    (e) => e?.code === 'auth.policy-denied' && e?.exitCode === 4,
+    'quarantined=true 且无 lastError 时仍须退出 4',
+  );
+
+  // 端到端 runPullLeaseWorker：完成第 0 片后第 1 片遇 env.missing-tool 提前终止，summary 经 assertWorkerOutcome 必抛退出码 3
+  const server3 = await createPullLeaseFarmServer({ queueDir: path.join(dir, 'q3'), casDir: path.join(dir, 'cas3'), defaultLeaseMs: 5000, maxAttempts: 2, maxWorkerFailures: 5 });
+  t.after(() => server3.close());
+  for (const [i, from, to] of [[0, 0, 4], [1, 4, 8]]) {
+    await server3.queue.enqueue({
+      idempotencyKey: `partial-env-${i}`, pool: 'offscreen', lane: 'render', capsRequired: ['webgpu'], localityGroup: 'local', maxWallMs: 30_000, maxAttempts: 2,
+      payload: { ...stubPayload(), shardIndex: i, shardId: `shard-00000${from}-00000${to}`, from, to },
+    });
+  }
+  const envAfterWork = await runPullLeaseWorker({
+    baseUrl: server3.url, authToken: server3.authToken, workerId: 'node-partial-env',
+    leaseMs: 5000, pollMs: 20, idleExitMs: 500, maxConsecutiveFailures: 5,
+    executor: async (payload, ctx) => {
+      if (payload.shardIndex === 1) throw Object.assign(new Error('ffmpeg disappeared'), { code: 'env.missing-tool' });
+      return fakeExecutor()(payload, ctx);
+    },
+  });
+  assert.equal(envAfterWork.completed, 1);
+  assert.equal(envAfterWork.failureLimitReached, false);
+  assert.equal(envAfterWork.quarantined, false);
+  assert.throws(() => assertWorkerOutcome(envAfterWork), (e) => e?.code === 'env.missing-tool' && e?.exitCode === 3);
 });
 
 test('P2 回归（complete 在途预算触顶）：maxWallMs 在 client.complete 在途期间到期必须取消请求并上报 timeout.budget', async (t) => {

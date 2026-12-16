@@ -58,15 +58,28 @@ test('全部工作流与 dependabot.yml 均为合法 YAML（真实解析器核�
   }
 });
 
-test('pages.yml：upload-pages-artifact 与 deploy-pages 分处 build / deploy 两个 job，deploy 声明 needs: build 与 environment.name == github-pages（单独重跑 deploy 不会再上传第二个 github-pages artifact）', () => {
-  const parsed = parseYaml(read('.github/workflows/pages.yml'), { strict: true, uniqueKeys: true });
+function assertPagesWorkflow(parsed) {
   const jobs = parsed.jobs;
   assert.deepEqual(Object.keys(jobs).sort(), ['build', 'deploy'], 'pages.yml 必须是 build / deploy 两个 job');
 
+  // PR500-P2-2：发布作业禁止 cancel-in-progress: true，避免连续 push main 中途取消正在部署的 deploy
+  assert.equal(parsed.concurrency?.group, 'pages', 'pages.yml 必须声明 concurrency.group: pages');
+  assert.equal(parsed.concurrency?.['cancel-in-progress'], false, 'pages.yml 必须设置 concurrency.cancel-in-progress: false');
+
+  // PR500-P2-1：顶层只读 contents: read，build 不得有写权限或部署环境，deploy 仅持最小必要发布权限
+  assert.deepEqual(parsed.permissions, { contents: 'read' }, 'pages.yml 顶层 permissions 必须严格保持 { contents: "read" }');
+  assert.equal(jobs.build.permissions, undefined, 'build job 不得声明独立 permissions（保持继承顶层只读）');
+  assert.equal(jobs.build.environment, undefined, 'build job 不得绑定部署 environment');
+  assert.deepEqual(
+    jobs.deploy.permissions,
+    { contents: 'read', pages: 'write', 'id-token': 'write' },
+    'deploy job 必须严格限定为 contents:read + pages:write + id-token:write',
+  );
+
   const usesOf = job => (jobs[job].steps ?? []).map(s => String(s.uses ?? '')).filter(Boolean);
-  // 上传只能出现在 build；deploy 里一个上传步骤都不能有（否则重跑 deploy 会再传一个同名 artifact）
+  // 上传只能出现在 build；deploy 里不得出现 upload-pages-artifact 或 upload-artifact
   assert.deepEqual(usesOf('build').filter(u => u.startsWith('actions/upload-pages-artifact@')), ['actions/upload-pages-artifact@v5'], 'upload-pages-artifact@v5 必须且只能在 build job 里出现一次');
-  assert.deepEqual(usesOf('deploy').filter(u => u.startsWith('actions/upload-pages-artifact@')), [], 'deploy job 里不得再上传 artifact');
+  assert.deepEqual(usesOf('deploy').filter(u => /^actions\/upload-(?:pages-)?artifact@/.test(u)), [], 'deploy job 里不得包含 upload-pages-artifact 或 upload-artifact');
   assert.deepEqual(usesOf('build').filter(u => u.startsWith('actions/deploy-pages@')), [], 'build job 里不得发布');
   assert.deepEqual(usesOf('deploy').filter(u => u.startsWith('actions/deploy-pages@')), ['actions/deploy-pages@v5'], 'deploy-pages@v5 必须且只能在 deploy job 里出现一次');
 
@@ -75,21 +88,46 @@ test('pages.yml：upload-pages-artifact 与 deploy-pages 分处 build / deploy �
   assert.equal(allUses.filter(u => u.startsWith('actions/upload-pages-artifact@')).length, 1, '整个工作流只能有一个上传步骤');
   assert.equal(allUses.filter(u => u.startsWith('actions/deploy-pages@')).length, 1, '整个工作流只能有一个发布步骤');
 
-  // 交接靠默认的 github-pages 产物名，不跨 job 传 artifact_id
+  // 交接靠默认的 github-pages 产物名，不跨 job 传 artifact_id 或覆写 artifact_name
   const upload = jobs.build.steps.find(s => String(s.uses ?? '').startsWith('actions/upload-pages-artifact@'));
   assert.equal(upload.with?.path, '_site', '上传的必须是构建出来的 _site');
   assert.equal(upload.with?.name, undefined, '不要改名：deploy-pages 按默认的 github-pages 产物名接手');
   const deployment = jobs.deploy.steps.find(s => String(s.uses ?? '').startsWith('actions/deploy-pages@'));
   assert.equal(deployment.id, 'deployment', '发布步骤保留 id: deployment，供 environment.url 用');
+  assert.equal(deployment.with?.artifact_name, undefined, 'deployment 不得覆写 artifact_name');
 
-  // deploy 必须等 build 完成、必须绑到 github-pages 环境，并带上发布所需的两个权限
+  // deploy 必须等 build 完成、必须绑到 github-pages 环境
   assert.equal(jobs.deploy.needs, 'build', 'deploy 必须声明 needs: build');
   assert.equal(jobs.deploy.environment?.name, 'github-pages', 'deploy 必须部署到 github-pages 环境');
   assert.equal(jobs.deploy.environment?.url, '${{ steps.deployment.outputs.page_url }}');
-  assert.equal(jobs.deploy.permissions?.pages, 'write', 'deploy 需要 pages: write');
-  assert.equal(jobs.deploy.permissions?.['id-token'], 'write', 'deploy 需要 id-token: write');
-  // 两个 job 都有时限
-  for (const k of ['build', 'deploy']) assert.match(String(jobs[k]['timeout-minutes']), /^\d+$/, `${k} 要有时限`);
+
+  // 两个 job 都必须有正整数时限（拒绝 0 / 负数 / 非整数）
+  for (const k of ['build', 'deploy']) {
+    const tm = jobs[k]['timeout-minutes'];
+    assert.ok(Number.isInteger(tm) && tm > 0, `${k} 的 timeout-minutes 必须是正整数（收到 ${JSON.stringify(tm)}）`);
+  }
+}
+
+test('pages.yml：双 job 拆分、最小权限、环境隔离、正整数时限、cancel-in-progress: false 及负向变异自检（PR500-P2-1 / PR500-P2-2）', () => {
+  const parsed = parseYaml(read('.github/workflows/pages.yml'), { strict: true, uniqueKeys: true });
+  assertPagesWorkflow(parsed);
+
+  // 负向变异自检（anti-mutation）：改坏任一最小权限/隔离/时限/并发字段必须立即判红
+  const mutations = [
+    ['顶层放开 pages: write', d => { d.permissions.pages = 'write'; }],
+    ['build 声明写权限', d => { d.jobs.build.permissions = { contents: 'read', pages: 'write' }; }],
+    ['build 绑定部署环境', d => { d.jobs.build.environment = { name: 'github-pages' }; }],
+    ['deployment 覆写 artifact_name', d => { d.jobs.deploy.steps[0].with = { artifact_name: 'custom-pages' }; }],
+    ['deploy 新增 actions/upload-artifact', d => { d.jobs.deploy.steps.push({ uses: 'actions/upload-artifact@v4' }); }],
+    ['build timeout-minutes 为 0', d => { d.jobs.build['timeout-minutes'] = 0; }],
+    ['deploy timeout-minutes 为 0', d => { d.jobs.deploy['timeout-minutes'] = 0; }],
+    ['concurrency.cancel-in-progress 改为 true', d => { d.concurrency['cancel-in-progress'] = true; }],
+  ];
+  for (const [label, mutate] of mutations) {
+    const copy = structuredClone(parsed);
+    mutate(copy);
+    assert.throws(() => assertPagesWorkflow(copy), `负向变异未拦截：${label}`);
+  }
 });
 
 test('actions 都固定到 40 位提交哈希，行尾注明版本；本仓库的可复用工作流用相对路径', () => {
@@ -1917,4 +1955,51 @@ test('ci.yml：windows-paths-matrix 托管机在 checkout 前排除 Windows Defe
   assert.match(winFfmpegStep.run, /ffprobe\.exe/, '须校验 ffprobe.exe');
   assert.match(winFfmpegStep.run, /-hide_banner -version/, '复用前与安装后均须做版本校验');
   assert.match(winFfmpegStep.run, /Get-FileHash\s+\$zip\s+-Algorithm\s+SHA256/, '未命中预装目录时须保留下载与 sha256 校验回退链');
+});
+
+// 与 tests/style/fonts.test.mjs 真正子集化测试保持同步：冷缓存下必须预拉这两款锁定字体以杜绝跳测
+const FONT_SUBSET_TEST_REQUIRED_IDS = Object.freeze(['ma-shan-zheng', 'noto-sans-sc']);
+
+function assertCiPrefetchCoversFonts(ciDoc, requiredFontIds) {
+  for (const jobName of ['unit-matrix', 'render', 'windows-paths-matrix']) {
+    const job = ciDoc.jobs?.[jobName];
+    assert.ok(job, `ci.yml 缺少运行 tests-rest 的 job：${jobName}`);
+    const fetchLines = (job.steps ?? [])
+      .flatMap(s => String(s.run ?? '').split(/\r?\n/))
+      .map(l => l.trim())
+      .filter(l => /node\s+tools\/fonts\/fetch\.mjs\b/.test(l) && !/--check\b/.test(l));
+    assert.ok(fetchLines.length > 0, `${jobName} 缺少 tools/fonts/fetch.mjs 字体预拉命令`);
+    const hasFullFetch = fetchLines.some(l => !/--only\b/.test(l));
+    if (hasFullFetch) continue;
+    const prefetched = new Set();
+    for (const line of fetchLines) {
+      const m = /--only(?:=|\s+)([\w,-]+)/.exec(line);
+      if (m) for (const id of m[1].split(',').map(s => s.trim()).filter(Boolean)) prefetched.add(id);
+    }
+    for (const reqId of requiredFontIds) {
+      assert.ok(prefetched.has(reqId), `${jobName} 字体预拉列表缺少字体子集化测试所需字体「${reqId}」（当前：${[...prefetched].join(',')}）`);
+    }
+  }
+}
+
+test('PR503-P2-2 回归与静态 Guard：ci.yml 各 tests-rest 作业字体预拉覆盖 ma-shan-zheng 与 noto-sans-sc（冷缓存零跳测）', () => {
+  const fontsLock = JSON.parse(read('fonts/fonts.lock.json'));
+  const lockedIds = new Set(fontsLock.fonts.map(f => f.id));
+  for (const id of FONT_SUBSET_TEST_REQUIRED_IDS) assert.ok(lockedIds.has(id), `fonts/fonts.lock.json 缺少 ${id}`);
+
+  const ciDoc = parseYaml(read('.github/workflows/ci.yml'), { strict: true, uniqueKeys: true });
+  assertCiPrefetchCoversFonts(ciDoc, FONT_SUBSET_TEST_REQUIRED_IDS);
+
+  // 负向变异自检：从 unit-matrix 或 windows-paths-matrix 的 --only 删掉 ma-shan-zheng / noto-sans-sc 必红
+  for (const jobName of ['unit-matrix', 'windows-paths-matrix']) {
+    for (const dropId of FONT_SUBSET_TEST_REQUIRED_IDS) {
+      const copy = structuredClone(ciDoc);
+      for (const s of copy.jobs[jobName].steps) {
+        if (typeof s.run === 'string' && s.run.includes('tools/fonts/fetch.mjs')) {
+          s.run = s.run.replace(new RegExp(`,?\\b${dropId}\\b`), '');
+        }
+      }
+      assert.throws(() => assertCiPrefetchCoversFonts(copy, FONT_SUBSET_TEST_REQUIRED_IDS), `负向变异未拦截：${jobName} 缺 ${dropId}`);
+    }
+  }
 });

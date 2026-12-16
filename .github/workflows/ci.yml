@@ -231,7 +231,7 @@ jobs:
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
-          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc,ma-shan-zheng,noto-sans-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
       - name: 测试（Node 22 全量单测；tests-audio 仅跑 --kind node）
@@ -877,7 +877,7 @@ jobs:
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: |
-          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+          node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc,ma-shan-zheng,noto-sans-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
       - name: 去掉 Git Bash（模拟工作站上只有 PowerShell 的环境；git.exe 仍可用）

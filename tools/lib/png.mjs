@@ -10,6 +10,7 @@ import zlib from 'node:zlib';
 
 const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+const MAX_PNG_RAW_BYTES = 256 * 1024 * 1024;
 
 export class PngError extends Error {
   constructor(m) {
@@ -120,14 +121,18 @@ export function decodePng(buf) {
     trnsRgb = [trns.readUInt16BE(0), trns.readUInt16BE(2), trns.readUInt16BE(4)];
   }
 
+  const bpp = (ch * depth) / 8, stride = W * bpp, expectedRawBytes = H * (stride + 1);
+  if (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes <= 0 || expectedRawBytes > MAX_PNG_RAW_BYTES) {
+    throw new PngError(`PNG 解压尺寸超限（${W}×${H} ${expectedRawBytes} 字节 > ${MAX_PNG_RAW_BYTES}）`);
+  }
+
   let raw;
   try {
-    raw = zlib.inflateSync(Buffer.concat(idat));
+    raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expectedRawBytes });
   } catch (e) {
     throw new PngError(`PNG 像素数据损坏（${e.message}）`);
   }
-  const bpp = (ch * depth) / 8, stride = W * bpp;
-  if (raw.length < H * (stride + 1)) throw new PngError('PNG 像素数据不完整');
+  if (raw.length < expectedRawBytes) throw new PngError('PNG 像素数据不完整');
 
   const cur = new Uint8Array(stride), prev = new Uint8Array(stride);
   const out = new Uint8Array(W * H * 4);

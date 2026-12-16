@@ -25,7 +25,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # 构建与发布必须是两个 job（GitHub Pages 的标准双 job 写法）：
 # upload-pages-artifact 只在 build 里跑，deploy-pages 只在 deploy 里跑。放在同一个 job 里时，

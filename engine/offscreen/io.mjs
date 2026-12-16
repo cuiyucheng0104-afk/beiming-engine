@@ -132,6 +132,7 @@ export async function readJson(ref, base) {
 // ── PNG 解码（纯 Uint8Array + DataView，Node 用 zlib.inflateSync，浏览器用 DecompressionStream('deflate')） ──
 const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+const MAX_PNG_RAW_BYTES = 256 * 1024 * 1024;
 
 const paeth = (a, b, c) => {
   const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
@@ -167,16 +168,64 @@ function parsePngChunks(bytes) {
   return { width, height, depth, colorType, interlace, plte, trns, joined };
 }
 
-function inflateSyncNode(joined) {
+function pngExpectedRawBytes(width, height, channels, depth) {
+  const bpp = (channels * depth) / 8;
+  const stride = width * bpp;
+  const expected = height * (stride + 1);
+  if (!Number.isSafeInteger(expected) || expected <= 0 || expected > MAX_PNG_RAW_BYTES) {
+    throw new Error(`PNG 解压尺寸超限（${width}×${height} ${expected} 字节 > ${MAX_PNG_RAW_BYTES}）`);
+  }
+  return { bpp, stride, expected };
+}
+
+function validateRgbaPngMeta(meta) {
+  const { width: W, height: H, depth, colorType: ct, interlace, plte } = meta;
+  const ch = PNG_CHANNELS[ct];
+  if (!ch) throw new Error(`不认识的 PNG 色彩类型 ${ct}`);
+  if (interlace) throw new Error('不支持隔行扫描（Adam7）的 PNG：先另存为非隔行');
+  if (depth !== 8 && depth !== 16) throw new Error(`不支持位深 ${depth}：先转成 8 位 PNG`);
+  if (ct === 3 && depth !== 8) throw new Error(`索引色 PNG 只支持 8 位深（收到 ${depth} 位）`);
+  if (ct === 3 && !plte) throw new Error('索引色 PNG 缺 PLTE');
+  return { ch, ...pngExpectedRawBytes(W, H, ch, depth) };
+}
+
+function validateLayerPngMeta(meta) {
+  const { width, height, depth, colorType: ctype, interlace } = meta;
+  const chMap = { 0: 1, 2: 3, 4: 2, 6: 4 };
+  const channels = chMap[ctype];
+  if (!channels || (depth !== 8 && depth !== 16) || interlace !== 0) {
+    throw new Error(`只支持 8 / 16 位非隔行的灰度、RGB、RGBA PNG（收到颜色类型 ${ctype}、${depth} 位、隔行=${interlace}）`);
+  }
+  return { channels, ...pngExpectedRawBytes(width, height, channels, depth) };
+}
+
+function inflateSyncNode(joined, maxOutputLength) {
   const { zlib } = nodeBuiltins();
-  const buf = zlib.inflateSync(joined);
+  const buf = zlib.inflateSync(joined, { maxOutputLength });
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
-async function inflateIso(joined) {
-  if (IS_NODE) return inflateSyncNode(joined);
+async function inflateIso(joined, maxOutputLength) {
+  if (IS_NODE) return inflateSyncNode(joined, maxOutputLength);
   const stream = new globalThis.Blob([joined]).stream().pipeThrough(new globalThis.DecompressionStream('deflate'));
-  return new Uint8Array(await new globalThis.Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const parts = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxOutputLength) throw new Error(`PNG 解压超出上限（>${maxOutputLength} 字节）`);
+      parts.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.byteLength; }
+  return out;
 }
 
 function unfilterScanlines(raw, width, height, bpp) {
@@ -252,22 +301,26 @@ function finishLayerPng(meta, raw) {
 
 export function decodeRgbaPngSync(bytes) {
   const meta = parsePngChunks(bytes);
-  return finishRgbaPng(meta, inflateSyncNode(meta.joined));
+  const { expected } = validateRgbaPngMeta(meta);
+  return finishRgbaPng(meta, inflateSyncNode(meta.joined, expected));
 }
 
 export async function decodeRgbaPng(bytes) {
   const meta = parsePngChunks(bytes);
-  return finishRgbaPng(meta, await inflateIso(meta.joined));
+  const { expected } = validateRgbaPngMeta(meta);
+  return finishRgbaPng(meta, await inflateIso(meta.joined, expected));
 }
 
 export function decodeLayerPngSync(bytes) {
   const meta = parsePngChunks(bytes);
-  return finishLayerPng(meta, inflateSyncNode(meta.joined));
+  const { expected } = validateLayerPngMeta(meta);
+  return finishLayerPng(meta, inflateSyncNode(meta.joined, expected));
 }
 
 export async function decodeLayerPng(bytes) {
   const meta = parsePngChunks(bytes);
-  return finishLayerPng(meta, await inflateIso(meta.joined));
+  const { expected } = validateLayerPngMeta(meta);
+  return finishLayerPng(meta, await inflateIso(meta.joined, expected));
 }
 
 // ── 2D 画布与字体跨端加载 ──
