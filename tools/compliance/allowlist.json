@@ -60,11 +60,10 @@
       "rule": "comp.private-network",
       "path": "tools/test_casebook.py",
       "match": "RO…@192",
-      "kind": "pending",
-      "reason": "同上一条：同一行的 SSH 目标写了真实工作站地址",
+      "kind": "false-positive",
+      "reason": "构造的 RFC 5737 文档地址（192.0.2.10）：测试用 --rog-host 注入占位 SSH 目标验证还原断言，字符串不是任何机器的真实地址（E2 收口 2026-12-31 重判定；原 pending 豁免 2026-12-15 到期时该地址已被上游改为文档地址）",
       "owner": "P16",
       "added": "2026-11-10",
-      "expires": "2026-12-15",
       "ref": "P01 汇报 cross_package_requests：P16 tools/test_casebook.py"
     },
     {
